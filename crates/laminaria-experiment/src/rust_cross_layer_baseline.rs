@@ -26,17 +26,15 @@
 //!
 //! **Honest limits, not silently assumed away**: this exercises exactly
 //! one fixture (`fixtures/many-unrequested-targets/small`), whose
-//! `fixture-bin/src/main.rs` deliberately calls `used_core::value()`/
-//! `used_util::value()` via fully-qualified two-segment paths --
-//! `rust_dependency_discover`'s own `visit_expr_call`-only implementation
-//! does not yet resolve `use`-imported short names, aliased imports, or
-//! macro-embedded references (see that module's own doc comment); a
-//! source file written in the far more common `use x::y; y()` idiom would
-//! not be detected, and this baseline would then *not* be evidence of
-//! safe pruning for that code. This module's `feedback_pruning_is_supported_by_raw_evidence`
-//! is scoped to exactly what it checks: that the raw resource evidence
-//! backs the specific plan this fixture's source actually produced, not
-//! a general claim about arbitrary Rust source.
+//! `fixture-bin/src/main.rs` imports `used_core::value` under an alias
+//! and calls both dependencies by their short names. The source-fact
+//! collector must therefore resolve real `use` bindings, not only
+//! fully-qualified calls. It also records qualified paths in parsed
+//! expressions/types/trait bounds and macro token streams, but it does
+//! not expand procedural macros or generated source. This module's
+//! `feedback_pruning_is_supported_by_raw_evidence` is scoped to exactly
+//! what it checks: that the raw resource evidence backs this fixture's
+//! plan, not arbitrary Rust source.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
