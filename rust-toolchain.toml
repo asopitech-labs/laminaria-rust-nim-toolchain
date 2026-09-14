@@ -4,5 +4,5 @@
 # exact toolchains used *by* LAMINARIA's measurements
 # (docs/02-research-areas/measurement/measurement-foundation.md section 3).
 [toolchain]
-channel = "stable"
+channel = "1.96.0"
 components = ["rustfmt", "clippy"]

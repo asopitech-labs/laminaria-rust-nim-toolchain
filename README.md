@@ -63,6 +63,8 @@ Named toolchain selectors live in [`toolchains.lock.toml`](toolchains.lock.toml)
 
 `scripts/bootstrap.sh` prefers exact, non-system-package-manager sources where one exists (`rustup` toolchains + its `llvm-tools` component, `choosenim` for exact Nim versions, `cargo install --version` for pure-Rust CLI tools); a system package manager is only used for the couple of tools with no such alternative (`clang`/`llvm-config`, Binaryen's `wasm-opt`). The research lock also inventories tools for optional tracks such as WASM; their presence does not make those tracks current milestones. For a fully reproducible bootstrap independent of any one host's package manager state — e.g. to sanity-check the toolchain set on a clean machine — [`docker/bootstrap.Dockerfile`](docker/bootstrap.Dockerfile) builds and runs the same stack in a container:
 
+Use the [containerized correctness-verification procedure](docs/04-guides/container-correctness-verification.md) for the fixed Rust/Nim test environment. It is separate from native performance measurement.
+
 ### Required Windows development path
 
 Development initiated from Windows must use the `wslc` container path for all

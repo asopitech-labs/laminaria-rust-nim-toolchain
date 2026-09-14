@@ -21,8 +21,8 @@ schema_version = "0.1.0"
 # for every additional exact stable/beta/nightly/source-built toolchain a
 # scenario needs.
 
-[rust.toolchains.system_stable]
-selector = "stable"
+[rust.toolchains.rust_1_96_0]
+selector = "1.96.0"
 components = ["rustc", "cargo", "rust-std", "llvm-tools"]
 
 # --- Nim ----------------------------------------------------------------

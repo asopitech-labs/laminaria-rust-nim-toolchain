@@ -57,6 +57,7 @@ pub(crate) fn real_planner_binary(repo_root: &Path) -> PathBuf {
                 .args([
                     "c",
                     "--path:src",
+                    "--nimcache:nimcache",
                     "-o:bin/laminaria-planner",
                     "src/laminaria_planner.nim",
                 ])

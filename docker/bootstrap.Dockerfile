@@ -49,14 +49,20 @@ ENV HOME=/home/laminaria
 # the ~/.cargo, ~/.rustup, ~/.choosenim paths this repository's lock and doctor
 # code expect (see exec::expand_tilde) work without container-only overrides.
 ENV PATH=/home/laminaria/.cargo/bin:/home/laminaria/.nimble/bin:$PATH
+ENV RUSTUP_TOOLCHAIN=1.96.0
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
-    && rustup component add llvm-tools
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.96.0 \
+    && rustup component add --toolchain 1.96.0 llvm-tools rustfmt clippy
 
 RUN curl https://nim-lang.org/choosenim/init.sh -sSf | sh -s -- -y \
     && choosenim --yes 2.2.10
 
-RUN cargo install wasm-tools --version 1.255.0
+# wasm-tools 1.255.0 triggers a rustc 1.96.0 ICE while compiling
+# wit-component.  It is an optional backend tool, not the Rust/Nim test
+# compiler, so build it with this separate exact toolchain and keep 1.96.0
+# selected for every repository command below.
+RUN rustup toolchain install 1.98.1 --profile minimal \
+    && RUSTUP_TOOLCHAIN=1.98.1 cargo install wasm-tools --version 1.255.0
 
 WORKDIR /workspace
 COPY --chown=laminaria:laminaria . .
@@ -71,6 +77,8 @@ RUN cd fixtures/rust-heavy-workspace && cargo build --workspace && cargo run -q 
 RUN cd fixtures/nim-heavy-workspace && nim c -o:fixture_out src/fixture.nim && ./fixture_out
 RUN cd fixtures/rust-nim-c-abi-baseline/rust-bin && cargo run
 RUN cd fixtures/wide-parallel-graph && cargo build --workspace && cargo test --workspace && cargo run -q -p aggregator
+
+ENV LAMINARIA_ENVIRONMENT_CLASS=container
 
 ENTRYPOINT ["cargo", "run", "-q", "-p", "laminaria-cli", "--"]
 CMD ["doctor"]

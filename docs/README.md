@@ -64,6 +64,8 @@ The active experiment starts at the [first cross-ecosystem dependency-graph expe
 
 Procedures for reference-project setup, Windows development, project builds, and delegated self-build baselines live here. A working baseline is not evidence that an owned compiler milestone is complete.
 
+[Containerized correctness verification](04-guides/container-correctness-verification.md) is the fixed Rust/Nim test procedure; native performance measurements remain separate.
+
 The [reproducible reference-project setup](04-guides/reference-projects.md) pins prior-art source by full commit SHA. It includes a focused Rust/C++ test-research set and the commands and completion conditions needed to reproduce those checkouts without treating upstream test success as LAMINARIA artifact qualification.
 
 ## 05 — History

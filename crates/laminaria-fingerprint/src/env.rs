@@ -33,6 +33,7 @@ pub const ENV_ALLOWLIST: &[&str] = &[
     "GITHUB_RUN_ID",
     "WSL_DISTRO_NAME",
     "WSL_INTEROP",
+    "LAMINARIA_ENVIRONMENT_CLASS",
 ];
 
 pub fn detect(
@@ -307,6 +308,9 @@ fn detect_environment_class() -> String {
     if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some() {
         return "wsl".to_string();
     }
+    if environment_class_override(std::env::var("LAMINARIA_ENVIRONMENT_CLASS").ok()) {
+        return "container".to_string();
+    }
     if Path::new("/.dockerenv").exists() {
         return "container".to_string();
     }
@@ -316,6 +320,10 @@ fn detect_environment_class() -> String {
         }
     }
     "native".to_string()
+}
+
+fn environment_class_override(value: Option<String>) -> bool {
+    value.as_deref() == Some("container")
 }
 
 fn detect_repository_state(repo_root: &Path) -> RepositoryState {
@@ -399,6 +407,13 @@ mod tests {
         assert!(!ENV_ALLOWLIST.contains(&"AWS_SECRET_ACCESS_KEY"));
         assert!(!ENV_ALLOWLIST.contains(&"GITHUB_TOKEN"));
         assert!(!ENV_ALLOWLIST.contains(&"NPM_TOKEN"));
+    }
+
+    #[test]
+    fn container_environment_override_is_explicit_and_narrow() {
+        assert!(environment_class_override(Some("container".to_string())));
+        assert!(!environment_class_override(Some("native".to_string())));
+        assert!(!environment_class_override(None));
     }
 
     #[test]
