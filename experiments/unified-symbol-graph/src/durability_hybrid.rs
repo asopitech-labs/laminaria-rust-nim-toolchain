@@ -87,6 +87,19 @@ pub struct HybridDurabilityPolicy {
     /// own unconditional `n >= 2` rule); higher values trade slower
     /// correction for more resistance to single-event noise.
     pub reclassify_after_disagreements: u32,
+    /// Closes the structural gap this module's own doc comment describes:
+    /// how many `mutation_seq` "generations" (`SharedSymbolGraph`'s own
+    /// global monotonic counter, shared across every symbol -- not a
+    /// per-symbol redeclare count) may pass since a `Volatile`-classified
+    /// symbol was last touched before `sweep_stale_volatile_symbols`
+    /// corrects it to `Durable`. This is a genuinely different observation
+    /// *trigger* than `reclassify_after_disagreements` (which fires only
+    /// on that specific symbol's own `declare_symbol` calls) -- it fires
+    /// on the ABSENCE of activity for that symbol, driven by any other
+    /// symbol's activity advancing the global generation counter.
+    /// `None` disables this direction entirely (matches this module's
+    /// pre-existing behavior before this field was added).
+    pub stale_volatile_after_generations: Option<u64>,
 }
 
 impl Default for HybridDurabilityPolicy {
@@ -95,20 +108,30 @@ impl Default for HybridDurabilityPolicy {
     /// already uses for "this symbol is volatile," reused here as the
     /// default rather than inventing an unmeasured new constant. Not
     /// claimed optimal (see this module's own doc comment on scope).
+    /// `stale_volatile_after_generations: None` by default -- the
+    /// time/generation-based trigger is opt-in, since its correct
+    /// threshold (how many generations is "long enough") is even less
+    /// measured than `reclassify_after_disagreements`'s own borrowed
+    /// magnitude; see `sweep_stale_volatile_symbols`'s own doc comment.
     fn default() -> Self {
         HybridDurabilityPolicy {
             reclassify_after_disagreements: 2,
+            stale_volatile_after_generations: None,
         }
     }
 }
 
 /// Per-symbol hybrid classification state: the live classification (what
-/// `durability_of` currently returns), and the streak of consecutive
-/// observations that disagreed with it.
+/// `durability_of` currently returns), the streak of consecutive
+/// observations that disagreed with it, and the `mutation_seq` generation
+/// at which this symbol was last touched (declared/redeclared) -- the
+/// latter is what `sweep_stale_volatile_symbols`'s time/generation-based
+/// trigger measures elapsed generations against.
 #[derive(Debug, Clone, Copy)]
 struct HybridState {
     live: Durability,
     disagreement_streak: u32,
+    last_touched_seq: u64,
 }
 
 /// One reclassification event, recorded for concern #3's cost-asymmetry
@@ -193,11 +216,14 @@ impl HybridDurabilityGraph {
             Durability::Durable
         };
 
+        let seq = self.graph.mutation_count();
         let mut state = self.state.write().expect("state lock poisoned");
         let entry = state.entry(id.clone()).or_insert_with(|| HybridState {
             live: RealmDurabilityPolicy::classify(declaring_realm),
             disagreement_streak: 0,
+            last_touched_seq: seq,
         });
+        entry.last_touched_seq = seq;
 
         if observed == entry.live {
             entry.disagreement_streak = 0;
@@ -222,6 +248,63 @@ impl HybridDurabilityGraph {
         }
 
         Ok(())
+    }
+
+    /// Closes this module's own documented structural gap: corrects
+    /// `Volatile`-classified symbols to `Durable` once
+    /// `policy.stale_volatile_after_generations` global `mutation_seq`
+    /// generations have passed since that symbol was last touched --
+    /// a trigger driven by the ABSENCE of activity on that symbol (any
+    /// OTHER symbol's `declare_symbol` call advances the shared generation
+    /// counter), which `declare_symbol`'s own per-symbol-redeclare-
+    /// triggered correction (`reclassify_after_disagreements`) cannot
+    /// express by construction (see this module's own top-level doc
+    /// comment on why).
+    ///
+    /// **Must be called explicitly** -- this is a deliberate design
+    /// choice, not an oversight: unlike `declare_symbol`'s own correction
+    /// (which piggybacks on an event that is already happening), a
+    /// staleness sweep has no natural trigger of its own. A real caller
+    /// would invoke this periodically (e.g. once per build, or every N
+    /// `declare_symbol` calls) -- issue #85's own non-goal ("実装着手その
+    /// もの") rules out committing to a specific scheduling policy here;
+    /// this method only provides the mechanism a scheduler would call.
+    ///
+    /// Returns how many symbols were corrected, for a caller (or this
+    /// module's own tests) to observe the sweep's effect without a
+    /// separate query.
+    ///
+    /// **Not claimed to be the right threshold or the right trigger
+    /// shape** -- `policy.stale_volatile_after_generations`'s correct
+    /// value depends on real project churn patterns this experiment does
+    /// not have access to (the same limitation
+    /// `HybridDurabilityPolicy::reclassify_after_disagreements`'s own doc
+    /// comment already names for its own threshold).
+    pub fn sweep_stale_volatile_symbols(&self) -> usize {
+        let Some(stale_after) = self.policy.stale_volatile_after_generations else {
+            return 0;
+        };
+        let current_seq = self.graph.mutation_count();
+        let mut state = self.state.write().expect("state lock poisoned");
+        let mut reclassifications = self
+            .reclassifications
+            .write()
+            .expect("reclassifications lock poisoned");
+
+        let mut corrected = 0;
+        for (id, entry) in state.iter_mut() {
+            if entry.live != Durability::Volatile {
+                continue;
+            }
+            let elapsed = current_seq.saturating_sub(entry.last_touched_seq);
+            if elapsed >= stale_after {
+                entry.live = Durability::Durable;
+                entry.disagreement_streak = 0;
+                reclassifications.push(ReclassificationEvent::VolatileToDurable { id: id.clone() });
+                corrected += 1;
+            }
+        }
+        corrected
     }
 
     pub fn durability_of(&self, id: &SymbolId) -> Option<Durability> {
@@ -349,6 +432,7 @@ mod tests {
     fn a_realm_misprediction_is_corrected_after_the_disagreement_streak() {
         let g = HybridDurabilityGraph::new(HybridDurabilityPolicy {
             reclassify_after_disagreements: 2,
+            stale_volatile_after_generations: None,
         });
         let id = SymbolId {
             realm: Realm::C,
@@ -407,15 +491,22 @@ mod tests {
     /// happens). This is a real, load-bearing limitation of the hybrid
     /// design as specified here -- recorded honestly per this
     /// experiment's own "does not assume the hypothesis is true" rule,
-    /// not asserted away. A future design would need a time/version-based
-    /// observation trigger ("this symbol has not been redeclared across N
-    /// generations") rather than only a redeclare-triggered one to close
-    /// this gap -- out of this issue's own non-goal of starting
-    /// implementation beyond what measuring the four concerns requires.
+    /// not asserted away.
+    ///
+    /// **Follow-up**: `sweep_stale_volatile_symbols` (added in a later
+    /// commit) closes exactly this gap with the time/version-based
+    /// trigger this doc comment originally called for -- see
+    /// `a_stale_volatile_symbol_is_corrected_by_the_generation_based_sweep`
+    /// below for the direct empirical confirmation. This test itself is
+    /// kept as-is (its own claim -- that `declare_symbol` ALONE cannot
+    /// produce this direction -- remains true) rather than deleted, since
+    /// it documents precisely which trigger mechanism the sweep had to
+    /// add.
     #[test]
     fn volatile_to_durable_correction_cannot_occur_from_declare_symbol_observations_alone() {
         let g = HybridDurabilityGraph::new(HybridDurabilityPolicy {
             reclassify_after_disagreements: 2,
+            stale_volatile_after_generations: None,
         });
         let id = SymbolId {
             realm: Realm::Cargo,
@@ -455,6 +546,135 @@ mod tests {
              observation model -- a genuinely-rarely-redeclared symbol would need a \
              time/version-based 'no redeclare observed across N generations' trigger instead, \
              which this design does not implement (see this test's own doc comment)"
+        );
+    }
+
+    /// Direct empirical confirmation that `sweep_stale_volatile_symbols`
+    /// closes the exact gap the previous test documents: the same
+    /// scenario (a Cargo symbol mispredicted `Volatile`, declared only
+    /// once, whose lone disagreement never accumulates past the
+    /// `declare_symbol`-triggered streak threshold) is now corrected by
+    /// the generation-based sweep once enough OTHER symbols' activity has
+    /// advanced the global `mutation_seq` far enough past this symbol's
+    /// own `last_touched_seq`.
+    #[test]
+    fn a_stale_volatile_symbol_is_corrected_by_the_generation_based_sweep() {
+        let g = HybridDurabilityGraph::new(HybridDurabilityPolicy {
+            reclassify_after_disagreements: 2,
+            stale_volatile_after_generations: Some(10),
+        });
+        let id = SymbolId {
+            realm: Realm::Cargo,
+            name: "actually_rarely_redeclared_cargo_symbol".to_string(),
+        };
+
+        // Single declaration: mispredicted Volatile (Cargo's provenance
+        // guess), never redeclared again -- exactly the scenario the
+        // declare_symbol-only trigger could never correct.
+        g.declare_symbol(Realm::Cargo, sym(Realm::Cargo, &id.name))
+            .unwrap();
+        assert_eq!(g.durability_of(&id), Some(Durability::Volatile));
+
+        // Sweeping immediately (0 generations elapsed) must not correct
+        // it yet -- confirms the threshold is actually honored, not a
+        // no-op that corrects everything unconditionally.
+        assert_eq!(g.sweep_stale_volatile_symbols(), 0);
+        assert_eq!(g.durability_of(&id), Some(Durability::Volatile));
+
+        // Advance the global generation counter via 15 OTHER symbols'
+        // declarations (this symbol itself is never touched again) --
+        // crosses the stale_volatile_after_generations=10 threshold.
+        // Declared under Realm::C (Durable's own correctly-predicted
+        // realm), not Realm::Cargo -- using Cargo here would seed each
+        // filler symbol as its own (initially wrong) Volatile guess,
+        // which the same sweep call would ALSO correct once enough
+        // further fillers advance past ITS OWN threshold, making the
+        // "exactly one symbol corrected" assertion below depend on filler
+        // count/ordering rather than on this test's own actual subject.
+        for i in 0..15 {
+            g.declare_symbol(Realm::C, sym(Realm::C, &format!("unrelated_{i}")))
+                .unwrap();
+        }
+
+        let corrected = g.sweep_stale_volatile_symbols();
+        assert_eq!(
+            corrected, 1,
+            "exactly the one stale symbol must be corrected by this sweep"
+        );
+        assert_eq!(
+            g.durability_of(&id),
+            Some(Durability::Durable),
+            "a Volatile-classified symbol untouched for more than \
+             stale_volatile_after_generations generations must be corrected to Durable by the \
+             generation-based sweep, closing the gap declare_symbol-only observation could not"
+        );
+
+        let events = g.reclassification_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| *e == ReclassificationEvent::VolatileToDurable { id: id.clone() }),
+            "the sweep's correction must be recorded as a VolatileToDurable event like any other \
+             reclassification, got {events:?}"
+        );
+
+        eprintln!(
+            "[durability_hybrid][generation-sweep] symbol={:<20} corrected_by_sweep=true \
+             (VolatileToDurable direction, unreachable via declare_symbol alone per the previous \
+             test)",
+            id.name
+        );
+    }
+
+    /// A sweep must never touch symbols still classified `Durable` (there
+    /// is nothing stale about a correct classification) or `Volatile`
+    /// symbols that have NOT yet crossed the staleness threshold --
+    /// confirms the sweep's own filter (`entry.live != Volatile =>
+    /// continue`, `elapsed < stale_after => continue`) does not
+    /// over-correct.
+    #[test]
+    fn the_generation_based_sweep_leaves_non_stale_symbols_untouched() {
+        let g = HybridDurabilityGraph::new(HybridDurabilityPolicy {
+            reclassify_after_disagreements: 2,
+            stale_volatile_after_generations: Some(100),
+        });
+
+        // A correctly-predicted Durable symbol (Realm::C) -- must never
+        // be touched by the sweep regardless of elapsed generations.
+        let durable_id = SymbolId {
+            realm: Realm::C,
+            name: "stable_c_symbol".to_string(),
+        };
+        g.declare_symbol(Realm::C, sym(Realm::C, &durable_id.name))
+            .unwrap();
+
+        // A Volatile symbol touched RECENTLY (within the threshold) --
+        // must not be corrected yet.
+        let recent_volatile_id = SymbolId {
+            realm: Realm::Cargo,
+            name: "recently_touched_volatile".to_string(),
+        };
+        for _ in 0..3 {
+            g.declare_symbol(Realm::Cargo, sym(Realm::Cargo, &recent_volatile_id.name))
+                .unwrap();
+        }
+
+        // Advance generations, but stay under the threshold (100).
+        for i in 0..20 {
+            g.declare_symbol(Realm::Cargo, sym(Realm::Cargo, &format!("filler_{i}")))
+                .unwrap();
+        }
+
+        let corrected = g.sweep_stale_volatile_symbols();
+        assert_eq!(
+            corrected, 0,
+            "neither the Durable symbol nor the recently-touched Volatile symbol should be \
+             corrected"
+        );
+        assert_eq!(g.durability_of(&durable_id), Some(Durability::Durable));
+        assert_eq!(
+            g.durability_of(&recent_volatile_id),
+            Some(Durability::Volatile)
         );
     }
 
