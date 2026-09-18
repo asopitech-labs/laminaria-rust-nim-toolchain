@@ -45,35 +45,27 @@
 //! module answers "is this whole Run reusable," predating A6/A9 as
 //! concepts); it operates at the A6/A9 activity granularity the entity
 //! model defines.
+//!
+//! # `InstantiationKey` is shared with `monomorphization` (issue #86/#87
+//! unification experiment)
+//!
+//! issue #86 (A7 worklist design) and issue #87 (this module) were scoped
+//! and executed as independent, concurrent design issues, and each
+//! initially defined its own copy of the `InstantiationKey` 5-tuple
+//! (`monomorphization::InstantiationKey` and this module's own
+//! now-removed `InstantiationKeyIdentity`). Per the follow-up both issues'
+//! design comments named, this module now reuses
+//! [`crate::monomorphization::InstantiationKey`] directly rather than
+//! keeping a second, field-identical copy -- there is exactly one type
+//! that answers "which `InstantiationKey` changed," and it is the same
+//! type A7's worklist produces. See
+//! `crates/laminaria-ir/src/monomorphization_invalidation_link.rs` for the
+//! experiment that exercises this wiring end-to-end: `A7`'s
+//! `MonomorphizationWorklist` observing a membership change and this
+//! module's `A9InvalidationReason` naming that exact change.
 
+use crate::monomorphization::InstantiationKey;
 use crate::types::SourceSpan;
-
-/// The `InstantiationKey` 5-tuple identity, exactly as issue #71 confirmed
-/// it (comment
-/// <https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/71#issuecomment-5708484170>,
-/// as amended by the `rustflags`/`config` correction in
-/// <https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/71#issuecomment-5724908869>,
-/// which confirmed compiler flags belong to A9's target parameters, not to
-/// this key). This module does not otherwise define `InstantiationKey`
-/// itself (that is A7's own type, issue #86's scope) -- only the identity
-/// fields `InvalidationReason` needs to *name* which key changed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct InstantiationKeyIdentity {
-    /// The `GenericDefinition`'s own identifier.
-    pub declaration_id: String,
-    /// The concrete type arguments this instantiation was requested with.
-    pub type_arguments: Vec<String>,
-    /// Const-generic values, if any (kept separate from `type_arguments`
-    /// because issue #71 lists them as a distinct one of the 5 key
-    /// elements, not folded into the type-argument list).
-    pub const_generic_values: Vec<String>,
-    /// ABI/target triple component of the key (the target *triple* only --
-    /// not `rustflags`/`config`, which issue #71's correction attributes to
-    /// A9's target parameters instead; see `TargetParameterKind` below).
-    pub abi_target: String,
-    /// The set of enabled features this instantiation was resolved under.
-    pub enabled_features: Vec<String>,
-}
 
 /// A9's "target parameters" axis, per issue #71's own definition (comment
 /// <https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/71#issuecomment-5708707511>
@@ -97,7 +89,7 @@ pub enum TargetParameterKind {
     /// settings, codegen-units count itself).
     CompileConfig,
     /// The compile target itself (`compile_kind`) beyond the target triple
-    /// already carried in `InstantiationKeyIdentity::abi_target` -- e.g.
+    /// already carried in `InstantiationKey::abi_target` -- e.g.
     /// host-vs-target build distinction, or additional target-detail
     /// settings issue #71 attributed to A9 rather than the key.
     CompileKind,
@@ -157,14 +149,14 @@ pub enum A6InvalidationReason {
 pub enum A9InvalidationReason {
     /// A new `InstantiationKey` entered the grouping set that produces this
     /// `LoweredModule` (A9's "新規追加" case).
-    InstantiationKeyAdded { key: InstantiationKeyIdentity },
+    InstantiationKeyAdded { key: InstantiationKey },
     /// An `InstantiationKey` that used to be part of this `LoweredModule`'s
     /// grouping set no longer is (A9's "除去" case) -- distinct from
     /// `InstantiationKeyAdded` because a future cache's re-grouping logic
     /// may need to treat growth and shrinkage differently (e.g. shrinkage
     /// alone never requires re-running A8's optimization decision for the
     /// remaining keys, while growth might).
-    InstantiationKeyRemoved { key: InstantiationKeyIdentity },
+    InstantiationKeyRemoved { key: InstantiationKey },
     /// One of A9's target parameters changed -- independent of any
     /// `InstantiationKey` membership change. Per issue #71's correction,
     /// this is where `rustflags`/`config`/`compile_kind` changes are
@@ -202,7 +194,7 @@ mod tests {
 
     #[test]
     fn a9_key_membership_and_target_parameter_reasons_are_distinct_axes() {
-        let key = InstantiationKeyIdentity {
+        let key = InstantiationKey {
             declaration_id: "crate::generic_fn".to_string(),
             type_arguments: vec!["u32".to_string()],
             const_generic_values: vec![],
@@ -224,8 +216,8 @@ mod tests {
     }
 
     #[test]
-    fn instantiation_key_identity_equality_is_field_wise() {
-        let a = InstantiationKeyIdentity {
+    fn instantiation_key_equality_is_field_wise() {
+        let a = InstantiationKey {
             declaration_id: "crate::f".to_string(),
             type_arguments: vec!["u32".to_string()],
             const_generic_values: vec![],

@@ -46,15 +46,20 @@ pub type GenericDefinitionId = String;
 /// (comment
 /// <https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/71#issuecomment-5708484170>,
 /// with the const-generic and feature-set corrections in the same
-/// discussion thread). Deliberately the same shape as
-/// `invalidation::InstantiationKeyIdentity` (issue #87's design, see that
-/// module) -- both are naming the same entity from two different
-/// consumers (invalidation reasons vs. the A7 worklist itself). This
-/// module defines its own copy rather than depending on
-/// `invalidation.rs` because issue #86 and issue #87 are independent,
-/// concurrently-scoped design issues; a follow-up should reconcile the two
-/// into one shared type once both are accepted (see this file's own
-/// trailing doc comment).
+/// discussion thread).
+///
+/// This is the single, shared definition of `InstantiationKey` -- issue #86
+/// (this module) and issue #87 (`invalidation.rs`) were initially scoped
+/// and executed as independent design issues and each defined its own
+/// field-identical copy (`monomorphization::InstantiationKey` and
+/// `invalidation::InstantiationKeyIdentity`). The issue #86/#87
+/// unification experiment (see
+/// `crates/laminaria-ir/src/monomorphization_invalidation_link.rs`)
+/// removed the duplicate: `invalidation.rs` now imports this type
+/// directly, so `A9InvalidationReason::InstantiationKeyAdded`/`Removed`
+/// name the exact same `InstantiationKey` value this worklist's
+/// `usage_map` tracks -- not a structurally-equal-but-distinct type a
+/// caller would have to convert between.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InstantiationKey {
     pub declaration_id: GenericDefinitionId,

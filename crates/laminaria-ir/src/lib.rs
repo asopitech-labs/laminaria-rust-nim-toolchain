@@ -54,6 +54,7 @@ pub mod foreign_discover;
 pub mod interpreter;
 pub mod invalidation;
 pub mod monomorphization;
+pub mod monomorphization_invalidation_link;
 pub mod nim_export_discover;
 pub mod nim_frontend;
 pub mod nimble_lock_discover;
