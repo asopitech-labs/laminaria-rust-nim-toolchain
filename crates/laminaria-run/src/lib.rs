@@ -58,6 +58,7 @@ pub mod cross_ecosystem_ingest;
 pub mod g2_execute;
 pub mod incremental_executor;
 pub mod incremental_session_client;
+pub mod nim_shared_instantiation_cache;
 pub mod nim_telemetry;
 pub mod nim_wrapper;
 pub mod project_build;
