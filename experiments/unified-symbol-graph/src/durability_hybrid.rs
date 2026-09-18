@@ -10,10 +10,11 @@
 //! Builds directly on both prior generations rather than replacing them:
 //! `durability::Durability` (the shared Durable/Volatile enum),
 //! `durability_v2::RealmDurabilityPolicy` (the pre-classification half),
-//! and `durability_v2::HeapEvictingGraph`'s own O(log V) eviction
-//! mechanism (this module does not reimplement eviction -- see
-//! `HybridDurabilityGraph`'s own doc comment for why it wraps rather than
-//! forks that type).
+//! and (since the concern #2 integration follow-up) a `BinaryHeap`-based
+//! O(log V) eviction mechanism structurally identical to
+//! `durability_v2::HeapEvictingGraph`'s own -- see `HybridDurabilityGraph`'s
+//! own doc comment for why it is re-derived rather than composed from
+//! that type (no seam exists there to substitute a different classifier).
 //!
 //! # Scope (issue #85's own non-goal)
 //!
@@ -51,12 +52,40 @@
 //! (design/measurement of the four listed concerns, not starting a new
 //! implementation direction).
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use crate::durability::Durability;
 use crate::durability_v2::RealmDurabilityPolicy;
 use crate::{Realm, RegisterError, SharedSymbolGraph, SymbolId, SymbolNode};
+
+/// Heap entry ordered by `mutation_seq` only -- identical shape and
+/// ordering to `durability_v2::HeapEvictingGraph`'s own (private)
+/// `HeapEntry`, redefined here rather than reused because that type is
+/// private to `durability_v2` and this module's own eviction-policy
+/// concern (concern #2's actual integration question) is exactly whether
+/// the SAME heap mechanism composes with a DIFFERENT (hybrid) durability
+/// classifier -- see this struct's use in `HybridDurabilityGraph` below.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeapEntry {
+    seq: u64,
+    id: SymbolId,
+}
+
+impl Ord for HeapEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.seq
+            .cmp(&other.seq)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+impl PartialOrd for HeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// Concern #1 (観測ベース判定の設計): a durability decision that starts
 /// from `RealmDurabilityPolicy`'s zero-cost provenance guess and
@@ -151,36 +180,83 @@ pub enum ReclassificationEvent {
     VolatileToDurable { id: SymbolId },
 }
 
-/// Wraps `SharedSymbolGraph` directly (not `durability_v2::
-/// HeapEvictingGraph`) because this module's own concern is the
-/// *classification* policy (concern #1), not re-deriving eviction
-/// mechanics `HeapEvictingGraph` already measured and fixed (issue #67's
-/// heap-based-vs-sort-based, compaction, incremental reclaim cycles).
-/// A production implementation would compose `HybridDurabilityPolicy`
-/// INTO `HeapEvictingGraph`'s own classification call
-/// (`n >= 2` today) rather than duplicating its eviction heap here --
-/// this type exists only to measure the classification policy alone,
-/// isolated from eviction-mechanism noise, matching this crate's existing
-/// practice of measuring one variable at a time (`cost_correlation_noise`
-/// isolated measurement noise from the weighted-proxy question the same
-/// way).
+/// Wraps `SharedSymbolGraph` directly and now (per this module's own
+/// concern #2 integration follow-up) OWNS its own `BinaryHeap`-based
+/// O(log V) eviction mechanism, structurally identical to
+/// `durability_v2::HeapEvictingGraph`'s own (same `HeapEntry` ordering,
+/// same lazy-deletion pattern, same `evict_if_over_budget` shape) --
+/// re-derived here rather than composed from that type because
+/// `HeapEvictingGraph` hardcodes its own eviction-eligibility rule
+/// (`n >= 2`, `durability_v2.rs`'s own observed-only classification)
+/// directly into its lazy-deletion checks (`still_volatile = counts...
+/// n >= 2`), with no seam to substitute a different classifier. This
+/// module's own earlier revision measured `HybridDurabilityPolicy` in
+/// isolation from any eviction mechanism specifically to avoid
+/// conflating classification-policy cost with eviction-mechanism cost
+/// (`cost_correlation_noise`'s own "measure one variable at a time"
+/// precedent) -- this revision now composes the two for real, answering
+/// concern #2's own actual integration question (does the SAME heap
+/// mechanism work when eviction eligibility comes from the hybrid
+/// classifier's `durability_of` result instead of the bare `n >= 2`
+/// rule) rather than measuring classification cost alone forever.
 pub struct HybridDurabilityGraph {
     pub graph: SharedSymbolGraph,
     policy: HybridDurabilityPolicy,
     redeclare_counts: RwLock<HashMap<SymbolId, u64>>,
     state: RwLock<HashMap<SymbolId, HybridState>>,
     reclassifications: RwLock<Vec<ReclassificationEvent>>,
+    /// Eviction candidates: symbols whose live classification is
+    /// `Volatile` per the HYBRID policy (Realm guess + observed
+    /// correction), not the bare `n >= 2` rule `HeapEvictingGraph` uses.
+    /// This is the actual substitution concern #2 asks about.
+    heap: RwLock<BinaryHeap<Reverse<HeapEntry>>>,
+    max_volatile_retained: usize,
+    evictions: AtomicU64,
+    compaction_interval: u64,
+    pushes_since_compaction: AtomicU64,
 }
+
+/// Same magnitude `durability_v2::HeapEvictingGraph`'s own
+/// `COMPACTION_INTERVAL` uses, for the same reason (see that constant's
+/// own doc comment) -- reused rather than re-derived independently, since
+/// this module's own compaction mechanism is structurally identical.
+const COMPACTION_INTERVAL: u64 = 64;
 
 impl HybridDurabilityGraph {
     pub fn new(policy: HybridDurabilityPolicy) -> Self {
+        Self::with_max_volatile_retained(policy, usize::MAX)
+    }
+
+    /// Like `new`, but with eviction actually enabled --
+    /// `max_volatile_retained` bounds how many `Volatile`-classified
+    /// (hybrid, not bare-`n>=2`) symbols may stay resident before the
+    /// oldest-touched ones are evicted. `new`'s own `usize::MAX` default
+    /// keeps eviction a no-op, preserving every existing test's
+    /// (pre-integration) behavior unchanged.
+    pub fn with_max_volatile_retained(
+        policy: HybridDurabilityPolicy,
+        max_volatile_retained: usize,
+    ) -> Self {
         HybridDurabilityGraph {
             graph: SharedSymbolGraph::new(),
             policy,
             redeclare_counts: RwLock::new(HashMap::new()),
             state: RwLock::new(HashMap::new()),
             reclassifications: RwLock::new(Vec::new()),
+            heap: RwLock::new(BinaryHeap::new()),
+            max_volatile_retained,
+            evictions: AtomicU64::new(0),
+            compaction_interval: COMPACTION_INTERVAL,
+            pushes_since_compaction: AtomicU64::new(0),
         }
+    }
+
+    pub fn eviction_count(&self) -> u64 {
+        self.evictions.load(Ordering::Relaxed)
+    }
+
+    pub fn heap_len(&self) -> usize {
+        self.heap.read().expect("heap lock poisoned").len()
     }
 
     /// Declares (or redeclares) `node`, updating the hybrid classification
@@ -246,8 +322,95 @@ impl HybridDurabilityGraph {
                     .push(event);
             }
         }
+        let live_after_update = entry.live;
+        drop(state);
 
+        // Eviction-eligibility check uses the HYBRID live classification
+        // (Realm guess + observed correction), not the bare `n >= 2`
+        // observed-only rule `durability_v2::HeapEvictingGraph` uses --
+        // this substitution is the actual integration concern #2 asks
+        // about. Same push/compaction shape as `HeapEvictingGraph`'s own
+        // `declare_symbol`.
+        if live_after_update == Durability::Volatile {
+            let mut heap = self.heap.write().expect("heap lock poisoned");
+            heap.push(Reverse(HeapEntry {
+                seq,
+                id: id.clone(),
+            }));
+            let pushes = self.pushes_since_compaction.fetch_add(1, Ordering::Relaxed) + 1;
+            if pushes >= self.compaction_interval {
+                drop(heap);
+                self.compact_heap();
+                self.pushes_since_compaction.store(0, Ordering::Relaxed);
+            }
+        }
+
+        self.evict_if_over_budget();
         Ok(())
+    }
+
+    /// Rebuilds `heap` keeping only entries that are still "current" per
+    /// the HYBRID live classification -- structurally identical to
+    /// `durability_v2::HeapEvictingGraph::compact_heap`, substituting the
+    /// hybrid `state`/`live == Volatile` check for that type's own
+    /// `redeclare_counts`/`n >= 2` check.
+    fn compact_heap(&self) {
+        let state = self.state.read().expect("state lock poisoned");
+        let mut heap = self.heap.write().expect("heap lock poisoned");
+
+        let drained: Vec<Reverse<HeapEntry>> = std::mem::take(&mut *heap).into_vec();
+        let mut rebuilt = BinaryHeap::with_capacity(drained.len());
+        for Reverse(entry) in drained {
+            let still_current_and_volatile = state
+                .get(&entry.id)
+                .is_some_and(|s| s.last_touched_seq == entry.seq && s.live == Durability::Volatile);
+            if still_current_and_volatile {
+                rebuilt.push(Reverse(entry));
+            }
+        }
+        *heap = rebuilt;
+    }
+
+    /// O(log V) per evicted entry, structurally identical to
+    /// `durability_v2::HeapEvictingGraph::evict_if_over_budget` --
+    /// substitutes the hybrid `state`/`live == Volatile` check for that
+    /// type's own `redeclare_counts`/`n >= 2` check as the eviction-
+    /// eligibility rule, which is the actual thing concern #2's
+    /// integration question asks whether it composes cleanly.
+    fn evict_if_over_budget(&self) {
+        let live_volatile_count = {
+            let state = self.state.read().expect("state lock poisoned");
+            state
+                .values()
+                .filter(|s| s.live == Durability::Volatile)
+                .count()
+        };
+        if live_volatile_count <= self.max_volatile_retained {
+            return;
+        }
+        let mut excess = live_volatile_count - self.max_volatile_retained;
+
+        let mut heap = self.heap.write().expect("heap lock poisoned");
+        let mut nodes = self.graph.nodes.write().expect("nodes lock poisoned");
+        let mut state = self.state.write().expect("state lock poisoned");
+        let mut redeclare_counts = self.redeclare_counts.write().expect("counts lock poisoned");
+
+        while excess > 0 {
+            let Some(Reverse(entry)) = heap.pop() else {
+                break;
+            };
+            let still_current_and_volatile = state
+                .get(&entry.id)
+                .is_some_and(|s| s.last_touched_seq == entry.seq && s.live == Durability::Volatile);
+            if !still_current_and_volatile {
+                continue;
+            }
+            nodes.remove(&entry.id);
+            state.remove(&entry.id);
+            redeclare_counts.remove(&entry.id);
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            excess -= 1;
+        }
     }
 
     /// Closes this module's own documented structural gap: corrects
@@ -955,5 +1118,128 @@ mod tests {
              this module does not supply -- see this module's own doc comment on scope",
             report.total_retention_cost, report.total_recompute_cost
         );
+    }
+
+    /// Concern #2's actual integration question, answered directly: does
+    /// `HybridDurabilityGraph`'s own heap-based eviction (eligibility
+    /// decided by the HYBRID classifier's `durability_of`, not the bare
+    /// `n >= 2` rule) actually bound the resident node count the same way
+    /// `durability_v2::HeapEvictingGraph` does? Declares far more distinct
+    /// symbols than `max_volatile_retained` allows, each redeclared enough
+    /// to be classified `Volatile` by the hybrid policy (Realm::Cargo's
+    /// own initial guess is already Volatile, so even a single redeclare
+    /// suffices here -- no reclassification needed to exercise eviction).
+    #[test]
+    fn heap_based_eviction_bounds_resident_nodes_using_the_hybrid_classifier() {
+        const MAX_VOLATILE_RETAINED: usize = 20;
+        let g = HybridDurabilityGraph::with_max_volatile_retained(
+            HybridDurabilityPolicy::default(),
+            MAX_VOLATILE_RETAINED,
+        );
+
+        for i in 0..200 {
+            // Two declarations each: first seeds the hybrid state
+            // (Realm::Cargo -> initially Volatile, agrees with n=1's
+            // Durable observation on the FIRST call only in the sense
+            // that n=1 disagrees -- see below), second redeclare pushes
+            // n to 2 (observed Volatile), which agrees with the already-
+            // Volatile live guess, so this symbol stays classified
+            // Volatile throughout without ever needing a reclassification
+            // event -- the simplest way to produce many real
+            // hybrid-classified-Volatile symbols for this eviction test.
+            g.declare_symbol(Realm::Cargo, sym(Realm::Cargo, &format!("app_fn_{i}")))
+                .unwrap();
+            g.declare_symbol(Realm::Cargo, sym(Realm::Cargo, &format!("app_fn_{i}")))
+                .unwrap();
+        }
+
+        let resident_nodes = g.graph.nodes.read().expect("nodes lock poisoned").len();
+        eprintln!(
+            "[durability_hybrid][heap-eviction-integration] declared=200 (distinct symbols) \
+             max_volatile_retained={MAX_VOLATILE_RETAINED} resident_nodes={resident_nodes} \
+             evictions={}",
+            g.eviction_count()
+        );
+
+        assert!(
+            resident_nodes <= MAX_VOLATILE_RETAINED,
+            "heap-based eviction using the HYBRID classifier's durability_of must bound resident \
+             nodes to max_volatile_retained ({MAX_VOLATILE_RETAINED}), got {resident_nodes} -- \
+             this is the direct confirmation that HeapEvictingGraph's own eviction mechanism \
+             composes with a different (hybrid) classification policy, not just the bare n>=2 \
+             rule it was originally written against"
+        );
+        assert!(
+            g.eviction_count() > 0,
+            "with 200 declared symbols against a budget of {MAX_VOLATILE_RETAINED}, eviction \
+             must have actually fired at least once"
+        );
+    }
+
+    /// Concern #2's re-measurement after real integration (as opposed to
+    /// the earlier `reclassification_overhead_is_measured_across_repeated_batches_not_asserted_favorably`
+    /// test, which deliberately compared classification-only cost against
+    /// a DIFFERENT type's full eviction cost -- an apples-to-oranges
+    /// comparison this test's own doc comment already flagged). This test
+    /// compares `durability_v2::HeapEvictingGraph` (bare n>=2 eviction)
+    /// against `HybridDurabilityGraph` (hybrid-classifier-driven eviction)
+    /// under the SAME eviction-enabled workload, across 3 independent
+    /// batches -- the honest, apples-to-apples version of concern #2's
+    /// question.
+    #[test]
+    fn reclassification_overhead_after_real_heap_eviction_integration_is_measured_honestly() {
+        use std::time::Instant;
+
+        const N: usize = 2000;
+        const MAX_VOLATILE_RETAINED: usize = 50;
+        let mut ratios = Vec::new();
+
+        for batch in 0..3 {
+            let heap_graph = crate::durability_v2::HeapEvictingGraph::new(MAX_VOLATILE_RETAINED);
+            let start = Instant::now();
+            for i in 0..N {
+                heap_graph
+                    .declare_symbol(Realm::Cargo, sym(Realm::Cargo, &format!("sym_{}", i % 100)))
+                    .unwrap();
+            }
+            let heap_elapsed = start.elapsed();
+
+            let hybrid_graph = HybridDurabilityGraph::with_max_volatile_retained(
+                HybridDurabilityPolicy::default(),
+                MAX_VOLATILE_RETAINED,
+            );
+            let start = Instant::now();
+            for i in 0..N {
+                hybrid_graph
+                    .declare_symbol(Realm::Cargo, sym(Realm::Cargo, &format!("sym_{}", i % 100)))
+                    .unwrap();
+            }
+            let hybrid_elapsed = start.elapsed();
+
+            let ratio = hybrid_elapsed.as_nanos() as f64 / heap_elapsed.as_nanos().max(1) as f64;
+            ratios.push(ratio);
+            eprintln!(
+                "[durability_hybrid][heap-eviction-integration-overhead] batch={batch} \
+                 heap_only_evictions={} hybrid_evictions={} heap_only={heap_elapsed:?} \
+                 hybrid={hybrid_elapsed:?} hybrid/heap_ratio={ratio:.3}x",
+                heap_graph.eviction_count(),
+                hybrid_graph.eviction_count()
+            );
+        }
+
+        eprintln!(
+            "[durability_hybrid][heap-eviction-integration-overhead] ratio range across 3 \
+             batches: {:.3}x to {:.3}x -- both graphs now perform the SAME eviction mechanism \
+             (heap push + lazy deletion + periodic compaction), differing only in classification \
+             policy (bare n>=2 vs Realm+observed hybrid), an apples-to-apples comparison unlike \
+             this module's earlier classification-only-vs-full-eviction measurement",
+            ratios.iter().cloned().fold(f64::INFINITY, f64::min),
+            ratios.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+        );
+
+        assert_eq!(ratios.len(), 3);
+        for r in &ratios {
+            assert!(*r > 0.0, "ratio must be positive, got {r}");
+        }
     }
 }
