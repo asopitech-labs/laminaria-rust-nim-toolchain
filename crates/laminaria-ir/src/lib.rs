@@ -52,6 +52,7 @@ pub mod discover;
 pub mod ffi_reachability;
 pub mod foreign_discover;
 pub mod interpreter;
+pub mod invalidation;
 pub mod monomorphization;
 pub mod nim_export_discover;
 pub mod nim_frontend;
