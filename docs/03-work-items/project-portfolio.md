@@ -134,12 +134,12 @@ These horizons express decision order, not a promise that every item in one row 
 | Cross-ecosystem package model | Variant and toolchain models exist in bounded forms | Represent Cargo/Nimble/C/C++ identities, versions, features, providers, host/target roles, build dependencies, generated inputs, and conflicts in one typed model | G1 #48; related #8/#18/#22/#44 |
 | Source and semantic model | `laminaria-ir` has restricted Rust/Nim frontends, validation, interpretation, transformation, and dependency discovery | Expand only the constructs needed by the selected mixed workload and feed discovered module/type/FFI facts back into resolution | G1 #48; related #3/#25 |
 | Language/intermediate-IR coupling | Owned IR operations and limited transforms exist | Define typed obligations between language semantics, lowering choices, intermediate forms, target capabilities, and invalidation | G1 #48 and G2 #46; related #3/#5/#7 |
-| Dependency-obligation lifecycle | Artifact contract defines `Unresolved`, `Selected`, `Satisfied`, `Discharged`, `Externalized`, and `Rejected` | Implement these states and their causal provenance in production graph types | **Unissued implementation gap** under G2 #46 |
+| Dependency-obligation lifecycle | The fixed mixed graph records discharge, runtime externalization and provenance and gates publication on terminal closure | Carry that evidence through owned Rust/Nim producers and preserve pre-compilation rejection | G2 #46; #88 |
 | C/C++ foreign dependencies | Reference native-link fixtures and delegated compiler telemetry exist | Model headers, C/C++ compile/adapter/archive/shared-library production, ABI, symbols, link order, and runtime deployment explicitly | G1/G2; #44 |
 | Native target production | R1 emits owned Rust entry and fold objects and links the locked executable through an explicit compiler-work action | Extend native production and final link to the M1 mixed-ecosystem demand | G2 #46; #5 must be re-evaluated for native priority |
 | Runtime capability derivation | Runtime needs are documented and #42 exists | Derive only demanded startup, allocation, unwind, panic, TLS, and platform support; externalize unsupported system contracts | **Required slice not yet attached to G2**; related #42 |
 | Clean artifact consumption | Artifact and closure contract is documented | Inspect actual loader dependencies/symbols/resources and execute in a clean environment without build tools or sources | G2 #46; related #20 |
-| First-class artifact test harness | Unit/integration tests and process evidence exist, but no production graph `TestContract` binds an exact subject artifact, harness, target environment, controls, observations, and raw result; the [Rust/C++ tool survey](../02-research-areas/toolchains/rust-cpp-testing-tool-landscape_ja.md) confirms that standard frameworks normally run separate test executables | Add lossless adapters for libtest/Cargo and CTest/framework discovery, while separately executing and inspecting the exact production artifact; model test demands/dependencies separately from release dependencies; derive incremental test selection and release qualification from the same graph | Lane C #49 for M1; later C3/C4 gaps remain unissued |
+| First-class artifact test harness | The Linux harness independently qualifies the fixed mixed fixture using its published manifest, exact artifact digest and selected runtime root. The production graph still needs a test demand that carries the contract through execution; the [Rust/C++ tool survey](../02-research-areas/toolchains/rust-cpp-testing-tool-landscape_ja.md) confirms that standard frameworks normally run separate test executables | Add lossless adapters for libtest/Cargo and CTest/framework discovery, while separately executing and inspecting the exact production artifact; model test demands/dependencies separately from release dependencies; derive incremental test selection and release qualification from the same graph | Lane C #49 for M1; later C3/C4 gaps remain unissued |
 | Cross-layer pruning | Reachability contract and compiler/linker baselines are documented | Implement shared roots and conservative retention from package candidates through source, IR, object, symbol, section, and runtime | G3 #47; #12 |
 | Incrementality and resource evidence | Incremental planner, executor, tracing, reuse, and benchmark fixtures exist | Apply them to the same coupled graph and separate avoided work, cache reuse, invalidation, scheduling, and memory effects; first prove that Rust semantic/IR/link facts feed back into Cargo-compatible candidate/unit choice and eliminate work before execution, then expand only the Cargo/rustc/LLVM responsibility exposed by a counterexample | G3 #47; #6/#7/#11/#12/#19-#21; Rust closed-loop decision #50 |
 | Explanation and negative knowledge | Structured plan rejection mechanisms exist | Explain package-to-artifact selection, discharge, externalization, pruning, and rejection without log archaeology | G1-G3; #10/#24 |
@@ -164,7 +164,9 @@ The active gate is not “finish issues #45–#48.” It is to decide whether La
 - State transition and causal-operation evidence for discharge, externalization, rejection, and proven irrelevance.
 - An unresolved obligation must make artifact production fail.
 
-This is a concrete implementation gap even though no dedicated legacy issue describes it. G2 #46 is its current tracking surface; split a dedicated issue only after the graph-type boundary is decided.
+The fixed mixed graph has a publication gate with causal operation evidence.
+The next use of this contract is to carry the evidence through the owned
+producers in M1-W3.
 
 ### M1-W2 — ingest and couple ecosystem facts
 
@@ -177,6 +179,9 @@ This is a concrete implementation gap even though no dedicated legacy issue desc
 - Owned Rust/Nim lowering and native target output for the supported subset.
 - Explicit C/C++ compile, adapter/instantiation, archive/shared-library, symbol, ABI, and link actions.
 - Explicit runtime-capability generation or external runtime contract.
+- The fixed mixed graph already publishes through obligation closure with
+  delegated Rust and Nim production. Its Linux harness independently checks
+  the published executable and missing-runtime rejection.
 - The R1 Rust-only slice now links and publishes the locked executable through
   the validated action graph. Eager and feedback executions match R0 on Linux
   x86_64. See the [R1 native artifact action graph](design/issue-50-r1-generic-feedback.md#r1-native-artifact-action-graph).
@@ -192,6 +197,10 @@ This is a concrete implementation gap even though no dedicated legacy issue desc
 - Compare eager expansion, demand-driven resolution, early cross-layer pruning, compiler DCE, linker GC, invalidation, and reuse on the same semantics.
 - Measure elapsed time, CPU, peak RSS, IR bytes, artifact size, expanded/pruned/merged/recomputed nodes, external actions, and conservative retention.
 - Adopt, reject, or reformulate at least one graph representation or algorithm.
+- The Rust-only R2 comparison isolates the initial eager/feedback choice on
+  the locked R1 executable. See [matched resource evidence](design/issue-50-r2-resource-evidence.md)
+  for the decision and its measurement boundary. The M1 comparison still
+  requires the mixed-ecosystem production artifact.
 
 ## Next outcome decisions
 

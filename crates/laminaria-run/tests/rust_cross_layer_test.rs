@@ -30,22 +30,8 @@ use laminaria_run::rust_generic_semantic_bridge::{
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
-fn verify_owned_executable_graph(
-    plan: &laminaria_plan::rust_cross_layer::RustArtifactFeedbackPlan,
-    workspace: &Path,
-) {
-    use std::fs;
-    use std::num::NonZeroUsize;
-    use std::os::unix::fs::PermissionsExt;
+fn fixture_oracle(workspace: &Path) -> Vec<u8> {
     use std::process::Command;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use laminaria_plan::{ArtifactRef, PlanOutcome};
-    use laminaria_run::compiler_work_executor::{
-        build_execution_receipt, run_compiler_work_plan_with_dispatch_trace,
-        validate_execution_receipt, ArtifactStore, ExecutionReceiptError,
-    };
-    use laminaria_run::rust_native_work::rust_native_planning_input;
 
     let oracle = Command::new("cargo")
         .current_dir(workspace)
@@ -61,16 +47,16 @@ fn verify_owned_executable_graph(
         oracle.stdout,
         b"points=45\nperimeter=391\ncentroid=Some(Point { x: 89, y: 93 })\nsum_x=4028\n"
     );
+    oracle.stdout
+}
 
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "laminaria-native-graph-{}-{unique}",
-        std::process::id()
-    ));
-    fs::create_dir(&dir).unwrap();
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn build_fixture_planner(dir: &Path) -> PathBuf {
+    use std::process::Command;
+
     let planner_dir = repo_root().join("nim-planner");
     let planner = dir.join("laminaria-planner");
     let nim = Command::new("nim")
@@ -86,53 +72,91 @@ fn verify_owned_executable_graph(
         "{}",
         String::from_utf8_lossy(&nim.stderr)
     );
+    planner
+}
 
-    let paths = [
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn fixture_source_paths(workspace: &Path) -> [PathBuf; 3] {
+    [
         "fixture-core/src/lib.rs",
         "fixture-mid/src/lib.rs",
         "fixture-bin/src/main.rs",
     ]
-    .map(|path| workspace.join("crates").join(path));
-    let texts: [String; 3] =
-        std::array::from_fn(|index| fs::read_to_string(&paths[index]).unwrap());
-    let input_for = |feedback, binary: &str| {
-        rust_native_planning_input(
-            plan,
-            "fixture-core",
-            RustSourceSnapshot {
-                path: &paths[0],
-                text: &texts[0],
-            },
-            RustSourceSnapshot {
-                path: &paths[1],
-                text: &texts[1],
-            },
-            RustSourceSnapshot {
-                path: &paths[2],
-                text: binary,
-            },
-            if cfg!(target_os = "macos") {
-                NativeGenericTarget::MacOsAarch64
-            } else {
-                NativeGenericTarget::LinuxX86_64
-            },
-            feedback,
-        )
-        .unwrap()
+    .map(|path| workspace.join("crates").join(path))
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn fixture_native_input(
+    plan: &laminaria_plan::rust_cross_layer::RustArtifactFeedbackPlan,
+    paths: &[PathBuf; 3],
+    binary: &str,
+    feedback: bool,
+) -> laminaria_plan::PlanningInput {
+    use laminaria_run::rust_native_work::rust_native_planning_input;
+
+    let core = std::fs::read_to_string(&paths[0]).unwrap();
+    let middle = std::fs::read_to_string(&paths[1]).unwrap();
+    rust_native_planning_input(
+        plan,
+        "fixture-core",
+        RustSourceSnapshot {
+            path: &paths[0],
+            text: &core,
+        },
+        RustSourceSnapshot {
+            path: &paths[1],
+            text: &middle,
+        },
+        RustSourceSnapshot {
+            path: &paths[2],
+            text: binary,
+        },
+        if cfg!(target_os = "macos") {
+            NativeGenericTarget::MacOsAarch64
+        } else {
+            NativeGenericTarget::LinuxX86_64
+        },
+        feedback,
+    )
+    .unwrap()
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn validated_fixture_plan(
+    planner: &Path,
+    input: &laminaria_plan::PlanningInput,
+) -> laminaria_plan::ExecutionPlan {
+    use laminaria_plan::PlanOutcome;
+
+    let PlanOutcome::Planned(execution) = laminaria_plan::call_planner(planner, input).unwrap()
+    else {
+        panic!("native graph rejected");
     };
-    let plan_for = |input: &laminaria_plan::PlanningInput| {
-        let PlanOutcome::Planned(execution) =
-            laminaria_plan::call_planner(&planner, input).unwrap()
-        else {
-            panic!("native graph rejected");
-        };
-        laminaria_plan::validate(&execution, input).unwrap();
-        execution
-    };
-    let eager_input = input_for(false, &texts[2]);
-    let feedback_input = input_for(true, &texts[2]);
-    let eager = plan_for(&eager_input);
-    let feedback = plan_for(&feedback_input);
+    laminaria_plan::validate(&execution, input).unwrap();
+    execution
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn assert_pruned_test_fold(
+    eager: &laminaria_plan::ExecutionPlan,
+    feedback: &laminaria_plan::ExecutionPlan,
+) {
+    assert!(feedback
+        .actions
+        .iter()
+        .all(|(id, action)| eager.actions.get(id) == Some(action)));
     let eager_only: Vec<_> = eager
         .actions
         .values()
@@ -151,6 +175,60 @@ fn verify_owned_executable_graph(
         .find(|action| action.id != object.id)
         .unwrap();
     assert_eq!(object.inputs, lower.outputs);
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn run_published_fixture(dir: &Path, bytes: &[u8]) -> Vec<u8> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let path = dir.join("fixture-bin");
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = Command::new(path)
+        .env_clear()
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    run.stdout
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn verify_owned_executable_graph(
+    plan: &laminaria_plan::rust_cross_layer::RustArtifactFeedbackPlan,
+    workspace: &Path,
+) {
+    use std::fs;
+    use std::num::NonZeroUsize;
+
+    use laminaria_plan::ArtifactRef;
+    use laminaria_run::compiler_work_executor::{
+        build_execution_receipt, run_compiler_work_plan_with_dispatch_trace,
+        validate_execution_receipt, ArtifactStore, ExecutionReceiptError,
+    };
+    let oracle = fixture_oracle(workspace);
+    let dir = std::env::temp_dir().join(laminaria_run::generate_run_id());
+    fs::create_dir(&dir).unwrap();
+    let planner = build_fixture_planner(&dir);
+
+    let paths = fixture_source_paths(workspace);
+    let binary = fs::read_to_string(&paths[2]).unwrap();
+    let input_for = |feedback, binary: &str| fixture_native_input(plan, &paths, binary, feedback);
+    let eager = validated_fixture_plan(&planner, &input_for(false, &binary));
+    let feedback = validated_fixture_plan(&planner, &input_for(true, &binary));
+    assert_pruned_test_fold(&eager, &feedback);
 
     let requested = "fixture-bin";
     let producer = feedback
@@ -169,20 +247,10 @@ fn verify_owned_executable_graph(
         assert_eq!(successful, selected);
         let receipt = build_execution_receipt(execution, selected, successful, &store);
         validate_execution_receipt(execution, &receipt, requested).unwrap();
-        let path = dir.join(requested);
-        fs::write(&path, store.native_executable(requested).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let run = Command::new(path)
-            .env_clear()
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert!(
-            run.status.success(),
-            "{}",
-            String::from_utf8_lossy(&run.stderr)
+        assert_eq!(
+            run_published_fixture(&dir, store.native_executable(requested).unwrap()),
+            oracle
         );
-        assert_eq!(run.stdout, oracle.stdout);
         let ArtifactRef::Declared {
             artifact_id: dependency,
         } = &producer.inputs[0]
@@ -208,8 +276,8 @@ fn verify_owned_executable_graph(
         );
     }
 
-    let changed_source = format!("{}\n", texts[2]);
-    let stale = plan_for(&input_for(true, &changed_source));
+    let changed_source = format!("{binary}\n");
+    let stale = validated_fixture_plan(&planner, &input_for(true, &changed_source));
     let (result, successful) =
         run_compiler_work_plan_with_dispatch_trace(&stale, &mut store, budget);
     assert!(result
@@ -352,11 +420,14 @@ fn generic_feedback_keeps_requested_fixture_instance_and_prunes_test_only_instan
     }));
 }
 
-#[test]
-fn artifact_feedback_joins_cargo_workspace_packages_to_fixture_generic_demand() {
-    let workspace = repo_root().join("fixtures/rust-heavy-workspace");
+fn discover_fixture_demands(
+    workspace: &Path,
+    core: &str,
+    binary: &str,
+) -> (RustArtifactFeedbackInput, BTreeSet<PlannedGenericInstance>) {
     let metadata = cargo_metadata::MetadataCommand::new()
         .manifest_path(workspace.join("Cargo.toml"))
+        .other_options(vec!["--offline".into()])
         .exec()
         .expect("Cargo metadata must describe the locked workspace");
     let workspace_packages: BTreeSet<_> = metadata.workspace_members.iter().cloned().collect();
@@ -382,11 +453,9 @@ fn artifact_feedback_joins_cargo_workspace_packages_to_fixture_generic_demand() 
         })
         .map(|dependency| dependency.name.clone())
         .collect();
-    let core = std::fs::read_to_string(workspace.join("crates/fixture-core/src/lib.rs")).unwrap();
-    let binary = std::fs::read_to_string(workspace.join("crates/fixture-bin/src/main.rs")).unwrap();
-    let known = discover_generic_functions("fixture-core", &core).unwrap();
-    let requested = discover_generic_instances("fixture-bin", &binary, &known, false).unwrap();
-    let test_demand = discover_generic_instances("fixture-core", &core, &known, true).unwrap();
+    let known = discover_generic_functions("fixture-core", core).unwrap();
+    let requested = discover_generic_instances("fixture-bin", binary, &known, false).unwrap();
+    let test_demand = discover_generic_instances("fixture-core", core, &known, true).unwrap();
     let eager_discovered: BTreeSet<DiscoveredGenericInstance> =
         requested.union(&test_demand).cloned().collect();
     let to_planned = |instance: &DiscoveredGenericInstance| PlannedGenericInstance {
@@ -398,8 +467,8 @@ fn artifact_feedback_joins_cargo_workspace_packages_to_fixture_generic_demand() 
         eager_discovered.iter().map(to_planned).collect();
     let requested_instances: BTreeSet<PlannedGenericInstance> =
         requested.iter().map(to_planned).collect();
-    let binary_references = discover_external_crate_references(&binary).unwrap();
-    let plan = plan_rust_artifact_feedback(&RustArtifactFeedbackInput {
+    let binary_references = discover_external_crate_references(binary).unwrap();
+    let executable = RustArtifactFeedbackInput {
         package_input: RustCrossLayerInput {
             requested_artifact: "fixture-bin".to_string(),
             entry_package: "fixture-bin".to_string(),
@@ -407,10 +476,20 @@ fn artifact_feedback_joins_cargo_workspace_packages_to_fixture_generic_demand() 
             declared_dependency_packages,
             semantic_references: binary_references,
         },
-        eager_instances: eager_instances.clone(),
+        eager_instances,
         requested_instances,
-    })
-    .expect("the executable's packages must include its generic provider");
+    };
+    (executable, test_demand.iter().map(to_planned).collect())
+}
+
+#[test]
+fn artifact_feedback_joins_cargo_workspace_packages_to_fixture_generic_demand() {
+    let workspace = repo_root().join("fixtures/rust-heavy-workspace");
+    let core = std::fs::read_to_string(workspace.join("crates/fixture-core/src/lib.rs")).unwrap();
+    let binary = std::fs::read_to_string(workspace.join("crates/fixture-bin/src/main.rs")).unwrap();
+    let (demand, core_tests) = discover_fixture_demands(&workspace, &core, &binary);
+    let plan = plan_rust_artifact_feedback(&demand)
+        .expect("the executable's packages must include its generic provider");
 
     assert_eq!(
         plan.package_plan.selected_packages,
@@ -498,26 +577,15 @@ fn artifact_feedback_joins_cargo_workspace_packages_to_fixture_generic_demand() 
         assert_eq!(linux_object.symbol_name, requested_object.symbol_name);
     }
 
-    let core_package = metadata
-        .packages
-        .iter()
-        .find(|package| package.name == "fixture-core")
-        .unwrap();
-    let core_tests = test_demand.iter().map(to_planned).collect();
     let test_plan = plan_rust_artifact_feedback(&RustArtifactFeedbackInput {
         package_input: RustCrossLayerInput {
-            requested_artifact: "fixture-core-tests".to_string(),
-            entry_package: core_package.name.clone(),
-            package_candidates: metadata
-                .packages
-                .iter()
-                .filter(|package| workspace_packages.contains(&package.id))
-                .map(|package| package.name.clone())
-                .collect(),
+            requested_artifact: "fixture-core-tests".into(),
+            entry_package: "fixture-core".into(),
+            package_candidates: demand.package_input.package_candidates,
             declared_dependency_packages: BTreeSet::new(),
             semantic_references: BTreeSet::new(),
         },
-        eager_instances,
+        eager_instances: demand.eager_instances,
         requested_instances: core_tests,
     })
     .expect("the core-test request must include its generic provider");
@@ -531,3 +599,7 @@ fn artifact_feedback_joins_cargo_workspace_packages_to_fixture_generic_demand() 
         .iter()
         .all(|work| { work.instance.type_arguments == ["i32"] }));
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/r2_fixture_measurement.rs"]
+mod r2_fixture_measurement;

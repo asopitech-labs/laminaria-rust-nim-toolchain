@@ -282,7 +282,7 @@ pub enum ExecutionSelectionError {
     MissingProducer { consumer: String, producer: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CompilerWorkExecutionReceipt {
     pub plan_id: String,
     pub selected_actions: BTreeSet<String>,

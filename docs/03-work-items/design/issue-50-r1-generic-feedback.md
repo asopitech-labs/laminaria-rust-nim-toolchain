@@ -294,7 +294,7 @@ verification gate.
   frozen output lines. Receipt checks reject missing successful producers and
   dependencies. A stale entry snapshot in a subsequent run clears the previous
   executable and produces no new executable receipt.
-- **Enables:** R2 can compare equivalent native executions using the same
-  production graph. The new graph path still needs a macOS arm64 run.
+- **Enables:** [R2 compares equivalent native executions](issue-50-r2-resource-evidence.md)
+  using this production graph. The graph path still needs a macOS arm64 run.
   M1 also requires the mixed-ecosystem obligation, exact-artifact harness,
   and measurement results tracked in the portfolio.
