@@ -136,7 +136,7 @@ These horizons express decision order, not a promise that every item in one row 
 | Language/intermediate-IR coupling | Owned IR operations and limited transforms exist | Define typed obligations between language semantics, lowering choices, intermediate forms, target capabilities, and invalidation | G1 #48 and G2 #46; related #3/#5/#7 |
 | Dependency-obligation lifecycle | Artifact contract defines `Unresolved`, `Selected`, `Satisfied`, `Discharged`, `Externalized`, and `Rejected` | Implement these states and their causal provenance in production graph types | **Unissued implementation gap** under G2 #46 |
 | C/C++ foreign dependencies | Reference native-link fixtures and delegated compiler telemetry exist | Model headers, C/C++ compile/adapter/archive/shared-library production, ABI, symbols, link order, and runtime deployment explicitly | G1/G2; #44 |
-| Native target production | Direct native-link baselines exist; the owned target experiment is currently WASM-shaped | Select and implement the smallest owned native object/code generation path and explicit final linker action | G2 #46; #5 must be re-evaluated for native priority |
+| Native target production | R1 emits owned Rust entry and fold objects and links the locked executable through an explicit compiler-work action | Extend native production and final link to the M1 mixed-ecosystem demand | G2 #46; #5 must be re-evaluated for native priority |
 | Runtime capability derivation | Runtime needs are documented and #42 exists | Derive only demanded startup, allocation, unwind, panic, TLS, and platform support; externalize unsupported system contracts | **Required slice not yet attached to G2**; related #42 |
 | Clean artifact consumption | Artifact and closure contract is documented | Inspect actual loader dependencies/symbols/resources and execute in a clean environment without build tools or sources | G2 #46; related #20 |
 | First-class artifact test harness | Unit/integration tests and process evidence exist, but no production graph `TestContract` binds an exact subject artifact, harness, target environment, controls, observations, and raw result; the [Rust/C++ tool survey](../02-research-areas/toolchains/rust-cpp-testing-tool-landscape_ja.md) confirms that standard frameworks normally run separate test executables | Add lossless adapters for libtest/Cargo and CTest/framework discovery, while separately executing and inspecting the exact production artifact; model test demands/dependencies separately from release dependencies; derive incremental test selection and release qualification from the same graph | Lane C #49 for M1; later C3/C4 gaps remain unissued |
@@ -177,6 +177,9 @@ This is a concrete implementation gap even though no dedicated legacy issue desc
 - Owned Rust/Nim lowering and native target output for the supported subset.
 - Explicit C/C++ compile, adapter/instantiation, archive/shared-library, symbol, ABI, and link actions.
 - Explicit runtime-capability generation or external runtime contract.
+- The R1 Rust-only slice now links and publishes the locked executable through
+  the validated action graph. Eager and feedback executions match R0 on Linux
+  x86_64. See the [R1 native artifact action graph](design/issue-50-r1-generic-feedback.md#r1-native-artifact-action-graph).
 
 ### M1-W4 — discharge and execute
 

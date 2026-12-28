@@ -1,4 +1,4 @@
-//! Owned ELF x86_64 object generation for a source-derived scalar fold.
+//! Owned ELF x86_64 object generation for a source-derived scalar fold and entry.
 //! The System V ABI accepts the slice pointer in RDI and length in RSI;
 //! the scalar result is returned in EAX/RAX.
 
@@ -60,6 +60,11 @@ pub fn generate_elf_x86_64_generic_fold_object(
     symbol_name: &str,
 ) -> Result<Vec<u8>, object::write::Error> {
     let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    object.add_section(
+        Vec::new(),
+        b".note.GNU-stack".to_vec(),
+        object::SectionKind::Linker,
+    );
     let text = object.section_id(StandardSection::Text);
     let code = fold_machine_code(ir);
     let offset = object.append_section_data(text, &code, 16);
@@ -74,6 +79,114 @@ pub fn generate_elf_x86_64_generic_fold_object(
         flags: SymbolFlags::None,
     });
     object.write()
+}
+
+/// Emit the input-free entry using the System V ABI. The sum is computed by
+/// calling the selected owned fold with the specialized slice at runtime.
+pub fn generate_elf_x86_64_entry_object(
+    entry: &crate::rust_fixture_main_semantics::RustEntryIr,
+    points_len: usize,
+    perimeter: i64,
+    centroid_debug: &str,
+    xs: &[i64],
+    generic_symbol: &str,
+) -> Result<Vec<u8>, crate::native_aarch64_entry::NativeEntryError> {
+    use crate::native_aarch64_entry::{entry_lines, NativeEntryError};
+    use object::write::Relocation;
+    use object::{RelocationEncoding, RelocationKind, SectionKind};
+
+    let lines = entry_lines(
+        entry,
+        points_len,
+        perimeter,
+        centroid_debug,
+        xs,
+        generic_symbol,
+    )?;
+    let count = u32::try_from(xs.len()).map_err(|_| NativeEntryError::DataTooLarge)?;
+    let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let text = object.section_id(StandardSection::Text);
+    let data = object.section_id(StandardSection::ReadOnlyData);
+    object.add_section(Vec::new(), b".note.GNU-stack".to_vec(), SectionKind::Linker);
+    let xs_bytes: Vec<_> = xs.iter().flat_map(|value| value.to_le_bytes()).collect();
+    // Even an empty slice must have an addressable, aligned backing symbol.
+    let xs_offset =
+        object.append_section_data(data, if xs.is_empty() { &[0; 8] } else { &xs_bytes }, 8);
+    let mut offsets = vec![xs_offset];
+    for line in lines {
+        let mut bytes = line.into_bytes();
+        bytes.push(0);
+        offsets.push(object.append_section_data(data, &bytes, 1));
+    }
+
+    let mut code = vec![0x53]; // push rbx: preserve the sum and align the stack
+    let mut relocations = Vec::new();
+    for (index, offset) in offsets.into_iter().enumerate() {
+        code.extend([0x48, 0x8d, 0x3d]); // lea rdi, [rip + disp32]
+        relocations.push((
+            code.len(),
+            object.section_symbol(data),
+            RelocationKind::Relative,
+            offset as i64 - 4,
+        ));
+        code.extend([0; 4]);
+        let callee = match index {
+            0 => {
+                code.push(0xbe); // mov esi, count
+                code.extend(count.to_le_bytes());
+                generic_symbol
+            }
+            4 => {
+                code.extend([0x48, 0x89, 0xde, 0x31, 0xc0]); // mov rsi, rbx; xor eax, eax (varargs)
+                "printf"
+            }
+            _ => "puts",
+        };
+        let symbol = object.symbol_id(callee.as_bytes()).unwrap_or_else(|| {
+            object.add_symbol(Symbol {
+                name: callee.as_bytes().to_vec(),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Unknown,
+                weak: false,
+                section: SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            })
+        });
+        code.push(0xe8); // call rel32
+        relocations.push((code.len(), symbol, RelocationKind::PltRelative, -4));
+        code.extend([0; 4]);
+        if index == 0 {
+            code.extend([0x48, 0x89, 0xc3]); // mov rbx, rax
+        }
+    }
+    code.extend([0x31, 0xc0, 0x5b, 0xc3]); // xor eax, eax; pop rbx; ret
+    let offset = object.append_section_data(text, &code, 16);
+    object.add_symbol(Symbol {
+        name: b"main".to_vec(),
+        value: offset,
+        size: code.len() as u64,
+        kind: SymbolKind::Text,
+        scope: SymbolScope::Linkage,
+        weak: false,
+        section: SymbolSection::Section(text),
+        flags: SymbolFlags::None,
+    });
+    for (at, symbol, kind, addend) in relocations {
+        object.add_relocation(
+            text,
+            Relocation {
+                offset: offset + at as u64,
+                size: 32,
+                kind,
+                encoding: RelocationEncoding::Generic,
+                symbol,
+                addend,
+            },
+        )?;
+    }
+    Ok(object.write()?)
 }
 
 #[cfg(test)]

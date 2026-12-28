@@ -50,34 +50,14 @@ pub fn generate_macho_aarch64_entry_object(
     xs: &[i64],
     generic_symbol: &str,
 ) -> Result<Vec<u8>, NativeEntryError> {
-    validate_entry(entry)?;
-    if xs.len() != points_len {
-        return Err(NativeEntryError::InvalidInput(
-            "point count and collected x-coordinate count differ",
-        ));
-    }
-    if generic_symbol.is_empty()
-        || !generic_symbol
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        return Err(NativeEntryError::InvalidInput("invalid generic symbol"));
-    }
-    if centroid_debug.contains(['\0', '\n', '\r']) {
-        return Err(NativeEntryError::InvalidInput(
-            "centroid display contains a control delimiter",
-        ));
-    }
-    let first = entry.prints[0]
-        .format
-        .replacen("{}", &points_len.to_string(), 1);
-    let second = entry.prints[1]
-        .format
-        .replacen("{perimeter}", &perimeter.to_string(), 1);
-    let third = entry.prints[2]
-        .format
-        .replacen("{centroid:?}", centroid_debug, 1);
-    let fourth = entry.prints[3].format.replacen("{sum_x}", "%lld\n", 1);
+    let [first, second, third, fourth] = entry_lines(
+        entry,
+        points_len,
+        perimeter,
+        centroid_debug,
+        xs,
+        generic_symbol,
+    )?;
 
     let mut object = Object::new(
         BinaryFormat::MachO,
@@ -204,6 +184,45 @@ fn encode_adr(register: u32, delta: i64) -> Result<u32, NativeEntryError> {
     }
     let immediate = delta as u32 & 0x1f_ffff;
     Ok(0x1000_0000 | ((immediate & 3) << 29) | (((immediate >> 2) & 0x7ffff) << 5) | register)
+}
+
+pub(crate) fn entry_lines(
+    entry: &RustEntryIr,
+    points_len: usize,
+    perimeter: i64,
+    centroid_debug: &str,
+    xs: &[i64],
+    generic_symbol: &str,
+) -> Result<[String; 4], NativeEntryError> {
+    validate_entry(entry)?;
+    if xs.len() != points_len {
+        return Err(NativeEntryError::InvalidInput(
+            "point count and collected x-coordinate count differ",
+        ));
+    }
+    if generic_symbol.is_empty()
+        || !generic_symbol
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(NativeEntryError::InvalidInput("invalid generic symbol"));
+    }
+    if centroid_debug.contains(['\0', '\n', '\r']) {
+        return Err(NativeEntryError::InvalidInput(
+            "centroid display contains a control delimiter",
+        ));
+    }
+    let first = entry.prints[0]
+        .format
+        .replacen("{}", &points_len.to_string(), 1);
+    let second = entry.prints[1]
+        .format
+        .replacen("{perimeter}", &perimeter.to_string(), 1);
+    let third = entry.prints[2]
+        .format
+        .replacen("{centroid:?}", centroid_debug, 1);
+    let fourth = entry.prints[3].format.replacen("{sum_x}", "%lld\n", 1);
+    Ok([first, second, third, fourth])
 }
 
 fn validate_entry(entry: &RustEntryIr) -> Result<(), NativeEntryError> {

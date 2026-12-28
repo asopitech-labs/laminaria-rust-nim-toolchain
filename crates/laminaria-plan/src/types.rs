@@ -82,6 +82,8 @@ pub enum ActionKind {
     /// Owned target generation from a validated Program. The current
     /// implementation emits an AArch64 Mach-O relocatable object.
     GenerateNativeObject,
+    /// Versioned owned Rust specialization and native artifact operations.
+    RustNative,
     /// Issue #36 T0 §1.8: a shallow, `lower_rust_source`/`lower_nim_source`-
     /// independent call-graph scan (`laminaria_ir::rust_frontend::
     /// discover_called_functions`) that determines which functions a

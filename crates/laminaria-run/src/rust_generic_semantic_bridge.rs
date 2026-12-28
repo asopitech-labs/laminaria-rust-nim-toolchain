@@ -20,12 +20,13 @@ pub struct GenericProviderSource<'a> {
     pub text: &'a str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum NativeGenericTarget {
     MacOsAarch64,
     LinuxX86_64,
 }
 
+#[derive(Clone)]
 pub struct NativeGenericObject {
     pub target: NativeGenericTarget,
     pub symbol_name: String,
@@ -139,51 +140,58 @@ pub fn generate_selected_generic_fold_objects(
         let ir = lowered.get(&instance).ok_or_else(|| {
             GenericSemanticExecutionError::MissingLoweredInstance(instance.clone())
         })?;
-        let scalar = match instance.type_arguments.as_slice() {
-            [name] if name == "i32" => ScalarType::I32,
-            [name] if name == "i64" => ScalarType::I64,
-            _ => {
-                return Err(GenericSemanticExecutionError::InconsistentLoweredInstance(
-                    instance,
-                ))
-            }
-        };
-        if ir.package != instance.package || ir.function != instance.function || ir.scalar != scalar
-        {
-            return Err(GenericSemanticExecutionError::InconsistentLoweredInstance(
-                instance,
-            ));
-        }
-        let symbol_name = format!(
-            "laminaria_{}_{}_{}",
-            hex_bytes(instance.package.as_bytes()),
-            hex_bytes(instance.function.as_bytes()),
-            instance.type_arguments[0]
-        );
-        let bytes = match target {
-            NativeGenericTarget::MacOsAarch64 => {
-                generate_macho_aarch64_generic_fold_object(ir, &symbol_name)
-                    .map_err(|error| error.to_string())
-            }
-            NativeGenericTarget::LinuxX86_64 => {
-                generate_elf_x86_64_generic_fold_object(ir, &symbol_name)
-                    .map_err(|error| error.to_string())
-            }
-        }
-        .map_err(|detail| GenericSemanticExecutionError::CodegenFailed {
-            instance: instance.clone(),
-            detail,
-        })?;
         objects.insert(
-            instance,
-            NativeGenericObject {
-                target,
-                symbol_name,
-                bytes,
-            },
+            instance.clone(),
+            generate_generic_fold_object(&instance, ir, target)?,
         );
     }
     Ok(objects)
+}
+
+pub(crate) fn generate_generic_fold_object(
+    instance: &RustGenericInstance,
+    ir: &GenericFoldIr,
+    target: NativeGenericTarget,
+) -> Result<NativeGenericObject, GenericSemanticExecutionError> {
+    let scalar = match instance.type_arguments.as_slice() {
+        [name] if name == "i32" => ScalarType::I32,
+        [name] if name == "i64" => ScalarType::I64,
+        _ => {
+            return Err(GenericSemanticExecutionError::InconsistentLoweredInstance(
+                instance.clone(),
+            ))
+        }
+    };
+    if ir.package != instance.package || ir.function != instance.function || ir.scalar != scalar {
+        return Err(GenericSemanticExecutionError::InconsistentLoweredInstance(
+            instance.clone(),
+        ));
+    }
+    let symbol_name = format!(
+        "laminaria_{}_{}_{}",
+        hex_bytes(instance.package.as_bytes()),
+        hex_bytes(instance.function.as_bytes()),
+        instance.type_arguments[0]
+    );
+    let bytes = match target {
+        NativeGenericTarget::MacOsAarch64 => {
+            generate_macho_aarch64_generic_fold_object(ir, &symbol_name)
+                .map_err(|error| error.to_string())
+        }
+        NativeGenericTarget::LinuxX86_64 => {
+            generate_elf_x86_64_generic_fold_object(ir, &symbol_name)
+                .map_err(|error| error.to_string())
+        }
+    }
+    .map_err(|detail| GenericSemanticExecutionError::CodegenFailed {
+        instance: instance.clone(),
+        detail,
+    })?;
+    Ok(NativeGenericObject {
+        target,
+        symbol_name,
+        bytes,
+    })
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {

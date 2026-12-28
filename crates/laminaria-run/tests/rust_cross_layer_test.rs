@@ -16,115 +16,220 @@ use laminaria_plan::rust_cross_layer::{
     RustCrossLayerInput, RustGenericInstance as PlannedGenericInstance,
 };
 use laminaria_plan::rust_cross_layer::{plan_rust_cross_layer, RustWorkStage};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use laminaria_run::rust_entry_semantic_bridge::{
-    link_macos_aarch64_entry, specialize_rust_entry, RustSourceSnapshot,
-};
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+use laminaria_run::rust_entry_semantic_bridge::RustSourceSnapshot;
 use laminaria_run::rust_generic_semantic_bridge::{
     generate_selected_generic_fold_objects, lower_selected_generic_folds, GenericProviderSource,
     NativeGenericTarget,
 };
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-extern crate self as fixture_core;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[path = "../../../fixtures/rust-heavy-workspace/crates/fixture-core/src/lib.rs"]
-mod core_reference;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use core_reference::{primes_up_to, sum_generic, Point};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[path = "../../../fixtures/rust-heavy-workspace/crates/fixture-mid/src/lib.rs"]
-mod fixture_mid;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn verify_owned_executable_on_locked_macos_fixture(
-    object: &laminaria_run::rust_generic_semantic_bridge::NativeGenericObject,
-    generic_ir: &laminaria_ir::rust_generic_fold::GenericFoldIr,
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn verify_owned_executable_graph(
+    plan: &laminaria_plan::rust_cross_layer::RustArtifactFeedbackPlan,
+    workspace: &Path,
 ) {
     use std::fs;
+    use std::num::NonZeroUsize;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use laminaria_plan::{ArtifactRef, PlanOutcome};
+    use laminaria_run::compiler_work_executor::{
+        build_execution_receipt, run_compiler_work_plan_with_dispatch_trace,
+        validate_execution_receipt, ArtifactStore, ExecutionReceiptError,
+    };
+    use laminaria_run::rust_native_work::rust_native_planning_input;
+
     let oracle = Command::new("cargo")
-        .current_dir(repo_root().join("fixtures/rust-heavy-workspace"))
+        .current_dir(workspace)
         .args(["run", "-q", "-p", "fixture-bin", "--offline"])
         .output()
         .unwrap();
     assert!(
         oracle.status.success(),
-        "reference fixture failed: {}",
+        "{}",
         String::from_utf8_lossy(&oracle.stderr)
     );
     assert_eq!(
-        String::from_utf8(oracle.stdout.clone()).unwrap(),
-        "points=45\nperimeter=391\ncentroid=Some(Point { x: 89, y: 93 })\nsum_x=4028\n"
+        oracle.stdout,
+        b"points=45\nperimeter=391\ncentroid=Some(Point { x: 89, y: 93 })\nsum_x=4028\n"
     );
-
-    let cluster = fixture_mid::Cluster::from_prime_grid(200);
-    let xs: Vec<i64> = cluster.points.iter().map(|point| point.x).collect();
-    assert_eq!(cluster.points.len(), 45);
-    assert_eq!(cluster.total_perimeter(), 391);
-    assert_eq!(
-        cluster.centroid(),
-        Some(fixture_core::Point { x: 89, y: 93 })
-    );
-    assert_eq!(fixture_core::sum_generic(&xs), 4028);
 
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "laminaria-locked-macos-fold-{}-{unique}",
+        "laminaria-native-graph-{}-{unique}",
         std::process::id()
     ));
     fs::create_dir(&dir).unwrap();
-    let workspace = repo_root().join("fixtures/rust-heavy-workspace");
-    let core_path = workspace.join("crates/fixture-core/src/lib.rs");
-    let mid_path = workspace.join("crates/fixture-mid/src/lib.rs");
-    let bin_path = workspace.join("crates/fixture-bin/src/main.rs");
-    let core_source = fs::read_to_string(&core_path).unwrap();
-    let mid_source = fs::read_to_string(&mid_path).unwrap();
-    let bin_source = fs::read_to_string(&bin_path).unwrap();
-    let specialized = specialize_rust_entry(
-        RustSourceSnapshot {
-            path: &core_path,
-            text: &core_source,
-        },
-        RustSourceSnapshot {
-            path: &mid_path,
-            text: &mid_source,
-        },
-        RustSourceSnapshot {
-            path: &bin_path,
-            text: &bin_source,
-        },
-        generic_ir,
-    )
-    .expect("actual three-crate source must lower and specialize without rustc");
-    assert_eq!(specialized.points_len, cluster.points.len());
-    assert_eq!(specialized.perimeter, cluster.total_perimeter());
-    assert_eq!(specialized.centroid_debug, "Some(Point { x: 89, y: 93 })");
-    assert_eq!(specialized.xs, xs);
-    assert_eq!(specialized.expected_sum_x, fixture_core::sum_generic(&xs));
-
-    let executable_path = dir.join("fixture-bin");
-    let artifact = link_macos_aarch64_entry(&specialized, object, &executable_path)
-        .expect("owned entry and generic objects must link as host-native executable");
-    assert_eq!(artifact.executable, executable_path);
-    assert!(artifact.entry_object.is_file());
-    assert!(artifact.generic_object.is_file());
-    let run = Command::new(&artifact.executable).output().unwrap();
+    let planner_dir = repo_root().join("nim-planner");
+    let planner = dir.join("laminaria-planner");
+    let nim = Command::new("nim")
+        .current_dir(planner_dir)
+        .args(["c", "--path:src"])
+        .arg(format!("--nimcache:{}", dir.join("nimcache").display()))
+        .arg(format!("-o:{}", planner.display()))
+        .arg("src/laminaria_planner.nim")
+        .output()
+        .unwrap();
     assert!(
-        run.status.success(),
-        "owned executable failed: {}",
-        String::from_utf8_lossy(&run.stderr)
+        nim.status.success(),
+        "{}",
+        String::from_utf8_lossy(&nim.stderr)
+    );
+
+    let paths = [
+        "fixture-core/src/lib.rs",
+        "fixture-mid/src/lib.rs",
+        "fixture-bin/src/main.rs",
+    ]
+    .map(|path| workspace.join("crates").join(path));
+    let texts: [String; 3] =
+        std::array::from_fn(|index| fs::read_to_string(&paths[index]).unwrap());
+    let input_for = |feedback, binary: &str| {
+        rust_native_planning_input(
+            plan,
+            "fixture-core",
+            RustSourceSnapshot {
+                path: &paths[0],
+                text: &texts[0],
+            },
+            RustSourceSnapshot {
+                path: &paths[1],
+                text: &texts[1],
+            },
+            RustSourceSnapshot {
+                path: &paths[2],
+                text: binary,
+            },
+            if cfg!(target_os = "macos") {
+                NativeGenericTarget::MacOsAarch64
+            } else {
+                NativeGenericTarget::LinuxX86_64
+            },
+            feedback,
+        )
+        .unwrap()
+    };
+    let plan_for = |input: &laminaria_plan::PlanningInput| {
+        let PlanOutcome::Planned(execution) =
+            laminaria_plan::call_planner(&planner, input).unwrap()
+        else {
+            panic!("native graph rejected");
+        };
+        laminaria_plan::validate(&execution, input).unwrap();
+        execution
+    };
+    let eager_input = input_for(false, &texts[2]);
+    let feedback_input = input_for(true, &texts[2]);
+    let eager = plan_for(&eager_input);
+    let feedback = plan_for(&feedback_input);
+    let eager_only: Vec<_> = eager
+        .actions
+        .values()
+        .filter(|action| !feedback.actions.contains_key(&action.id))
+        .collect();
+    assert_eq!(eager_only.len(), 2);
+    assert!(eager_only.iter().any(|action| action
+        .command_identity
+        .contains(r#""type_arguments":["i32"]"#)));
+    let object = eager_only
+        .iter()
+        .find(|action| action.command_identity.contains("generate_fold"))
+        .unwrap();
+    let lower = eager_only
+        .iter()
+        .find(|action| action.id != object.id)
+        .unwrap();
+    assert_eq!(object.inputs, lower.outputs);
+
+    let requested = "fixture-bin";
+    let producer = feedback
+        .actions
+        .values()
+        .find(|action| action.outputs == [ArtifactRef::declared(requested)])
+        .unwrap();
+    assert_ne!(producer.id, requested);
+    let budget = NonZeroUsize::new(2).unwrap();
+    let mut store = ArtifactStore::new();
+    for execution in [&eager, &feedback] {
+        let (result, successful) =
+            run_compiler_work_plan_with_dispatch_trace(execution, &mut store, budget);
+        result.unwrap();
+        let selected: BTreeSet<_> = execution.actions.keys().cloned().collect();
+        assert_eq!(successful, selected);
+        let receipt = build_execution_receipt(execution, selected, successful, &store);
+        validate_execution_receipt(execution, &receipt, requested).unwrap();
+        let path = dir.join(requested);
+        fs::write(&path, store.native_executable(requested).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let run = Command::new(path)
+            .env_clear()
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(run.stdout, oracle.stdout);
+        let ArtifactRef::Declared {
+            artifact_id: dependency,
+        } = &producer.inputs[0]
+        else {
+            panic!("final link must consume a declared entry object");
+        };
+        let mut missing_dependency = receipt.clone();
+        missing_dependency.successful_actions.remove(dependency);
+        assert_eq!(
+            validate_execution_receipt(execution, &missing_dependency, requested),
+            Err(ExecutionReceiptError::UnsuccessfulDependency {
+                consumer: producer.id.clone(),
+                producer: dependency.clone(),
+            })
+        );
+        let mut tampered = receipt;
+        tampered.successful_actions.remove(&producer.id);
+        assert_eq!(
+            validate_execution_receipt(execution, &tampered, requested),
+            Err(ExecutionReceiptError::RequestedArtifactNotSuccessful(
+                requested.into()
+            ))
+        );
+    }
+
+    let changed_source = format!("{}\n", texts[2]);
+    let stale = plan_for(&input_for(true, &changed_source));
+    let (result, successful) =
+        run_compiler_work_plan_with_dispatch_trace(&stale, &mut store, budget);
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("native source snapshot changed"));
+    assert!(store.native_executable(requested).is_none());
+    let receipt = build_execution_receipt(
+        &stale,
+        stale.actions.keys().cloned().collect(),
+        successful,
+        &store,
     );
     assert_eq!(
-        run.stdout, oracle.stdout,
-        "owned executable differs from R0 oracle"
+        validate_execution_receipt(&stale, &receipt, requested),
+        Err(ExecutionReceiptError::RequestedArtifactNotProduced(
+            requested.into()
+        ))
     );
-    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 fn repo_root() -> PathBuf {
@@ -371,8 +476,11 @@ fn artifact_feedback_joins_cargo_workspace_packages_to_fixture_generic_demand() 
     assert!(feedback_objects
         .keys()
         .all(|instance| eager_objects.contains_key(instance)));
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    verify_owned_executable_on_locked_macos_fixture(requested_object, requested_ir);
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    verify_owned_executable_graph(&plan, &workspace);
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {

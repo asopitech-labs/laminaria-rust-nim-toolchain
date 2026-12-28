@@ -294,6 +294,7 @@ pub fn run_generation(
             | ActionKind::TransformFunction
             | ActionKind::EvaluateEvidence
             | ActionKind::GenerateNativeObject
+            | ActionKind::RustNative
             | ActionKind::DiscoverSourceDependencies
             | ActionKind::PhysicalWork => Err(SelfBuildError::ActionFailed {
                 action_id: action.id.clone(),

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 use laminaria_ir::native_aarch64_entry::generate_macho_aarch64_entry_object;
+use laminaria_ir::native_x86_64::generate_elf_x86_64_entry_object;
 use laminaria_ir::rust_cluster_semantics::{lower_cluster_semantics, ClusterValue};
 use laminaria_ir::rust_fixture_main_semantics::{
     lower_rust_entry, EntryOperation, EntryOutputValue, RustEntryIr,
@@ -264,13 +265,19 @@ pub fn link_macos_aarch64_entry(
     if generic.target != NativeGenericTarget::MacOsAarch64 {
         return Err(error("selected generic object is not macOS AArch64"));
     }
-    let parent = executable
-        .parent()
-        .ok_or_else(|| error("executable path has no parent"))?;
-    fs::create_dir_all(parent).map_err(|cause| error(format!("artifact directory: {cause}")))?;
-    let entry_object = executable.with_extension("entry.o");
-    let generic_object = executable.with_extension("generic.o");
-    let entry_bytes = generate_macho_aarch64_entry_object(
+    let entry_bytes = generate_entry_object(specialization, generic)?;
+    link_entry_objects(&entry_bytes, generic, executable)
+}
+
+pub(crate) fn generate_entry_object(
+    specialization: &EntrySpecialization,
+    generic: &NativeGenericObject,
+) -> Result<Vec<u8>, EntrySpecializationError> {
+    let generate = match generic.target {
+        NativeGenericTarget::MacOsAarch64 => generate_macho_aarch64_entry_object,
+        NativeGenericTarget::LinuxX86_64 => generate_elf_x86_64_entry_object,
+    };
+    generate(
         &specialization.entry,
         specialization.points_len,
         specialization.perimeter,
@@ -278,7 +285,20 @@ pub fn link_macos_aarch64_entry(
         &specialization.xs,
         &generic.symbol_name,
     )
-    .map_err(|cause| error(format!("native entry code generation: {cause}")))?;
+    .map_err(|cause| error(format!("native entry code generation: {cause}")))
+}
+
+pub(crate) fn link_entry_objects(
+    entry_bytes: &[u8],
+    generic: &NativeGenericObject,
+    executable: &Path,
+) -> Result<LinkedEntryArtifact, EntrySpecializationError> {
+    let parent = executable
+        .parent()
+        .ok_or_else(|| error("executable path has no parent"))?;
+    fs::create_dir_all(parent).map_err(|cause| error(format!("artifact directory: {cause}")))?;
+    let entry_object = executable.with_extension("entry.o");
+    let generic_object = executable.with_extension("generic.o");
     fs::write(&entry_object, entry_bytes)
         .map_err(|cause| error(format!("entry object publication: {cause}")))?;
     fs::write(&generic_object, &generic.bytes)

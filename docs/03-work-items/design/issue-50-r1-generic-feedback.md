@@ -15,8 +15,8 @@ owned semantic IR and target-specific native objects. On macOS arm64, an
 input-free entry specialization now consumes owned semantics for the actual
 three-crate fixture, produces an owned `main` object, links it with the selected
 owned `sum_generic<i64>` object, and directly runs a host-native executable.
-The full planner/executor feedback graph is not yet the producer of that
-executable.
+The final checkpoint below records the planner/executor path for the same
+locked executable demand.
 
 ## Checkpoint contract
 
@@ -40,10 +40,10 @@ executable.
   executable and core-test request directions. Unsupported generic inference
   and unknown macros are structured discovery errors.
 - **Enables:** The selected specialization work set drives owned semantic
-  lowering and native object generation. The Mac final link and direct run are
-  now verified; connecting them to the full feedback action graph remains.
+  lowering and native object generation. The final checkpoint below binds
+  those outputs to the executable request.
 
-## Current boundary and remaining R1 result
+## Semantic subset and prior execution checkpoints
 
 The source collector is a narrow `syn`-based recognizer, not Rust type
 checking. It currently handles the locked fixture's direct generic call,
@@ -62,8 +62,8 @@ The selected Codegen identities now produce owned AArch64 Mach-O or Linux
 x86_64 ELF objects from those IR instances. The other identities remain
 planning identities, not evidence that those stages ran. This narrow recognizer
 is not a general Rust type checker or lowered to the main Program
-representation. The Mac entry specialization and final link now consume its
-selected native object, while the final link lacks planner action provenance.
+representation. The entry specialization and final link consume its selected
+native object through the graph recorded below.
 
 The artifact feedback plan exposes a combined eager/feedback/pruned execution
 identity set containing both package-stage and generic-instance work. The
@@ -80,10 +80,9 @@ resource/performance attribution. The positive Mac executable now exists on
 the owned path; Cargo remains only the R0 reference oracle. R2 remains
 responsible for matched raw resource evidence and causal attribution.
 
-R1's planner result is the first executable package feedback slice: typed
-artifact demand selects the action set, dependency closure is enforced, and
-dispatch evidence is observable. The remaining R1 work is to put the Mac
-entry specialization and final link under the same action/receipt contract.
+R1's first package feedback slice established typed action selection,
+dependency closure, and dispatch evidence. The final checkpoint below extends
+the action and receipt contracts to entry specialization and final link.
 
 The executor now publishes a typed `CompilerWorkExecutionReceipt` from the
 actual `ArtifactStore` evidence, including selected actions, successful
@@ -272,3 +271,30 @@ verification gate.
   final link, and executable publication into the compiler-work action graph
   and validating the resulting receipt against the requested artifact. No R2
   resource or performance claim follows from this correctness result.
+
+
+## R1 native artifact action graph
+
+- **Result:** The executable demand roots a validated Nim planner graph.
+  Source snapshots feed generic lowering, owned object generation, and entry
+  specialization. Final link consumes the declared entry object and selected
+  fold object. The executor publishes the resulting bytes under the requested
+  artifact ID and records the successful action under its own ID.
+- **Consumes:** The R0-locked three-package source, artifact feedback plan,
+  checked-overflow fold semantics, and an explicit native target. The entry
+  uses the selected i64 object at runtime. The eager request also roots the
+  test-only i32 object's lowering and code generation.
+- **Must preserve:** Cargo is the independent behavior oracle. The platform C
+  driver links the two owned objects, with the platform C runtime supplying
+  startup and output functions. A stale source or failed dependency prevents
+  executable publication.
+- **Evidence:** The integration test validates both returned Nim plans, observes
+  that feedback prunes the i32 lowering and codegen actions, and executes the
+  exact published ELF bytes for both modes on Linux x86_64. Both yield the four
+  frozen output lines. Receipt checks reject missing successful producers and
+  dependencies. A stale entry snapshot in a subsequent run clears the previous
+  executable and produces no new executable receipt.
+- **Enables:** R2 can compare equivalent native executions using the same
+  production graph. The new graph path still needs a macOS arm64 run.
+  M1 also requires the mixed-ecosystem obligation, exact-artifact harness,
+  and measurement results tracked in the portfolio.

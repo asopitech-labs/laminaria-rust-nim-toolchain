@@ -739,6 +739,7 @@ pub fn run_project_generation(
             | ActionKind::TransformFunction
             | ActionKind::EvaluateEvidence
             | ActionKind::GenerateNativeObject
+            | ActionKind::RustNative
             | ActionKind::DiscoverSourceDependencies
             | ActionKind::PhysicalWork => {
                 unreachable!(

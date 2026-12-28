@@ -669,6 +669,7 @@ fn recompute_work_id(
         ActionKind::NimBuild
         | ActionKind::CargoBuild
         | ActionKind::Integrate
+        | ActionKind::RustNative
         | ActionKind::PhysicalWork => {
             unreachable!(
                 "recompute_work_id is only ever called after validate_compiler_work_action has \

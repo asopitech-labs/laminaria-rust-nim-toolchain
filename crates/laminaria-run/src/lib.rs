@@ -66,6 +66,7 @@ pub mod resource_scheduler;
 pub mod reuse;
 pub mod rust_entry_semantic_bridge;
 pub mod rust_generic_semantic_bridge;
+pub mod rust_native_work;
 pub mod scenario;
 pub mod self_build;
 pub mod store;

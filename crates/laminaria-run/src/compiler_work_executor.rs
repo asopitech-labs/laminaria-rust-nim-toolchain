@@ -48,6 +48,8 @@ use laminaria_plan::compiler_work::{
 };
 use laminaria_plan::{Action, ActionKind, ArtifactRef, ExecutionPlan};
 
+use crate::rust_native_work::{self, NativeArtifact};
+
 #[derive(Debug)]
 pub enum CompilerWorkExecutionError {
     /// `action.kind` is a compiler-work kind but `action.compiler_work`
@@ -137,6 +139,10 @@ pub enum CompilerWorkExecutionError {
         action_id: String,
         contract: String,
     },
+    RustNativeFailed {
+        action_id: String,
+        detail: String,
+    },
     NativeCodegenFailed {
         action_id: String,
         detail: NativeCodegenError,
@@ -146,6 +152,9 @@ pub enum CompilerWorkExecutionError {
 impl std::fmt::Display for CompilerWorkExecutionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::RustNativeFailed { action_id, detail } => {
+                write!(f, "native action {action_id}: {detail}")
+            }
             Self::MissingDescriptor { action_id } => {
                 write!(f, "action {action_id:?} has no compiler_work descriptor")
             }
@@ -279,6 +288,7 @@ pub struct CompilerWorkExecutionReceipt {
     pub selected_actions: BTreeSet<String>,
     pub successful_actions: BTreeSet<String>,
     pub evidence_artifacts: BTreeSet<String>,
+    pub executable_artifacts: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,6 +298,7 @@ pub enum ExecutionReceiptError {
     SuccessfulActionNotSelected(String),
     RequestedArtifactNotProduced(String),
     RequestedArtifactNotSuccessful(String),
+    UnsuccessfulDependency { consumer: String, producer: String },
 }
 
 /// Builds the producer-side receipt without allowing it to claim an artifact
@@ -303,12 +314,19 @@ pub fn build_execution_receipt(
         selected_actions,
         successful_actions,
         evidence_artifacts: store.evidence_ids(),
+        executable_artifacts: store
+            .rust_native
+            .iter()
+            .filter_map(|(id, artifact)| {
+                matches!(artifact, NativeArtifact::Executable(_)).then_some(id.clone())
+            })
+            .collect(),
     }
 }
 
 /// Independent-consumer validation for an execution receipt. It checks the
-/// plan identity, action membership, dependency-selection outcome supplied by
-/// the producer, and the requested evidence artifact. It does not trust a
+/// plan identity, successful dependency closure, and the declared producer
+/// of the requested evidence artifact or native executable. It does not trust a
 /// mutable tag or an action-name convention.
 pub fn validate_execution_receipt(
     plan: &ExecutionPlan,
@@ -333,12 +351,30 @@ pub fn validate_execution_receipt(
             ));
         }
     }
-    if !receipt.evidence_artifacts.contains(requested_artifact) {
+    if let Err(ExecutionSelectionError::MissingProducer { consumer, producer }) =
+        restrict_execution_plan(plan, &receipt.successful_actions)
+    {
+        return Err(ExecutionReceiptError::UnsuccessfulDependency { consumer, producer });
+    }
+    let executable = receipt.executable_artifacts.contains(requested_artifact);
+    if !executable && !receipt.evidence_artifacts.contains(requested_artifact) {
         return Err(ExecutionReceiptError::RequestedArtifactNotProduced(
             requested_artifact.to_string(),
         ));
     }
-    if !receipt.successful_actions.contains(requested_artifact) {
+    if !plan.actions.values().any(|action| {
+        let expected_kind = if executable {
+            ActionKind::RustNative
+        } else {
+            ActionKind::EvaluateEvidence
+        };
+        action.kind == expected_kind
+            && receipt.successful_actions.contains(&action.id)
+            && action
+                .outputs
+                .contains(&ArtifactRef::declared(requested_artifact))
+            && (!executable || rust_native_work::is_link_action(action))
+    }) {
         return Err(ExecutionReceiptError::RequestedArtifactNotSuccessful(
             requested_artifact.to_string(),
         ));
@@ -551,6 +587,7 @@ pub struct ArtifactStore {
     validated: HashMap<String, ValidatedProgram>,
     evidence: HashMap<String, Vec<EvalOutcome>>,
     native_objects: HashMap<String, Vec<u8>>,
+    rust_native: HashMap<String, NativeArtifact>,
 }
 
 impl ArtifactStore {
@@ -572,6 +609,14 @@ impl ArtifactStore {
 
     pub fn evidence_ids(&self) -> BTreeSet<String> {
         self.evidence.keys().cloned().collect()
+    }
+
+    /// Bytes published by a successful final-link action under its declared output.
+    pub fn native_executable(&self, artifact_id: &str) -> Option<&[u8]> {
+        match self.rust_native.get(artifact_id)? {
+            NativeArtifact::Executable(bytes) => Some(bytes),
+            _ => None,
+        }
     }
 
     pub fn native_object(&self, artifact_id: &str) -> Option<&[u8]> {
@@ -951,6 +996,17 @@ fn run_compiler_work_plan_inner(
     usize,
     BTreeSet<String>,
 ) {
+    for action in plan
+        .actions
+        .values()
+        .filter(|action| action.kind == ActionKind::RustNative)
+    {
+        for output in &action.outputs {
+            if let ArtifactRef::Declared { artifact_id } = output {
+                store.rust_native.remove(artifact_id);
+            }
+        }
+    }
     let total = plan.actions.len();
     let (remaining_deps, dependents) = dependency_graph(plan);
 
@@ -1001,6 +1057,36 @@ fn run_compiler_work_plan_inner(
 }
 
 fn dispatch_action(action: &Action, store: &SharedStore) -> Result<(), CompilerWorkExecutionError> {
+    if action.kind == ActionKind::RustNative {
+        let failure = |detail| CompilerWorkExecutionError::RustNativeFailed {
+            action_id: action.id.clone(),
+            detail,
+        };
+        let [ArtifactRef::Declared { artifact_id }] = action.outputs.as_slice() else {
+            return Err(failure("expected one declared native output".into()));
+        };
+        let artifact = rust_native_work::execute(action, |input| {
+            let ArtifactRef::Declared { artifact_id } = input else {
+                return None;
+            };
+            store
+                .store
+                .lock()
+                .unwrap()
+                .rust_native
+                .get(artifact_id)
+                .cloned()
+        })
+        .map_err(failure)?;
+        store
+            .store
+            .lock()
+            .unwrap()
+            .rust_native
+            .insert(artifact_id.clone(), artifact);
+        return Ok(());
+    }
+
     // Kind checked *before* descriptor presence: a legacy delegated-build
     // action correctly has no `compiler_work` at all by design (that's
     // its normal, well-formed state -- `self_build`'s/`project_build`'s
