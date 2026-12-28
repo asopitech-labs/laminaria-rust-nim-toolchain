@@ -82,3 +82,15 @@ fixture already has obligation closure and an independent Linux execution
 harness on the delegated path. The next production step is to carry the
 owned Rust/Nim outputs through those same ABI, link, provenance, runtime and
 exact-artifact checks, then compare strategies on that exact mixed artifact.
+
+## Scope against current Cargo + rustc
+
+The [#94 Cargo baseline](issue-94-cargo-feedback-evidence.md) confirms that
+ordinary `cargo build -p fixture-bin` with rustc 1.98.1 in the dev profile
+does not generate the test-only `sum_generic::<i32>` specialization.
+GNU `nm` finds only `sum_generic::<i64>` and its closure in both the
+retained objects and the executable. R2's six-to-four action reduction
+therefore applies to LAMINARIA's eager and executable-root feedback
+configurations. The two eliminated actions represent zero avoided work
+relative to this Cargo build, and R2's end-to-end resource comparison
+covers only the two LAMINARIA configurations.

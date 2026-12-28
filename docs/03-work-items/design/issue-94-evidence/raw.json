@@ -1,0 +1,3045 @@
+{
+  "platform": "Linux x86_64 container",
+  "command": [
+    "cargo",
+    "build",
+    "--locked",
+    "--offline",
+    "--profile",
+    "dev",
+    "-p",
+    "probe",
+    "-vv"
+  ],
+  "controlled_edit": {
+    "file": "workload/probe/src/main.rs",
+    "from": "+ 0);",
+    "to": "+ 1);",
+    "edited_sha256": "80a4f8958b602855da71b556b54ab1cde5a8460aa48d5fd8ed425866c1e1a39f"
+  },
+  "toolchain": [
+    "cargo 1.98.1 (797e8a9bc 2026-08-05)",
+    [
+      "rustc 1.98.1 (48a229cea 2026-09-01)",
+      "binary: rustc",
+      "commit-hash: 48a229ceaefd4985c50990b14116b6d856af0985",
+      "commit-date: 2026-09-01",
+      "host: x86_64-unknown-linux-gnu",
+      "release: 1.98.1",
+      "LLVM version: 22.1.8"
+    ],
+    "GNU nm (GNU Binutils for Debian) 2.40"
+  ],
+  "inputs": {
+    "workload/Cargo.lock": "163ac04ce6aee406e669a49edc76bdf1bba01704da715f7cd963902b5c93166f",
+    "workload/Cargo.toml": "70f4fd0f529534d69f968b28bf2cb36dda6b943bd676c96e4f5ef507be4c1aa9",
+    "workload/kernel/Cargo.toml": "e3cacc2ac686098224366e209469c9464ce2d71a8e863112300a39239819dc55",
+    "workload/kernel/src/lib.rs": "84a65a22c5ce37fa6aa37c82b711d79bc83ca9698fee3c865f0e2955babedd99",
+    "workload/left/Cargo.toml": "a08b661abda2db6dc96f1c9ad767334252204cff43b5aefe01e97c6eaad980dc",
+    "workload/left/src/lib.rs": "2a9cdd39284eb1657ccb95a665ce2607de2ef2da9acee87b36a87e95d754a912",
+    "workload/probe/Cargo.toml": "74a9830d7467c52cd8977f66adef33ba673b329850f10c480336d00c0051f49a",
+    "workload/probe/src/main.rs": "de013fb50e4828a7e1125b5a3aac28b5ff7fce5063dacdcefd6e57bfe4a3fda9",
+    "workload/right/Cargo.toml": "d9c83cd1fa4fddb0dd339e2979fa8c31d7d8ee9403145f997babceadf231af84",
+    "workload/right/src/lib.rs": "d352c88d64ff8cb7be2623d8d08bef2d366e6345916b61fb1c2e2621941841b2",
+    "r0/Cargo.lock": "1c7de12103020b08e3e884e4159dbb79cfbbaec3eb47daa3fb40801c8371b4ba",
+    "r0/Cargo.toml": "b4c2027eb61f9bad6dc9bd03f3f9b0ad56636cc60efa097ef6d3d75968260f4c",
+    "r0/crates/fixture-bin/Cargo.toml": "3aa11f35cb8cfeb88098567e61937993ffe9b70bc39cd8d5a283ea201b3c3f8d",
+    "r0/crates/fixture-bin/src/main.rs": "07c59241398ecea56ea3d817b152f5205e5e76f6647a0e9f0a82b6f6afb24d12",
+    "r0/crates/fixture-core/Cargo.toml": "3aa5cf57d2755c919547d4a345b0729e5cdefd1291064c083bee46aa33ea447d",
+    "r0/crates/fixture-core/src/lib.rs": "533e45738ce72c094b9b52c99ec8f284d6c49706ee8da3aabb8b635b6139d586",
+    "r0/crates/fixture-mid/Cargo.toml": "18986b5a1a8a15ef8efe5a1167faa4922fdfb6bc97e29921001e38855906a1de",
+    "r0/crates/fixture-mid/src/lib.rs": "964d1a70b4ee1b1aa8779d4e6241486618d4948de04063365777954095625d88"
+  },
+  "samples": {
+    "baseline": [
+      {
+        "clean": {
+          "wall_ns": 167061266,
+          "cpu_seconds": 0.21999999999999997,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "incremental": {
+          "wall_ns": 85998619,
+          "cpu_seconds": 0.10000000000000003,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "incremental": {
+          "wall_ns": 94666737,
+          "cpu_seconds": 0.11000000000000004,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "clean": {
+          "wall_ns": 184087958,
+          "cpu_seconds": 0.22999999999999998,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "clean": {
+          "wall_ns": 178970842,
+          "cpu_seconds": 0.21999999999999997,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "incremental": {
+          "wall_ns": 88875164,
+          "cpu_seconds": 0.09999999999999998,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "incremental": {
+          "wall_ns": 93928684,
+          "cpu_seconds": 0.1100000000000001,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "clean": {
+          "wall_ns": 175466527,
+          "cpu_seconds": 0.2200000000000002,
+          "rustc": {
+            "kernel": [],
+            "right": [],
+            "left": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "clean": {
+          "wall_ns": 162394410,
+          "cpu_seconds": 0.2100000000000002,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "incremental": {
+          "wall_ns": 89668353,
+          "cpu_seconds": 0.09999999999999987,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "incremental": {
+          "wall_ns": 87887913,
+          "cpu_seconds": 0.1100000000000001,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "clean": {
+          "wall_ns": 189487538,
+          "cpu_seconds": 0.26,
+          "rustc": {
+            "kernel": [],
+            "right": [],
+            "left": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "clean": {
+          "wall_ns": 161150694,
+          "cpu_seconds": 0.2100000000000002,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "incremental": {
+          "wall_ns": 84842792,
+          "cpu_seconds": 0.09000000000000008,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "incremental": {
+          "wall_ns": 89638009,
+          "cpu_seconds": 0.10000000000000009,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "clean": {
+          "wall_ns": 168322364,
+          "cpu_seconds": 0.2100000000000002,
+          "rustc": {
+            "kernel": [],
+            "right": [],
+            "left": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "clean": {
+          "wall_ns": 186632024,
+          "cpu_seconds": 0.23999999999999977,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "incremental": {
+          "wall_ns": 118997964,
+          "cpu_seconds": 0.13000000000000034,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "incremental": {
+          "wall_ns": 94647408,
+          "cpu_seconds": 0.0999999999999992,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "clean": {
+          "wall_ns": 161548961,
+          "cpu_seconds": 0.23000000000000043,
+          "rustc": {
+            "kernel": [],
+            "right": [],
+            "left": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "clean": {
+          "wall_ns": 163621431,
+          "cpu_seconds": 0.19999999999999973,
+          "rustc": {
+            "kernel": [],
+            "right": [],
+            "left": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "incremental": {
+          "wall_ns": 97162169,
+          "cpu_seconds": 0.11000000000000032,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "incremental": {
+          "wall_ns": 90102241,
+          "cpu_seconds": 0.10999999999999988,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "clean": {
+          "wall_ns": 169574682,
+          "cpu_seconds": 0.20999999999999996,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      }
+    ],
+    "profile": [
+      {
+        "clean": {
+          "wall_ns": 424567194,
+          "cpu_seconds": 0.5300000000000002,
+          "rustc": {
+            "kernel": [],
+            "right": [
+              {
+                "pass": "parse_crate",
+                "time": 0.000133537,
+                "rss_start": 37187584,
+                "rss_end": 38047744
+              },
+              {
+                "pass": "incr_comp_prepare_session_directory",
+                "time": 0.000420685,
+                "rss_start": 38809600,
+                "rss_end": 38944768
+              },
+              {
+                "pass": "incr_comp_garbage_collect_session_directories",
+                "time": 1.7811e-05,
+                "rss_start": 39038976,
+                "rss_end": 39038976
+              },
+              {
+                "pass": "crate_injection",
+                "time": 3.4201e-05,
+                "rss_start": 43057152,
+                "rss_end": 43315200
+              },
+              {
+                "pass": "expand_crate",
+                "time": 0.001626549,
+                "rss_start": 43315200,
+                "rss_end": 51171328
+              },
+              {
+                "pass": "check_unused_macros",
+                "time": 1.0344e-05,
+                "rss_start": 51171328,
+                "rss_end": 51171328
+              },
+              {
+                "pass": "macro_expand_crate",
+                "time": 0.001687273,
+                "rss_start": 43315200,
+                "rss_end": 51236864
+              },
+              {
+                "pass": "maybe_building_test_harness",
+                "time": 7.83e-06,
+                "rss_start": 51236864,
+                "rss_end": 51236864
+              },
+              {
+                "pass": "AST_validation",
+                "time": 0.000115791,
+                "rss_start": 51236864,
+                "rss_end": 51482624
+              },
+              {
+                "pass": "maybe_create_a_macro_crate",
+                "time": 7.6e-06,
+                "rss_start": 51482624,
+                "rss_end": 51482624
+              },
+              {
+                "pass": "finalize_imports",
+                "time": 8.631e-06,
+                "rss_start": 51482624,
+                "rss_end": 51482624
+              },
+              {
+                "pass": "compute_effective_visibilities",
+                "time": 1.0903e-05,
+                "rss_start": 51548160,
+                "rss_end": 51580928
+              },
+              {
+                "pass": "lint_reexports",
+                "time": 6.652e-06,
+                "rss_start": 51580928,
+                "rss_end": 51580928
+              },
+              {
+                "pass": "finalize_macro_resolutions",
+                "time": 9.8159e-05,
+                "rss_start": 51580928,
+                "rss_end": 51904512
+              },
+              {
+                "pass": "late_resolve_crate",
+                "time": 0.000784288,
+                "rss_start": 51904512,
+                "rss_end": 57790464
+              },
+              {
+                "pass": "resolve_main",
+                "time": 8.359e-06,
+                "rss_start": 57790464,
+                "rss_end": 57790464
+              },
+              {
+                "pass": "resolve_check_unused",
+                "time": 1.2781e-05,
+                "rss_start": 57790464,
+                "rss_end": 57856000
+              },
+              {
+                "pass": "resolve_report_errors",
+                "time": 6.304e-06,
+                "rss_start": 57856000,
+                "rss_end": 57856000
+              },
+              {
+                "pass": "resolve_postprocess",
+                "time": 1.7099e-05,
+                "rss_start": 57856000,
+                "rss_end": 57987072
+              },
+              {
+                "pass": "resolve_crate",
+                "time": 0.001055056,
+                "rss_start": 51482624,
+                "rss_end": 57987072
+              },
+              {
+                "pass": "write_dep_info",
+                "time": 0.000158185,
+                "rss_start": 58126336,
+                "rss_end": 58200064
+              },
+              {
+                "pass": "complete_gated_feature_checking",
+                "time": 1.2988e-05,
+                "rss_start": 58351616,
+                "rss_end": 58417152
+              },
+              {
+                "pass": "drop_ast",
+                "time": 8.996e-06,
+                "rss_start": 59289600,
+                "rss_end": 59289600
+              },
+              {
+                "pass": "drop_ast",
+                "time": 8.404e-06,
+                "rss_start": 59383808,
+                "rss_end": 59383808
+              },
+              {
+                "pass": "drop_ast",
+                "time": 7.685e-06,
+                "rss_start": 59392000,
+                "rss_end": 59392000
+              },
+              {
+                "pass": "drop_ast",
+                "time": 9.752e-06,
+                "rss_start": 59588608,
+                "rss_end": 59588608
+              },
+              {
+                "pass": "looking_for_entry_point",
+                "time": 1.0272e-05,
+                "rss_start": 59854848,
+                "rss_end": 59920384
+              },
+              {
+                "pass": "check_externally_implementable_items",
+                "time": 2.3876e-05,
+                "rss_start": 59920384,
+                "rss_end": 59932672
+              },
+              {
+                "pass": "looking_for_derive_registrar",
+                "time": 8.593e-06,
+                "rss_start": 59932672,
+                "rss_end": 59932672
+              },
+              {
+                "pass": "unused_lib_feature_checking",
+                "time": 2.2155e-05,
+                "rss_start": 60612608,
+                "rss_end": 60637184
+              },
+              {
+                "pass": "misc_checking_1",
+                "time": 0.000212032,
+                "rss_start": 59789312,
+                "rss_end": 60702720
+              },
+              {
+                "pass": "emit_ast_lowering_delayed_lints",
+                "time": 6.815e-06,
+                "rss_start": 60702720,
+                "rss_end": 60702720
+              },
+              {
+                "pass": "coherence_checking",
+                "time": 0.000335887,
+                "rss_start": 60833792,
+                "rss_end": 63295488
+              },
+              {
+                "pass": "type_check_crate",
+                "time": 0.001914532,
+                "rss_start": 60768256,
+                "rss_end": 72826880
+              },
+              {
+                "pass": "MIR_borrow_checking",
+                "time": 0.002344471,
+                "rss_start": 72826880,
+                "rss_end": 81788928
+              },
+              {
+                "pass": "layout_testing",
+                "time": 9.413e-06,
+                "rss_start": 81788928,
+                "rss_end": 81788928
+              },
+              {
+                "pass": "abi_testing",
+                "time": 6.393e-06,
+                "rss_start": 81788928,
+                "rss_end": 81788928
+              },
+              {
+                "pass": "crate_lints",
+                "time": 6.657e-06,
+                "rss_start": 81817600,
+                "rss_end": 81817600
+              },
+              {
+                "pass": "module_lints",
+                "time": 5.5378e-05,
+                "rss_start": 81883136,
+                "rss_end": 82407424
+              },
+              {
+                "pass": "lint_checking",
+                "time": 0.000107204,
+                "rss_start": 81817600,
+                "rss_end": 82407424
+              },
+              {
+                "pass": "privacy_checking_modules",
+                "time": 2.5715e-05,
+                "rss_start": 82407424,
+                "rss_end": 82472960
+              },
+              {
+                "pass": "check_lint_expectations",
+                "time": 1.2873e-05,
+                "rss_start": 82472960,
+                "rss_end": 82477056
+              },
+              {
+                "pass": "misc_checking_3",
+                "time": 0.000326938,
+                "rss_start": 81788928,
+                "rss_end": 82530304
+              },
+              {
+                "pass": "monomorphization_collector_root_collections",
+                "time": 3.9503e-05,
+                "rss_start": 82976768,
+                "rss_end": 83120128
+              },
+              {
+                "pass": "monomorphization_collector_graph_walk",
+                "time": 0.000893272,
+                "rss_start": 83185664,
+                "rss_end": 88457216
+              },
+              {
+                "pass": "partition_and_assert_distinct_symbols",
+                "time": 0.000105954,
+                "rss_start": 88522752,
+                "rss_end": 88813568
+              },
+              {
+                "pass": "generate_crate_metadata",
+                "time": 0.001590895,
+                "rss_start": 82530304,
+                "rss_end": 88899584
+              },
+              {
+                "pass": "find_cgu_reuse",
+                "time": 1.0284e-05,
+                "rss_start": 89075712,
+                "rss_end": 89075712
+              },
+              {
+                "pass": "codegen_to_LLVM_IR",
+                "time": 0.000591635,
+                "rss_start": 89141248,
+                "rss_end": 93794304
+              },
+              {
+                "pass": "codegen_crate",
+                "time": 0.001798462,
+                "rss_start": 88965120,
+                "rss_end": 93908992
+              },
+              {
+                "pass": "assert_dep_graph",
+                "time": 6.6045e-05,
+                "rss_start": 95854592,
+                "rss_end": 96137216
+              },
+              {
+                "pass": "check_clean",
+                "time": 3.4591e-05,
+                "rss_start": 96608256,
+                "rss_end": 96620544
+              },
+              {
+                "pass": "incr_comp_persist_dep_graph",
+                "time": 8.4562e-05,
+                "rss_start": 96927744,
+                "rss_end": 96972800
+              },
+              {
+                "pass": "encode_query_values",
+                "time": 0.000117442,
+                "rss_start": 97816576,
+                "rss_end": 98607104
+              },
+              {
+                "pass": "incr_comp_serialize_result_cache",
+                "time": 0.000249718,
+                "rss_start": 97816576,
+                "rss_end": 99287040
+              },
+              {
+                "pass": "incr_comp_persist_result_cache",
+                "time": 0.0003891,
+                "rss_start": 97345536,
+                "rss_end": 99360768
+              },
+              {
+                "pass": "serialize_dep_graph",
+                "time": 0.00097203,
+                "rss_start": 95678464,
+                "rss_end": 99438592
+              },
+              {
+                "pass": "LLVM_passes",
+                "time": 0.002637665,
+                "rss_start": 91860992,
+                "rss_end": 88637440
+              },
+              {
+                "pass": "join_worker_thread",
+                "time": 8.187e-06,
+                "rss_start": 76005376,
+                "rss_end": 76005376
+              },
+              {
+                "pass": "copy_all_cgu_workproducts_to_incr_comp_cache_dir",
+                "time": 4.5839e-05,
+                "rss_start": 76005376,
+                "rss_end": 76005376
+              },
+              {
+                "pass": "finish_ongoing_codegen",
+                "time": 0.000125394,
+                "rss_start": 76005376,
+                "rss_end": 76070912
+              },
+              {
+                "pass": "serialize_work_products",
+                "time": 7.3359e-05,
+                "rss_start": 76070912,
+                "rss_end": 76038144
+              },
+              {
+                "pass": "incr_comp_finalize_session_directory",
+                "time": 5.0629e-05,
+                "rss_start": 76038144,
+                "rss_end": 76038144
+              },
+              {
+                "pass": "link_binary_check_files_are_writeable",
+                "time": 1.0663e-05,
+                "rss_start": 76038144,
+                "rss_end": 76038144
+              },
+              {
+                "pass": "link_rlib",
+                "time": 0.000519786,
+                "rss_start": 76038144,
+                "rss_end": 76173312
+              },
+              {
+                "pass": "link_binary_remove_temps",
+                "time": 2.0166e-05,
+                "rss_start": 76173312,
+                "rss_end": 76173312
+              },
+              {
+                "pass": "link_binary",
+                "time": 0.000922987,
+                "rss_start": 76038144,
+                "rss_end": 76173312
+              },
+              {
+                "pass": "link_crate",
+                "time": 0.000949443,
+                "rss_start": 76038144,
+                "rss_end": 76169216
+              },
+              {
+                "pass": "link",
+                "time": 0.001134779,
+                "rss_start": 76070912,
+                "rss_end": 76169216
+              },
+              {
+                "pass": "total",
+                "time": 0.02081979,
+                "rss_start": 26210304,
+                "rss_end": 70205440
+              }
+            ],
+            "left": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "incremental": {
+          "wall_ns": 153539914,
+          "cpu_seconds": 0.16999999999999993,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "incremental": {
+          "wall_ns": 127638326,
+          "cpu_seconds": 0.14000000000000057,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "clean": {
+          "wall_ns": 420540742,
+          "cpu_seconds": 0.54,
+          "rustc": {
+            "kernel": [],
+            "right": [
+              {
+                "pass": "parse_crate",
+                "time": 0.000122705,
+                "rss_start": 38223872,
+                "rss_end": 39153664
+              },
+              {
+                "pass": "incr_comp_prepare_session_directory",
+                "time": 0.000393384,
+                "rss_start": 39858176,
+                "rss_end": 39993344
+              },
+              {
+                "pass": "incr_comp_garbage_collect_session_directories",
+                "time": 1.8695e-05,
+                "rss_start": 40067072,
+                "rss_end": 40067072
+              },
+              {
+                "pass": "crate_injection",
+                "time": 3.0153e-05,
+                "rss_start": 44044288,
+                "rss_end": 44240896
+              },
+              {
+                "pass": "expand_crate",
+                "time": 0.00154402,
+                "rss_start": 44240896,
+                "rss_end": 52862976
+              },
+              {
+                "pass": "check_unused_macros",
+                "time": 9.359e-06,
+                "rss_start": 52862976,
+                "rss_end": 52862976
+              },
+              {
+                "pass": "macro_expand_crate",
+                "time": 0.001612727,
+                "rss_start": 44240896,
+                "rss_end": 52928512
+              },
+              {
+                "pass": "maybe_building_test_harness",
+                "time": 6.834e-06,
+                "rss_start": 52928512,
+                "rss_end": 52928512
+              },
+              {
+                "pass": "AST_validation",
+                "time": 9.2692e-05,
+                "rss_start": 52928512,
+                "rss_end": 53141504
+              },
+              {
+                "pass": "maybe_create_a_macro_crate",
+                "time": 7.908e-06,
+                "rss_start": 53141504,
+                "rss_end": 53141504
+              },
+              {
+                "pass": "finalize_imports",
+                "time": 9.106e-06,
+                "rss_start": 53141504,
+                "rss_end": 53141504
+              },
+              {
+                "pass": "compute_effective_visibilities",
+                "time": 9.659e-06,
+                "rss_start": 53207040,
+                "rss_end": 53207040
+              },
+              {
+                "pass": "lint_reexports",
+                "time": 7.478e-06,
+                "rss_start": 53207040,
+                "rss_end": 53207040
+              },
+              {
+                "pass": "finalize_macro_resolutions",
+                "time": 0.00010775,
+                "rss_start": 53207040,
+                "rss_end": 53526528
+              },
+              {
+                "pass": "late_resolve_crate",
+                "time": 0.000793941,
+                "rss_start": 53526528,
+                "rss_end": 59375616
+              },
+              {
+                "pass": "resolve_main",
+                "time": 8.198e-06,
+                "rss_start": 59375616,
+                "rss_end": 59375616
+              },
+              {
+                "pass": "resolve_check_unused",
+                "time": 1.4188e-05,
+                "rss_start": 59375616,
+                "rss_end": 59441152
+              },
+              {
+                "pass": "resolve_report_errors",
+                "time": 7.125e-06,
+                "rss_start": 59441152,
+                "rss_end": 59441152
+              },
+              {
+                "pass": "resolve_postprocess",
+                "time": 3.3376e-05,
+                "rss_start": 59441152,
+                "rss_end": 59572224
+              },
+              {
+                "pass": "resolve_crate",
+                "time": 0.001148234,
+                "rss_start": 53141504,
+                "rss_end": 59572224
+              },
+              {
+                "pass": "write_dep_info",
+                "time": 0.000125685,
+                "rss_start": 59711488,
+                "rss_end": 59785216
+              },
+              {
+                "pass": "complete_gated_feature_checking",
+                "time": 1.2934e-05,
+                "rss_start": 59916288,
+                "rss_end": 59981824
+              },
+              {
+                "pass": "drop_ast",
+                "time": 1.3195e-05,
+                "rss_start": 60862464,
+                "rss_end": 60862464
+              },
+              {
+                "pass": "drop_ast",
+                "time": 7.782e-06,
+                "rss_start": 60956672,
+                "rss_end": 60956672
+              },
+              {
+                "pass": "drop_ast",
+                "time": 7.761e-06,
+                "rss_start": 60964864,
+                "rss_end": 60964864
+              },
+              {
+                "pass": "drop_ast",
+                "time": 9.297e-06,
+                "rss_start": 61161472,
+                "rss_end": 61161472
+              },
+              {
+                "pass": "looking_for_entry_point",
+                "time": 1.0705e-05,
+                "rss_start": 61427712,
+                "rss_end": 61493248
+              },
+              {
+                "pass": "check_externally_implementable_items",
+                "time": 2.6088e-05,
+                "rss_start": 61493248,
+                "rss_end": 61505536
+              },
+              {
+                "pass": "looking_for_derive_registrar",
+                "time": 9.609e-06,
+                "rss_start": 61505536,
+                "rss_end": 61505536
+              },
+              {
+                "pass": "unused_lib_feature_checking",
+                "time": 2.2227e-05,
+                "rss_start": 62185472,
+                "rss_end": 62210048
+              },
+              {
+                "pass": "misc_checking_1",
+                "time": 0.000225682,
+                "rss_start": 61362176,
+                "rss_end": 62275584
+              },
+              {
+                "pass": "emit_ast_lowering_delayed_lints",
+                "time": 7.459e-06,
+                "rss_start": 62275584,
+                "rss_end": 62275584
+              },
+              {
+                "pass": "coherence_checking",
+                "time": 0.000329516,
+                "rss_start": 62406656,
+                "rss_end": 64856064
+              },
+              {
+                "pass": "type_check_crate",
+                "time": 0.001819045,
+                "rss_start": 62341120,
+                "rss_end": 75726848
+              },
+              {
+                "pass": "MIR_borrow_checking",
+                "time": 0.002419063,
+                "rss_start": 75726848,
+                "rss_end": 84303872
+              },
+              {
+                "pass": "layout_testing",
+                "time": 8.683e-06,
+                "rss_start": 84303872,
+                "rss_end": 84303872
+              },
+              {
+                "pass": "abi_testing",
+                "time": 6.526e-06,
+                "rss_start": 84303872,
+                "rss_end": 84303872
+              },
+              {
+                "pass": "crate_lints",
+                "time": 6.731e-06,
+                "rss_start": 84332544,
+                "rss_end": 84332544
+              },
+              {
+                "pass": "module_lints",
+                "time": 7.24e-05,
+                "rss_start": 84398080,
+                "rss_end": 84922368
+              },
+              {
+                "pass": "lint_checking",
+                "time": 0.000130273,
+                "rss_start": 84332544,
+                "rss_end": 84922368
+              },
+              {
+                "pass": "privacy_checking_modules",
+                "time": 2.4738e-05,
+                "rss_start": 84922368,
+                "rss_end": 84987904
+              },
+              {
+                "pass": "check_lint_expectations",
+                "time": 1.3437e-05,
+                "rss_start": 84987904,
+                "rss_end": 84992000
+              },
+              {
+                "pass": "misc_checking_3",
+                "time": 0.000370721,
+                "rss_start": 84303872,
+                "rss_end": 85049344
+              },
+              {
+                "pass": "monomorphization_collector_root_collections",
+                "time": 4.1084e-05,
+                "rss_start": 85495808,
+                "rss_end": 85639168
+              },
+              {
+                "pass": "monomorphization_collector_graph_walk",
+                "time": 0.000956255,
+                "rss_start": 85704704,
+                "rss_end": 90980352
+              },
+              {
+                "pass": "partition_and_assert_distinct_symbols",
+                "time": 9.1225e-05,
+                "rss_start": 91045888,
+                "rss_end": 91332608
+              },
+              {
+                "pass": "generate_crate_metadata",
+                "time": 0.001543672,
+                "rss_start": 85049344,
+                "rss_end": 91394048
+              },
+              {
+                "pass": "find_cgu_reuse",
+                "time": 6.91e-05,
+                "rss_start": 91693056,
+                "rss_end": 91766784
+              },
+              {
+                "pass": "codegen_to_LLVM_IR",
+                "time": 0.000709036,
+                "rss_start": 91877376,
+                "rss_end": 95973376
+              },
+              {
+                "pass": "codegen_crate",
+                "time": 0.001795121,
+                "rss_start": 91459584,
+                "rss_end": 96235520
+              },
+              {
+                "pass": "assert_dep_graph",
+                "time": 1.8893e-05,
+                "rss_start": 97038336,
+                "rss_end": 97042432
+              },
+              {
+                "pass": "check_clean",
+                "time": 3.3811e-05,
+                "rss_start": 99254272,
+                "rss_end": 99254272
+              },
+              {
+                "pass": "incr_comp_persist_dep_graph",
+                "time": 4.3975e-05,
+                "rss_start": 99254272,
+                "rss_end": 99332096
+              },
+              {
+                "pass": "encode_query_values",
+                "time": 0.00016576,
+                "rss_start": 99356672,
+                "rss_end": 100036608
+              },
+              {
+                "pass": "incr_comp_serialize_result_cache",
+                "time": 0.000248769,
+                "rss_start": 99348480,
+                "rss_end": 100196352
+              },
+              {
+                "pass": "incr_comp_persist_result_cache",
+                "time": 0.000305368,
+                "rss_start": 99332096,
+                "rss_end": 100208640
+              },
+              {
+                "pass": "serialize_dep_graph",
+                "time": 0.001153562,
+                "rss_start": 97034240,
+                "rss_end": 100208640
+              },
+              {
+                "pass": "LLVM_passes",
+                "time": 0.004617452,
+                "rss_start": 94334976,
+                "rss_end": 78319616
+              },
+              {
+                "pass": "join_worker_thread",
+                "time": 6.4117e-05,
+                "rss_start": 77078528,
+                "rss_end": 77078528
+              },
+              {
+                "pass": "copy_all_cgu_workproducts_to_incr_comp_cache_dir",
+                "time": 4.5091e-05,
+                "rss_start": 77078528,
+                "rss_end": 77078528
+              },
+              {
+                "pass": "finish_ongoing_codegen",
+                "time": 0.000685833,
+                "rss_start": 78340096,
+                "rss_end": 77144064
+              },
+              {
+                "pass": "serialize_work_products",
+                "time": 7.3853e-05,
+                "rss_start": 77144064,
+                "rss_end": 77111296
+              },
+              {
+                "pass": "incr_comp_finalize_session_directory",
+                "time": 0.000104653,
+                "rss_start": 77111296,
+                "rss_end": 77111296
+              },
+              {
+                "pass": "link_binary_check_files_are_writeable",
+                "time": 1.2829e-05,
+                "rss_start": 77111296,
+                "rss_end": 77111296
+              },
+              {
+                "pass": "link_rlib",
+                "time": 0.000515938,
+                "rss_start": 77111296,
+                "rss_end": 77246464
+              },
+              {
+                "pass": "link_binary_remove_temps",
+                "time": 2.5136e-05,
+                "rss_start": 77246464,
+                "rss_end": 77246464
+              },
+              {
+                "pass": "link_binary",
+                "time": 0.001086766,
+                "rss_start": 77111296,
+                "rss_end": 77246464
+              },
+              {
+                "pass": "link_crate",
+                "time": 0.001148275,
+                "rss_start": 77111296,
+                "rss_end": 77242368
+              },
+              {
+                "pass": "link",
+                "time": 0.001481184,
+                "rss_start": 77144064,
+                "rss_end": 77242368
+              },
+              {
+                "pass": "total",
+                "time": 0.023307451,
+                "rss_start": 27189248,
+                "rss_end": 71327744
+              }
+            ],
+            "left": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "clean": {
+          "wall_ns": 421028246,
+          "cpu_seconds": 0.5200000000000005,
+          "rustc": {
+            "kernel": [],
+            "right": [
+              {
+                "pass": "parse_crate",
+                "time": 0.000136928,
+                "rss_start": 38088704,
+                "rss_end": 39018496
+              },
+              {
+                "pass": "incr_comp_prepare_session_directory",
+                "time": 0.000398284,
+                "rss_start": 39723008,
+                "rss_end": 39858176
+              },
+              {
+                "pass": "incr_comp_garbage_collect_session_directories",
+                "time": 1.9002e-05,
+                "rss_start": 39931904,
+                "rss_end": 39931904
+              },
+              {
+                "pass": "crate_injection",
+                "time": 3.3604e-05,
+                "rss_start": 43913216,
+                "rss_end": 44109824
+              },
+              {
+                "pass": "expand_crate",
+                "time": 0.001608902,
+                "rss_start": 44109824,
+                "rss_end": 52723712
+              },
+              {
+                "pass": "check_unused_macros",
+                "time": 9.516e-06,
+                "rss_start": 52723712,
+                "rss_end": 52723712
+              },
+              {
+                "pass": "macro_expand_crate",
+                "time": 0.001668192,
+                "rss_start": 44109824,
+                "rss_end": 52789248
+              },
+              {
+                "pass": "maybe_building_test_harness",
+                "time": 6.573e-06,
+                "rss_start": 52789248,
+                "rss_end": 52789248
+              },
+              {
+                "pass": "AST_validation",
+                "time": 9.4302e-05,
+                "rss_start": 52789248,
+                "rss_end": 53002240
+              },
+              {
+                "pass": "maybe_create_a_macro_crate",
+                "time": 7.943e-06,
+                "rss_start": 53002240,
+                "rss_end": 53002240
+              },
+              {
+                "pass": "finalize_imports",
+                "time": 9.021e-06,
+                "rss_start": 53002240,
+                "rss_end": 53002240
+              },
+              {
+                "pass": "compute_effective_visibilities",
+                "time": 9.658e-06,
+                "rss_start": 53067776,
+                "rss_end": 53067776
+              },
+              {
+                "pass": "lint_reexports",
+                "time": 7.618e-06,
+                "rss_start": 53067776,
+                "rss_end": 53067776
+              },
+              {
+                "pass": "finalize_macro_resolutions",
+                "time": 0.000103407,
+                "rss_start": 53067776,
+                "rss_end": 53387264
+              },
+              {
+                "pass": "late_resolve_crate",
+                "time": 0.000789352,
+                "rss_start": 53387264,
+                "rss_end": 59240448
+              },
+              {
+                "pass": "resolve_main",
+                "time": 7.866e-06,
+                "rss_start": 59240448,
+                "rss_end": 59240448
+              },
+              {
+                "pass": "resolve_check_unused",
+                "time": 1.2894e-05,
+                "rss_start": 59240448,
+                "rss_end": 59305984
+              },
+              {
+                "pass": "resolve_report_errors",
+                "time": 6.15e-06,
+                "rss_start": 59305984,
+                "rss_end": 59305984
+              },
+              {
+                "pass": "resolve_postprocess",
+                "time": 1.6974e-05,
+                "rss_start": 59305984,
+                "rss_end": 59437056
+              },
+              {
+                "pass": "resolve_crate",
+                "time": 0.001083015,
+                "rss_start": 53002240,
+                "rss_end": 59437056
+              },
+              {
+                "pass": "write_dep_info",
+                "time": 0.000144978,
+                "rss_start": 59576320,
+                "rss_end": 59650048
+              },
+              {
+                "pass": "complete_gated_feature_checking",
+                "time": 2.3085e-05,
+                "rss_start": 59781120,
+                "rss_end": 59846656
+              },
+              {
+                "pass": "drop_ast",
+                "time": 9.983e-06,
+                "rss_start": 60719104,
+                "rss_end": 60719104
+              },
+              {
+                "pass": "drop_ast",
+                "time": 7.996e-06,
+                "rss_start": 60809216,
+                "rss_end": 60809216
+              },
+              {
+                "pass": "drop_ast",
+                "time": 7.958e-06,
+                "rss_start": 60817408,
+                "rss_end": 60817408
+              },
+              {
+                "pass": "drop_ast",
+                "time": 9.365e-06,
+                "rss_start": 61014016,
+                "rss_end": 61014016
+              },
+              {
+                "pass": "looking_for_entry_point",
+                "time": 1.096e-05,
+                "rss_start": 61280256,
+                "rss_end": 61345792
+              },
+              {
+                "pass": "check_externally_implementable_items",
+                "time": 3.7068e-05,
+                "rss_start": 61345792,
+                "rss_end": 61358080
+              },
+              {
+                "pass": "looking_for_derive_registrar",
+                "time": 9.691e-06,
+                "rss_start": 61358080,
+                "rss_end": 61358080
+              },
+              {
+                "pass": "unused_lib_feature_checking",
+                "time": 2.184e-05,
+                "rss_start": 62038016,
+                "rss_end": 62062592
+              },
+              {
+                "pass": "misc_checking_1",
+                "time": 0.000213931,
+                "rss_start": 61214720,
+                "rss_end": 62128128
+              },
+              {
+                "pass": "emit_ast_lowering_delayed_lints",
+                "time": 6.977e-06,
+                "rss_start": 62128128,
+                "rss_end": 62128128
+              },
+              {
+                "pass": "coherence_checking",
+                "time": 0.000343532,
+                "rss_start": 62259200,
+                "rss_end": 64479232
+              },
+              {
+                "pass": "type_check_crate",
+                "time": 0.001906765,
+                "rss_start": 62193664,
+                "rss_end": 74297344
+              },
+              {
+                "pass": "MIR_borrow_checking",
+                "time": 0.002301681,
+                "rss_start": 74297344,
+                "rss_end": 83152896
+              },
+              {
+                "pass": "layout_testing",
+                "time": 8.94e-06,
+                "rss_start": 83152896,
+                "rss_end": 83152896
+              },
+              {
+                "pass": "abi_testing",
+                "time": 7.468e-06,
+                "rss_start": 83152896,
+                "rss_end": 83152896
+              },
+              {
+                "pass": "crate_lints",
+                "time": 6.87e-06,
+                "rss_start": 83222528,
+                "rss_end": 83222528
+              },
+              {
+                "pass": "module_lints",
+                "time": 7.4344e-05,
+                "rss_start": 83288064,
+                "rss_end": 83812352
+              },
+              {
+                "pass": "lint_checking",
+                "time": 0.000118275,
+                "rss_start": 83181568,
+                "rss_end": 83812352
+              },
+              {
+                "pass": "privacy_checking_modules",
+                "time": 2.8155e-05,
+                "rss_start": 83812352,
+                "rss_end": 83910656
+              },
+              {
+                "pass": "check_lint_expectations",
+                "time": 1.332e-05,
+                "rss_start": 83910656,
+                "rss_end": 83914752
+              },
+              {
+                "pass": "misc_checking_3",
+                "time": 0.000363007,
+                "rss_start": 83152896,
+                "rss_end": 83968000
+              },
+              {
+                "pass": "monomorphization_collector_root_collections",
+                "time": 4.3205e-05,
+                "rss_start": 84439040,
+                "rss_end": 84582400
+              },
+              {
+                "pass": "monomorphization_collector_graph_walk",
+                "time": 0.000955743,
+                "rss_start": 84647936,
+                "rss_end": 89800704
+              },
+              {
+                "pass": "partition_and_assert_distinct_symbols",
+                "time": 0.000221801,
+                "rss_start": 89866240,
+                "rss_end": 90152960
+              },
+              {
+                "pass": "generate_crate_metadata",
+                "time": 0.001727457,
+                "rss_start": 83968000,
+                "rss_end": 90214400
+              },
+              {
+                "pass": "find_cgu_reuse",
+                "time": 1.0139e-05,
+                "rss_start": 90460160,
+                "rss_end": 90472448
+              },
+              {
+                "pass": "codegen_to_LLVM_IR",
+                "time": 0.000730971,
+                "rss_start": 90583040,
+                "rss_end": 97931264
+              },
+              {
+                "pass": "codegen_crate",
+                "time": 0.002523887,
+                "rss_start": 90279936,
+                "rss_end": 98205696
+              },
+              {
+                "pass": "assert_dep_graph",
+                "time": 4.0891e-05,
+                "rss_start": 100093952,
+                "rss_end": 100171776
+              },
+              {
+                "pass": "check_clean",
+                "time": 2.5854e-05,
+                "rss_start": 100528128,
+                "rss_end": 100528128
+              },
+              {
+                "pass": "incr_comp_persist_dep_graph",
+                "time": 6.0958e-05,
+                "rss_start": 100716544,
+                "rss_end": 101027840
+              },
+              {
+                "pass": "encode_query_values",
+                "time": 0.000132479,
+                "rss_start": 100184064,
+                "rss_end": 100782080
+              },
+              {
+                "pass": "incr_comp_serialize_result_cache",
+                "time": 0.000442352,
+                "rss_start": 100134912,
+                "rss_end": 100909056
+              },
+              {
+                "pass": "incr_comp_persist_result_cache",
+                "time": 0.000652886,
+                "rss_start": 101249024,
+                "rss_end": 100880384
+              },
+              {
+                "pass": "serialize_dep_graph",
+                "time": 0.001040761,
+                "rss_start": 99930112,
+                "rss_end": 100880384
+              },
+              {
+                "pass": "LLVM_passes",
+                "time": 0.003131411,
+                "rss_start": 93159424,
+                "rss_end": 100880384
+              },
+              {
+                "pass": "join_worker_thread",
+                "time": 7.788e-06,
+                "rss_start": 76787712,
+                "rss_end": 76787712
+              },
+              {
+                "pass": "copy_all_cgu_workproducts_to_incr_comp_cache_dir",
+                "time": 0.000105028,
+                "rss_start": 76787712,
+                "rss_end": 76787712
+              },
+              {
+                "pass": "finish_ongoing_codegen",
+                "time": 0.000183227,
+                "rss_start": 76787712,
+                "rss_end": 76853248
+              },
+              {
+                "pass": "serialize_work_products",
+                "time": 7.414e-05,
+                "rss_start": 76853248,
+                "rss_end": 76820480
+              },
+              {
+                "pass": "incr_comp_finalize_session_directory",
+                "time": 4.1873e-05,
+                "rss_start": 76820480,
+                "rss_end": 76820480
+              },
+              {
+                "pass": "link_binary_check_files_are_writeable",
+                "time": 9.676e-06,
+                "rss_start": 76820480,
+                "rss_end": 76820480
+              },
+              {
+                "pass": "link_rlib",
+                "time": 0.000404041,
+                "rss_start": 76820480,
+                "rss_end": 76955648
+              },
+              {
+                "pass": "link_binary_remove_temps",
+                "time": 1.9345e-05,
+                "rss_start": 76955648,
+                "rss_end": 76955648
+              },
+              {
+                "pass": "link_binary",
+                "time": 0.000768902,
+                "rss_start": 76820480,
+                "rss_end": 76955648
+              },
+              {
+                "pass": "link_crate",
+                "time": 0.000803366,
+                "rss_start": 76820480,
+                "rss_end": 76951552
+              },
+              {
+                "pass": "link",
+                "time": 0.000968774,
+                "rss_start": 76853248,
+                "rss_end": 76951552
+              },
+              {
+                "pass": "total",
+                "time": 0.021797821,
+                "rss_start": 27054080,
+                "rss_end": 71024640
+              }
+            ],
+            "left": [],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "incremental": {
+          "wall_ns": 129058084,
+          "cpu_seconds": 0.14999999999999947,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "incremental": {
+          "wall_ns": 177571002,
+          "cpu_seconds": 0.1999999999999993,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "clean": {
+          "wall_ns": 399581077,
+          "cpu_seconds": 0.5099999999999998,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [
+              {
+                "pass": "parse_crate",
+                "time": 0.000106653,
+                "rss_start": 37883904,
+                "rss_end": 38813696
+              },
+              {
+                "pass": "incr_comp_prepare_session_directory",
+                "time": 0.000477688,
+                "rss_start": 39518208,
+                "rss_end": 39653376
+              },
+              {
+                "pass": "incr_comp_garbage_collect_session_directories",
+                "time": 1.8163e-05,
+                "rss_start": 39727104,
+                "rss_end": 39727104
+              },
+              {
+                "pass": "crate_injection",
+                "time": 2.4777e-05,
+                "rss_start": 43700224,
+                "rss_end": 43896832
+              },
+              {
+                "pass": "expand_crate",
+                "time": 0.001635789,
+                "rss_start": 43896832,
+                "rss_end": 52273152
+              },
+              {
+                "pass": "check_unused_macros",
+                "time": 9.539e-06,
+                "rss_start": 52273152,
+                "rss_end": 52273152
+              },
+              {
+                "pass": "macro_expand_crate",
+                "time": 0.001697261,
+                "rss_start": 43896832,
+                "rss_end": 52318208
+              },
+              {
+                "pass": "maybe_building_test_harness",
+                "time": 6.361e-06,
+                "rss_start": 52318208,
+                "rss_end": 52318208
+              },
+              {
+                "pass": "AST_validation",
+                "time": 9.112e-05,
+                "rss_start": 52318208,
+                "rss_end": 52551680
+              },
+              {
+                "pass": "maybe_create_a_macro_crate",
+                "time": 7.509e-06,
+                "rss_start": 52551680,
+                "rss_end": 52551680
+              },
+              {
+                "pass": "finalize_imports",
+                "time": 8.401e-06,
+                "rss_start": 52551680,
+                "rss_end": 52551680
+              },
+              {
+                "pass": "compute_effective_visibilities",
+                "time": 8.813e-06,
+                "rss_start": 52617216,
+                "rss_end": 52617216
+              },
+              {
+                "pass": "lint_reexports",
+                "time": 7.363e-06,
+                "rss_start": 52617216,
+                "rss_end": 52617216
+              },
+              {
+                "pass": "finalize_macro_resolutions",
+                "time": 9.1141e-05,
+                "rss_start": 52617216,
+                "rss_end": 52936704
+              },
+              {
+                "pass": "late_resolve_crate",
+                "time": 0.000784979,
+                "rss_start": 52936704,
+                "rss_end": 58589184
+              },
+              {
+                "pass": "resolve_main",
+                "time": 8.024e-06,
+                "rss_start": 58589184,
+                "rss_end": 58589184
+              },
+              {
+                "pass": "resolve_check_unused",
+                "time": 1.1023e-05,
+                "rss_start": 58589184,
+                "rss_end": 58654720
+              },
+              {
+                "pass": "resolve_report_errors",
+                "time": 5.894e-06,
+                "rss_start": 58654720,
+                "rss_end": 58654720
+              },
+              {
+                "pass": "resolve_postprocess",
+                "time": 1.3063e-05,
+                "rss_start": 58654720,
+                "rss_end": 58785792
+              },
+              {
+                "pass": "resolve_crate",
+                "time": 0.00103452,
+                "rss_start": 52551680,
+                "rss_end": 58785792
+              },
+              {
+                "pass": "write_dep_info",
+                "time": 0.000145811,
+                "rss_start": 58941440,
+                "rss_end": 59015168
+              },
+              {
+                "pass": "complete_gated_feature_checking",
+                "time": 1.194e-05,
+                "rss_start": 59146240,
+                "rss_end": 59211776
+              },
+              {
+                "pass": "drop_ast",
+                "time": 9.963e-06,
+                "rss_start": 60096512,
+                "rss_end": 60096512
+              },
+              {
+                "pass": "drop_ast",
+                "time": 8.032e-06,
+                "rss_start": 60178432,
+                "rss_end": 60178432
+              },
+              {
+                "pass": "drop_ast",
+                "time": 7.86e-06,
+                "rss_start": 60186624,
+                "rss_end": 60186624
+              },
+              {
+                "pass": "drop_ast",
+                "time": 9.424e-06,
+                "rss_start": 60395520,
+                "rss_end": 60395520
+              },
+              {
+                "pass": "looking_for_entry_point",
+                "time": 1.0527e-05,
+                "rss_start": 60665856,
+                "rss_end": 60731392
+              },
+              {
+                "pass": "check_externally_implementable_items",
+                "time": 3.4581e-05,
+                "rss_start": 60731392,
+                "rss_end": 60747776
+              },
+              {
+                "pass": "looking_for_derive_registrar",
+                "time": 8.703e-06,
+                "rss_start": 60747776,
+                "rss_end": 60747776
+              },
+              {
+                "pass": "unused_lib_feature_checking",
+                "time": 1.9827e-05,
+                "rss_start": 61427712,
+                "rss_end": 61452288
+              },
+              {
+                "pass": "misc_checking_1",
+                "time": 0.00020048,
+                "rss_start": 60600320,
+                "rss_end": 61517824
+              },
+              {
+                "pass": "emit_ast_lowering_delayed_lints",
+                "time": 6.735e-06,
+                "rss_start": 61517824,
+                "rss_end": 61517824
+              },
+              {
+                "pass": "coherence_checking",
+                "time": 0.000333687,
+                "rss_start": 61648896,
+                "rss_end": 64110592
+              },
+              {
+                "pass": "type_check_crate",
+                "time": 0.001888842,
+                "rss_start": 61583360,
+                "rss_end": 74141696
+              },
+              {
+                "pass": "MIR_borrow_checking",
+                "time": 0.00243336,
+                "rss_start": 74141696,
+                "rss_end": 82661376
+              },
+              {
+                "pass": "layout_testing",
+                "time": 9.842e-06,
+                "rss_start": 82661376,
+                "rss_end": 82661376
+              },
+              {
+                "pass": "abi_testing",
+                "time": 6.203e-06,
+                "rss_start": 82661376,
+                "rss_end": 82661376
+              },
+              {
+                "pass": "crate_lints",
+                "time": 7.095e-06,
+                "rss_start": 82690048,
+                "rss_end": 82690048
+              },
+              {
+                "pass": "module_lints",
+                "time": 7.4171e-05,
+                "rss_start": 82755584,
+                "rss_end": 83279872
+              },
+              {
+                "pass": "lint_checking",
+                "time": 0.000130736,
+                "rss_start": 82690048,
+                "rss_end": 83279872
+              },
+              {
+                "pass": "privacy_checking_modules",
+                "time": 2.6815e-05,
+                "rss_start": 83279872,
+                "rss_end": 83345408
+              },
+              {
+                "pass": "check_lint_expectations",
+                "time": 1.3698e-05,
+                "rss_start": 83345408,
+                "rss_end": 83349504
+              },
+              {
+                "pass": "misc_checking_3",
+                "time": 0.000359544,
+                "rss_start": 82661376,
+                "rss_end": 83402752
+              },
+              {
+                "pass": "monomorphization_collector_root_collections",
+                "time": 4.5129e-05,
+                "rss_start": 83849216,
+                "rss_end": 83992576
+              },
+              {
+                "pass": "monomorphization_collector_graph_walk",
+                "time": 0.001380892,
+                "rss_start": 84058112,
+                "rss_end": 89350144
+              },
+              {
+                "pass": "partition_and_assert_distinct_symbols",
+                "time": 0.000131605,
+                "rss_start": 89415680,
+                "rss_end": 89702400
+              },
+              {
+                "pass": "generate_crate_metadata",
+                "time": 0.002121013,
+                "rss_start": 83402752,
+                "rss_end": 89763840
+              },
+              {
+                "pass": "find_cgu_reuse",
+                "time": 1.3331e-05,
+                "rss_start": 89939968,
+                "rss_end": 89939968
+              },
+              {
+                "pass": "codegen_to_LLVM_IR",
+                "time": 0.00083759,
+                "rss_start": 90030080,
+                "rss_end": 94552064
+              },
+              {
+                "pass": "codegen_crate",
+                "time": 0.002080319,
+                "rss_start": 89829376,
+                "rss_end": 94707712
+              },
+              {
+                "pass": "assert_dep_graph",
+                "time": 1.4409e-05,
+                "rss_start": 95543296,
+                "rss_end": 95547392
+              },
+              {
+                "pass": "check_clean",
+                "time": 2.4646e-05,
+                "rss_start": 95813632,
+                "rss_end": 95842304
+              },
+              {
+                "pass": "incr_comp_persist_dep_graph",
+                "time": 8.9835e-05,
+                "rss_start": 95879168,
+                "rss_end": 96034816
+              },
+              {
+                "pass": "encode_query_values",
+                "time": 0.000289482,
+                "rss_start": 97050624,
+                "rss_end": 98091008
+              },
+              {
+                "pass": "incr_comp_serialize_result_cache",
+                "time": 0.000400169,
+                "rss_start": 96919552,
+                "rss_end": 98217984
+              },
+              {
+                "pass": "incr_comp_persist_result_cache",
+                "time": 0.000536199,
+                "rss_start": 96382976,
+                "rss_end": 98242560
+              },
+              {
+                "pass": "serialize_dep_graph",
+                "time": 0.000796958,
+                "rss_start": 95514624,
+                "rss_end": 98250752
+              },
+              {
+                "pass": "LLVM_passes",
+                "time": 0.003591159,
+                "rss_start": 92733440,
+                "rss_end": 77647872
+              },
+              {
+                "pass": "join_worker_thread",
+                "time": 0.000146747,
+                "rss_start": 76439552,
+                "rss_end": 76410880
+              },
+              {
+                "pass": "copy_all_cgu_workproducts_to_incr_comp_cache_dir",
+                "time": 6.1612e-05,
+                "rss_start": 76410880,
+                "rss_end": 76410880
+              },
+              {
+                "pass": "finish_ongoing_codegen",
+                "time": 0.001298866,
+                "rss_start": 78200832,
+                "rss_end": 76476416
+              },
+              {
+                "pass": "serialize_work_products",
+                "time": 9.2387e-05,
+                "rss_start": 76476416,
+                "rss_end": 76443648
+              },
+              {
+                "pass": "incr_comp_finalize_session_directory",
+                "time": 5.6657e-05,
+                "rss_start": 76443648,
+                "rss_end": 76443648
+              },
+              {
+                "pass": "link_binary_check_files_are_writeable",
+                "time": 9.924e-06,
+                "rss_start": 76443648,
+                "rss_end": 76443648
+              },
+              {
+                "pass": "link_rlib",
+                "time": 0.000493284,
+                "rss_start": 76443648,
+                "rss_end": 76578816
+              },
+              {
+                "pass": "link_binary_remove_temps",
+                "time": 1.8817e-05,
+                "rss_start": 76578816,
+                "rss_end": 76578816
+              },
+              {
+                "pass": "link_binary",
+                "time": 0.000954215,
+                "rss_start": 76443648,
+                "rss_end": 76578816
+              },
+              {
+                "pass": "link_crate",
+                "time": 0.000998984,
+                "rss_start": 76443648,
+                "rss_end": 76574720
+              },
+              {
+                "pass": "link",
+                "time": 0.001221313,
+                "rss_start": 76476416,
+                "rss_end": 76574720
+              },
+              {
+                "pass": "total",
+                "time": 0.022757449,
+                "rss_start": 26910720,
+                "rss_end": 70639616
+              }
+            ],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "clean": {
+          "wall_ns": 414921080,
+          "cpu_seconds": 0.5099999999999998,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [
+              {
+                "pass": "parse_crate",
+                "time": 0.00011908,
+                "rss_start": 37408768,
+                "rss_end": 38338560
+              },
+              {
+                "pass": "incr_comp_prepare_session_directory",
+                "time": 0.000429892,
+                "rss_start": 39030784,
+                "rss_end": 39165952
+              },
+              {
+                "pass": "incr_comp_garbage_collect_session_directories",
+                "time": 1.7667e-05,
+                "rss_start": 39239680,
+                "rss_end": 39239680
+              },
+              {
+                "pass": "crate_injection",
+                "time": 3.0809e-05,
+                "rss_start": 43253760,
+                "rss_end": 43450368
+              },
+              {
+                "pass": "expand_crate",
+                "time": 0.001684799,
+                "rss_start": 43450368,
+                "rss_end": 51449856
+              },
+              {
+                "pass": "check_unused_macros",
+                "time": 9.532e-06,
+                "rss_start": 51449856,
+                "rss_end": 51449856
+              },
+              {
+                "pass": "macro_expand_crate",
+                "time": 0.001746072,
+                "rss_start": 43450368,
+                "rss_end": 51515392
+              },
+              {
+                "pass": "maybe_building_test_harness",
+                "time": 6.34e-06,
+                "rss_start": 51515392,
+                "rss_end": 51515392
+              },
+              {
+                "pass": "AST_validation",
+                "time": 0.000132011,
+                "rss_start": 51515392,
+                "rss_end": 51728384
+              },
+              {
+                "pass": "maybe_create_a_macro_crate",
+                "time": 3.114e-05,
+                "rss_start": 51728384,
+                "rss_end": 51728384
+              },
+              {
+                "pass": "finalize_imports",
+                "time": 8.544e-06,
+                "rss_start": 51728384,
+                "rss_end": 51728384
+              },
+              {
+                "pass": "compute_effective_visibilities",
+                "time": 1.0903e-05,
+                "rss_start": 51793920,
+                "rss_end": 51810304
+              },
+              {
+                "pass": "lint_reexports",
+                "time": 7.171e-06,
+                "rss_start": 51810304,
+                "rss_end": 51810304
+              },
+              {
+                "pass": "finalize_macro_resolutions",
+                "time": 0.000132157,
+                "rss_start": 51810304,
+                "rss_end": 52146176
+              },
+              {
+                "pass": "late_resolve_crate",
+                "time": 0.000665354,
+                "rss_start": 52146176,
+                "rss_end": 57880576
+              },
+              {
+                "pass": "resolve_main",
+                "time": 7.932e-06,
+                "rss_start": 57880576,
+                "rss_end": 57880576
+              },
+              {
+                "pass": "resolve_check_unused",
+                "time": 1.2175e-05,
+                "rss_start": 57880576,
+                "rss_end": 57929728
+              },
+              {
+                "pass": "resolve_report_errors",
+                "time": 5.974e-06,
+                "rss_start": 57929728,
+                "rss_end": 57929728
+              },
+              {
+                "pass": "resolve_postprocess",
+                "time": 1.5207e-05,
+                "rss_start": 57929728,
+                "rss_end": 58060800
+              },
+              {
+                "pass": "resolve_crate",
+                "time": 0.000994005,
+                "rss_start": 51728384,
+                "rss_end": 58060800
+              },
+              {
+                "pass": "write_dep_info",
+                "time": 0.000128634,
+                "rss_start": 58236928,
+                "rss_end": 58310656
+              },
+              {
+                "pass": "complete_gated_feature_checking",
+                "time": 1.2285e-05,
+                "rss_start": 58441728,
+                "rss_end": 58507264
+              },
+              {
+                "pass": "drop_ast",
+                "time": 8.375e-06,
+                "rss_start": 59240448,
+                "rss_end": 59240448
+              },
+              {
+                "pass": "drop_ast",
+                "time": 7.86e-06,
+                "rss_start": 59322368,
+                "rss_end": 59322368
+              },
+              {
+                "pass": "drop_ast",
+                "time": 1.6793e-05,
+                "rss_start": 59355136,
+                "rss_end": 59355136
+              },
+              {
+                "pass": "drop_ast",
+                "time": 8.549e-05,
+                "rss_start": 59551744,
+                "rss_end": 59551744
+              },
+              {
+                "pass": "looking_for_entry_point",
+                "time": 5.7025e-05,
+                "rss_start": 59817984,
+                "rss_end": 59883520
+              },
+              {
+                "pass": "check_externally_implementable_items",
+                "time": 3.4406e-05,
+                "rss_start": 59883520,
+                "rss_end": 59895808
+              },
+              {
+                "pass": "looking_for_derive_registrar",
+                "time": 9.055e-06,
+                "rss_start": 59895808,
+                "rss_end": 59895808
+              },
+              {
+                "pass": "unused_lib_feature_checking",
+                "time": 2.1605e-05,
+                "rss_start": 60575744,
+                "rss_end": 60600320
+              },
+              {
+                "pass": "misc_checking_1",
+                "time": 0.000454303,
+                "rss_start": 59752448,
+                "rss_end": 60665856
+              },
+              {
+                "pass": "emit_ast_lowering_delayed_lints",
+                "time": 7.569e-06,
+                "rss_start": 60665856,
+                "rss_end": 60665856
+              },
+              {
+                "pass": "coherence_checking",
+                "time": 0.000288224,
+                "rss_start": 60796928,
+                "rss_end": 63262720
+              },
+              {
+                "pass": "type_check_crate",
+                "time": 0.001532128,
+                "rss_start": 60731392,
+                "rss_end": 74199040
+              },
+              {
+                "pass": "MIR_borrow_checking",
+                "time": 0.002311152,
+                "rss_start": 74199040,
+                "rss_end": 82464768
+              },
+              {
+                "pass": "layout_testing",
+                "time": 8.614e-06,
+                "rss_start": 82464768,
+                "rss_end": 82464768
+              },
+              {
+                "pass": "abi_testing",
+                "time": 6.435e-06,
+                "rss_start": 82464768,
+                "rss_end": 82464768
+              },
+              {
+                "pass": "crate_lints",
+                "time": 6.554e-06,
+                "rss_start": 82493440,
+                "rss_end": 82493440
+              },
+              {
+                "pass": "module_lints",
+                "time": 0.00017251,
+                "rss_start": 82558976,
+                "rss_end": 83103744
+              },
+              {
+                "pass": "lint_checking",
+                "time": 0.000242067,
+                "rss_start": 82493440,
+                "rss_end": 83103744
+              },
+              {
+                "pass": "privacy_checking_modules",
+                "time": 3.4172e-05,
+                "rss_start": 83103744,
+                "rss_end": 83169280
+              },
+              {
+                "pass": "check_lint_expectations",
+                "time": 6.1528e-05,
+                "rss_start": 83169280,
+                "rss_end": 83173376
+              },
+              {
+                "pass": "misc_checking_3",
+                "time": 0.000662199,
+                "rss_start": 82464768,
+                "rss_end": 83230720
+              },
+              {
+                "pass": "monomorphization_collector_root_collections",
+                "time": 3.6003e-05,
+                "rss_start": 83693568,
+                "rss_end": 83836928
+              },
+              {
+                "pass": "monomorphization_collector_graph_walk",
+                "time": 0.000816218,
+                "rss_start": 83902464,
+                "rss_end": 89210880
+              },
+              {
+                "pass": "partition_and_assert_distinct_symbols",
+                "time": 7.9449e-05,
+                "rss_start": 89276416,
+                "rss_end": 89563136
+              },
+              {
+                "pass": "generate_crate_metadata",
+                "time": 0.00140456,
+                "rss_start": 83230720,
+                "rss_end": 89624576
+              },
+              {
+                "pass": "find_cgu_reuse",
+                "time": 1.0655e-05,
+                "rss_start": 89817088,
+                "rss_end": 89829376
+              },
+              {
+                "pass": "codegen_to_LLVM_IR",
+                "time": 0.000575097,
+                "rss_start": 89964544,
+                "rss_end": 94384128
+              },
+              {
+                "pass": "codegen_crate",
+                "time": 0.0015134,
+                "rss_start": 89690112,
+                "rss_end": 94490624
+              },
+              {
+                "pass": "assert_dep_graph",
+                "time": 1.5019e-05,
+                "rss_start": 94826496,
+                "rss_end": 94834688
+              },
+              {
+                "pass": "check_clean",
+                "time": 1.0929e-05,
+                "rss_start": 94859264,
+                "rss_end": 94871552
+              },
+              {
+                "pass": "incr_comp_persist_dep_graph",
+                "time": 3.5809e-05,
+                "rss_start": 94883840,
+                "rss_end": 95014912
+              },
+              {
+                "pass": "encode_query_values",
+                "time": 0.000138047,
+                "rss_start": 95281152,
+                "rss_end": 96124928
+              },
+              {
+                "pass": "incr_comp_serialize_result_cache",
+                "time": 0.000234182,
+                "rss_start": 95264768,
+                "rss_end": 96305152
+              },
+              {
+                "pass": "incr_comp_persist_result_cache",
+                "time": 0.00029996,
+                "rss_start": 95092736,
+                "rss_end": 96403456
+              },
+              {
+                "pass": "serialize_dep_graph",
+                "time": 0.000431988,
+                "rss_start": 94818304,
+                "rss_end": 96534528
+              },
+              {
+                "pass": "LLVM_passes",
+                "time": 0.002333542,
+                "rss_start": 92635136,
+                "rss_end": 78458880
+              },
+              {
+                "pass": "join_worker_thread",
+                "time": 7.9405e-05,
+                "rss_start": 76017664,
+                "rss_end": 76017664
+              },
+              {
+                "pass": "copy_all_cgu_workproducts_to_incr_comp_cache_dir",
+                "time": 4.7061e-05,
+                "rss_start": 76017664,
+                "rss_end": 76017664
+              },
+              {
+                "pass": "finish_ongoing_codegen",
+                "time": 0.0007492,
+                "rss_start": 78118912,
+                "rss_end": 76083200
+              },
+              {
+                "pass": "serialize_work_products",
+                "time": 6.9825e-05,
+                "rss_start": 76083200,
+                "rss_end": 76050432
+              },
+              {
+                "pass": "incr_comp_finalize_session_directory",
+                "time": 4.6157e-05,
+                "rss_start": 76050432,
+                "rss_end": 76050432
+              },
+              {
+                "pass": "link_binary_check_files_are_writeable",
+                "time": 9.236e-06,
+                "rss_start": 76050432,
+                "rss_end": 76050432
+              },
+              {
+                "pass": "link_rlib",
+                "time": 0.000437658,
+                "rss_start": 76050432,
+                "rss_end": 76185600
+              },
+              {
+                "pass": "link_binary_remove_temps",
+                "time": 1.9516e-05,
+                "rss_start": 76185600,
+                "rss_end": 76185600
+              },
+              {
+                "pass": "link_binary",
+                "time": 0.000777633,
+                "rss_start": 76050432,
+                "rss_end": 76185600
+              },
+              {
+                "pass": "link_crate",
+                "time": 0.000815898,
+                "rss_start": 76050432,
+                "rss_end": 76181504
+              },
+              {
+                "pass": "link",
+                "time": 0.000995617,
+                "rss_start": 76083200,
+                "rss_end": 76181504
+              },
+              {
+                "pass": "total",
+                "time": 0.020142107,
+                "rss_start": 26415104,
+                "rss_end": 70279168
+              }
+            ],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "incremental": {
+          "wall_ns": 130281135,
+          "cpu_seconds": 0.15000000000000036,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      },
+      {
+        "incremental": {
+          "wall_ns": 149997988,
+          "cpu_seconds": 0.17000000000000082,
+          "rustc": {
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        },
+        "clean": {
+          "wall_ns": 401518875,
+          "cpu_seconds": 0.5099999999999989,
+          "rustc": {
+            "kernel": [],
+            "left": [],
+            "right": [
+              {
+                "pass": "parse_crate",
+                "time": 0.000120941,
+                "rss_start": 37543936,
+                "rss_end": 38465536
+              },
+              {
+                "pass": "incr_comp_prepare_session_directory",
+                "time": 0.000484466,
+                "rss_start": 39100416,
+                "rss_end": 39235584
+              },
+              {
+                "pass": "incr_comp_garbage_collect_session_directories",
+                "time": 1.7301e-05,
+                "rss_start": 39309312,
+                "rss_end": 39309312
+              },
+              {
+                "pass": "crate_injection",
+                "time": 2.9708e-05,
+                "rss_start": 43311104,
+                "rss_end": 43507712
+              },
+              {
+                "pass": "expand_crate",
+                "time": 0.00156585,
+                "rss_start": 43507712,
+                "rss_end": 52195328
+              },
+              {
+                "pass": "check_unused_macros",
+                "time": 9.269e-06,
+                "rss_start": 52195328,
+                "rss_end": 52195328
+              },
+              {
+                "pass": "macro_expand_crate",
+                "time": 0.001624795,
+                "rss_start": 43507712,
+                "rss_end": 52260864
+              },
+              {
+                "pass": "maybe_building_test_harness",
+                "time": 6.853e-06,
+                "rss_start": 52260864,
+                "rss_end": 52260864
+              },
+              {
+                "pass": "AST_validation",
+                "time": 9.1253e-05,
+                "rss_start": 52260864,
+                "rss_end": 52473856
+              },
+              {
+                "pass": "maybe_create_a_macro_crate",
+                "time": 7.915e-06,
+                "rss_start": 52473856,
+                "rss_end": 52473856
+              },
+              {
+                "pass": "finalize_imports",
+                "time": 8.171e-06,
+                "rss_start": 52473856,
+                "rss_end": 52473856
+              },
+              {
+                "pass": "compute_effective_visibilities",
+                "time": 7.926e-06,
+                "rss_start": 52539392,
+                "rss_end": 52539392
+              },
+              {
+                "pass": "lint_reexports",
+                "time": 7.584e-06,
+                "rss_start": 52539392,
+                "rss_end": 52539392
+              },
+              {
+                "pass": "finalize_macro_resolutions",
+                "time": 9.6764e-05,
+                "rss_start": 52539392,
+                "rss_end": 52850688
+              },
+              {
+                "pass": "late_resolve_crate",
+                "time": 0.000792419,
+                "rss_start": 52850688,
+                "rss_end": 58494976
+              },
+              {
+                "pass": "resolve_main",
+                "time": 7.847e-06,
+                "rss_start": 58494976,
+                "rss_end": 58494976
+              },
+              {
+                "pass": "resolve_check_unused",
+                "time": 1.1088e-05,
+                "rss_start": 58494976,
+                "rss_end": 58560512
+              },
+              {
+                "pass": "resolve_report_errors",
+                "time": 6.23e-06,
+                "rss_start": 58560512,
+                "rss_end": 58560512
+              },
+              {
+                "pass": "resolve_postprocess",
+                "time": 1.3293e-05,
+                "rss_start": 58560512,
+                "rss_end": 58691584
+              },
+              {
+                "pass": "resolve_crate",
+                "time": 0.001035915,
+                "rss_start": 52473856,
+                "rss_end": 58691584
+              },
+              {
+                "pass": "write_dep_info",
+                "time": 0.000159187,
+                "rss_start": 58830848,
+                "rss_end": 58904576
+              },
+              {
+                "pass": "complete_gated_feature_checking",
+                "time": 1.178e-05,
+                "rss_start": 59035648,
+                "rss_end": 59101184
+              },
+              {
+                "pass": "drop_ast",
+                "time": 8.275e-06,
+                "rss_start": 59973632,
+                "rss_end": 59973632
+              },
+              {
+                "pass": "drop_ast",
+                "time": 8.449e-06,
+                "rss_start": 60063744,
+                "rss_end": 60063744
+              },
+              {
+                "pass": "drop_ast",
+                "time": 7.825e-06,
+                "rss_start": 60071936,
+                "rss_end": 60071936
+              },
+              {
+                "pass": "drop_ast",
+                "time": 1.0714e-05,
+                "rss_start": 60293120,
+                "rss_end": 60293120
+              },
+              {
+                "pass": "looking_for_entry_point",
+                "time": 1.0488e-05,
+                "rss_start": 60547072,
+                "rss_end": 60612608
+              },
+              {
+                "pass": "check_externally_implementable_items",
+                "time": 2.4684e-05,
+                "rss_start": 60612608,
+                "rss_end": 60645376
+              },
+              {
+                "pass": "looking_for_derive_registrar",
+                "time": 1.0523e-05,
+                "rss_start": 60645376,
+                "rss_end": 60661760
+              },
+              {
+                "pass": "unused_lib_feature_checking",
+                "time": 2.2238e-05,
+                "rss_start": 61341696,
+                "rss_end": 61366272
+              },
+              {
+                "pass": "misc_checking_1",
+                "time": 0.000228444,
+                "rss_start": 60481536,
+                "rss_end": 61431808
+              },
+              {
+                "pass": "emit_ast_lowering_delayed_lints",
+                "time": 6.844e-06,
+                "rss_start": 61431808,
+                "rss_end": 61431808
+              },
+              {
+                "pass": "coherence_checking",
+                "time": 0.00031069,
+                "rss_start": 61562880,
+                "rss_end": 63926272
+              },
+              {
+                "pass": "type_check_crate",
+                "time": 0.001872915,
+                "rss_start": 61497344,
+                "rss_end": 73981952
+              },
+              {
+                "pass": "MIR_borrow_checking",
+                "time": 0.002350563,
+                "rss_start": 73981952,
+                "rss_end": 82690048
+              },
+              {
+                "pass": "layout_testing",
+                "time": 1.0022e-05,
+                "rss_start": 82690048,
+                "rss_end": 82690048
+              },
+              {
+                "pass": "abi_testing",
+                "time": 6.442e-06,
+                "rss_start": 82690048,
+                "rss_end": 82690048
+              },
+              {
+                "pass": "crate_lints",
+                "time": 6.809e-06,
+                "rss_start": 82751488,
+                "rss_end": 82751488
+              },
+              {
+                "pass": "module_lints",
+                "time": 9.4824e-05,
+                "rss_start": 82817024,
+                "rss_end": 83279872
+              },
+              {
+                "pass": "lint_checking",
+                "time": 0.000153923,
+                "rss_start": 82718720,
+                "rss_end": 83279872
+              },
+              {
+                "pass": "privacy_checking_modules",
+                "time": 2.5033e-05,
+                "rss_start": 83279872,
+                "rss_end": 83337216
+              },
+              {
+                "pass": "check_lint_expectations",
+                "time": 1.2904e-05,
+                "rss_start": 83337216,
+                "rss_end": 83341312
+              },
+              {
+                "pass": "misc_checking_3",
+                "time": 0.000375206,
+                "rss_start": 82690048,
+                "rss_end": 83394560
+              },
+              {
+                "pass": "monomorphization_collector_root_collections",
+                "time": 3.7366e-05,
+                "rss_start": 83849216,
+                "rss_end": 83992576
+              },
+              {
+                "pass": "monomorphization_collector_graph_walk",
+                "time": 0.000900765,
+                "rss_start": 84058112,
+                "rss_end": 89026560
+              },
+              {
+                "pass": "partition_and_assert_distinct_symbols",
+                "time": 9.0842e-05,
+                "rss_start": 89108480,
+                "rss_end": 89432064
+              },
+              {
+                "pass": "generate_crate_metadata",
+                "time": 0.001550402,
+                "rss_start": 83394560,
+                "rss_end": 89493504
+              },
+              {
+                "pass": "find_cgu_reuse",
+                "time": 6.2703e-05,
+                "rss_start": 89796608,
+                "rss_end": 89862144
+              },
+              {
+                "pass": "codegen_to_LLVM_IR",
+                "time": 0.001003496,
+                "rss_start": 89985024,
+                "rss_end": 94343168
+              },
+              {
+                "pass": "codegen_crate",
+                "time": 0.001990978,
+                "rss_start": 89559040,
+                "rss_end": 94367744
+              },
+              {
+                "pass": "assert_dep_graph",
+                "time": 1.08e-05,
+                "rss_start": 94994432,
+                "rss_end": 95010816
+              },
+              {
+                "pass": "check_clean",
+                "time": 8.634e-06,
+                "rss_start": 95080448,
+                "rss_end": 95088640
+              },
+              {
+                "pass": "incr_comp_persist_dep_graph",
+                "time": 4.5676e-05,
+                "rss_start": 95100928,
+                "rss_end": 95207424
+              },
+              {
+                "pass": "encode_query_values",
+                "time": 0.000108591,
+                "rss_start": 95694848,
+                "rss_end": 96567296
+              },
+              {
+                "pass": "incr_comp_serialize_result_cache",
+                "time": 0.000176063,
+                "rss_start": 95690752,
+                "rss_end": 96624640
+              },
+              {
+                "pass": "incr_comp_persist_result_cache",
+                "time": 0.000241937,
+                "rss_start": 95457280,
+                "rss_end": 96681984
+              },
+              {
+                "pass": "serialize_dep_graph",
+                "time": 0.000378566,
+                "rss_start": 94920704,
+                "rss_end": 96694272
+              },
+              {
+                "pass": "LLVM_passes",
+                "time": 0.003387794,
+                "rss_start": 92450816,
+                "rss_end": 77529088
+              },
+              {
+                "pass": "join_worker_thread",
+                "time": 2.9143e-05,
+                "rss_start": 76238848,
+                "rss_end": 76238848
+              },
+              {
+                "pass": "copy_all_cgu_workproducts_to_incr_comp_cache_dir",
+                "time": 4.1848e-05,
+                "rss_start": 76238848,
+                "rss_end": 76238848
+              },
+              {
+                "pass": "finish_ongoing_codegen",
+                "time": 0.001078278,
+                "rss_start": 77213696,
+                "rss_end": 76304384
+              },
+              {
+                "pass": "serialize_work_products",
+                "time": 7.105e-05,
+                "rss_start": 76304384,
+                "rss_end": 76271616
+              },
+              {
+                "pass": "incr_comp_finalize_session_directory",
+                "time": 5.0154e-05,
+                "rss_start": 76271616,
+                "rss_end": 76271616
+              },
+              {
+                "pass": "link_binary_check_files_are_writeable",
+                "time": 9.712e-06,
+                "rss_start": 76271616,
+                "rss_end": 76271616
+              },
+              {
+                "pass": "link_rlib",
+                "time": 0.000478521,
+                "rss_start": 76271616,
+                "rss_end": 76406784
+              },
+              {
+                "pass": "link_binary_remove_temps",
+                "time": 1.8474e-05,
+                "rss_start": 76406784,
+                "rss_end": 76406784
+              },
+              {
+                "pass": "link_binary",
+                "time": 0.000812044,
+                "rss_start": 76271616,
+                "rss_end": 76406784
+              },
+              {
+                "pass": "link_crate",
+                "time": 0.000839705,
+                "rss_start": 76271616,
+                "rss_end": 76402688
+              },
+              {
+                "pass": "link",
+                "time": 0.001029124,
+                "rss_start": 76304384,
+                "rss_end": 76402688
+              },
+              {
+                "pass": "total",
+                "time": 0.021545627,
+                "rss_start": 27054080,
+                "rss_end": 70479872
+              }
+            ],
+            "probe": []
+          },
+          "stdout": "result=44\n"
+        }
+      }
+    ]
+  },
+  "copies": {
+    "left": {
+      "nm": [
+        "0000000000000000 000000000000000d T _RINvCs7zj3mLPU0ok_6kernel8mix_wordmECsfV52dYL2oi_4left"
+      ],
+      "disassembly": {
+        "_RINvCs7zj3mLPU0ok_6kernel8mix_wordmECsfV52dYL2oi_4left": [
+          "0:\t48 89 f8             \tmov    %rdi,%rax",
+          "3:\t48 89 44 24 f8       \tmov    %rax,-0x8(%rsp)",
+          "8:\t48 83 f0 04          \txor    $0x4,%rax",
+          "c:\tc3                   \tret"
+        ]
+      }
+    },
+    "right": {
+      "nm": [
+        "0000000000000000 000000000000000d T _RINvCs7zj3mLPU0ok_6kernel8mix_wordmECs1eW4UJd6Rrm_5right"
+      ],
+      "disassembly": {
+        "_RINvCs7zj3mLPU0ok_6kernel8mix_wordmECs1eW4UJd6Rrm_5right": [
+          "0:\t48 89 f8             \tmov    %rdi,%rax",
+          "3:\t48 89 44 24 f8       \tmov    %rax,-0x8(%rsp)",
+          "8:\t48 83 f0 04          \txor    $0x4,%rax",
+          "c:\tc3                   \tret"
+        ]
+      }
+    },
+    "elf": {
+      "nm": [
+        "0000000000015510 000000000000000d T _RINvCs7zj3mLPU0ok_6kernel8mix_wordmECs1eW4UJd6Rrm_5right",
+        "0000000000015540 000000000000000d T _RINvCs7zj3mLPU0ok_6kernel8mix_wordmECsfV52dYL2oi_4left"
+      ],
+      "disassembly": {
+        "_RINvCs7zj3mLPU0ok_6kernel8mix_wordmECs1eW4UJd6Rrm_5right": [
+          "15510:\t48 89 f8             \tmov    %rdi,%rax",
+          "15513:\t48 89 44 24 f8       \tmov    %rax,-0x8(%rsp)",
+          "15518:\t48 83 f0 04          \txor    $0x4,%rax",
+          "1551c:\tc3                   \tret"
+        ],
+        "_RINvCs7zj3mLPU0ok_6kernel8mix_wordmECsfV52dYL2oi_4left": [
+          "15540:\t48 89 f8             \tmov    %rdi,%rax",
+          "15543:\t48 89 44 24 f8       \tmov    %rax,-0x8(%rsp)",
+          "15548:\t48 83 f0 04          \txor    $0x4,%rax",
+          "1554c:\tc3                   \tret"
+        ]
+      }
+    }
+  },
+  "r0": {
+    "symbols": {
+      "elf": [
+        [
+          "fixture-bin",
+          "0000000000018590 0000000000000027 t fixture_core::sum_generic::<i64>"
+        ],
+        [
+          "fixture-bin",
+          "00000000000185c0 0000000000000037 t fixture_core::sum_generic::<i64>::{closure#0}"
+        ]
+      ],
+      "objects": [
+        [
+          "51gu0wkdnoo0jnart09rocne3.o",
+          "0000000000000000 0000000000000027 T fixture_core::sum_generic::<i64>"
+        ],
+        [
+          "51gu0wkdnoo0jnart09rocne3.o",
+          "0000000000000000 0000000000000037 T fixture_core::sum_generic::<i64>::{closure#0}"
+        ]
+      ]
+    },
+    "build": {
+      "wall_ns": 275167518,
+      "cpu_seconds": 0.3600000000000012,
+      "rustc": {
+        "fixture_core": [],
+        "fixture_mid": [],
+        "fixture_bin": []
+      },
+      "stdout": "points=45\nperimeter=391\ncentroid=Some(Point { x: 89, y: 93 })\nsum_x=4028\n"
+    }
+  }
+}

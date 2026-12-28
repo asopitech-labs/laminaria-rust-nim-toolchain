@@ -1,0 +1,8 @@
+[package]
+name = "right"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+kernel = { path = "../kernel" }
