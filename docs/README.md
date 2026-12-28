@@ -70,6 +70,8 @@ Procedures for reference-project setup, Windows development, project builds, and
 
 The [reproducible reference-project setup](04-guides/reference-projects.md) pins prior-art source by full commit SHA. It includes a focused Rust/C++ test-research set and the commands and completion conditions needed to reproduce those checkouts without treating upstream test success as LAMINARIA artifact qualification.
 
+The [platform verification guide](04-guides/platform-verification.md) defines when to run the manual CI matrix during the research phase and how to record the results.
+
 ## 05 — History
 
 Dated audits and retired machine-readable research catalogs live here to preserve why contracts changed. Historical documents provide provenance and do not override the current near-term program or direct executable tests.
