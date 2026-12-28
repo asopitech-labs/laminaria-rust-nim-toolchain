@@ -165,6 +165,36 @@ pub fn validate_program(program: &Program) -> Result<ValidatedProgram, ProgramVa
     Ok(ValidatedProgram(program.clone()))
 }
 
+/// Recheck functions whose bodies or visible signatures changed. The whole
+/// signature table is the dependency boundary for this first slice. Body
+/// equality includes provenance, so diagnostic positions cannot go stale.
+pub fn revalidate_program(
+    program: &Program,
+    previous: &ValidatedProgram,
+) -> Result<(ValidatedProgram, Vec<String>), ProgramValidationError> {
+    let old = &previous.0.functions;
+    let signatures_match = old.len() == program.functions.len()
+        && program.functions.iter().all(|(name, fact)| {
+            old.get(name).is_some_and(|prior| {
+                fact.return_width == prior.return_width
+                    && fact
+                        .params
+                        .iter()
+                        .map(|(_, width)| width)
+                        .eq(prior.params.iter().map(|(_, width)| width))
+            })
+        });
+    let mut retained = Vec::new();
+    for (name, fact) in &program.functions {
+        if signatures_match && fact.body == old[name].body {
+            retained.push(name.clone());
+        } else {
+            validate_fn(name, fact, program)?;
+        }
+    }
+    Ok((ValidatedProgram(program.clone()), retained))
+}
+
 fn validate_fn(name: &str, fact: &FnFact, program: &Program) -> Result<(), ProgramValidationError> {
     let mut bound: BTreeSet<LocalId> = BTreeSet::new();
     validate_stmt(name, &fact.body, fact.params.len(), &mut bound, program)

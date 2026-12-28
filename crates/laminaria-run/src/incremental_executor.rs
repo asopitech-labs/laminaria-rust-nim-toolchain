@@ -34,9 +34,10 @@ use std::time::{Duration, Instant};
 
 use laminaria_ir::discover::discover_called_functions;
 use laminaria_ir::interpreter::{eval_function, EvalOutcome};
+use laminaria_ir::nim_frontend::lower_nim_source;
 use laminaria_ir::rust_frontend::lower_rust_source;
 use laminaria_ir::types::Program;
-use laminaria_ir::validate::{validate_program, ValidatedProgram};
+use laminaria_ir::validate::{revalidate_program, validate_program, ValidatedProgram};
 use laminaria_plan::incremental::{
     ActionState, ActionStateChange, DemandReference, IncrementalDiagnosticReason,
     IncrementalPlannerResponse, PlanningEvent, PlanningEventKind,
@@ -76,7 +77,7 @@ impl From<IncrementalSessionError> for ExecutorError {
 
 enum ArtifactValue {
     Candidate(Program),
-    Validated(ValidatedProgram),
+    Validated(ValidatedProgram, Vec<String>),
     Evidence(Vec<EvalOutcome>),
 }
 
@@ -275,6 +276,7 @@ pub struct ExecutionReport {
     /// recorded, in time order, each tagged with the action that held
     /// the slot.
     pub slot_events: Vec<SlotEvent>,
+    pub failures: Vec<(String, String)>,
     peak_concurrent: usize,
     /// When each action currently in flight first entered
     /// `blocked_dependency`, so its eventual transition to `ready` can
@@ -294,6 +296,7 @@ impl ExecutionReport {
             event_timings: Vec::new(),
             action_waits: Vec::new(),
             slot_events: Vec::new(),
+            failures: Vec::new(),
             peak_concurrent: 0,
             blocked_since: HashMap::new(),
             session_start: Instant::now(),
@@ -411,6 +414,7 @@ fn dispatch(
     store: &IncrementalArtifactStore,
     trace: &CpuSlotTrace,
     on_slot_acquired: Option<&SlotAcquiredHook<'_>>,
+    previous: Option<&ValidatedProgram>,
 ) -> DispatchOutcome {
     let Some(descriptor) = action.compiler_work.as_ref() else {
         return DispatchOutcome::Failed(format!("action {:?} has no compiler_work", action.id));
@@ -442,7 +446,12 @@ fn dispatch(
                 if let Some(hook) = on_slot_acquired {
                     hook(&action.id);
                 }
-                lower_rust_source(Path::new(&provenance.source_file), &source_text, &requested)
+                let path = Path::new(&provenance.source_file);
+                match descriptor.language.as_deref() {
+                    Some("rust") => lower_rust_source(path, &source_text, &requested),
+                    Some("nim") => lower_nim_source(path, &source_text, &requested),
+                    _ => return DispatchOutcome::Failed("unsupported source language".into()),
+                }
             };
             match result {
                 Ok(program) => {
@@ -497,11 +506,17 @@ fn dispatch(
                 if let Some(hook) = on_slot_acquired {
                     hook(&action.id);
                 }
-                validate_program(&candidate)
+                match previous {
+                    Some(previous) => revalidate_program(&candidate, previous),
+                    None => validate_program(&candidate).map(|validated| (validated, Vec::new())),
+                }
             };
             match result {
-                Ok(validated) => {
-                    store.insert(action.id.clone(), ArtifactValue::Validated(validated));
+                Ok((validated, retained)) => {
+                    store.insert(
+                        action.id.clone(),
+                        ArtifactValue::Validated(validated, retained),
+                    );
                     DispatchOutcome::Completed
                 }
                 Err(e) => DispatchOutcome::Failed(format!("{e}")),
@@ -517,7 +532,7 @@ fn dispatch(
             let validated = {
                 let values = store.values.lock().unwrap();
                 match values.get(input_id) {
-                    Some(ArtifactValue::Validated(v)) => v.clone(),
+                    Some(ArtifactValue::Validated(v, _)) => v.clone(),
                     _ => {
                         return DispatchOutcome::Failed(format!(
                             "no validated Program for {input_id:?}"
@@ -603,6 +618,22 @@ struct WorkerPoolState {
     done: bool,
 }
 
+// A planner error can return from the supervisor while workers are idle.
+struct ShutdownWorkers<'a> {
+    state: &'a Mutex<WorkerPoolState>,
+    pool: &'a std::sync::Condvar,
+}
+
+impl Drop for ShutdownWorkers<'_> {
+    fn drop(&mut self) {
+        let mut workers = self.state.lock().unwrap();
+        workers.ready.clear();
+        workers.done = true;
+        drop(workers);
+        self.pool.notify_all();
+    }
+}
+
 /// Ordinary (production) entry point: no slot-acquisition
 /// instrumentation, so nothing about dispatch timing here is anything
 /// other than however the OS actually schedules this run's worker
@@ -617,7 +648,34 @@ pub fn run_to_completion(
     cpu_budget: NonZeroUsize,
     on_discovered: impl FnMut(&str, &[String]) -> DiscoveryResolution,
 ) -> Result<(EvidenceReader, ExecutionReport), ExecutorError> {
-    run_to_completion_impl(client, initial_ready, cpu_budget, on_discovered, None)
+    run_to_completion_impl(
+        client,
+        initial_ready,
+        &[],
+        cpu_budget,
+        on_discovered,
+        None,
+        None,
+    )
+}
+
+/// Execute a single source chain against the preceding validated edition of
+/// the same request. The preceding edition remains owned by the caller.
+pub(crate) fn run_source_revision(
+    client: &mut IncrementalSessionClient,
+    initial_ready: Vec<Action>,
+    initial_known: &[Action],
+    previous: Option<&ValidatedProgram>,
+) -> Result<(EvidenceReader, ExecutionReport), ExecutorError> {
+    run_to_completion_impl(
+        client,
+        initial_ready,
+        initial_known,
+        NonZeroUsize::MIN,
+        |_, _| unreachable!("source revision graph has no discovery actions"),
+        None,
+        previous,
+    )
 }
 
 /// The shared implementation behind [`run_to_completion`]. Dispatches
@@ -651,9 +709,11 @@ pub fn run_to_completion(
 fn run_to_completion_impl(
     client: &mut IncrementalSessionClient,
     initial_ready: Vec<Action>,
+    initial_known: &[Action],
     cpu_budget: NonZeroUsize,
     mut on_discovered: impl FnMut(&str, &[String]) -> DiscoveryResolution,
     on_slot_acquired: Option<&SlotAcquiredHook<'_>>,
+    previous: Option<&ValidatedProgram>,
 ) -> Result<(EvidenceReader, ExecutionReport), ExecutorError> {
     let store = IncrementalArtifactStore::default();
     let trace = CpuSlotTrace::new();
@@ -668,6 +728,7 @@ fn run_to_completion_impl(
     // definition itself to actually dispatch it once it becomes ready.
     let mut known_actions: HashMap<String, Action> = initial_ready
         .iter()
+        .chain(initial_known)
         .map(|a| (a.id.clone(), a.clone()))
         .collect();
     // `outstanding`: how many actions this executor knows about that have
@@ -709,7 +770,7 @@ fn run_to_completion_impl(
                     }
                 };
                 let action_id = action.id.clone();
-                let outcome = dispatch(&action, store, trace, on_slot_acquired);
+                let outcome = dispatch(&action, store, trace, on_slot_acquired, previous);
                 let report = match outcome {
                     DispatchOutcome::Completed => WorkerReport::Completed { action_id },
                     DispatchOutcome::Discovered(names) => {
@@ -727,6 +788,10 @@ fn run_to_completion_impl(
         // Supervisor: this scope's own thread, driving the Nim IPC
         // synchronously (fast/local, never itself a bottleneck for the
         // worker threads' real compute-bound work).
+        let _shutdown = ShutdownWorkers {
+            state: &state,
+            pool: &pool,
+        };
         while outstanding > 0 {
             let Ok(worker_report) = report_rx.recv() else {
                 break;
@@ -765,6 +830,9 @@ fn run_to_completion_impl(
                     push_ready(outcome.newly_ready);
                 }
                 WorkerReport::Failed { action_id, detail } => {
+                    exec_report
+                        .failures
+                        .push((action_id.clone(), detail.clone()));
                     let outcome = apply_and_dispatch(
                         client,
                         PlanningEvent {
@@ -841,10 +909,6 @@ fn run_to_completion_impl(
             }
         }
 
-        // Every outstanding item has been fully processed -- release
-        // every idle worker.
-        state.lock().unwrap().done = true;
-        pool.notify_all();
         Ok(())
     })?;
 
@@ -859,6 +923,18 @@ fn run_to_completion_impl(
 pub struct EvidenceReader(IncrementalArtifactStore);
 
 impl EvidenceReader {
+    pub(crate) fn validated_of(
+        &self,
+        artifact_id: &str,
+    ) -> Option<(ValidatedProgram, Vec<String>)> {
+        match self.0.values.lock().unwrap().get(artifact_id) {
+            Some(ArtifactValue::Validated(program, retained)) => {
+                Some((program.clone(), retained.clone()))
+            }
+            _ => None,
+        }
+    }
+
     pub fn evidence_of(&self, artifact_id: &str) -> Option<Vec<EvalOutcome>> {
         self.0.evidence_of(artifact_id)
     }
@@ -946,10 +1022,12 @@ fn apply_and_dispatch(
                         .new_action
                         .clone()
                         .or_else(|| known_actions.get(&change.action_id).cloned())
-                        .expect(
-                            "an action reported ready must have been introduced via new_action \
-                             at some point before this",
-                        );
+                        .ok_or_else(|| ExecutorError::UnexpectedRejected {
+                            detail: format!(
+                                "planner readied unknown action {:?}",
+                                change.action_id
+                            ),
+                        })?;
                     newly_ready.push(action);
                 }
             }
@@ -1527,6 +1605,7 @@ mod tests {
         let (evidence_reader, report) = run_to_completion_impl(
             &mut client,
             initial_ready,
+            &[],
             cpu_budget,
             case1_discovery_resolver(
                 &fixture.add_or_double_path,
@@ -1535,6 +1614,7 @@ mod tests {
                 &mut evidence_action_id_holder,
             ),
             Some(&on_slot_acquired),
+            None,
         )
         .unwrap();
 

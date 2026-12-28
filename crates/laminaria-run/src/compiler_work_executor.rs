@@ -270,10 +270,7 @@ impl std::error::Error for CompilerWorkExecutionError {}
 /// convention (a file-based sibling of this one), applied here to an
 /// already-in-memory string instead of re-reading the file a second time.
 pub fn compute_source_snapshot_id(source_text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(source_text.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::reuse::hash_bytes(source_text.as_bytes())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,6 +443,24 @@ pub fn independent_chain_actions(
     function_name: &str,
     test_inputs: &[Vec<i64>],
 ) -> (Vec<Action>, String) {
+    source_chain_actions(
+        language,
+        source_path,
+        source_text,
+        &[function_name],
+        function_name,
+        test_inputs,
+    )
+}
+
+pub(crate) fn source_chain_actions(
+    language: &str,
+    source_path: &str,
+    source_text: &str,
+    requested: &[&str],
+    function_name: &str,
+    test_inputs: &[Vec<i64>],
+) -> (Vec<Action>, String) {
     use laminaria_plan::compiler_work::{SourceProvenanceRef, COMPILER_WORK_SCHEMA_VERSION};
 
     let operation_version = "0.1.0";
@@ -458,7 +473,7 @@ pub fn independent_chain_actions(
         operation_version,
         language,
         &snapshot_id,
-        &[function_name],
+        requested,
         subset_version,
     );
     let lower_action = Action {
@@ -471,7 +486,7 @@ pub fn independent_chain_actions(
             descriptor_schema_version: COMPILER_WORK_SCHEMA_VERSION.to_string(),
             operation_version: operation_version.to_string(),
             semantic_input_artifact_ids: vec![],
-            requested_functions: vec![function_name.to_string()],
+            requested_functions: requested.iter().map(ToString::to_string).collect(),
             language: Some(language.to_string()),
             contract_version: Some(subset_version.to_string()),
             transform: None,

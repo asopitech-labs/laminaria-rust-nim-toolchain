@@ -58,6 +58,8 @@ pub mod cross_ecosystem_ingest;
 pub mod exact_artifact_harness;
 pub mod g2_execute;
 pub mod incremental_executor;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod incremental_ir;
 pub mod incremental_session_client;
 pub mod nim_telemetry;
 pub mod nim_wrapper;

@@ -189,6 +189,35 @@ pub fn generate_elf_x86_64_entry_object(
     Ok(object.write()?)
 }
 
+/// Emit a freestanding entry for a closed expression evaluated at build time.
+/// Linux exposes only the low eight bits of the status to a waiting parent.
+pub fn generate_elf_x86_64_exit_object(status: u8) -> Result<Vec<u8>, object::write::Error> {
+    let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    object.add_section(
+        Vec::new(),
+        b".note.GNU-stack".to_vec(),
+        object::SectionKind::Linker,
+    );
+    let text = object.section_id(StandardSection::Text);
+    let code = [
+        0xb8, 60, 0, 0, 0, // mov eax, SYS_exit
+        0xbf, status, 0, 0, 0, // mov edi, status
+        0x0f, 0x05, // syscall
+    ];
+    let offset = object.append_section_data(text, &code, 16);
+    object.add_symbol(Symbol {
+        name: b"_start".to_vec(),
+        value: offset,
+        size: code.len() as u64,
+        kind: SymbolKind::Text,
+        scope: SymbolScope::Linkage,
+        weak: false,
+        section: SymbolSection::Section(text),
+        flags: SymbolFlags::None,
+    });
+    object.write()
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

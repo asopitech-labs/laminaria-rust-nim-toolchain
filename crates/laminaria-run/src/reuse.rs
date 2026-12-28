@@ -34,6 +34,10 @@ use sha2::{Digest, Sha256};
 
 use crate::types::Run;
 
+pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 pub const REUSE_SCHEMA_VERSION: &str = "0.1.0";
 
 /// The four identity components this first slice tracks -- issue #7's own
