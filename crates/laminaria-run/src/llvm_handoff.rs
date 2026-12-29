@@ -24,7 +24,8 @@ use laminaria_ir::monomorphization::{
 };
 #[cfg(target_os = "linux")]
 use laminaria_ir::{
-    rust_frontend::RustDependencyNames,
+    llvm_ir_target::LoweredModule,
+    rust_frontend::{lower_rust_graph, RustDependencyNames, RustGraphModule, RustGraphUnit},
     types::{FnSignature, PublicInterface, TypeLayouts},
 };
 use sha2::{Digest, Sha256};
@@ -868,6 +869,69 @@ pub enum LlvmSourceLanguage {
     Nim,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum LlvmBody {
+    Owned { owned_ir: LoweredModule },
+    Source(LlvmSource),
+}
+
+#[cfg(target_os = "linux")]
+fn encode_graph_module(module: RustGraphModule) -> io::Result<Vec<u8>> {
+    // The graph can call an ordinary private helper from an A7 owner without
+    // making the helper visible in the unit's Rust interface. All symbols
+    // except main are qualified and reserved to this link closure.
+    let exports = module.program.functions.keys().cloned().collect();
+    Ok(serde_json::to_vec(&LlvmBody::Owned {
+        owned_ir: LoweredModule {
+            program: module.program,
+            exports,
+            imports: module.imports,
+        },
+    })?)
+}
+
+#[cfg(target_os = "linux")]
+impl LlvmHandoff<LlvmIrBackend> {
+    /// Compile a dependency-first Rust source graph. Both A6 interface rows
+    /// and A7 definitions/requests come from the same frontend resolution.
+    pub fn build_rust_graph(&mut self, sources: &[RustGraphUnit<'_>]) -> io::Result<BuildResult> {
+        let graph = lower_rust_graph(sources, &format!("{}-linux", std::env::consts::ARCH))
+            .map_err(llvm_diagnostics)?;
+        let prepared = graph
+            .units
+            .into_iter()
+            .map(|(interface, module)| {
+                Ok((
+                    serde_json::to_vec(&interface)?,
+                    encode_graph_module(module)?,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let units = sources
+            .iter()
+            .zip(&prepared)
+            .map(|(source, (interface, body))| RustUnit {
+                name: source.name,
+                dependencies: source.dependencies,
+                interface,
+                body,
+            })
+            .collect::<Vec<_>>();
+        let prepared_instances = graph
+            .instances
+            .into_iter()
+            .map(|(key, module)| Ok((key, encode_graph_module(module)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let instances = prepared_instances
+            .iter()
+            .map(|(key, body)| PreparedInstantiation { key, body })
+            .collect::<Vec<_>>();
+        self.build_with_instantiations(&units, &graph.requests, &instances)
+    }
+}
+
 /// Source-derived inputs ready for the A6/A9 graph. The source is retained
 /// so an invalidated body can be lowered against the new dependency interfaces.
 #[cfg(target_os = "linux")]
@@ -960,9 +1024,17 @@ impl LlvmIrBackend {
         published: Option<PublicInterface>,
         interfaces: impl Iterator<Item = (&'a str, &'a [u8])>,
     ) -> io::Result<laminaria_ir::llvm_ir_target::LoweredModule> {
-        use laminaria_ir::{llvm_ir_target::LoweredModule, nim_frontend, rust_frontend};
+        use laminaria_ir::{nim_frontend, rust_frontend};
 
-        let source: LlvmSource = serde_json::from_slice(body)?;
+        let source = match serde_json::from_slice(body)? {
+            LlvmBody::Owned { owned_ir } => {
+                if let Some(interface) = published {
+                    checked_llvm_imports(&interface, &module_exports(&owned_ir)?)?;
+                }
+                return Ok(owned_ir);
+            }
+            LlvmBody::Source(source) => source,
+        };
         let mut imports = source.instantiation_imports;
         let mut names = RustDependencyNames::default();
         names.add_explicit_layouts(&imports);
@@ -1091,7 +1163,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"3";
+        const IR_OUTPUT_VERSION: &[u8] = b"4";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);
@@ -1120,34 +1192,38 @@ impl NativeBackend for LlvmIrBackend {
         let mut instance_exports = PublicInterface::default();
         let mut instance_imports = BTreeMap::new();
         for (&key, &body) in instances {
-            let source: LlvmSource = serde_json::from_slice(body)?;
             let module = Self::lower("", body, None, std::iter::empty())?;
-            let mut exports = PublicInterface::default();
-            for name in module.exports {
-                let signature = module.program.functions[&name].signature();
-                for ty in signature.types() {
-                    exports
-                        .layouts
-                        .include(ty, &module.program.layouts)
-                        .map_err(llvm_invalid)?;
-                }
-                exports.functions.insert(name, signature);
-            }
-            extend_llvm_interface(&mut instance_exports, exports)?;
-            instance_imports.insert(key, source.instantiation_imports);
+            extend_llvm_interface(&mut instance_exports, module_exports(&module)?)?;
+            instance_imports.insert(key, module_imports(&module));
         }
 
         let mut all_exports = instance_exports.clone();
         let mut inputs = AbiInputs::default();
+        let mut graph_imports = BTreeMap::new();
         for unit in units {
-            extend_llvm_interface(&mut all_exports, decode_llvm_interface(unit.interface)?)?;
-            let source: LlvmSource = serde_json::from_slice(unit.body)?;
-            if !source.instantiation_imports.functions.is_empty() {
-                inputs.units.insert(
-                    unit.name.to_owned(),
-                    checked_llvm_imports(&source.instantiation_imports, &instance_exports)?,
-                );
+            let interface = decode_llvm_interface(unit.interface)?;
+            match serde_json::from_slice(unit.body)? {
+                LlvmBody::Owned { owned_ir } => {
+                    let exports = module_exports(&owned_ir)?;
+                    checked_llvm_imports(&interface, &exports)?;
+                    extend_llvm_interface(&mut all_exports, exports)?;
+                    graph_imports.insert(unit.name, module_imports(&owned_ir));
+                }
+                LlvmBody::Source(source) => {
+                    extend_llvm_interface(&mut all_exports, interface)?;
+                    if !source.instantiation_imports.functions.is_empty() {
+                        inputs.units.insert(
+                            unit.name.to_owned(),
+                            checked_llvm_imports(&source.instantiation_imports, &instance_exports)?,
+                        );
+                    }
+                }
             }
+        }
+        for (name, imports) in graph_imports {
+            inputs
+                .units
+                .insert(name.into(), checked_llvm_imports(&imports, &all_exports)?);
         }
         for (key, imports) in instance_imports {
             inputs
@@ -1238,6 +1314,9 @@ fn decode_llvm_interface(bytes: &[u8]) -> io::Result<PublicInterface> {
 
 #[cfg(target_os = "linux")]
 fn extend_llvm_interface(into: &mut PublicInterface, interface: PublicInterface) -> io::Result<()> {
+    into.methods.extend(interface.methods);
+    into.generic_functions.extend(interface.generic_functions);
+    into.generic_structs.extend(interface.generic_structs);
     for (name, signature) in interface.functions {
         if into.functions.contains_key(&name) {
             return Err(llvm_invalid(format!("multiple owners for symbol {name}")));
@@ -1261,6 +1340,36 @@ fn extend_llvm_interface(into: &mut PublicInterface, interface: PublicInterface)
     into.layouts.enums.extend(interface.layouts.enums);
     into.layouts.private.extend(interface.layouts.private);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn module_exports(module: &LoweredModule) -> io::Result<PublicInterface> {
+    let mut exports = PublicInterface::default();
+    for name in &module.exports {
+        let signature = module
+            .program
+            .functions
+            .get(name)
+            .ok_or_else(|| llvm_invalid(format!("missing exported definition of {name}")))?
+            .signature();
+        for ty in signature.types() {
+            exports
+                .layouts
+                .include(ty, &module.program.layouts)
+                .map_err(llvm_invalid)?;
+        }
+        exports.functions.insert(name.clone(), signature);
+    }
+    Ok(exports)
+}
+
+#[cfg(target_os = "linux")]
+fn module_imports(module: &LoweredModule) -> PublicInterface {
+    PublicInterface {
+        functions: module.imports.clone(),
+        layouts: module.program.layouts.clone(),
+        ..PublicInterface::default()
+    }
 }
 
 #[cfg(target_os = "linux")]

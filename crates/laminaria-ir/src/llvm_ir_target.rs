@@ -9,6 +9,7 @@ use crate::types::{
 };
 use crate::validate::validate_module;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct LoweredModule {
     pub program: Program,
     pub exports: BTreeSet<String>,
@@ -98,17 +99,43 @@ impl LoweredModule {
                 symbol(name, exported)
             )
             .unwrap();
-            Function {
+            let mut addressed_params = BTreeSet::new();
+            let mut addressed_locals = BTreeSet::new();
+            fact.body.walk_exprs(&mut |expr| {
+                if let Expr::Borrow(place, ..) | Expr::Assign(place, ..) = expr {
+                    let mut base = place.as_ref();
+                    while let Expr::Field(inner, ..) = base {
+                        base = inner;
+                    }
+                    match base {
+                        Expr::Param(index, _) => {
+                            addressed_params.insert(*index);
+                        }
+                        Expr::Local(id, _) => {
+                            addressed_locals.insert(*id);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let mut function = Function {
                 output: &mut output,
                 next: 0,
                 locals: BTreeMap::new(),
+                addressed_locals,
+                param_slots: BTreeMap::new(),
                 signature: &signatures[name],
                 signatures: &signatures,
                 layouts: &self.program.layouts,
                 external_main: entry,
                 is_entry,
+            };
+            for index in addressed_params {
+                let arg = function.param(index);
+                let slot = function.slot(arg);
+                function.param_slots.insert(index, slot);
             }
-            .stmt(&fact.body, None);
+            function.stmt(&fact.body, None);
             output.push_str(
                 "}
 ",
@@ -158,6 +185,7 @@ fn llvm_type(ty: &ValueType) -> String {
         ValueType::Unit => "{}".into(),
         ValueType::Struct(name) => struct_type(name),
         ValueType::Enum(name) => enum_type(name),
+        ValueType::Ref { target, .. } => format!("{}*", llvm_type(target)),
     }
 }
 
@@ -196,6 +224,8 @@ struct Function<'a> {
     output: &'a mut String,
     next: usize,
     locals: BTreeMap<LocalId, Operand>,
+    addressed_locals: BTreeSet<LocalId>,
+    param_slots: BTreeMap<usize, Operand>,
     signature: &'a FnSignature,
     signatures: &'a BTreeMap<String, FnSignature>,
     layouts: &'a TypeLayouts,
@@ -228,20 +258,109 @@ impl Function<'_> {
         (index, field.ty.clone())
     }
 
+    fn param(&self, index: usize) -> Operand {
+        let ty = &self.signature.params[index];
+        if *ty == ValueType::Unit {
+            Operand::unit()
+        } else {
+            Operand::new(ty.clone(), format!("%arg{index}"))
+        }
+    }
+
+    fn store(&mut self, pointer: &Operand, value: &Operand) {
+        writeln!(
+            self.output,
+            "  store {}, {}",
+            value.typed(),
+            pointer.typed()
+        )
+        .unwrap();
+    }
+
+    fn slot(&mut self, value: Operand) -> Operand {
+        let slot = self.instruction(
+            ValueType::reference(value.ty.clone(), true),
+            format!("alloca {}", llvm_type(&value.ty)),
+        );
+        self.store(&slot, &value);
+        slot
+    }
+
+    fn load(&mut self, pointer: Operand) -> Operand {
+        let ty = pointer.ty.referent().clone();
+        self.instruction(
+            ty.clone(),
+            format!("load {}, {}", llvm_type(&ty), pointer.typed()),
+        )
+    }
+
+    fn field_pointer(&mut self, base: Operand, field: &str) -> Operand {
+        let aggregate = base.ty.referent();
+        let (index, ty) = self.field(aggregate, field);
+        self.instruction(
+            ValueType::reference(ty, true),
+            format!(
+                "getelementptr {}, {}, i32 0, i32 {index}",
+                llvm_type(aggregate),
+                base.typed()
+            ),
+        )
+    }
+
+    fn place(&mut self, expr: &Expr) -> Operand {
+        match expr {
+            Expr::Param(index, _) => self.param_slots[index].clone(),
+            Expr::Local(id, _) => self.locals[id].clone(),
+            Expr::Deref(reference, _) => self.expr(reference),
+            Expr::Field(base, field, _) => {
+                let base = self.place(base);
+                self.field_pointer(base, field)
+            }
+            _ => unreachable!("validated place"),
+        }
+    }
+
+    fn bind(&mut self, local: LocalId, value: Operand) -> Option<Operand> {
+        let value = if self.addressed_locals.contains(&local) {
+            self.slot(value)
+        } else {
+            value
+        };
+        self.locals.insert(local, value)
+    }
+
     fn expr(&mut self, expr: &Expr) -> Operand {
         match expr {
             Expr::IntLit(value, width, _) => Operand::new((*width).into(), value.to_string()),
             Expr::BoolLit(value, _) => Operand::new(ValueType::Bool, value.to_string()),
             Expr::Unit(_) => Operand::unit(),
-            Expr::Param(index, _) => {
-                let ty = &self.signature.params[*index];
-                if *ty == ValueType::Unit {
-                    Operand::unit()
+            Expr::Param(index, _) => match self.param_slots.get(index).cloned() {
+                Some(slot) => self.load(slot),
+                None => self.param(*index),
+            },
+            Expr::Local(id, _) => {
+                let value = self.locals[id].clone();
+                if self.addressed_locals.contains(id) {
+                    self.load(value)
                 } else {
-                    Operand::new(ty.clone(), format!("%arg{index}"))
+                    value
                 }
             }
-            Expr::Local(id, _) => self.locals[id].clone(),
+            Expr::Borrow(place, mutable, _) => {
+                let mut slot = self.place(place);
+                slot.ty = ValueType::reference(slot.ty.referent().clone(), *mutable);
+                slot
+            }
+            Expr::Deref(inner, _) => {
+                let pointer = self.expr(inner);
+                self.load(pointer)
+            }
+            Expr::Assign(place, value, _) => {
+                let value = self.expr(value);
+                let pointer = self.place(place);
+                self.store(&pointer, &value);
+                Operand::unit()
+            }
             Expr::WrappingAdd(lhs, rhs, _)
             | Expr::WrappingSub(lhs, rhs, _)
             | Expr::WrappingMul(lhs, rhs, _) => {
@@ -307,6 +426,11 @@ impl Function<'_> {
             }
             Expr::Match(value, arms, _) => self.match_expr(value, arms),
             Expr::Field(base, field, _) => {
+                if let Expr::Deref(reference, _) = base.as_ref() {
+                    let pointer = self.expr(reference);
+                    let pointer = self.field_pointer(pointer, field);
+                    return self.load(pointer);
+                }
                 let base = self.expr(base);
                 let (index, ty) = self.field(&base.ty, field);
                 self.instruction(ty, format!("extractvalue {}, {index}", base.typed()))
@@ -338,7 +462,7 @@ impl Function<'_> {
                 local, value, body, ..
             } => {
                 let value = self.expr(value);
-                let previous = self.locals.insert(*local, value);
+                let previous = self.bind(*local, value);
                 let result = self.expr(body);
                 self.restore(*local, previous);
                 result
@@ -383,7 +507,7 @@ impl Function<'_> {
                             ty.clone(),
                             format!("extractvalue {}, {slot}, {field}", value.typed()),
                         );
-                        bound.push((*id, self.locals.insert(*id, operand)));
+                        bound.push((*id, self.bind(*id, operand)));
                     }
                 }
             }
@@ -454,7 +578,7 @@ impl Function<'_> {
                 local, value, body, ..
             } => {
                 let value = self.expr(value);
-                let previous = self.locals.insert(*local, value);
+                let previous = self.bind(*local, value);
                 self.stmt(body, continuation);
                 self.restore(*local, previous);
             }

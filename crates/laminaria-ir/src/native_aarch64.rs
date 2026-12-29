@@ -237,6 +237,9 @@ impl FunctionCode {
             | Expr::Unit(_)
             | Expr::Variant(..)
             | Expr::Match(..)
+            | Expr::Borrow(..)
+            | Expr::Deref(..)
+            | Expr::Assign(..)
             | Expr::Struct(..)
             | Expr::Field(..) => {
                 unreachable!("validated scalar codegen subset")
@@ -264,6 +267,9 @@ fn count_expr_slots(expr: &Expr) -> Option<usize> {
         | Expr::Unit(_)
         | Expr::Variant(..)
         | Expr::Match(..)
+        | Expr::Borrow(..)
+        | Expr::Deref(..)
+        | Expr::Assign(..)
         | Expr::Struct(..)
         | Expr::Field(..) => None,
     }

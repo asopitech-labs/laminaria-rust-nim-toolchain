@@ -32,11 +32,15 @@ pub enum CodegenError {
     UnsupportedType(ValueType),
     UnsupportedFieldAccess,
     UnsupportedMatch,
+    UnsupportedReferences,
 }
 
 impl std::fmt::Display for CodegenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CodegenError::UnsupportedReferences => {
+                write!(f, "wasm_target: unsupported reference operation")
+            }
             CodegenError::UnsupportedMatch => write!(f, "wasm_target: unsupported enum match"),
             CodegenError::UnsupportedFieldAccess => {
                 write!(f, "wasm_target: unsupported field access")
@@ -187,6 +191,9 @@ fn lower_expr(
         }
         Expr::Variant(name, ..) => {
             return Err(CodegenError::UnsupportedType(ValueType::Enum(name.clone())))
+        }
+        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
+            return Err(CodegenError::UnsupportedReferences)
         }
         Expr::Match(..) => return Err(CodegenError::UnsupportedMatch),
         Expr::Field(..) => return Err(CodegenError::UnsupportedFieldAccess),

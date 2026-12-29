@@ -212,6 +212,9 @@ fn check_layouts(
                     if !names.insert(&field.name) {
                         return Err(invalid("duplicate struct field"));
                     }
+                    if matches!(field.ty, ValueType::Ref { .. }) {
+                        return Err(invalid("reference stored in a struct"));
+                    }
                     visit(&field.ty, layouts, visiting, complete)?;
                 }
             }
@@ -228,6 +231,9 @@ fn check_layouts(
                         return Err(invalid("duplicate enum variant"));
                     }
                     for ty in &variant.payload {
+                        if matches!(ty, ValueType::Ref { .. }) {
+                            return Err(invalid("reference stored in an enum"));
+                        }
                         visit(ty, layouts, visiting, complete)?;
                     }
                 }
@@ -241,11 +247,23 @@ fn check_layouts(
 
     let mut complete = BTreeSet::new();
     let mut visiting = BTreeSet::new();
+    for (function, signature) in signatures {
+        if matches!(signature.result, ValueType::Ref { .. })
+            || signature.params.iter().any(|ty| {
+                matches!(ty, ValueType::Ref { target, .. } if matches!(**target, ValueType::Ref { .. }))
+            })
+        {
+            return Err(ProgramValidationError::InvalidType {
+                function: function.clone(),
+                detail: "reference results and nested references are outside the subset".into(),
+            });
+        }
+    }
     for ty in layouts
         .types()
         .chain(signatures.values().flat_map(FnSignature::types).cloned())
     {
-        visit(&ty, layouts, &mut visiting, &mut complete)?;
+        visit(ty.referent(), layouts, &mut visiting, &mut complete)?;
     }
     Ok(())
 }
@@ -285,8 +303,8 @@ fn validate_fn(
     TypeContext {
         function: &fact.name,
         signature: &signature,
-        signatures,
-        layouts,
+        signatures: std::borrow::Cow::Borrowed(signatures),
+        layouts: std::borrow::Cow::Borrowed(layouts),
         locals: BTreeMap::new(),
     }
     .stmt(&fact.body, false)
@@ -295,8 +313,8 @@ fn validate_fn(
 pub(crate) struct TypeContext<'a> {
     pub function: &'a str,
     pub signature: &'a FnSignature,
-    pub signatures: &'a BTreeMap<String, FnSignature>,
-    pub layouts: &'a TypeLayouts,
+    pub signatures: std::borrow::Cow<'a, BTreeMap<String, FnSignature>>,
+    pub layouts: std::borrow::Cow<'a, TypeLayouts>,
     pub locals: BTreeMap<LocalId, ValueType>,
 }
 
@@ -402,6 +420,18 @@ impl TypeContext<'_> {
         }
     }
 
+    fn check_place(&mut self, place: &Expr, write: bool) -> Result<(), ProgramValidationError> {
+        match place {
+            Expr::Local(..) | Expr::Param(..) => Ok(()),
+            Expr::Field(base, ..) => self.check_place(base, write),
+            Expr::Deref(reference, _) => match self.expr(reference)? {
+                ValueType::Ref { mutable, .. } if !write || mutable => Ok(()),
+                _ => Err(self.invalid("place requires a compatible reference")),
+            },
+            _ => Err(self.invalid("expected an addressable place")),
+        }
+    }
+
     pub(crate) fn expr(&mut self, expr: &Expr) -> Result<ValueType, ProgramValidationError> {
         match expr {
             Expr::IntLit(value, width, _) => {
@@ -449,8 +479,30 @@ impl TypeContext<'_> {
                 self.require(&ValueType::Bool, ty)?;
                 Ok(ValueType::Bool)
             }
+            Expr::Borrow(place, mutable, _) => {
+                self.check_place(place, *mutable)?;
+                let target = self.expr(place)?;
+                if matches!(target, ValueType::Ref { .. }) {
+                    return Err(self.invalid("nested references are outside the subset"));
+                }
+                Ok(ValueType::reference(target, *mutable))
+            }
+            Expr::Deref(reference, _) => match self.expr(reference)? {
+                ValueType::Ref { target, .. } => Ok(*target),
+                _ => Err(self.invalid("dereference requires a reference")),
+            },
+            Expr::Assign(place, value, _) => {
+                self.check_place(place, true)?;
+                let expected = self.expr(place)?;
+                if matches!(expected, ValueType::Ref { .. }) {
+                    return Err(self.invalid("reference rebinding is outside the subset"));
+                }
+                let value = self.expr(value)?;
+                self.require(&expected, value)?;
+                Ok(ValueType::Unit)
+            }
             Expr::Call(FnId(name), args, _) => {
-                let signature = self.signatures.get(name).ok_or_else(|| {
+                let signature = self.signatures.get(name).cloned().ok_or_else(|| {
                     ProgramValidationError::UnknownCallee {
                         function: self.function.into(),
                         callee: name.clone(),
@@ -475,6 +527,7 @@ impl TypeContext<'_> {
                     .layouts
                     .structs
                     .get(name)
+                    .cloned()
                     .ok_or_else(|| self.invalid(format!("unknown struct {name}")))?;
                 let mut initialized = BTreeSet::new();
                 for (field, value) in fields {
@@ -501,6 +554,7 @@ impl TypeContext<'_> {
                     .enums
                     .get(name)
                     .and_then(|variants| variants.get(*index))
+                    .cloned()
                     .ok_or_else(|| {
                         self.invalid(format!("unknown variant {index} of enum {name}"))
                     })?;
@@ -549,6 +603,7 @@ impl TypeContext<'_> {
             .layouts
             .enums
             .get(&name)
+            .cloned()
             .ok_or_else(|| self.invalid(format!("unknown enum {name}")))?;
         let mut seen = BTreeSet::new();
         let mut wildcard = false;

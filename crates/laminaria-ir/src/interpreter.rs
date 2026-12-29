@@ -69,6 +69,71 @@ pub enum Value {
     Unit,
     Struct(String, BTreeMap<String, Value>),
     Enum(String, usize, Vec<Value>),
+    Ref(Reference),
+}
+
+type Slot = std::rc::Rc<std::cell::RefCell<Value>>;
+
+fn slot(value: Value) -> Slot {
+    std::rc::Rc::new(std::cell::RefCell::new(value))
+}
+
+/// A reference shares its root storage and selects a path of named fields.
+#[derive(Debug, Clone)]
+pub struct Reference {
+    root: Slot,
+    fields: Vec<String>,
+    mutable: bool,
+}
+
+impl PartialEq for Reference {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.root, &other.root)
+            && self.fields == other.fields
+            && self.mutable == other.mutable
+    }
+}
+
+impl Eq for Reference {}
+
+impl Reference {
+    fn root(root: Slot) -> Self {
+        Self {
+            root,
+            fields: Vec::new(),
+            mutable: true,
+        }
+    }
+
+    fn read(&self) -> Result<Value, EvalError> {
+        let root = self.root.borrow();
+        let mut value = &*root;
+        for field in &self.fields {
+            value = match value {
+                Value::Struct(_, fields) => fields.get(field),
+                _ => None,
+            }
+            .ok_or(EvalError::InvalidValue("unknown field"))?;
+        }
+        Ok(value.clone())
+    }
+
+    fn write(&self, value: Value) -> Result<(), EvalError> {
+        if !self.mutable {
+            return Err(EvalError::InvalidValue("write through shared reference"));
+        }
+        let mut root = self.root.borrow_mut();
+        let mut place = &mut *root;
+        for field in &self.fields {
+            place = match place {
+                Value::Struct(_, fields) => fields.get_mut(field),
+                _ => None,
+            }
+            .ok_or(EvalError::InvalidValue("unknown field"))?;
+        }
+        *place = value;
+        Ok(())
+    }
 }
 
 impl Value {
@@ -78,7 +143,7 @@ impl Value {
             Self::I64(value) => Ok(*value),
             Self::Bool(value) => Ok(i64::from(*value)),
             Self::Unit => Ok(0),
-            Self::Struct(..) | Self::Enum(..) => {
+            Self::Struct(..) | Self::Enum(..) | Self::Ref(..) => {
                 Err(EvalError::InvalidValue("expected a scalar value"))
             }
         }
@@ -90,6 +155,12 @@ impl Value {
             | (Self::I64(_), ValueType::I64)
             | (Self::Bool(_), ValueType::Bool)
             | (Self::Unit, ValueType::Unit) => true,
+            (Self::Ref(reference), ValueType::Ref { target, mutable }) => {
+                reference.mutable == *mutable
+                    && reference
+                        .read()
+                        .is_ok_and(|value| value.matches(target, program))
+            }
             (Self::Struct(name, fields), ValueType::Struct(expected)) if name == expected => {
                 program.layouts.structs.get(name).is_some_and(|layout| {
                     fields.len() == layout.len()
@@ -145,8 +216,8 @@ pub enum EvalError {
 
 struct EvalState<'a> {
     program: &'a Program,
-    params: &'a [Value],
-    locals: BTreeMap<LocalId, Value>,
+    params: Vec<Slot>,
+    locals: BTreeMap<LocalId, Slot>,
     effects: &'a mut Vec<TypedCallEvent>,
 }
 
@@ -176,9 +247,9 @@ pub fn eval_function(
             ValueType::I64 => Ok(Value::I64(*value)),
             ValueType::Bool => Ok(Value::Bool(*value != 0)),
             ValueType::Unit => Ok(Value::Unit),
-            ValueType::Struct(_) | ValueType::Enum(_) => Err(EvalError::InvalidValue(
-                "use eval_typed_function for aggregate arguments",
-            )),
+            ValueType::Struct(_) | ValueType::Enum(_) | ValueType::Ref { .. } => Err(
+                EvalError::InvalidValue("use eval_typed_function for aggregate arguments"),
+            ),
         })
         .collect::<Result<Vec<_>, _>>()?;
     let outcome = eval_typed_function(program, function_name, &args)?;
@@ -243,7 +314,7 @@ fn eval_call(
     }
     let mut state = EvalState {
         program,
-        params: args,
+        params: args.iter().cloned().map(slot).collect(),
         locals: BTreeMap::new(),
         effects,
     };
@@ -265,7 +336,7 @@ impl EvalState<'_> {
         value: Value,
         eval: impl FnOnce(&mut Self) -> Result<T, EvalError>,
     ) -> Result<T, EvalError> {
-        let previous = self.locals.insert(local, value);
+        let previous = self.locals.insert(local, slot(value));
         let result = eval(self);
         if let Some(previous) = previous {
             self.locals.insert(local, previous);
@@ -330,7 +401,7 @@ impl EvalState<'_> {
             .bindings()
             .iter()
             .zip(values)
-            .filter_map(|(id, value)| id.map(|id| (id, self.locals.insert(id, value))))
+            .filter_map(|(id, value)| id.map(|id| (id, self.locals.insert(id, slot(value)))))
             .collect::<Vec<_>>();
         let result = self.expr(&arm.body);
         for (id, old) in bound.into_iter().rev() {
@@ -343,22 +414,55 @@ impl EvalState<'_> {
         result
     }
 
+    fn place(&mut self, expr: &Expr) -> Result<Reference, EvalError> {
+        match expr {
+            Expr::Param(index, _) => self
+                .params
+                .get(*index)
+                .cloned()
+                .map(Reference::root)
+                .ok_or(EvalError::InvalidValue("parameter index out of range")),
+            Expr::Local(id, _) => self
+                .locals
+                .get(id)
+                .cloned()
+                .map(Reference::root)
+                .ok_or(EvalError::UnboundLocal(*id)),
+            Expr::Deref(expr, _) => match self.expr(expr)? {
+                Value::Ref(reference) => Ok(reference),
+                _ => Err(EvalError::InvalidValue("dereference requires a reference")),
+            },
+            Expr::Field(base, field, _) => {
+                let mut place = self.place(base)?;
+                place.fields.push(field.clone());
+                Ok(place)
+            }
+            _ => Err(EvalError::InvalidValue("expected an addressable place")),
+        }
+    }
+
     fn expr(&mut self, expr: &Expr) -> Result<Value, EvalError> {
         match expr {
             Expr::IntLit(value, IntWidth::I32, _) => Ok(Value::I32(*value as i32)),
             Expr::IntLit(value, IntWidth::I64, _) => Ok(Value::I64(*value)),
             Expr::BoolLit(value, _) => Ok(Value::Bool(*value)),
             Expr::Unit(_) => Ok(Value::Unit),
-            Expr::Param(index, _) => self
-                .params
-                .get(*index)
-                .cloned()
-                .ok_or(EvalError::InvalidValue("parameter index out of range")),
-            Expr::Local(id, _) => self
-                .locals
-                .get(id)
-                .cloned()
-                .ok_or(EvalError::UnboundLocal(*id)),
+            Expr::Param(..) | Expr::Local(..) | Expr::Deref(..) => self.place(expr)?.read(),
+            Expr::Borrow(place, mutable, _) => {
+                let mut reference = self.place(place)?;
+                if *mutable && !reference.mutable {
+                    return Err(EvalError::InvalidValue(
+                        "mutable borrow through shared reference",
+                    ));
+                }
+                reference.mutable = *mutable;
+                Ok(Value::Ref(reference))
+            }
+            Expr::Assign(place, value, _) => {
+                let value = self.expr(value)?;
+                self.place(place)?.write(value)?;
+                Ok(Value::Unit)
+            }
             Expr::WrappingAdd(a, b, _)
             | Expr::WrappingSub(a, b, _)
             | Expr::WrappingMul(a, b, _) => {

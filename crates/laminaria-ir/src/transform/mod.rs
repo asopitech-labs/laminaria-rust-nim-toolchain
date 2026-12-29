@@ -37,6 +37,9 @@ use crate::types::{
 pub enum TransformError {
     UnknownCaller(String),
     UnknownCallee(String),
+    UnsupportedCallerMemory {
+        caller: String,
+    },
     /// This task's first slice only substitutes a callee whose body is a
     /// single `Return(expr)` with no internal `Let`/`If` of its own --
     /// matching the existing fixture's own `double`-shaped example
@@ -91,7 +94,7 @@ pub enum TransformError {
 /// exactly one `Return(expr)`. See [`TransformError::UnsupportedCalleeShape`].
 fn as_simple_return_expr(fact: &FnFact) -> Option<&Expr> {
     match &fact.body {
-        Stmt::Return(expr, _) => Some(expr),
+        Stmt::Return(expr, _) if !fact.body.has_memory_ops() => Some(expr),
         _ => None,
     }
 }
@@ -125,6 +128,9 @@ fn alpha_rename_callee_body(
     next_local: &mut u32,
 ) -> Expr {
     match expr {
+        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
+            unreachable!("memory operations are excluded from inline callees")
+        }
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Param(..) => expr.clone(),
         Expr::Local(id, p) => {
             let renamed = remap.get(id).copied().unwrap_or(*id);
@@ -281,6 +287,9 @@ fn alpha_rename_for_one_graft(raw_callee_body: &Expr, next_local: &mut u32) -> E
 
 fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
     match expr {
+        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
+            unreachable!("memory operations are excluded from inline callees")
+        }
         Expr::Param(i, _) => usize::from(*i == target),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => 0,
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
@@ -317,6 +326,9 @@ fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
 /// straight through for `NotEqZero`) to this crate's richer `Expr`.
 fn param_evaluation_order(expr: &Expr, out: &mut Vec<usize>) {
     match expr {
+        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
+            unreachable!("memory operations are excluded from inline callees")
+        }
         Expr::Param(i, _) => out.push(*i),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {}
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
@@ -373,6 +385,9 @@ enum ObservedEvent {
 /// `mark(2) +% mark(1)`, evaluated in the opposite order).
 fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
     match expr {
+        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
+            unreachable!("memory operations are excluded from inline callees")
+        }
         Expr::Param(i, _) => out.push(ObservedEvent::Param(*i)),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {}
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
@@ -417,6 +432,9 @@ fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
 /// already verified this cannot duplicate/drop/reorder an effect.
 fn substitute_params_verbatim(callee_body: &Expr, args: &[Expr]) -> Expr {
     match callee_body {
+        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
+            unreachable!("memory operations are excluded from inline callees")
+        }
         Expr::Param(i, _) => args[*i].clone(),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {
             callee_body.clone()
@@ -507,6 +525,9 @@ fn substitute_params_with_locals(
     provenance: &Provenance,
 ) -> Expr {
     match callee_body {
+        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
+            unreachable!("memory operations are excluded from inline callees")
+        }
         Expr::Param(i, _) => Expr::Local(locals[*i], provenance.clone()),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {
             callee_body.clone()
@@ -662,6 +683,21 @@ fn rewrite_calls_in_expr(
     replace: &mut impl FnMut(&[Expr], &Provenance) -> Result<Expr, TransformError>,
 ) -> Result<Expr, TransformError> {
     Ok(match expr {
+        Expr::Borrow(place, mutable, p) => Expr::Borrow(
+            Box::new(rewrite_calls_in_expr(place, callee_name, replace)?),
+            *mutable,
+            p.clone(),
+        ),
+        Expr::Deref(value, p) => Expr::Deref(
+            Box::new(rewrite_calls_in_expr(value, callee_name, replace)?),
+            p.clone(),
+        ),
+        Expr::Assign(place, value, p) => {
+            let value = rewrite_calls_in_expr(value, callee_name, replace)?;
+            let place = rewrite_calls_in_expr(place, callee_name, replace)?;
+            Expr::Assign(Box::new(place), Box::new(value), p.clone())
+        }
+
         Expr::IntLit(..)
         | Expr::BoolLit(..)
         | Expr::Unit(..)

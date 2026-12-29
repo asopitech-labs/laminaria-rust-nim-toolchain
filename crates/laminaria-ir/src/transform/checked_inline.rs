@@ -40,6 +40,12 @@ pub fn checked_inline(
         .get(caller_name)
         .ok_or_else(|| TransformError::UnknownCaller(caller_name.to_string()))?;
 
+    if caller_fact.body.has_memory_ops() {
+        return Err(TransformError::UnsupportedCallerMemory {
+            caller: caller_name.into(),
+        });
+    }
+
     // Starting counter for this whole operation's alpha-renames -- see
     // `alpha_rename_for_one_graft`'s own doc comment for why a *fresh*
     // rename (not one shared copy reused verbatim) is required at every

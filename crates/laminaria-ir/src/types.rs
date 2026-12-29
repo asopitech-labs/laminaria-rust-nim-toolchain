@@ -62,8 +62,24 @@ pub struct Provenance {
     pub language: SourceLanguage,
 }
 
+// The native codegen cache payload omits source positions, so moving an
+// unchanged definition does not discard its object.
+impl Default for Provenance {
+    fn default() -> Self {
+        let position = SourcePosition { line: 1, column: 1 };
+        Self {
+            source_file: PathBuf::new(),
+            span: SourceSpan {
+                start: position,
+                end: position,
+            },
+            language: SourceLanguage::Rust,
+        }
+    }
+}
+
 /// Fixed integer bit width carried by an integer literal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IntWidth {
     I32,
     I64,
@@ -77,9 +93,27 @@ pub enum ValueType {
     Unit,
     Struct(String),
     Enum(String),
+    Ref {
+        target: Box<ValueType>,
+        mutable: bool,
+    },
 }
 
 impl ValueType {
+    pub fn reference(target: Self, mutable: bool) -> Self {
+        Self::Ref {
+            target: Box::new(target),
+            mutable,
+        }
+    }
+
+    pub fn referent(&self) -> &Self {
+        match self {
+            Self::Ref { target, .. } => target,
+            _ => self,
+        }
+    }
+
     pub fn named(&self) -> Option<&str> {
         match self {
             Self::Struct(name) | Self::Enum(name) => Some(name),
@@ -137,6 +171,7 @@ impl TypeLayouts {
     /// Include the transitive ABI of a by-value type in an interface.
     pub fn include(&mut self, ty: &ValueType, available: &Self) -> Result<(), String> {
         let (name, children): (_, Vec<_>) = match ty {
+            ValueType::Ref { target, .. } => return self.include(target, available),
             ValueType::Struct(name) if !self.structs.contains_key(name) => {
                 let fields = available
                     .structs
@@ -195,8 +230,37 @@ impl FnSignature {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublicInterface {
     pub functions: BTreeMap<String, FnSignature>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub methods: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generic_functions: BTreeMap<String, GenericFunctionSignature>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generic_structs: BTreeMap<String, GenericStructSignature>,
     #[serde(flatten)]
     pub layouts: TypeLayouts,
+}
+
+/// A6's type scheme. Parameter indices make alpha-renaming invisible to A6.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TypePattern {
+    Concrete(ValueType),
+    Parameter(usize),
+    Struct(String, Vec<TypePattern>),
+    Ref(Box<TypePattern>, bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenericFunctionSignature {
+    pub parameters: usize,
+    pub inputs: Vec<TypePattern>,
+    pub result: TypePattern,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenericStructSignature {
+    pub parameters: usize,
+    pub public: bool,
+    pub fields: Vec<(String, TypePattern, bool)>,
 }
 
 impl PublicInterface {
@@ -214,17 +278,19 @@ impl PublicInterface {
 /// Identifies one `let`-bound local within a single function body. Scoped
 /// per-function (not globally unique), assigned by whichever frontend
 /// lowers that function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct LocalId(pub u32);
 
 /// Identifies a callable function by name within a [`Program`]. A thin
 /// wrapper over `String` (not an interned/validated handle yet) --
 /// resolving a `Call`'s `FnId` against `Program::functions` is the
 /// consuming code's job (`interpreter.rs` does this at evaluation time).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct FnId(pub String);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MatchPattern {
     Variant {
         index: usize,
@@ -243,7 +309,7 @@ impl MatchPattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MatchArm {
     pub pattern: MatchPattern,
     pub body: Expr,
@@ -251,33 +317,38 @@ pub struct MatchArm {
 
 /// The owned expression grammar. Every variant carries the [`Provenance`]
 /// of the exact source construct it was lowered from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Expr {
-    IntLit(i64, IntWidth, Provenance),
-    BoolLit(bool, Provenance),
-    Unit(Provenance),
+    IntLit(i64, IntWidth, #[serde(skip)] Provenance),
+    BoolLit(bool, #[serde(skip)] Provenance),
+    Unit(#[serde(skip)] Provenance),
     /// Field initializers retain source evaluation order.
-    Struct(String, Vec<(String, Expr)>, Provenance),
-    Field(Box<Expr>, String, Provenance),
-    Variant(String, usize, Vec<Expr>, Provenance),
-    Match(Box<Expr>, Vec<MatchArm>, Provenance),
+    Struct(String, Vec<(String, Expr)>, #[serde(skip)] Provenance),
+    Field(Box<Expr>, String, #[serde(skip)] Provenance),
+    /// Address of a parameter, local, dereferenced reference, or its field.
+    Borrow(Box<Expr>, bool, #[serde(skip)] Provenance),
+    Deref(Box<Expr>, #[serde(skip)] Provenance),
+    /// Assignment evaluates the value before the destination place.
+    Assign(Box<Expr>, Box<Expr>, #[serde(skip)] Provenance),
+    Variant(String, usize, Vec<Expr>, #[serde(skip)] Provenance),
+    Match(Box<Expr>, Vec<MatchArm>, #[serde(skip)] Provenance),
     /// Reference to the enclosing function's `n`-th parameter.
-    Param(usize, Provenance),
+    Param(usize, #[serde(skip)] Provenance),
     /// Reference to a `let`-bound local, by the [`LocalId`] its introducing
     /// [`Expr::Let`] assigned.
-    Local(LocalId, Provenance),
+    Local(LocalId, #[serde(skip)] Provenance),
     /// Wrapping (two's-complement, no overflow trap) addition -- `rustc`'s
     /// `i32::wrapping_add`/Nim's `+%`.
-    WrappingAdd(Box<Expr>, Box<Expr>, Provenance),
-    WrappingSub(Box<Expr>, Box<Expr>, Provenance),
-    WrappingMul(Box<Expr>, Box<Expr>, Provenance),
+    WrappingAdd(Box<Expr>, Box<Expr>, #[serde(skip)] Provenance),
+    WrappingSub(Box<Expr>, Box<Expr>, #[serde(skip)] Provenance),
+    WrappingMul(Box<Expr>, Box<Expr>, #[serde(skip)] Provenance),
     /// Whether an integer expression is nonzero.
-    NotEqZero(Box<Expr>, Provenance),
-    BoolNot(Box<Expr>, Provenance),
+    NotEqZero(Box<Expr>, #[serde(skip)] Provenance),
+    BoolNot(Box<Expr>, #[serde(skip)] Provenance),
     /// Call another function (by name, looked up in the same
     /// [`Program::functions`] map) with the given argument expressions, in
     /// left-to-right source order.
-    Call(FnId, Vec<Expr>, Provenance),
+    Call(FnId, Vec<Expr>, #[serde(skip)] Provenance),
     /// `let LocalId = value; body` -- `value` is evaluated exactly once,
     /// before `body`, and bound to `LocalId` for every [`Expr::Local`]
     /// reference inside `body`. The single-evaluation, in-order binding
@@ -286,11 +357,55 @@ pub enum Expr {
         local: LocalId,
         value: Box<Expr>,
         body: Box<Expr>,
+        #[serde(skip)]
         provenance: Provenance,
     },
 }
 
 impl Expr {
+    /// Visits expressions in structural order.
+    pub fn walk(&self, visit: &mut impl FnMut(&Self)) {
+        visit(self);
+        match self {
+            Self::IntLit(..)
+            | Self::BoolLit(..)
+            | Self::Unit(..)
+            | Self::Param(..)
+            | Self::Local(..) => {}
+            Self::Field(value, ..)
+            | Self::Borrow(value, ..)
+            | Self::Deref(value, _)
+            | Self::NotEqZero(value, _)
+            | Self::BoolNot(value, _) => value.walk(visit),
+            Self::Assign(a, b, _)
+            | Self::WrappingAdd(a, b, _)
+            | Self::WrappingSub(a, b, _)
+            | Self::WrappingMul(a, b, _)
+            | Self::Let {
+                value: a, body: b, ..
+            } => {
+                a.walk(visit);
+                b.walk(visit);
+            }
+            Self::Call(_, args, _) | Self::Variant(_, _, args, _) => {
+                for arg in args {
+                    arg.walk(visit);
+                }
+            }
+            Self::Struct(_, fields, _) => {
+                for (_, value) in fields {
+                    value.walk(visit);
+                }
+            }
+            Self::Match(value, arms, _) => {
+                value.walk(visit);
+                for arm in arms {
+                    arm.body.walk(visit);
+                }
+            }
+        }
+    }
+
     pub fn provenance(&self) -> &Provenance {
         match self {
             Expr::IntLit(_, _, p)
@@ -298,6 +413,9 @@ impl Expr {
             | Expr::Unit(p)
             | Expr::Struct(_, _, p)
             | Expr::Field(_, _, p)
+            | Expr::Borrow(_, _, p)
+            | Expr::Deref(_, p)
+            | Expr::Assign(_, _, p)
             | Expr::Variant(_, _, _, p)
             | Expr::Match(_, _, p)
             | Expr::Param(_, p)
@@ -323,18 +441,20 @@ impl Expr {
 /// tree, a position `Stmt::Let` cannot reach (it can only wrap a whole
 /// statement, not a sub-expression). Both forms bind their `LocalId`
 /// exactly once, evaluated before anything that can reference it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Stmt {
     Let {
         local: LocalId,
         value: Expr,
         body: Box<Stmt>,
+        #[serde(skip)]
         provenance: Provenance,
     },
     If {
         cond: Expr,
         then: Box<Stmt>,
         els: Box<Stmt>,
+        #[serde(skip)]
         provenance: Provenance,
     },
     /// Run one branch, then run the shared continuation on fallthrough.
@@ -343,20 +463,57 @@ pub enum Stmt {
         then: Box<Stmt>,
         els: Box<Stmt>,
         next: Box<Stmt>,
+        #[serde(skip)]
         provenance: Provenance,
     },
     Eval {
         expr: Expr,
         body: Box<Stmt>,
+        #[serde(skip)]
         provenance: Provenance,
     },
     /// End a branch of an `IfThen` and resume its continuation.
-    Fallthrough(Provenance),
-    Return(Expr, Provenance),
-    ReturnUnit(Provenance),
+    Fallthrough(#[serde(skip)] Provenance),
+    Return(Expr, #[serde(skip)] Provenance),
+    ReturnUnit(#[serde(skip)] Provenance),
 }
 
 impl Stmt {
+    pub fn walk_exprs(&self, visit: &mut impl FnMut(&Expr)) {
+        match self {
+            Self::Return(expr, _) => expr.walk(visit),
+            Self::ReturnUnit(_) | Self::Fallthrough(_) => {}
+            Self::Let { value, body, .. }
+            | Self::Eval {
+                expr: value, body, ..
+            } => {
+                value.walk(visit);
+                body.walk_exprs(visit);
+            }
+            Self::If {
+                cond, then, els, ..
+            }
+            | Self::IfThen {
+                cond, then, els, ..
+            } => {
+                cond.walk(visit);
+                then.walk_exprs(visit);
+                els.walk_exprs(visit);
+                if let Self::IfThen { next, .. } = self {
+                    next.walk_exprs(visit);
+                }
+            }
+        }
+    }
+
+    pub fn has_memory_ops(&self) -> bool {
+        let mut found = false;
+        self.walk_exprs(&mut |expr| {
+            found |= matches!(expr, Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..))
+        });
+        found
+    }
+
     pub fn provenance(&self) -> &Provenance {
         match self {
             Stmt::Let { provenance: p, .. } => p,
@@ -367,20 +524,15 @@ impl Stmt {
     }
 }
 
-/// One function's semantic facts: its parameters (name kept for
-/// diagnostics/debugging, type for the actual semantics), return type,
-/// body, and where it was declared. Unlike the fixture's `FnFact`, there is
-/// no `has_side_effects: bool` here -- whether a function can have an
-/// observable effect is derived structurally (does its body transitively
-/// contain a `Call`?), and the *actual* effect model lives in
-/// `interpreter::EvalOutcome`'s effect trace, not a declared fact. See this
-/// crate's top-level doc comment for why a bare boolean was replaced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A function's parameter names and types, result type, body, and source
+/// provenance. The interpreter records calls as they occur during evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FnFact {
     pub name: String,
     pub params: Vec<(String, ValueType)>,
     pub return_type: ValueType,
     pub body: Stmt,
+    #[serde(skip)]
     pub provenance: Provenance,
 }
 
@@ -393,7 +545,7 @@ impl FnFact {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Program {
     pub functions: BTreeMap<String, FnFact>,
     pub layouts: TypeLayouts,
@@ -405,12 +557,8 @@ impl Program {
     }
 }
 
-/// Whether `expr`'s subtree can contain a [`Expr::Call`] at all -- the
-/// structural stand-in for the old `has_side_effects: bool` fact: a
-/// function with no `Call` anywhere in its body is definitely pure in this
-/// subset (arithmetic/conditionals/bindings have no other effect source),
-/// so purity is *derived*, not separately declared and therefore possible
-/// to get out of sync with the real body.
+/// Detects calls for consumers of the call trace. Transformations that
+/// reason about memory effects also check for address and storage operations.
 pub fn expr_contains_call(expr: &Expr) -> bool {
     match expr {
         Expr::IntLit(..)
@@ -421,9 +569,12 @@ pub fn expr_contains_call(expr: &Expr) -> bool {
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             expr_contains_call(a) || expr_contains_call(b)
         }
-        Expr::NotEqZero(inner, _) | Expr::BoolNot(inner, _) | Expr::Field(inner, ..) => {
-            expr_contains_call(inner)
-        }
+        Expr::NotEqZero(inner, _)
+        | Expr::BoolNot(inner, _)
+        | Expr::Field(inner, ..)
+        | Expr::Borrow(inner, ..)
+        | Expr::Deref(inner, _) => expr_contains_call(inner),
+        Expr::Assign(place, value, _) => expr_contains_call(place) || expr_contains_call(value),
         Expr::Struct(_, fields, _) => fields.iter().any(|(_, value)| expr_contains_call(value)),
         Expr::Variant(_, _, args, _) => args.iter().any(expr_contains_call),
         Expr::Match(value, arms, _) => {
@@ -477,8 +628,13 @@ pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             max_opt(max_local_id_in_expr(a), max_local_id_in_expr(b))
         }
-        Expr::NotEqZero(inner, _) | Expr::BoolNot(inner, _) | Expr::Field(inner, ..) => {
-            max_local_id_in_expr(inner)
+        Expr::NotEqZero(inner, _)
+        | Expr::BoolNot(inner, _)
+        | Expr::Field(inner, ..)
+        | Expr::Borrow(inner, ..)
+        | Expr::Deref(inner, _) => max_local_id_in_expr(inner),
+        Expr::Assign(place, value, _) => {
+            max_opt(max_local_id_in_expr(place), max_local_id_in_expr(value))
         }
         Expr::Struct(_, fields, _) => fields
             .iter()

@@ -1,6 +1,7 @@
 //! Lower the declared Rust subset from a syntax tree into owned, typed IR.
 //! The frontend resolves types, bindings, and visibility for one source unit.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -18,6 +19,11 @@ use crate::types::{
     Program, Provenance, PublicInterface, SourceLanguage, SourcePosition, SourceSpan, Stmt,
     StructField, ValueType,
 };
+
+mod generics;
+
+pub use generics::{lower_rust_graph, LoweredRustGraph, RustGraphModule, RustGraphUnit};
+use generics::{GenericGraph, Owner};
 
 pub(crate) fn to_source_position(lc: LineColumn) -> SourcePosition {
     // `LineColumn::column` is 0-indexed (per proc_macro2's own docs); this
@@ -88,7 +94,7 @@ pub struct LoweredRustUnit {
 }
 
 /// Names made available by graph edges, independently of carried ABI layouts.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RustDependencyNames {
     types: BTreeSet<String>,
     legacy_functions: BTreeMap<String, String>,
@@ -103,6 +109,16 @@ impl RustDependencyNames {
                     .map_or(true, |(owner, _)| owner == unit)
                     .then(|| id.to_owned())
             }));
+        self.types.extend(
+            interface
+                .generic_structs
+                .iter()
+                .filter_map(|(id, scheme)| {
+                    (scheme.public && id.rsplit_once("::").is_some_and(|(owner, _)| owner == unit))
+                        .then_some(id)
+                })
+                .cloned(),
+        );
         self.legacy_functions.extend(
             interface
                 .functions
@@ -227,18 +243,21 @@ fn lower(
         requested,
         imports,
         dependency_names,
+        None,
     )
+    .map(|(unit, _)| unit)
     .map_err(diagnostics)
 }
 
-fn lower_file(
+fn lower_file<'g>(
     unit: &str,
     source_file: &Path,
     file: &syn::File,
     requested: Option<&[&str]>,
     imports: &PublicInterface,
     dependency_names: Option<&RustDependencyNames>,
-) -> Result<LoweredRustUnit, Vec<LoweringError>> {
+    graph: Option<&'g GenericGraph>,
+) -> Result<(LoweredRustUnit, Owner<'g>), Vec<LoweringError>> {
     let mut errors = Vec::new();
     reject_unsupported_attrs(&file.attrs, &mut errors);
     if !errors.is_empty() {
@@ -247,6 +266,10 @@ fn lower_file(
 
     let mut types: BTreeMap<String, Vec<TypeItem<'_>>> = BTreeMap::new();
     let mut definitions = BTreeMap::new();
+    let mut generic_functions = BTreeMap::new();
+    let mut generic_structs = BTreeMap::new();
+    let mut impls = Vec::new();
+    let mut receiver_types = BTreeMap::new();
     let mut uses = Vec::new();
     for item in &file.items {
         match item {
@@ -255,10 +278,27 @@ fn lower_file(
                 if requested.is_some_and(|names| !names.contains(&name.as_str())) {
                     continue;
                 }
-                if definitions.insert(name.clone(), function).is_some() {
+                let declarations = if graph.is_some() && !function.sig.generics.params.is_empty() {
+                    &mut generic_functions
+                } else {
+                    &mut definitions
+                };
+                if declarations
+                    .insert(name.clone(), function.clone())
+                    .is_some()
+                {
                     return Err(vec![unsupported_shape(
                         format!("duplicate declaration of '{name}'"),
                         function.span(),
+                    )]);
+                }
+            }
+            Item::Struct(item) if graph.is_some() && !item.generics.params.is_empty() => {
+                let name = item.ident.to_string();
+                if generic_structs.insert(name.clone(), item).is_some() {
+                    return Err(vec![unsupported_shape(
+                        format!("duplicate declaration of '{name}'"),
+                        item.span(),
                     )]);
                 }
             }
@@ -271,6 +311,7 @@ fn lower_file(
                 .or_default()
                 .push(TypeItem::Enum(item)),
             Item::Use(item) => uses.push(item),
+            Item::Impl(item) if requested.is_none() => impls.push(item),
             other if requested.is_none() => {
                 return Err(vec![unsupported(
                     "unit item outside the owned subset",
@@ -292,7 +333,7 @@ fn lower_file(
     }
 
     let mut names = Names {
-        unit,
+        unit: unit.into(),
         local_types: types
             .iter()
             .map(|(name, items)| {
@@ -325,13 +366,98 @@ fn lower_file(
                 .then_some((id, ty))
             })
             .collect(),
-        imported_functions: &imports.functions,
-        dependency_names,
+        imported_functions: imports.functions.clone(),
+        dependency_names: dependency_names.cloned(),
         type_uses: BTreeMap::new(),
         function_uses: BTreeMap::new(),
+        self_type: None,
+        methods: imports.methods.clone(),
+        graph,
+        generic_types: generics::visible_names(
+            unit,
+            generic_structs.keys(),
+            imports.generic_structs.iter().filter_map(|(id, scheme)| {
+                (scheme.public && dependency_names.map_or(true, |scope| scope.types.contains(id)))
+                    .then_some(id)
+            }),
+        ),
+        generic_functions: generics::visible_names(
+            unit,
+            generic_functions.keys(),
+            imports.generic_functions.keys(),
+        ),
+        type_args: BTreeMap::new(),
     };
     for item in uses {
         names.add_use(item, requested.is_some())?;
+    }
+    let mut interface = PublicInterface::default();
+    if let Some(graph) = graph {
+        graph.declare(
+            &names,
+            &generic_structs,
+            &generic_functions,
+            &types,
+            &definitions,
+            &mut interface,
+        )?;
+    }
+    for item in impls {
+        let mut errors = Vec::new();
+        reject_unsupported_attrs(&item.attrs, &mut errors);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        if item.trait_.is_some()
+            || item.unsafety.is_some()
+            || item.defaultness.is_some()
+            || !item.generics.params.is_empty()
+            || item.generics.where_clause.is_some()
+        {
+            return Err(vec![unsupported(
+                "impl outside the inherent subset",
+                item.span(),
+            )]);
+        }
+        let ty = lower_type(&item.self_ty, &names)?;
+        let id = ty
+            .named()
+            .filter(|id| names.is_local_type(id))
+            .ok_or_else(|| {
+                vec![unsupported_shape(
+                    "inherent impl requires a local named type",
+                    item.self_ty.span(),
+                )]
+            })?;
+        for member in &item.items {
+            let syn::ImplItem::Fn(method) = member else {
+                return Err(vec![unsupported(
+                    "inherent impl item other than a function",
+                    member.span(),
+                )]);
+            };
+            if method.defaultness.is_some() {
+                return Err(vec![unsupported("default method", method.span())]);
+            }
+            let symbol = format!("{id}::{}", method.sig.ident);
+            let function = ItemFn {
+                attrs: method.attrs.clone(),
+                vis: method.vis.clone(),
+                sig: method.sig.clone(),
+                block: Box::new(method.block.clone()),
+            };
+            if definitions.insert(symbol.clone(), function).is_some() {
+                return Err(vec![unsupported_shape(
+                    format!("duplicate declaration of '{symbol}'"),
+                    method.span(),
+                )]);
+            }
+            names.local_functions.insert(symbol.clone(), symbol.clone());
+            if method.sig.receiver().is_some() {
+                names.methods.insert(symbol.clone());
+            }
+            receiver_types.insert(symbol, ty.clone());
+        }
     }
     let mut referenced = TypeReferences {
         unit,
@@ -391,6 +517,7 @@ fn lower_file(
     let mut signatures = imports.functions.clone();
     let mut parameters = BTreeMap::new();
     for (name, function) in &definitions {
+        names.self_type = receiver_types.get(name).cloned();
         let (params, signature) = lower_fn_signature(function, &names)?;
         let symbol = &names.local_functions[name];
         if signatures.insert(symbol.clone(), signature).is_some() {
@@ -402,56 +529,59 @@ fn lower_file(
         parameters.insert(name.clone(), params);
     }
 
-    let mut interface = PublicInterface::default();
+    if let Some(graph) = graph {
+        let needed = layouts
+            .structs
+            .values()
+            .flatten()
+            .map(|field| &field.ty)
+            .chain(
+                layouts
+                    .enums
+                    .values()
+                    .flatten()
+                    .flat_map(|variant| &variant.payload),
+            )
+            .chain(signatures.values().flat_map(FnSignature::types))
+            .cloned()
+            .collect::<Vec<_>>();
+        for ty in needed {
+            graph.include(&ty, &mut layouts, file.span())?;
+        }
+        graph.record_layouts(&layouts);
+    }
     let mut functions = BTreeMap::new();
     for (name, function) in definitions {
+        names.self_type = receiver_types.get(&name).cloned();
         let symbol = &names.local_functions[&name];
-        let signature = &signatures[symbol];
         let params = parameters.remove(&name).unwrap();
-        let mut ctx = Ctx {
+        let fact = lower_fact(
+            &function,
             source_file,
-            params: params
-                .iter()
-                .enumerate()
-                .map(|(i, name)| (name.clone(), i))
-                .collect(),
-            locals: BTreeMap::new(),
-            next_local: 0,
-            names: &names,
-            types: crate::validate::TypeContext {
-                function: symbol,
-                signature,
-                signatures: &signatures,
-                layouts: &layouts,
-                locals: BTreeMap::new(),
-            },
-        };
-        let body = lower_block(
-            &function.block,
-            &mut ctx,
-            BlockEnd::Return(&signature.result),
+            &names,
+            symbol,
+            params,
+            &signatures,
+            &layouts,
         )?;
+        for (symbol, signature) in fact.extra_signatures {
+            signatures.insert(symbol, signature);
+        }
+        layouts = fact.layouts.unwrap_or(layouts);
         if is_public(&function.vis) {
             interface
                 .functions
-                .insert(symbol.clone(), signature.clone());
+                .insert(symbol.clone(), fact.function.signature());
+            if function.sig.receiver().is_some() {
+                interface.methods.insert(symbol.clone());
+            }
         }
-        functions.insert(
-            symbol.clone(),
-            FnFact {
-                name: symbol.clone(),
-                params: params
-                    .into_iter()
-                    .zip(signature.params.iter().cloned())
-                    .collect(),
-                return_type: signature.result.clone(),
-                body,
-                provenance: ctx.prov(function.span()),
-            },
-        );
+        functions.insert(symbol.clone(), fact.function);
     }
+    let mut external = signatures.clone();
+    external.retain(|id, _| !functions.contains_key(id));
     let program = Program { functions, layouts };
-    crate::validate::validate_module(&program, &imports.functions).map_err(|error| {
+    crate::validate::validate_module(&program, &external).map_err(|error| {
         vec![LoweringError::PostconditionViolated {
             detail: error.to_string(),
             span: to_provenance(source_file, file.span()).span,
@@ -466,7 +596,99 @@ fn lower_file(
             .include(ty, &program.layouts)
             .map_err(|error| vec![unsupported_shape(error, file.span())])?;
     }
-    Ok(LoweredRustUnit { program, interface })
+    if let Some(graph) = graph {
+        graph.include_public_schemes(&mut interface, &program.layouts, file.span())?;
+    }
+    names.self_type = None;
+    Ok((
+        LoweredRustUnit { program, interface },
+        Owner {
+            names,
+            source_file: source_file.to_owned(),
+            signatures,
+            templates: generic_functions,
+        },
+    ))
+}
+
+struct LoweredFact {
+    function: FnFact,
+    extra_signatures: BTreeMap<String, FnSignature>,
+    layouts: Option<crate::types::TypeLayouts>,
+}
+
+fn lower_fact(
+    function: &ItemFn,
+    source_file: &Path,
+    names: &Names,
+    symbol: &str,
+    params: Vec<String>,
+    signatures: &BTreeMap<String, FnSignature>,
+    layouts: &crate::types::TypeLayouts,
+) -> Result<LoweredFact, Vec<LoweringError>> {
+    let signature = &signatures[symbol];
+    let mut ctx = Ctx {
+        source_file,
+        params: params
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), i))
+            .collect(),
+        locals: BTreeMap::new(),
+        mutable_params: function
+            .sig
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| match arg {
+                FnArg::Typed(arg) if mutable_binding(&arg.pat) => Some(i),
+                FnArg::Receiver(arg) if arg.reference.is_none() && arg.mutability.is_some() => {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect(),
+        mutable_locals: BTreeSet::new(),
+        next_local: 0,
+        names,
+        types: crate::validate::TypeContext {
+            function: symbol,
+            signature,
+            signatures: Cow::Borrowed(signatures),
+            layouts: Cow::Borrowed(layouts),
+            locals: BTreeMap::new(),
+        },
+    };
+    let body = lower_block(
+        &function.block,
+        &mut ctx,
+        BlockEnd::Return(&signature.result),
+    )?;
+    let provenance = ctx.prov(function.span());
+    let extra_signatures = match ctx.types.signatures {
+        Cow::Borrowed(_) => BTreeMap::new(),
+        Cow::Owned(mut all) => {
+            all.retain(|id, _| !signatures.contains_key(id));
+            all
+        }
+    };
+    Ok(LoweredFact {
+        function: FnFact {
+            name: symbol.into(),
+            params: params
+                .into_iter()
+                .zip(signature.params.iter().cloned())
+                .collect(),
+            return_type: signature.result.clone(),
+            body,
+            provenance,
+        },
+        extra_signatures,
+        layouts: match ctx.types.layouts {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(layouts) => Some(layouts),
+        },
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -518,19 +740,35 @@ fn path_name(path: &syn::Path) -> Result<String, Vec<LoweringError>> {
         .join("::"))
 }
 
+#[derive(Clone)]
 struct Names<'a> {
-    unit: &'a str,
+    unit: String,
     local_types: BTreeMap<String, ValueType>,
     local_functions: BTreeMap<String, String>,
     imported_types: BTreeMap<String, ValueType>,
-    imported_functions: &'a BTreeMap<String, FnSignature>,
-    dependency_names: Option<&'a RustDependencyNames>,
+    imported_functions: BTreeMap<String, FnSignature>,
+    dependency_names: Option<RustDependencyNames>,
     type_uses: BTreeMap<String, ValueType>,
     function_uses: BTreeMap<String, String>,
+    self_type: Option<ValueType>,
+    methods: BTreeSet<String>,
+    graph: Option<&'a GenericGraph>,
+    generic_types: BTreeMap<String, String>,
+    generic_functions: BTreeMap<String, String>,
+    type_args: BTreeMap<String, ValueType>,
 }
 
 impl Names<'_> {
     fn is_local_type(&self, id: &str) -> bool {
+        if let Some((base, _)) = id.split_once('<') {
+            return self
+                .generic_types
+                .get(short_name(base))
+                .is_some_and(|local| local == base)
+                && base
+                    .rsplit_once("::")
+                    .is_some_and(|(owner, _)| owner == self.unit);
+        }
         self.local_types
             .get(short_name(id))
             .and_then(ValueType::named)
@@ -564,7 +802,9 @@ impl Names<'_> {
         let alias = alias.to_string();
         let ty = self.imported_types.get(&id);
         let function = self.external_function(&id).cloned();
-        if ty.is_none() && function.is_none() {
+        let generic_ty = self.generic_types.get(&id).cloned();
+        let generic_fn = self.generic_functions.get(&id).cloned();
+        if ty.is_none() && function.is_none() && generic_ty.is_none() && generic_fn.is_none() {
             if selective {
                 return Ok(());
             }
@@ -577,6 +817,28 @@ impl Names<'_> {
         reject_unsupported_attrs(&item.attrs, &mut errors);
         if !errors.is_empty() {
             return Err(errors);
+        }
+        for (found, aliases, local) in [
+            (
+                generic_ty,
+                &mut self.generic_types,
+                self.local_types.contains_key(&alias) || self.type_uses.contains_key(&alias),
+            ),
+            (
+                generic_fn,
+                &mut self.generic_functions,
+                self.local_functions.contains_key(&alias)
+                    || self.function_uses.contains_key(&alias),
+            ),
+        ] {
+            if let Some(found) = found {
+                if local || aliases.insert(alias.clone(), found).is_some() {
+                    return Err(vec![unsupported_shape(
+                        format!("duplicate name '{alias}'"),
+                        item.span(),
+                    )]);
+                }
+            }
         }
         if let Some(ty) = ty {
             if self.local_types.contains_key(&alias)
@@ -602,6 +864,15 @@ impl Names<'_> {
     }
 
     fn ty(&self, path: &str, span: Span) -> Result<ValueType, Vec<LoweringError>> {
+        if path == "Self" {
+            return self
+                .self_type
+                .clone()
+                .ok_or_else(|| vec![unsupported_shape("Self is only available in an impl", span)]);
+        }
+        if let Some(ty) = self.type_args.get(path) {
+            return Ok(ty.clone());
+        }
         let local = self.local_types.get(short_name(path));
         let found = if path.contains("::") {
             if local.and_then(ValueType::named) == Some(path) {
@@ -627,7 +898,7 @@ impl Names<'_> {
         self.imported_functions
             .get_key_value(path)
             .map(|(name, _)| name)
-            .or_else(|| self.dependency_names?.legacy_functions.get(path))
+            .or_else(|| self.dependency_names.as_ref()?.legacy_functions.get(path))
     }
 
     fn local_enum_prefix(&self, path: &str) -> bool {
@@ -643,15 +914,35 @@ impl Names<'_> {
     }
 
     fn function(&self, path: &str, span: Span) -> Result<Option<String>, Vec<LoweringError>> {
+        if let Some((prefix, member)) = path.rsplit_once("::") {
+            if let Ok(ty) = self.ty(prefix, span) {
+                if let Some(id) = ty.named() {
+                    let symbol = format!("{id}::{member}");
+                    if self.local_functions.contains_key(&symbol)
+                        || self.imported_functions.contains_key(&symbol)
+                    {
+                        return Ok(Some(symbol));
+                    }
+                }
+            }
+        }
         let local = self.local_functions.get(short_name(path));
         let found = if let Some((unit, _)) = path.rsplit_once("::") {
-            local
-                .filter(|_| unit == self.unit)
-                .or_else(|| self.external_function(path))
+            local.filter(|_| unit == self.unit).or_else(|| {
+                (!unit.contains("::"))
+                    .then(|| self.external_function(path))
+                    .flatten()
+            })
         } else if let Some(id) = local.or_else(|| self.function_uses.get(path)) {
             Some(id)
         } else {
-            unique_import(self.imported_functions.keys(), path, span)?
+            unique_import(
+                self.imported_functions
+                    .keys()
+                    .filter(|id| id.matches("::").count() <= 1),
+                path,
+                span,
+            )?
         };
         Ok(found.cloned())
     }
@@ -820,7 +1111,14 @@ fn lower_enum(item: &syn::ItemEnum, names: &Names) -> Result<Vec<EnumVariant>, V
 fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>> {
     match ty {
         Type::Tuple(tuple) if tuple.elems.is_empty() => Ok(ValueType::Unit),
+        Type::Reference(reference) if reference.lifetime.is_none() => Ok(ValueType::reference(
+            lower_type(&reference.elem, names)?,
+            reference.mutability.is_some(),
+        )),
         Type::Path(path) if path.qself.is_none() => {
+            if let Some(ty) = generics::concrete_type_path(&path.path, names)? {
+                return Ok(ty);
+            }
             let name = path_name(&path.path)?;
             match name.as_str() {
                 "i32" => Ok(ValueType::I32),
@@ -836,10 +1134,7 @@ fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>>
     }
 }
 
-fn lower_fn_signature(
-    item: &ItemFn,
-    scope: &Names,
-) -> Result<(Vec<String>, FnSignature), Vec<LoweringError>> {
+fn check_fn_shape(item: &ItemFn) -> Result<(), Vec<LoweringError>> {
     struct Attributes(Vec<LoweringError>);
     impl<'ast> Visit<'ast> for Attributes {
         fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
@@ -857,21 +1152,48 @@ fn lower_fn_signature(
         || sig.abi.is_some()
         || sig.constness.is_some()
         || sig.variadic.is_some()
-        || !sig.generics.params.is_empty()
-        || sig.generics.where_clause.is_some()
     {
         return Err(vec![unsupported(
             "function signature outside the owned subset",
             sig.span(),
         )]);
     }
+    Ok(())
+}
+
+fn lower_fn_signature(
+    item: &ItemFn,
+    scope: &Names,
+) -> Result<(Vec<String>, FnSignature), Vec<LoweringError>> {
+    check_fn_shape(item)?;
+    let sig = &item.sig;
+    if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
+        return Err(vec![unsupported(
+            "generic functions require source graph lowering",
+            sig.span(),
+        )]);
+    }
     let mut names = Vec::new();
     let mut params = Vec::new();
     for arg in &sig.inputs {
-        let FnArg::Typed(arg) = arg else {
-            return Err(vec![unsupported("self parameter", arg.span())]);
+        let (name, ty) = match arg {
+            FnArg::Typed(arg) => (binding_name(&arg.pat)?, lower_type(&arg.ty, scope)?),
+            FnArg::Receiver(receiver) if receiver.colon_token.is_none() => {
+                let ty = scope.ty("Self", receiver.span())?;
+                let ty = match &receiver.reference {
+                    Some((_, None)) => ValueType::reference(ty, receiver.mutability.is_some()),
+                    None => ty,
+                    _ => {
+                        return Err(vec![unsupported(
+                            "receiver with an explicit lifetime",
+                            receiver.span(),
+                        )])
+                    }
+                };
+                ("self".into(), ty)
+            }
+            _ => return Err(vec![unsupported("explicit receiver type", arg.span())]),
         };
-        let name = binding_name(&arg.pat)?;
         if names.contains(&name) {
             return Err(vec![unsupported_shape(
                 format!("duplicate parameter '{name}'"),
@@ -879,7 +1201,7 @@ fn lower_fn_signature(
             )]);
         }
         names.push(name);
-        params.push(lower_type(&arg.ty, scope)?);
+        params.push(ty);
     }
     let result = match &sig.output {
         ReturnType::Type(_, ty) => lower_type(ty, scope)?,
@@ -900,11 +1222,17 @@ fn binding_name(pat: &Pat) -> Result<String, Vec<LoweringError>> {
     )])
 }
 
+fn mutable_binding(pat: &Pat) -> bool {
+    matches!(pat, Pat::Ident(ident) if ident.mutability.is_some())
+}
+
 struct Ctx<'a> {
     source_file: &'a Path,
     params: BTreeMap<String, usize>,
     locals: BTreeMap<String, LocalId>,
     next_local: u32,
+    mutable_params: BTreeSet<usize>,
+    mutable_locals: BTreeSet<LocalId>,
     names: &'a Names<'a>,
     types: crate::validate::TypeContext<'a>,
 }
@@ -912,6 +1240,30 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn prov(&self, span: Span) -> Provenance {
         to_provenance(self.source_file, span)
+    }
+
+    fn load_layout(&mut self, ty: &ValueType, span: Span) -> Result<(), Vec<LoweringError>> {
+        if let (Some(graph), Some(id)) = (self.names.graph, ty.referent().named()) {
+            if !self.types.layouts.structs.contains_key(id)
+                && !self.types.layouts.enums.contains_key(id)
+            {
+                graph.include(ty, self.types.layouts.to_mut(), span)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn signature(&mut self, symbol: &str, span: Span) -> Result<FnSignature, Vec<LoweringError>> {
+        let signature = self.types.signatures.get(symbol).cloned().ok_or_else(|| {
+            vec![unsupported_shape(
+                format!("missing signature for '{symbol}'"),
+                span,
+            )]
+        })?;
+        for ty in signature.types() {
+            self.load_layout(ty, span)?;
+        }
+        Ok(signature)
     }
 
     fn type_of(&mut self, expr: &Expr, span: Span) -> Result<ValueType, Vec<LoweringError>> {
@@ -933,6 +1285,7 @@ impl Ctx<'_> {
     }
 
     fn restore_local(&mut self, name: String, id: LocalId, previous: Option<LocalId>) {
+        self.mutable_locals.remove(&id);
         self.types.locals.remove(&id);
         if let Some(previous) = previous {
             self.locals.insert(name, previous);
@@ -944,6 +1297,32 @@ impl Ctx<'_> {
     fn field_is_accessible(&self, name: &str, field: &StructField) -> bool {
         self.names.is_local_type(name)
             || (field.public && !self.types.layouts.private.contains(name))
+    }
+
+    fn place(&mut self, expr: &Expr, mutable: bool, span: Span) -> Result<(), Vec<LoweringError>> {
+        let allowed = match expr {
+            Expr::Local(id, _) => !mutable || self.mutable_locals.contains(id),
+            Expr::Param(index, _) => !mutable || self.mutable_params.contains(index),
+            Expr::Field(base, ..) => return self.place(base, mutable, span),
+            Expr::Deref(reference, _) => match self.type_of(reference, span)? {
+                ValueType::Ref {
+                    mutable: writable, ..
+                } => !mutable || writable,
+                _ => false,
+            },
+            _ => false,
+        };
+        if allowed {
+            return Ok(());
+        }
+        Err(vec![unsupported_shape(
+            if mutable {
+                "expected a mutable place"
+            } else {
+                "expected an addressable place"
+            },
+            span,
+        )])
     }
 }
 
@@ -1005,6 +1384,9 @@ fn lower_block(
                     }
                     pat => (pat, None),
                 };
+                if let Some(ty) = &annotation {
+                    ctx.load_layout(ty, local.span())?;
+                }
                 let name = binding_name(pat)?;
                 let init = local.init.as_ref().ok_or_else(|| {
                     vec![unsupported_shape(
@@ -1028,6 +1410,9 @@ fn lower_block(
                 ctx.next_local += 1;
                 let previous = ctx.locals.insert(name.clone(), id);
                 ctx.types.locals.insert(id, ty);
+                if mutable_binding(pat) {
+                    ctx.mutable_locals.insert(id);
+                }
                 prefixes.push(Prefix::Let {
                     name,
                     previous,
@@ -1251,6 +1636,30 @@ fn lower_expr(
             let value = lower_expr(&unary.expr, ctx, Some(&ValueType::Bool))?;
             Ok(Expr::BoolNot(Box::new(value), provenance))
         }
+        SynExpr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => Ok(Expr::Deref(
+            Box::new(lower_expr(&unary.expr, ctx, None)?),
+            provenance,
+        )),
+        SynExpr::Reference(reference) => {
+            let place = lower_expr(
+                &reference.expr,
+                ctx,
+                expected.and_then(|ty| match ty {
+                    ValueType::Ref { target, .. } => Some(target.as_ref()),
+                    _ => None,
+                }),
+            )?;
+            let mutable = reference.mutability.is_some();
+            ctx.place(&place, mutable, span)?;
+            Ok(Expr::Borrow(Box::new(place), mutable, provenance))
+        }
+        SynExpr::Assign(assign) => {
+            let place = lower_expr(&assign.left, ctx, None)?;
+            ctx.place(&place, true, assign.left.span())?;
+            let ty = ctx.type_of(&place, assign.left.span())?;
+            let value = lower_expr(&assign.right, ctx, Some(&ty))?;
+            Ok(Expr::Assign(Box::new(place), Box::new(value), provenance))
+        }
         SynExpr::Binary(bin) if matches!(bin.op, BinOp::Eq(_) | BinOp::Ne(_)) => {
             let zero = |expr: &SynExpr| match expr {
                 SynExpr::Lit(lit) => match &lit.lit {
@@ -1313,14 +1722,61 @@ fn lower_expr(
         SynExpr::Match(expr) => lower_match(expr, ctx, expected),
         SynExpr::MethodCall(call) => {
             let method = call.method.to_string();
+            let receiver_hint = match method.as_str() {
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" => expected,
+                _ => None,
+            };
+            let receiver = lower_expr(&call.receiver, ctx, receiver_hint)?;
+            let ty = ctx.type_of(&receiver, call.receiver.span())?;
+            if let Some(id) = ty.referent().named() {
+                let symbol = format!("{id}::{method}");
+                if ctx.names.methods.contains(&symbol) && call.turbofish.is_none() {
+                    let signature = ctx.signature(&symbol, span)?;
+                    let Some((receiver_type, params)) = signature.params.split_first() else {
+                        return Err(vec![unsupported_shape(
+                            format!("missing receiver for '{symbol}'"),
+                            span,
+                        )]);
+                    };
+                    let mut temporary = None;
+                    let receiver = match receiver_type {
+                        ValueType::Ref { mutable, .. } if *receiver_type != ty => {
+                            let place = if matches!(ty, ValueType::Ref { .. }) {
+                                Expr::Deref(Box::new(receiver), provenance.clone())
+                            } else if !mutable && ctx.place(&receiver, false, span).is_err() {
+                                let local = LocalId(ctx.next_local);
+                                ctx.next_local += 1;
+                                temporary = Some((local, receiver));
+                                Expr::Local(local, provenance.clone())
+                            } else {
+                                ctx.place(&receiver, *mutable, span)?;
+                                receiver
+                            };
+                            Expr::Borrow(Box::new(place), *mutable, provenance.clone())
+                        }
+                        _ => receiver,
+                    };
+                    let mut args = vec![receiver];
+                    args.extend(lower_call_args(&call.args, params, ctx)?);
+                    let call = Expr::Call(FnId(symbol), args, provenance.clone());
+                    return Ok(if let Some((local, value)) = temporary {
+                        Expr::Let {
+                            local,
+                            value: Box::new(value),
+                            body: Box::new(call),
+                            provenance,
+                        }
+                    } else {
+                        call
+                    });
+                }
+            }
             if call.args.len() != 1 || call.turbofish.is_some() {
                 return Err(vec![unsupported_shape(
                     format!("'{method}' requires one argument and no type parameters"),
                     span,
                 )]);
             }
-            let receiver = lower_expr(&call.receiver, ctx, expected)?;
-            let ty = ctx.type_of(&receiver, call.receiver.span())?;
             let receiver = Box::new(receiver);
             let arg = Box::new(lower_expr(&call.args[0], ctx, Some(&ty))?);
             match method.as_str() {
@@ -1336,6 +1792,11 @@ fn lower_expr(
             };
             if path.qself.is_some() {
                 return Err(vec![unsupported("call with a qualified self type", span)]);
+            }
+            if let Some(call) =
+                generics::call(&path.path, &call.args, ctx, expected, &provenance, span)?
+            {
+                return Ok(call);
             }
             let name = path_name(&path.path)?;
             if ctx.locals.contains_key(&name) || ctx.params.contains_key(&name) {
@@ -1356,27 +1817,30 @@ fn lower_expr(
                     span,
                 )]);
             };
-            let signature = &ctx.types.signatures[&symbol];
-            let args = call
-                .args
-                .iter()
-                .enumerate()
-                .map(|(i, arg)| lower_expr(arg, ctx, signature.params.get(i)))
-                .collect::<Result<_, _>>()?;
+            let signature = ctx.signature(&symbol, span)?;
+            let args = lower_call_args(&call.args, &signature.params, ctx)?;
             Ok(Expr::Call(FnId(symbol), args, provenance))
         }
         SynExpr::Struct(literal) if literal.rest.is_none() && literal.qself.is_none() => {
+            if let Some(value) = generics::structure_literal(literal, ctx, expected, &provenance)? {
+                return Ok(value);
+            }
             let path = path_name(&literal.path)?;
-            let ValueType::Struct(name) = ctx.names.ty(&path, span)? else {
+            let ty = ctx.names.ty(&path, span)?;
+            ctx.load_layout(&ty, span)?;
+            let ValueType::Struct(name) = ty else {
                 return Err(vec![unsupported_shape(
                     format!("'{path}' is not a struct"),
                     span,
                 )]);
             };
-            let layout =
-                ctx.types.layouts.structs.get(&name).ok_or_else(|| {
-                    vec![unsupported_shape(format!("unknown struct '{name}'"), span)]
-                })?;
+            let layout = ctx
+                .types
+                .layouts
+                .structs
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| vec![unsupported_shape(format!("unknown struct '{name}'"), span)])?;
             let mut fields = Vec::new();
             for field in &literal.fields {
                 let syn::Member::Named(ident) = &field.member else {
@@ -1402,17 +1866,21 @@ fn lower_expr(
                 return Err(vec![unsupported("unnamed field access", span)]);
             };
             let field_name = ident.to_string();
-            let base = lower_expr(&field.base, ctx, None)?;
-            let ValueType::Struct(name) = ctx.type_of(&base, field.base.span())? else {
+            let mut base = lower_expr(&field.base, ctx, None)?;
+            let ty = ctx.type_of(&base, field.base.span())?;
+            if matches!(ty, ValueType::Ref { .. }) {
+                base = Expr::Deref(Box::new(base), provenance.clone());
+            }
+            let ValueType::Struct(name) = ty.referent() else {
                 return Err(vec![unsupported_shape(
                     "field access requires a struct",
                     span,
                 )]);
             };
-            if !ctx.types.layouts.structs.get(&name).is_some_and(|fields| {
+            if !ctx.types.layouts.structs.get(name).is_some_and(|fields| {
                 fields
                     .iter()
-                    .any(|field| field.name == field_name && ctx.field_is_accessible(&name, field))
+                    .any(|field| field.name == field_name && ctx.field_is_accessible(name, field))
             }) {
                 return Err(vec![unsupported_shape(
                     format!("unknown or private field '{name}.{field_name}'"),
@@ -1423,6 +1891,37 @@ fn lower_expr(
         }
         other => Err(vec![unsupported(describe_expr_kind(other), span)]),
     }
+}
+
+fn lower_call_args(
+    args: &syn::punctuated::Punctuated<SynExpr, syn::Token![,]>,
+    params: &[ValueType],
+    ctx: &mut Ctx,
+) -> Result<Vec<Expr>, Vec<LoweringError>> {
+    args.iter()
+        .enumerate()
+        .map(|(i, arg)| {
+            let expected = params.get(i);
+            let value = lower_expr(arg, ctx, expected)?;
+            if let Some(ValueType::Ref {
+                target,
+                mutable: false,
+            }) = expected
+            {
+                if ctx.type_of(&value, arg.span())?
+                    == ValueType::reference((**target).clone(), true)
+                {
+                    let provenance = ctx.prov(arg.span());
+                    return Ok(Expr::Borrow(
+                        Box::new(Expr::Deref(Box::new(value), provenance.clone())),
+                        false,
+                        provenance,
+                    ));
+                }
+            }
+            Ok(value)
+        })
+        .collect()
 }
 
 /// Straight-line blocks in value position use the same bindings and
@@ -1464,18 +1963,20 @@ fn value_block(stmts: Stmt, ctx: &mut Ctx, span: Span) -> Result<Expr, Vec<Lower
     }
 }
 
-fn variant_path<'a>(
+fn variant_path(
     path: &str,
-    ctx: &Ctx<'a>,
+    ctx: &mut Ctx<'_>,
     span: Span,
-) -> Result<(String, usize, &'a EnumVariant), Vec<LoweringError>> {
+) -> Result<(String, usize, EnumVariant), Vec<LoweringError>> {
     let (ty, variant_name) = path.rsplit_once("::").ok_or_else(|| {
         vec![unsupported_shape(
             "variant requires an enum-qualified path",
             span,
         )]
     })?;
-    let ValueType::Enum(name) = ctx.names.ty(ty, span)? else {
+    let resolved = ctx.names.ty(ty, span)?;
+    ctx.load_layout(&resolved, span)?;
+    let ValueType::Enum(name) = resolved else {
         return Err(vec![unsupported_shape(
             format!("'{ty}' is not an enum"),
             span,
@@ -1491,7 +1992,7 @@ fn variant_path<'a>(
         .enumerate()
         .find(|(_, variant)| variant.name == variant_name)
         .ok_or_else(|| vec![unsupported_shape(format!("unknown variant '{path}'"), span)])?;
-    Ok((name, index, variant))
+    Ok((name, index, variant.clone()))
 }
 
 fn lower_variant(
@@ -1580,6 +2081,9 @@ fn lower_match(
                     ctx.next_local += 1;
                     let old = ctx.locals.insert(binding.clone(), id);
                     ctx.types.locals.insert(id, ty.clone());
+                    if mutable_binding(pat) {
+                        ctx.mutable_locals.insert(id);
+                    }
                     bindings.push((binding, id, old));
                     slots.push(Some(id));
                 }

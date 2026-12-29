@@ -1847,3 +1847,280 @@ fn llvm_ir_backend_selected_rust_ignores_unrelated_import_syntax() {
     let value = laminaria_ir::interpreter::eval_function(&program, "selected", &[41]).unwrap();
     assert_eq!(value.value, 41);
 }
+
+#[test]
+fn llvm_ir_backend_inherent_methods_and_references_invalidate_at_public_signatures() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = "
+        pub struct Counter { pub value: i64 }
+        impl Counter {
+            pub fn new(value: i64) -> Self { Self { value } }
+            pub fn add(&mut self, delta: i64) { self.value = self.value.wrapping_add(delta); }
+            pub fn get(&self) -> i64 { self.value }
+            pub fn finish(self) -> i64 { self.value }
+        }
+        pub fn update(place: &mut i64, value: i64) { *place = value; }
+        pub fn read(place: &i64) -> i64 { *place }
+    ";
+    let mid = "
+        use core::Counter as Count;
+        pub fn count() -> i64 {
+            let mut value: i64 = 0;
+            value = value.wrapping_add(4);
+            let mut counter = Count::new(value);
+            core::update(&mut counter.value, 30);
+            let reference: &mut Count = &mut counter;
+            reference.value = core::read(&reference.value).wrapping_add(1);
+            reference.add(10);
+            let result = counter.get();
+            Count::new(result).finish()
+        }
+    ";
+    let app = "
+        fn main() -> i32 {
+            let count = mid::count();
+            if count.wrapping_sub(41) == 0 { 41 }
+            else if count.wrapping_sub(42) == 0 { 42 }
+            else { 99 }
+        }
+    ";
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>, source: &str| {
+        let core = PreparedRustUnit::new("core", source, &[]).unwrap();
+        let mid = PreparedRustUnit::new("mid", mid, &[("core", core.interface())]).unwrap();
+        let app = PreparedRustUnit::new("app", app, &[("mid", mid.interface())]).unwrap();
+        build_typed_chain(handoff, &[core, mid, app])
+    };
+    let first = build(&mut handoff, core);
+    assert_eq!(exit_code(&first.executable), 41);
+    fixture.assert_calls(3, 1);
+
+    let body = core.replace("wrapping_add(delta)", "wrapping_add(delta).wrapping_add(1)");
+    let changed = build(&mut handoff, &body);
+    assert_eq!(changed.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(exit_code(&changed.executable), 42);
+    assert!(changed.relinked);
+    fixture.assert_calls(1, 1);
+
+    let signature = body.replace("fn get(&self)", "fn get(self)");
+    let changed = build(&mut handoff, &signature);
+    assert_eq!(
+        changed.rebuilt,
+        ["core", "mid"].map(|unit| (unit.into(), DirtyReason::InterfaceChanged))
+    );
+    assert_eq!(exit_code(&changed.executable), 42);
+    fixture.assert_calls(2, 1);
+
+    let source = format!(
+        "{core} {}",
+        mid.replace("use core::Counter as Count;", "")
+            .replace("Count", "Counter")
+            .replace("core::", "")
+    );
+    let program = laminaria_ir::rust_frontend::lower_rust_unit(
+        Path::new("counter.rs"),
+        &source,
+        &PublicInterface::default(),
+    )
+    .unwrap()
+    .program;
+    assert_eq!(
+        laminaria_ir::interpreter::eval_typed_function(&program, "count", &[])
+            .unwrap()
+            .value,
+        laminaria_ir::interpreter::Value::I64(41)
+    );
+    for invalid in [
+        "fn invalid(c: &Counter) { c.value = 0; }",
+        "fn invalid() { let c = Counter::new(0); c.add(1); }",
+        "fn invalid() -> &i64 { let x = 0; &x }",
+    ] {
+        assert!(PreparedRustUnit::new("core", &format!("{core}\n{invalid}"), &[]).is_err());
+    }
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_source_graph_owns_one_generic_instance_for_two_callers() {
+    use laminaria_ir::rust_frontend::RustGraphUnit;
+
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = "
+        pub struct Range { pub end: i64 }
+        impl Range { pub fn end(&self) -> i64 { self.end } }
+        pub struct Pair<T> { pub first: T, pub second: T }
+        pub fn swap_second<T>(p: Pair<T>) -> T {
+            if second() { p.second } else { p.first }
+        }
+        fn second() -> bool { true }
+    ";
+    let left = "
+        use core::Pair as Duo;
+        use core::swap_second as select;
+        pub fn run() -> i64 {
+            let p: Duo<core::Range> = Duo {
+                first: core::Range { end: 10 }, second: core::Range { end: 20 },
+            };
+            select(p).end()
+        }
+    ";
+    let right = "
+        pub fn run() -> i64 {
+            core::swap_second::<core::Range>(core::Pair::<core::Range> {
+                first: core::Range { end: 11 }, second: core::Range { end: 21 },
+            }).end
+        }
+    ";
+    let app = "
+        fn main() -> i32 {
+            let sum = left::run().wrapping_add(right::run());
+            if sum.wrapping_sub(41) == 0 { 41 }
+            else if sum.wrapping_sub(21) == 0 { 21 }
+            else { 99 }
+        }
+    ";
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>, core: &str, left: &str, right: &str| {
+        handoff.build_rust_graph(&[
+            RustGraphUnit {
+                name: "core",
+                source_file: Path::new("core.rs"),
+                source: core,
+                dependencies: &[],
+            },
+            RustGraphUnit {
+                name: "left",
+                source_file: Path::new("left.rs"),
+                source: left,
+                dependencies: &["core"],
+            },
+            RustGraphUnit {
+                name: "right",
+                source_file: Path::new("right.rs"),
+                source: right,
+                dependencies: &["core"],
+            },
+            RustGraphUnit {
+                name: "app",
+                source_file: Path::new("app.rs"),
+                source: app,
+                dependencies: &["left", "right"],
+            },
+        ])
+    };
+    let first = build(&mut handoff, core, left, right).unwrap();
+    assert_eq!(exit_code(&first.executable), 41);
+    assert_eq!(first.rebuilt.len(), 4);
+    assert_eq!(first.llvm_invocations, 1);
+    assert_eq!(first.instantiations.len(), 1);
+    let key = first.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "core::swap_second");
+    assert_eq!(key.type_arguments, ["core::Range"]);
+    fixture.assert_calls(5, 1);
+    assert_eq!(
+        build(&mut handoff, core, left, right)
+            .unwrap()
+            .llvm_invocations,
+        0
+    );
+    fixture.assert_calls(0, 0);
+
+    // Move spans of the rest of core as well as changing the concrete body.
+    let body = core.replace(
+        "if second() { p.second } else { p.first }",
+        "if second() {\n p.first\n } else { p.second }",
+    );
+    let changed = build(&mut handoff, &body, left, right).unwrap();
+    assert!(changed.rebuilt.is_empty());
+    assert_eq!(changed.llvm_invocations, 1);
+    assert!(changed.relinked);
+    assert_eq!(exit_code(&changed.executable), 21);
+    fixture.assert_calls(1, 1);
+
+    let signature = body.replace("(p: Pair<T>)", "(p: Pair<T>, _flag: bool)");
+    let error = build(&mut handoff, &signature, left, right).unwrap_err();
+    assert!(error.to_string().contains("expects 2 arguments"), "{error}");
+    fixture.assert_calls(0, 0);
+    let left = left.replace("select(p)", "select(p, true)");
+    let right = right.replace("}).end", "}, false).end");
+    let rebuilt = build(&mut handoff, &signature, &left, &right).unwrap();
+    assert_eq!(
+        rebuilt.rebuilt,
+        ["core", "left", "right"].map(|unit| (unit.into(), DirtyReason::InterfaceChanged))
+    );
+    assert_eq!(rebuilt.llvm_invocations, 1);
+    assert_eq!(exit_code(&rebuilt.executable), 21);
+    fixture.assert_calls(4, 1);
+
+    let nested = "
+        pub struct Pair<T> { pub first: T, pub second: T }
+        pub fn swap_second<T>(p: Pair<T>, _flag: bool) -> T {
+            pick_second(p.first, p.second)
+        }
+        fn pick_second<T>(_a: T, b: T) -> T { b }
+    ";
+    let left = "
+        pub fn run() -> i64 {
+            core::swap_second(core::Pair { first: 0, second: 20i64 }, true)
+        }
+    ";
+    let right = "
+        pub fn run() -> i64 {
+            core::swap_second::<i64>(core::Pair { first: 0, second: 21 }, false)
+        }
+    ";
+    let result = build(&mut handoff, nested, left, right).unwrap();
+    assert_eq!(exit_code(&result.executable), 41);
+    assert_eq!(result.llvm_invocations, 2);
+    assert_eq!(
+        result
+            .instantiations
+            .keys()
+            .map(|key| (key.declaration_id.as_str(), key.type_arguments.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            ("core::pick_second", &["i64".to_owned()][..]),
+            ("core::swap_second", &["i64".to_owned()][..])
+        ]
+    );
+    fixture.assert_calls(5, 1);
+}
+
+#[test]
+fn compiler_work_plan_stops_llvm_invalidation_at_unchanged_middle_interface() {
+    use laminaria_run::compiler_work_executor::{
+        llvm_compile_prepared_rust_unit_action, run_compiler_work_plan, ArtifactStore,
+    };
+
+    let fixture = Fixture::new();
+    fixture.install_tools();
+    let plan = |source: &str| {
+        let [core, mid, app] = typed_chain(source, TYPED_APP);
+        llvm_test_plan(vec![
+            llvm_compile_prepared_rust_unit_action(&[], &core),
+            llvm_compile_prepared_rust_unit_action(&["core"], &mid),
+            llvm_compile_prepared_rust_unit_action(&["mid"], &app),
+        ])
+    };
+    for (source, expected) in [
+        (TYPED_CORE.to_owned(), vec!["app", "core", "mid"]),
+        (
+            format!("{TYPED_CORE}\npub fn unrelated() -> i32 {{ 7 }}"),
+            vec!["core", "mid"],
+        ),
+    ] {
+        let mut store = ArtifactStore::with_llvm(fixture.backend(), fixture.cas());
+        run_compiler_work_plan(&plan(&source), &mut store, 2.try_into().unwrap()).unwrap();
+        let output = store.llvm_executable("executable").unwrap();
+        let mut rebuilt = output
+            .rebuilt
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        rebuilt.sort_unstable();
+        assert_eq!(rebuilt, expected);
+        assert_eq!(exit_code(&output.executable), 41);
+        assert!(output.relinked);
+        fixture.assert_calls(expected.len(), 1);
+    }
+}
