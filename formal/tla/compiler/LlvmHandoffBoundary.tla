@@ -295,6 +295,11 @@ InvSingleConvergenceAtA12 ==
         /\ \A k \in Keys : a11RustSyms[k] # <<-1, -1>>
 
 InvCasEvictionSafety ==
-    a12Linked => LiveCasEntries \subseteq cas
+    /\ a12Linked => LiveCasEntries \subseteq cas
+    /\ \A entry \in LiveCasEntries :
+         a10ExecCount[entry] >= 1 => entry \in cas
+    /\ \A k \in Keys :
+         a11RustSyms[k] = <<EffectiveIfaceVer(k), EffectiveBodyVer(k)>> =>
+           <<k, EffectiveIfaceVer(k), EffectiveBodyVer(k)>> \in cas
 
 ====

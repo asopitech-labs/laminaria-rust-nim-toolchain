@@ -13,7 +13,7 @@
   3. `InvBodyOnlySkipsDownstream`: A non-inlined body-only edit (`DirtyReason::BodyOnly`) in `core` never triggers downstream (`sql`, `cli`) A6 or A10 re-runs.
   4. `InvIncrementalSoundness`: Whenever A12 publishes a `LinkedArtifact`, every crate's A6 and every A11 `LinkSymbol` matches the current upstream `ifaceVer` and own `bodyVer` (zero stale reuse on interface/`#[inline]`/generic edits).
   5. `InvSingleConvergenceAtA12`: Rust (A1–A11), Nim (N1–N9), and foreign-native (F1–F6) chains converge only at A12 with idempotent A11 registration (#74/#82).
-  6. `InvCasEvictionSafety`: Pull-driven CAS eviction never removes any artifact required by the active closure for A12 (#62/#67).
+  6. `InvCasEvictionSafety`: Pull-driven CAS eviction never removes any live artifact materialized by A10, referenced by A11, or required by the active closure for A12 (#62/#67).
   7. Deadlock freedom (checked by TLC with deadlock detection enabled).
 - **Tool choice and reason**: TLA+ (TLC) because the core risks are concurrent phase ordering (A0/A1/N1/F1), incremental edit interleavings, A11 idempotence, and CAS eviction racing with A10/A12.
 - **Model files**: `formal/tla/compiler/LlvmHandoffBoundary.tla`
