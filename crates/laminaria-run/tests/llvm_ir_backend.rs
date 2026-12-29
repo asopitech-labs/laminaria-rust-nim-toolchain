@@ -2086,6 +2086,335 @@ fn llvm_ir_backend_source_graph_owns_one_generic_instance_for_two_callers() {
     fixture.assert_calls(5, 1);
 }
 
+fn write_workspace_file(root: &Path, path: &str, source: &str) {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, source).unwrap();
+}
+
+fn run_with_native_tools_only(test: &str) -> bool {
+    const CHILD: &str = "LAMINARIA_LLVM_ONLY_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return false;
+    }
+    let fixture = Fixture::new();
+    for tool in ["chmod", "mv", "dirname"] {
+        std::os::unix::fs::symlink(Path::new("/usr/bin").join(tool), fixture.root.join(tool))
+            .unwrap();
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .env("PATH", &fixture.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}
+{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+#[test]
+fn llvm_ir_backend_loads_path_workspace_and_rebuilds_edited_submodules() {
+    // Run the whole build loop in a child whose PATH has only the wrapper
+    // setup utilities. The backend must find LLVM through its explicit path.
+    if run_with_native_tools_only(
+        "llvm_ir_backend_loads_path_workspace_and_rebuilds_edited_submodules",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let write = |path: &str, text: &str| write_workspace_file(&fixture.root, path, text);
+    write(
+        "Cargo.toml",
+        r#"
+        [workspace]
+        members = ["app", "crates/*"]
+        [workspace.dependencies]
+        metrics = { path = "crates/core", package = "core" }
+        "#,
+    );
+    write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = 'core'\n[lib]\nname = 'scores'\n",
+    );
+    write("crates/core/src/lib.rs", "pub mod math; pub mod model;");
+    write(
+        "crates/core/src/model/mod.rs",
+        "pub mod item; fn base() -> i32 { 10 }",
+    );
+    write(
+        "crates/core/src/model/item.rs",
+        "
+        pub struct Item { pub value: i32 }
+        pub fn build() -> self::Item { Item { value: super::base() } }
+        ",
+    );
+    let math = "
+        use crate::model::item::Item as Value;
+        pub fn score(x: Value) -> i32 { x.value.wrapping_add(crate::math::bonus()) }
+        fn bonus() -> i32 { 5 }
+    ";
+    write("crates/core/src/math.rs", math);
+    write(
+        "crates/left/Cargo.toml",
+        "[package]\nname = 'left'\n[lib]\npath = 'code/root.rs'\n[dependencies]\nmetrics = { workspace = true }",
+    );
+    let left = "
+        use metrics::model::item;
+        pub fn run() -> i32 { metrics::math::score(item::build()) }
+    ";
+    write("crates/left/code/root.rs", left);
+    write(
+        "crates/right/Cargo.toml",
+        "[package]\nname = 'right'\n[dependencies]\ncore = { path = '../core' }",
+    );
+    let right = "
+        pub fn run() -> i32 { scores::math::score(scores::model::item::Item { value: 11 }) }
+    ";
+    write("crates/right/src/lib.rs", right);
+    write(
+        "app/Cargo.toml",
+        "
+        [package]
+        name = 'driver'
+        [[bin]]
+        name = 'app'
+        path = 'entry.rs'
+        [dependencies]
+        left = { path = '../crates/left' }
+        renamed = { path = '../crates/right', package = 'right' }
+        ",
+    );
+    write(
+        "app/entry.rs",
+        "fn main() -> i32 { left::run().wrapping_add(renamed::run()) }",
+    );
+
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>| {
+        handoff.build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+    };
+    let first = build(&mut handoff).unwrap();
+    assert_eq!(exit_code(&first.executable), 31);
+    assert_eq!(
+        first.rebuilt,
+        ["core", "left", "right", "app"].map(|name| (name.into(), DirtyReason::NewUnit))
+    );
+    fixture.assert_calls(4, 1);
+    assert!(!build(&mut handoff).unwrap().relinked);
+    fixture.assert_calls(0, 0);
+
+    let math = math.replace("{ 5 }", "{\n    7\n}");
+    write("crates/core/src/math.rs", &math);
+    let changed = build(&mut handoff).unwrap();
+    assert_eq!(exit_code(&changed.executable), 35);
+    assert_eq!(changed.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert!(changed.relinked);
+    assert_eq!(changed.llvm_invocations, 0);
+    fixture.assert_calls(1, 1);
+
+    let math = math.replace("score(x: Value)", "score(x: Value, _flag: bool)");
+    write("crates/core/src/math.rs", &math);
+    let error = build(&mut handoff).unwrap_err();
+    assert!(error.to_string().contains("declares 2"), "{error}");
+    fixture.assert_calls(0, 0);
+    write(
+        "crates/left/code/root.rs",
+        &left.replace("score(item::build())", "score(item::build(), true)"),
+    );
+    write(
+        "crates/right/src/lib.rs",
+        &right.replace("value: 11 })", "value: 11 }, false)"),
+    );
+    let rebuilt = build(&mut handoff).unwrap();
+    assert_eq!(exit_code(&rebuilt.executable), 35);
+    assert_eq!(
+        rebuilt.rebuilt,
+        ["core", "left", "right"].map(|name| (name.into(), DirtyReason::InterfaceChanged))
+    );
+    fixture.assert_calls(3, 1);
+
+    write("crates/core/src/math/mod.rs", "");
+    let error = build(&mut handoff).unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous module 'math'"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_owns_one_trait_bounded_instance_for_two_callers() {
+    use laminaria_ir::rust_frontend::RustGraphUnit;
+
+    if run_with_native_tools_only("llvm_ir_backend_owns_one_trait_bounded_instance_for_two_callers")
+    {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = "
+        pub trait Score { fn score(&self) -> i64; }
+        pub struct Item { pub value: i64 }
+        pub struct NoScore { pub value: i64 }
+        impl Score for Item { fn score(&self) -> i64 { self.value } }
+        impl Item { pub fn score(&self) -> i64 { 100 } }
+        pub fn double_score<T>(x: &T) -> i64 where T: Score {
+            let y = x;
+            x.score().wrapping_add(y.score())
+        }
+    ";
+    let left = "
+        pub fn run() -> i64 {
+            let x = core::Item { value: 4 };
+            core::double_score(&x)
+        }
+    ";
+    let right = "
+        use core::Item;
+        pub fn run() -> i64 {
+            let x = Item { value: 7 };
+            core::double_score::<Item>(&x)
+        }
+    ";
+    let app = "
+        fn main() -> i32 {
+            let sum = left::run().wrapping_add(right::run());
+            if sum.wrapping_sub(22) == 0 { 22 }
+            else if sum.wrapping_sub(34) == 0 { 34 }
+            else { 99 }
+        }
+    ";
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>, core: &str, left: &str| {
+        handoff.build_rust_graph(&[
+            RustGraphUnit {
+                name: "core",
+                source_file: Path::new("core.rs"),
+                source: core,
+                dependencies: &[],
+            },
+            RustGraphUnit {
+                name: "left",
+                source_file: Path::new("left.rs"),
+                source: left,
+                dependencies: &["core"],
+            },
+            RustGraphUnit {
+                name: "right",
+                source_file: Path::new("right.rs"),
+                source: right,
+                dependencies: &["core"],
+            },
+            RustGraphUnit {
+                name: "app",
+                source_file: Path::new("app.rs"),
+                source: app,
+                dependencies: &["left", "right"],
+            },
+        ])
+    };
+    let first = build(&mut handoff, core, left).unwrap();
+    assert_eq!(exit_code(&first.executable), 22);
+    assert_eq!(first.llvm_invocations, 1);
+    assert_eq!(first.instantiations.len(), 1);
+    let key = first.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "core::double_score");
+    assert_eq!(key.type_arguments, ["core::Item"]);
+    fixture.assert_calls(5, 1);
+
+    let invalid = left.replace("core::Item", "core::NoScore");
+    let error = build(&mut handoff, core, &invalid).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not implement trait 'core::Score'"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+
+    let changed = core.replace("{ self.value }", "{\n self.value.wrapping_add(3)\n }");
+    let body_edit = build(&mut handoff, &changed, left).unwrap();
+    assert_eq!(body_edit.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(body_edit.llvm_invocations, 0);
+    assert!(body_edit.relinked);
+    assert_eq!(exit_code(&body_edit.executable), 34);
+    fixture.assert_calls(1, 1);
+
+    let declaration_edit = changed.replace(
+        "fn score(&self) -> i64;",
+        "fn score(&self, extra: i64) -> i64;",
+    );
+    let error = build(&mut handoff, &declaration_edit, left).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("signature mismatch for trait method"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+
+    let repaired = declaration_edit
+        .replace(
+            "impl Score for Item { fn score(&self)",
+            "impl Score for Item { fn score(&self, _extra: i64)",
+        )
+        .replace(".score()", ".score(1)");
+    let result = build(&mut handoff, &repaired, left).unwrap();
+    assert_eq!(
+        result.rebuilt,
+        ["core", "left", "right"].map(|name| (name.into(), DirtyReason::InterfaceChanged))
+    );
+    assert_eq!(result.llvm_invocations, 1);
+    assert_eq!(exit_code(&result.executable), 34);
+    fixture.assert_calls(4, 1);
+}
+
+#[test]
+fn llvm_ir_backend_dispatches_foreign_trait_with_mutable_and_owned_receivers() {
+    use laminaria_ir::rust_frontend::RustGraphUnit;
+
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let result = handoff
+        .build_rust_graph(&[
+            RustGraphUnit {
+                name: "metric",
+                source_file: Path::new("metric.rs"),
+                source: "
+                pub trait Metric { fn bump(&mut self, value: i32); fn finish(self) -> i32; }
+                pub fn run<T: Metric>(mut x: T) -> i32 {
+                    x.bump(3);
+                    x.finish()
+                }
+            ",
+                dependencies: &[],
+            },
+            RustGraphUnit {
+                name: "app",
+                source_file: Path::new("app.rs"),
+                source: "
+                use metric::Metric as Score;
+                struct Item { value: i32 }
+                impl Score for Item {
+                    fn bump(&mut self, value: i32) { self.value = self.value.wrapping_add(value); }
+                    fn finish(self) -> i32 { self.value }
+                }
+                fn main() -> i32 { metric::run(Item { value: 39 }) }
+            ",
+                dependencies: &["metric"],
+            },
+        ])
+        .unwrap();
+    assert_eq!(exit_code(&result.executable), 42);
+    assert_eq!(result.llvm_invocations, 1);
+    fixture.assert_calls(3, 1);
+}
+
 #[test]
 fn compiler_work_plan_stops_llvm_invalidation_at_unchanged_middle_interface() {
     use laminaria_run::compiler_work_executor::{

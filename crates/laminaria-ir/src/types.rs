@@ -236,6 +236,10 @@ pub struct PublicInterface {
     pub generic_functions: BTreeMap<String, GenericFunctionSignature>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generic_structs: BTreeMap<String, GenericStructSignature>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub traits: BTreeMap<String, TraitSignature>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trait_impls: BTreeMap<String, BTreeSet<String>>,
     #[serde(flatten)]
     pub layouts: TypeLayouts,
 }
@@ -252,8 +256,17 @@ pub enum TypePattern {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenericFunctionSignature {
     pub parameters: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: Vec<BTreeSet<String>>,
     pub inputs: Vec<TypePattern>,
     pub result: TypePattern,
+}
+
+/// Method schemes use parameter zero for `Self`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TraitSignature {
+    pub public: bool,
+    pub methods: BTreeMap<String, GenericFunctionSignature>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

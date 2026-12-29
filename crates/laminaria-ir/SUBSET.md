@@ -1,21 +1,26 @@
 # Declared source subsets
 
-## Rust LLVM units (Phase 2 Steps 2.3a–2.3c)
+## Rust LLVM units (Phase 2 Steps 2.3a–2.3d)
 
 `lower_named_rust_unit` lowers an ordinary Rust source unit to owned IR and
 its A6 public interface. `lower_rust_graph` also resolves generic definitions
 and concrete uses across dependency-ordered source units. The LLVM handoff's
 `build_rust_graph` consumes that result and links the resulting objects on Linux.
+`build_rust_workspace(manifest, binary)` starts from a workspace or package
+manifest on disk and produces a native executable for the selected binary.
 
 | Construct | Supported Rust source | Boundary |
 |---|---|---|
+| Disk manifests | Workspace members and path-only dependencies, including workspace inheritance and dependency aliases. Default and explicit library and binary targets, with custom names and root paths. | Literal members and single-component `*` patterns. Build presets, registry and git dependencies, feature resolution, and build scripts are outside this subset. |
+| Modules | Inline modules and `mod name;` / `pub mod name;` files. A module loads from `name.rs` or `name/mod.rs`, with child modules under `name/`. | The disk graph resolves `crate::`, `super::`, `self::`, and named imports in each lexical module. A6 exposes names reachable through public modules. `#[path]`, glob and grouped imports, and public re-exports are outside this subset. |
 | Scalar and unit values | `i32`, `i64`, `bool`, and `()` in parameters, results, locals, and aggregate fields | Unsuffixed integers use a known type or default to `i32`. |
 | Structs | Named fields, literals, and field access | Named types use the defining unit's identity. Layout follows declaration order. Initializers run in source order. |
 | Enums and `match` | Unit and tuple variants with declaration-order tags. Match arms support variant patterns, identifier bindings, ignored payload slots, and wildcard arms. | A match evaluates its scrutinee once. Arms must return the same type. Missing variants, duplicate patterns, and unreachable arms are diagnosed. |
-| `use` and qualified paths | Direct dependency exports via `unit::Name`, `use unit::Name;`, or `use unit::Name as Alias;` | Local declarations and explicit imports have priority. Unqualified dependency lookup requires a unique name. Private types or transitive ABI layouts can be passed by value through public signatures. |
-| Inherent `impl` | Associated functions, `Self`, and methods with `self`, `&self`, or `&mut self` on local named types | Public methods and associated functions enter A6 with their qualified signatures. Trait and generic impl blocks are outside the subset. |
+| `use` and qualified paths | Direct dependency exports via `unit::Name`, `use unit::Name;`, or `use unit::Name as Alias;` | The in-memory source graph also allows unique unqualified dependency names. Private types or transitive ABI layouts can be passed by value through public signatures. |
+| Inherent `impl` | Associated functions, `Self`, and methods with `self`, `&self`, or `&mut self` on local named types | Public methods and associated functions enter A6 with their qualified signatures. Generic impl blocks are outside the subset. |
+| Traits | Receiver methods with `self`, `&self`, or `&mut self`. Concrete implementations for local named types can implement traits from a dependency. | A6 records trait signatures and implemented pairs. The frontend checks impl signatures and emits typed calls to concrete methods. Default methods, supertraits, associated items, generic methods, trait objects, and qualified trait calls are outside this subset. |
 | References and assignment | `&T` and `&mut T` parameters and locals, `&x`, `&mut x`, `*r`, field autodereference, and assignment to mutable bindings and places | References lower to typed LLVM pointers. Return and aggregate storage of references, nested references, reference rebinding, explicit lifetimes, and full Rust move and borrow checking are outside this slice. |
-| Generic functions and structs | Unbounded type parameters on functions and named-field structs, explicit type arguments, and inference from arguments, field values, and available result types | Available through the source graph. The graph owns each concrete function by its A7 key and shares the symbol across callers. Bounds, const parameters, default type arguments, generic enums, and polymorphic recursion are outside the subset. |
+| Generic functions and structs | Function bounds `T: Trait` and `where T: Trait`, unbounded named-field structs, explicit type arguments, and inference from arguments, fields, and result types | The source graph checks bounds before code generation. It owns each concrete function by its A7 key and shares the symbol across callers. Bound-method calls support direct parameter and local bindings, including borrows and dereferences. Const parameters, default arguments, generic enums, and polymorphic recursion are outside the subset. |
 | Expressions and control flow | `wrapping_add/sub/mul`, zero comparisons on integers, boolean negation, calls, returns, `let`, and conditional branches | Value blocks support straight-line bindings and expressions. A unit `main` exits with status 0. |
 | Attributes and unsupported syntax | Documentation attributes are accepted. | Unsupported constructs produce diagnostics. Selective lowering can ignore unrelated items. |
 
@@ -24,7 +29,9 @@ reachable through them. Private bodies and source positions are excluded from
 that projection. Downstream units depend on direct published interfaces. A
 change reaches further consumers when their intermediate unit's public
 interface changes. A generic body edit changes the concrete owner's IR while
-preserving the call symbol and interface.
+preserving the call symbol and interface. Editing a non-inline function or trait
+implementation body retains downstream objects and reuses any concrete generic
+caller whose IR and imported ABI are unchanged.
 
 ## Nim and scalar code generators
 

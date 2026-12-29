@@ -11,6 +11,8 @@
 pub mod cargo;
 #[cfg(target_os = "linux")]
 mod projection;
+#[cfg(target_os = "linux")]
+mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,7 +27,10 @@ use laminaria_ir::monomorphization::{
 #[cfg(target_os = "linux")]
 use laminaria_ir::{
     llvm_ir_target::LoweredModule,
-    rust_frontend::{lower_rust_graph, RustDependencyNames, RustGraphModule, RustGraphUnit},
+    rust_frontend::{
+        lower_rust_crates, lower_rust_graph, LoweredRustGraph, RustCrateSource,
+        RustDependencyNames, RustGraphModule, RustGraphUnit,
+    },
     types::{FnSignature, PublicInterface, TypeLayouts},
 };
 use sha2::{Digest, Sha256};
@@ -899,6 +904,65 @@ impl LlvmHandoff<LlvmIrBackend> {
     pub fn build_rust_graph(&mut self, sources: &[RustGraphUnit<'_>]) -> io::Result<BuildResult> {
         let graph = lower_rust_graph(sources, &format!("{}-linux", std::env::consts::ARCH))
             .map_err(llvm_diagnostics)?;
+        self.build_lowered_graph(
+            graph,
+            sources.iter().map(|unit| (unit.name, unit.dependencies)),
+        )
+    }
+
+    /// Select a binary from a path-only manifest and compile its source closure.
+    pub fn build_rust_workspace(
+        &mut self,
+        manifest: &Path,
+        binary: &str,
+    ) -> io::Result<BuildResult> {
+        let crates = workspace::load(manifest, binary)?;
+        let aliases = crates
+            .iter()
+            .map(|unit| {
+                unit.dependencies
+                    .iter()
+                    .map(|(alias, owner)| (alias.as_str(), owner.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let sources = crates
+            .iter()
+            .zip(&aliases)
+            .map(|(unit, dependencies)| RustCrateSource {
+                name: &unit.name,
+                root: &unit.root,
+                dependencies,
+                entry_point: unit.entry_point,
+            })
+            .collect::<Vec<_>>();
+        let graph = lower_rust_crates(&sources, &format!("{}-linux", std::env::consts::ARCH))
+            .map_err(llvm_diagnostics)?;
+        let dependencies = aliases
+            .iter()
+            .map(|aliases| {
+                aliases
+                    .iter()
+                    .map(|(_, owner)| *owner)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        self.build_lowered_graph(
+            graph,
+            sources
+                .iter()
+                .zip(&dependencies)
+                .map(|(unit, deps)| (unit.name, deps.as_slice())),
+        )
+    }
+
+    fn build_lowered_graph<'a>(
+        &mut self,
+        graph: LoweredRustGraph,
+        units: impl Iterator<Item = (&'a str, &'a [&'a str])>,
+    ) -> io::Result<BuildResult> {
         let prepared = graph
             .units
             .into_iter()
@@ -909,12 +973,11 @@ impl LlvmHandoff<LlvmIrBackend> {
                 ))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let units = sources
-            .iter()
+        let units = units
             .zip(&prepared)
-            .map(|(source, (interface, body))| RustUnit {
-                name: source.name,
-                dependencies: source.dependencies,
+            .map(|((name, dependencies), (interface, body))| RustUnit {
+                name,
+                dependencies,
                 interface,
                 body,
             })
@@ -1163,7 +1226,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"4";
+        const IR_OUTPUT_VERSION: &[u8] = b"5";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);

@@ -16,6 +16,14 @@ pub struct RustGraphUnit<'a> {
     pub dependencies: &'a [&'a str],
 }
 
+/// A crate rooted in an actual file, with lexical dependency aliases.
+pub struct RustCrateSource<'a> {
+    pub name: &'a str,
+    pub root: &'a Path,
+    pub dependencies: &'a [(&'a str, &'a str)],
+    pub entry_point: bool,
+}
+
 pub struct RustGraphModule {
     pub program: Program,
     pub imports: BTreeMap<String, FnSignature>,
@@ -30,13 +38,14 @@ pub struct LoweredRustGraph {
 
 pub(super) struct Owner<'a> {
     pub names: Names<'a>,
-    pub source_file: std::path::PathBuf,
+    pub(super) locations: BTreeMap<String, Location>,
     pub signatures: BTreeMap<String, FnSignature>,
     pub templates: BTreeMap<String, ItemFn>,
 }
 
 #[derive(Default)]
 pub(super) struct GenericGraph {
+    pub(super) traits: traits::Traits,
     functions: RefCell<BTreeMap<String, GenericFunctionSignature>>,
     structs: RefCell<BTreeMap<String, GenericStructSignature>>,
     layouts: RefCell<TypeLayouts>,
@@ -66,33 +75,63 @@ pub fn lower_rust_graph(
     units: &[RustGraphUnit<'_>],
     target: &str,
 ) -> Result<LoweredRustGraph, Vec<Diagnostic>> {
-    let graph = GenericGraph {
+    let units = units.iter().map(|unit| {
+        let file = syn::parse_file(unit.source).map_err(|error| {
+            vec![LoweringError::ParseError {
+                detail: error.to_string(),
+                span: to_provenance(unit.source_file, error.span()).span,
+            }]
+        })?;
+        Ok((
+            unit.name,
+            unit.dependencies.to_vec(),
+            SourceTree::flat(unit.source_file, file),
+        ))
+    });
+    lower_graph(units, target).map_err(diagnostics)
+}
+
+pub fn lower_rust_crates(
+    units: &[RustCrateSource<'_>],
+    target: &str,
+) -> Result<LoweredRustGraph, Vec<Diagnostic>> {
+    let units = units.iter().map(|unit| {
+        Ok((
+            unit.name,
+            unit.dependencies.iter().map(|(_, owner)| *owner).collect(),
+            SourceTree::read(unit.root, unit.dependencies, unit.entry_point)?,
+        ))
+    });
+    lower_graph(units, target).map_err(diagnostics)
+}
+
+type GraphInput<'a> = (&'a str, Vec<&'a str>, SourceTree);
+
+fn lower_graph<'a>(
+    units: impl Iterator<Item = LoweringResult<GraphInput<'a>>>,
+    target: &str,
+) -> LoweringResult<LoweredRustGraph> {
+    let graph = &GenericGraph {
         target: target.into(),
         ..GenericGraph::default()
     };
-    lower_graph(units, &graph).map_err(diagnostics)
-}
-
-fn lower_graph(
-    units: &[RustGraphUnit<'_>],
-    graph: &GenericGraph,
-) -> LoweringResult<LoweredRustGraph> {
     let mut modules: Vec<(PublicInterface, RustGraphModule)> = Vec::new();
     let mut owners = BTreeMap::new();
     let mut positions = BTreeMap::new();
     for unit in units {
-        if unit.name.is_empty() || unit.name.contains("::") || positions.contains_key(unit.name) {
+        let (name, dependencies, source) = unit?;
+        if name.is_empty() || name.contains("::") || positions.contains_key(name) {
             return Err(vec![unsupported_shape(
-                format!("invalid or duplicate unit '{}'", unit.name),
+                format!("invalid or duplicate unit '{name}'"),
                 Span::call_site(),
             )]);
         }
         let mut imports = PublicInterface::default();
         let mut names = RustDependencyNames::default();
-        for dependency in unit.dependencies {
+        for dependency in dependencies.into_iter().collect::<BTreeSet<_>>() {
             let &index = positions.get(dependency).ok_or_else(|| {
                 vec![unsupported_shape(
-                    format!("dependency '{dependency}' must precede '{}'", unit.name),
+                    format!("dependency '{dependency}' must precede '{name}'"),
                     Span::call_site(),
                 )]
             })?;
@@ -100,6 +139,7 @@ fn lower_graph(
             names.add_dependency(dependency, interface);
             imports.functions.extend(interface.functions.clone());
             imports.methods.extend(interface.methods.clone());
+            imports.traits.extend(interface.traits.clone());
             imports
                 .generic_functions
                 .extend(interface.generic_functions.clone());
@@ -113,24 +153,11 @@ fn lower_graph(
                     .map_err(|error| vec![unsupported_shape(error, Span::call_site())])?;
             }
         }
-        let file = syn::parse_file(unit.source).map_err(|error| {
-            vec![LoweringError::ParseError {
-                detail: error.to_string(),
-                span: to_provenance(unit.source_file, error.span()).span,
-            }]
-        })?;
-        let (lowered, owner) = lower_file(
-            unit.name,
-            unit.source_file,
-            &file,
-            None,
-            &imports,
-            Some(&names),
-            Some(graph),
-        )?;
+        let (lowered, owner) =
+            lower_file(name, &source, None, &imports, Some(&names), Some(graph))?;
         let module = project_module(lowered.program, &owner.signatures)?;
-        positions.insert(unit.name, modules.len());
-        owners.insert(unit.name, owner);
+        positions.insert(name, modules.len());
+        owners.insert(name, owner);
         modules.push((lowered.interface, module));
     }
 
@@ -143,16 +170,31 @@ fn lower_graph(
         let (unit, name) = key.declaration_id.split_once("::").unwrap();
         let owner = &owners[unit];
         let mut names = owner.names.clone();
+        let location = &owner.locations[name];
+        names.module.clone_from(&location.module);
         let mut function = owner.templates[name].clone();
         let arguments = {
             let mut state = graph.instantiations.borrow_mut();
             state.current = Some(key.clone());
             state.types[&key].clone()
         };
-        names.type_args = self::parameters(&function.sig.generics)?
+        let parameters = self::parameters(&function.sig.generics)?;
+        let schemes = graph.functions.borrow();
+        let bounds = &schemes[&key.declaration_id].bounds;
+        names.type_bounds = parameters
+            .iter()
+            .map(|(name, index)| {
+                (
+                    name.clone(),
+                    bounds.get(*index).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        names.type_args = parameters
             .into_iter()
             .map(|(name, index)| (name, arguments[index].clone()))
             .collect();
+        drop(schemes);
         function.sig.generics = syn::Generics::default();
         let (params, signature) = lower_fn_signature(&function, &names)?;
         let symbol = instance_symbol(&key);
@@ -164,7 +206,7 @@ fn lower_graph(
         }
         let lowered = lower_fact(
             &function,
-            &owner.source_file,
+            &location.file,
             &names,
             &symbol,
             params,
@@ -253,7 +295,7 @@ pub(super) fn visible_names<'a>(
     names
 }
 
-fn resolve<'a>(
+pub(super) fn resolve<'a>(
     names: &'a BTreeMap<String, String>,
     path: &str,
     span: Span,
@@ -267,10 +309,7 @@ fn resolve<'a>(
     }
 }
 
-fn parameters(generics: &syn::Generics) -> LoweringResult<BTreeMap<String, usize>> {
-    if generics.where_clause.is_some() {
-        return Err(vec![unsupported("where clause", generics.span())]);
-    }
+pub(super) fn parameters(generics: &syn::Generics) -> LoweringResult<BTreeMap<String, usize>> {
     let mut params = BTreeMap::new();
     for (index, param) in generics.params.iter().enumerate() {
         let syn::GenericParam::Type(param) = param else {
@@ -284,9 +323,9 @@ fn parameters(generics: &syn::Generics) -> LoweringResult<BTreeMap<String, usize
         if !errors.is_empty() {
             return Err(errors);
         }
-        if !param.bounds.is_empty() || param.default.is_some() {
+        if param.default.is_some() {
             return Err(vec![unsupported(
-                "generic bounds or defaults",
+                "generic default type arguments",
                 param.span(),
             )]);
         }
@@ -329,7 +368,7 @@ fn type_arguments(arguments: &syn::PathArguments) -> LoweringResult<Vec<&Type>> 
         .collect()
 }
 
-fn pattern(
+pub(super) fn pattern(
     ty: &Type,
     names: &Names,
     params: &BTreeMap<String, usize>,
@@ -348,7 +387,8 @@ fn pattern(
             if let Some(index) = params.get(&base).filter(|_| args.is_none()) {
                 return Ok(TypePattern::Parameter(*index));
             }
-            if let Some(id) = resolve(&names.generic_types, &base, ty.span())? {
+            let base = names.scoped_path(&base, ty.span())?;
+            if let Some(id) = names.resolve(&names.generic_types, &base, ty.span())? {
                 let args = args
                     .ok_or_else(|| vec![unsupported_shape("missing type arguments", ty.span())])?;
                 let args = args
@@ -363,6 +403,7 @@ fn pattern(
 }
 
 impl GenericGraph {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn declare(
         &self,
         names: &Names,
@@ -370,9 +411,20 @@ impl GenericGraph {
         functions: &BTreeMap<String, ItemFn>,
         ordinary_types: &BTreeMap<String, Vec<TypeItem>>,
         ordinary_functions: &BTreeMap<String, ItemFn>,
+        locations: &BTreeMap<String, Location>,
         interface: &mut PublicInterface,
     ) -> LoweringResult<()> {
+        let mut names = names.clone();
         for (name, item) in structs {
+            names.module.clone_from(&locations[name].module);
+            if item.generics.where_clause.is_some()
+                || item
+                    .generics
+                    .type_params()
+                    .any(|param| !param.bounds.is_empty())
+            {
+                return Err(vec![unsupported("generic struct bounds", item.span())]);
+            }
             if ordinary_types.contains_key(name) {
                 return Err(vec![unsupported_shape(
                     format!("duplicate type '{name}'"),
@@ -402,7 +454,7 @@ impl GenericGraph {
                     }
                     Ok((
                         field.ident.as_ref().unwrap().to_string(),
-                        pattern(&field.ty, names, &params)?,
+                        pattern(&field.ty, &names, &params)?,
                         is_public(&field.vis),
                     ))
                 })
@@ -410,7 +462,7 @@ impl GenericGraph {
             let id = names.generic_types[name].clone();
             let signature = GenericStructSignature {
                 parameters: params.len(),
-                public: is_public(&item.vis),
+                public: names.published(&item.vis),
                 fields,
             };
             if signature.public {
@@ -421,6 +473,7 @@ impl GenericGraph {
             self.structs.borrow_mut().insert(id, signature);
         }
         for (name, item) in functions {
+            names.module.clone_from(&locations[name].module);
             let params = parameters(&item.sig.generics)?;
             if name == "main" || ordinary_functions.contains_key(name) {
                 return Err(vec![unsupported_shape(
@@ -436,22 +489,23 @@ impl GenericGraph {
                 .map(|arg| match arg {
                     FnArg::Typed(arg) => {
                         binding_name(&arg.pat)?;
-                        pattern(&arg.ty, names, &params)
+                        pattern(&arg.ty, &names, &params)
                     }
                     _ => Err(vec![unsupported("generic receiver", arg.span())]),
                 })
                 .collect::<Result<_, _>>()?;
             let result = match &item.sig.output {
                 ReturnType::Default => TypePattern::Concrete(ValueType::Unit),
-                ReturnType::Type(_, ty) => pattern(ty, names, &params)?,
+                ReturnType::Type(_, ty) => pattern(ty, &names, &params)?,
             };
             let signature = GenericFunctionSignature {
                 parameters: params.len(),
+                bounds: traits::bounds(&item.sig.generics, &names, &params)?,
                 inputs,
                 result,
             };
             let id = names.generic_functions[name].clone();
-            if is_public(&item.vis) {
+            if names.published(&item.vis) {
                 interface
                     .generic_functions
                     .insert(id.clone(), signature.clone());
@@ -500,11 +554,21 @@ impl GenericGraph {
             Ok(())
         }
 
+        self.traits.include_public_schemes(interface);
         let available = self.structs.borrow();
         let roots = interface
             .generic_functions
             .values()
             .flat_map(|scheme| scheme.inputs.iter().chain(std::iter::once(&scheme.result)))
+            .chain(
+                interface
+                    .traits
+                    .values()
+                    .flat_map(|declaration| &declaration.methods)
+                    .flat_map(|(_, scheme)| {
+                        scheme.inputs.iter().chain(std::iter::once(&scheme.result))
+                    }),
+            )
             .chain(
                 interface
                     .generic_structs
@@ -551,7 +615,7 @@ impl GenericGraph {
         available.private.extend(layouts.private.iter().cloned());
     }
 
-    fn apply(
+    pub(super) fn apply(
         &self,
         pattern: &TypePattern,
         params: &[Option<ValueType>],
@@ -680,6 +744,9 @@ impl GenericGraph {
         caller: &str,
         span: Span,
     ) -> LoweringResult<String> {
+        for (ty, bounds) in types.iter().zip(&self.functions.borrow()[id].bounds) {
+            self.traits.check_bounds(ty, bounds, span)?;
+        }
         let key = InstantiationKey {
             declaration_id: id.into(),
             type_arguments: types.iter().map(type_id).collect(),
@@ -760,7 +827,8 @@ pub(super) fn concrete_type_path(
     {
         return Ok(None);
     }
-    let Some(id) = resolve(&names.generic_types, &base, path.span())? else {
+    let base = names.scoped_path(&base, path.span())?;
+    let Some(id) = names.resolve(&names.generic_types, &base, path.span())? else {
         return Ok(None);
     };
     let args = args.ok_or_else(|| {
@@ -865,7 +933,11 @@ pub(super) fn call(
     {
         return Ok(None);
     }
-    let Some(id) = resolve(&ctx.names.generic_functions, &base, span)? else {
+    let base = ctx.names.scoped_path(&base, span)?;
+    let Some(id) = ctx
+        .names
+        .resolve(&ctx.names.generic_functions, &base, span)?
+    else {
         return Ok(None);
     };
     let signature = graph.functions.borrow()[id].clone();
@@ -918,7 +990,8 @@ pub(super) fn structure_literal(
     {
         return Ok(None);
     }
-    let Some(id) = resolve(&ctx.names.generic_types, &base, span)? else {
+    let base = ctx.names.scoped_path(&base, span)?;
+    let Some(id) = ctx.names.resolve(&ctx.names.generic_types, &base, span)? else {
         return Ok(None);
     };
     let signature = graph.structs.borrow()[id].clone();
@@ -937,7 +1010,7 @@ pub(super) fn structure_literal(
     let mut names = Vec::new();
     let mut operands = Vec::new();
     let local = id
-        .rsplit_once("::")
+        .split_once("::")
         .is_some_and(|(owner, _)| owner == ctx.names.unit);
     for field in &literal.fields {
         let syn::Member::Named(ident) = &field.member else {

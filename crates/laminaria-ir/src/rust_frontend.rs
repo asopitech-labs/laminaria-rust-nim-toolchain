@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use proc_macro2::{LineColumn, Span};
 use syn::spanned::Spanned;
@@ -21,9 +21,15 @@ use crate::types::{
 };
 
 mod generics;
+mod modules;
+mod traits;
 
-pub use generics::{lower_rust_graph, LoweredRustGraph, RustGraphModule, RustGraphUnit};
+pub use generics::{
+    lower_rust_crates, lower_rust_graph, LoweredRustGraph, RustCrateSource, RustGraphModule,
+    RustGraphUnit,
+};
 use generics::{GenericGraph, Owner};
+use modules::{ModuleScopes, SourceTree};
 
 pub(crate) fn to_source_position(lc: LineColumn) -> SourcePosition {
     // `LineColumn::column` is 0-indexed (per proc_macro2's own docs); this
@@ -97,15 +103,17 @@ pub struct LoweredRustUnit {
 #[derive(Clone, Default)]
 pub struct RustDependencyNames {
     types: BTreeSet<String>,
+    units: BTreeSet<String>,
     legacy_functions: BTreeMap<String, String>,
 }
 
 impl RustDependencyNames {
     pub fn add_dependency(&mut self, unit: &str, interface: &PublicInterface) {
+        self.units.insert(unit.into());
         self.types
             .extend(interface.layouts.types().filter_map(|ty| {
                 let id = ty.named().unwrap();
-                id.rsplit_once("::")
+                id.split_once("::")
                     .map_or(true, |(owner, _)| owner == unit)
                     .then(|| id.to_owned())
             }));
@@ -114,7 +122,7 @@ impl RustDependencyNames {
                 .generic_structs
                 .iter()
                 .filter_map(|(id, scheme)| {
-                    (scheme.public && id.rsplit_once("::").is_some_and(|(owner, _)| owner == unit))
+                    (scheme.public && id.split_once("::").is_some_and(|(owner, _)| owner == unit))
                         .then_some(id)
                 })
                 .cloned(),
@@ -238,8 +246,7 @@ fn lower(
     })?;
     lower_file(
         unit,
-        source_file,
-        &file,
+        &SourceTree::flat(source_file, file),
         requested,
         imports,
         dependency_names,
@@ -251,19 +258,13 @@ fn lower(
 
 fn lower_file<'g>(
     unit: &str,
-    source_file: &Path,
-    file: &syn::File,
+    source: &SourceTree,
     requested: Option<&[&str]>,
     imports: &PublicInterface,
     dependency_names: Option<&RustDependencyNames>,
     graph: Option<&'g GenericGraph>,
 ) -> Result<(LoweredRustUnit, Owner<'g>), Vec<LoweringError>> {
-    let mut errors = Vec::new();
-    reject_unsupported_attrs(&file.attrs, &mut errors);
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-
+    let file_span = source.files.last().unwrap().file.span();
     let mut types: BTreeMap<String, Vec<TypeItem<'_>>> = BTreeMap::new();
     let mut definitions = BTreeMap::new();
     let mut generic_functions = BTreeMap::new();
@@ -271,62 +272,97 @@ fn lower_file<'g>(
     let mut impls = Vec::new();
     let mut receiver_types = BTreeMap::new();
     let mut uses = Vec::new();
-    for item in &file.items {
-        match item {
-            Item::Fn(function) => {
-                let name = function.sig.ident.to_string();
-                if requested.is_some_and(|names| !names.contains(&name.as_str())) {
-                    continue;
-                }
-                let declarations = if graph.is_some() && !function.sig.generics.params.is_empty() {
-                    &mut generic_functions
-                } else {
-                    &mut definitions
-                };
-                if declarations
-                    .insert(name.clone(), function.clone())
-                    .is_some()
-                {
-                    return Err(vec![unsupported_shape(
-                        format!("duplicate declaration of '{name}'"),
-                        function.span(),
-                    )]);
-                }
-            }
-            Item::Struct(item) if graph.is_some() && !item.generics.params.is_empty() => {
-                let name = item.ident.to_string();
-                if generic_structs.insert(name.clone(), item).is_some() {
-                    return Err(vec![unsupported_shape(
-                        format!("duplicate declaration of '{name}'"),
-                        item.span(),
-                    )]);
-                }
-            }
-            Item::Struct(item) => types
-                .entry(item.ident.to_string())
-                .or_default()
-                .push(TypeItem::Struct(item)),
-            Item::Enum(item) => types
-                .entry(item.ident.to_string())
-                .or_default()
-                .push(TypeItem::Enum(item)),
-            Item::Use(item) => uses.push(item),
-            Item::Impl(item) if requested.is_none() => impls.push(item),
-            other if requested.is_none() => {
-                return Err(vec![unsupported(
-                    "unit item outside the owned subset",
-                    other.span(),
-                )]);
-            }
-            _ => {}
+    let mut trait_items = BTreeMap::new();
+    let mut locations = BTreeMap::new();
+    for module in &source.files {
+        let mut errors = Vec::new();
+        reject_unsupported_attrs(&module.file.attrs, &mut errors);
+        if !errors.is_empty() {
+            return Err(errors);
         }
+        let location = Location {
+            module: module.name.clone(),
+            file: module.path.clone(),
+        };
+        let key = |ident: &syn::Ident| owned_name(&module.name, &ident.to_string());
+        for item in &module.file.items {
+            match item {
+                Item::Fn(function) => {
+                    let name = key(&function.sig.ident);
+                    if requested.is_some_and(|names| !names.contains(&name.as_str())) {
+                        continue;
+                    }
+                    let declarations =
+                        if graph.is_some() && !function.sig.generics.params.is_empty() {
+                            &mut generic_functions
+                        } else {
+                            &mut definitions
+                        };
+                    locations.insert(name.clone(), location.clone());
+                    if declarations
+                        .insert(name.clone(), function.clone())
+                        .is_some()
+                    {
+                        return Err(vec![unsupported_shape(
+                            format!("duplicate declaration of '{name}'"),
+                            function.span(),
+                        )]);
+                    }
+                }
+                Item::Struct(item) if graph.is_some() && !item.generics.params.is_empty() => {
+                    let name = key(&item.ident);
+                    locations.insert(name.clone(), location.clone());
+                    if generic_structs.insert(name.clone(), item).is_some() {
+                        return Err(vec![unsupported_shape(
+                            format!("duplicate declaration of '{name}'"),
+                            item.span(),
+                        )]);
+                    }
+                }
+                Item::Struct(item) => {
+                    let name = key(&item.ident);
+                    locations.insert(name.clone(), location.clone());
+                    types.entry(name).or_default().push(TypeItem::Struct(item));
+                }
+                Item::Enum(item) => {
+                    let name = key(&item.ident);
+                    locations.insert(name.clone(), location.clone());
+                    types.entry(name).or_default().push(TypeItem::Enum(item));
+                }
+                Item::Trait(item) if graph.is_some() => {
+                    let name = key(&item.ident);
+                    locations.insert(name.clone(), location.clone());
+                    if trait_items.insert(name.clone(), item).is_some() {
+                        return Err(vec![unsupported_shape(
+                            format!("duplicate trait '{name}'"),
+                            item.span(),
+                        )]);
+                    }
+                }
+                Item::Use(item) => uses.push((module.name.as_str(), item)),
+                Item::Impl(item) if requested.is_none() => impls.push((location.clone(), item)),
+                other if requested.is_none() => {
+                    return Err(vec![unsupported(
+                        "unit item outside the owned subset",
+                        other.span(),
+                    )]);
+                }
+                _ => {}
+            }
+        }
+    }
+    if source.scopes.is_some() && source.entry_point && !definitions.contains_key("main") {
+        return Err(vec![unsupported_shape(
+            "binary has no root main function",
+            file_span,
+        )]);
     }
     if let Some(names) = requested {
         for name in names {
             if !definitions.contains_key(*name) {
                 return Err(vec![unsupported_shape(
                     format!("requested function '{name}' is not declared in this file"),
-                    file.span(),
+                    file_span,
                 )]);
             }
         }
@@ -348,7 +384,7 @@ fn lower_file<'g>(
         local_functions: definitions
             .keys()
             .map(|name| {
-                let symbol = if name == "main" || requested.is_some() {
+                let symbol = if (name == "main" && source.entry_point) || requested.is_some() {
                     name.clone()
                 } else {
                     owned_name(unit, name)
@@ -387,11 +423,33 @@ fn lower_file<'g>(
             imports.generic_functions.keys(),
         ),
         type_args: BTreeMap::new(),
+        module: String::new(),
+        scopes: source.scopes.clone(),
+        module_uses: BTreeMap::new(),
+        traits: generics::visible_names(
+            unit,
+            trait_items.keys(),
+            imports.traits.iter().filter_map(|(id, declaration)| {
+                (declaration.public
+                    && id.split_once("::").is_some_and(|(owner, _)| {
+                        dependency_names.is_some_and(|scope| scope.units.contains(owner))
+                    }))
+                .then_some(id)
+            }),
+        ),
+        type_bounds: BTreeMap::new(),
     };
-    for item in uses {
+    for (module, item) in uses {
+        names.module = module.into();
         names.add_use(item, requested.is_some())?;
     }
     let mut interface = PublicInterface::default();
+    if let Some(graph) = graph {
+        for (name, item) in trait_items {
+            names.module.clone_from(&locations[&name].module);
+            graph.traits.declare(&names, &name, item, &mut interface)?;
+        }
+    }
     if let Some(graph) = graph {
         graph.declare(
             &names,
@@ -399,23 +457,24 @@ fn lower_file<'g>(
             &generic_functions,
             &types,
             &definitions,
+            &locations,
             &mut interface,
         )?;
     }
-    for item in impls {
+    for (location, item) in impls {
+        names.module.clone_from(&location.module);
         let mut errors = Vec::new();
         reject_unsupported_attrs(&item.attrs, &mut errors);
         if !errors.is_empty() {
             return Err(errors);
         }
-        if item.trait_.is_some()
-            || item.unsafety.is_some()
+        if item.unsafety.is_some()
             || item.defaultness.is_some()
             || !item.generics.params.is_empty()
             || item.generics.where_clause.is_some()
         {
             return Err(vec![unsupported(
-                "impl outside the inherent subset",
+                "generic, unsafe, or default impl",
                 item.span(),
             )]);
         }
@@ -425,10 +484,25 @@ fn lower_file<'g>(
             .filter(|id| names.is_local_type(id))
             .ok_or_else(|| {
                 vec![unsupported_shape(
-                    "inherent impl requires a local named type",
+                    "impl requires a local named type",
                     item.self_ty.span(),
                 )]
             })?;
+        let trait_impl = if let Some((negation, path, _)) = &item.trait_ {
+            let graph = graph.filter(|_| negation.is_none()).ok_or_else(|| {
+                vec![unsupported(
+                    "trait impl outside the source graph subset",
+                    item.span(),
+                )]
+            })?;
+            Some(
+                graph
+                    .traits
+                    .implementation(&names, &ty, path, item, &mut interface)?,
+            )
+        } else {
+            None
+        };
         for member in &item.items {
             let syn::ImplItem::Fn(method) = member else {
                 return Err(vec![unsupported(
@@ -439,13 +513,12 @@ fn lower_file<'g>(
             if method.defaultness.is_some() {
                 return Err(vec![unsupported("default method", method.span())]);
             }
-            let symbol = format!("{id}::{}", method.sig.ident);
-            let function = ItemFn {
-                attrs: method.attrs.clone(),
-                vis: method.vis.clone(),
-                sig: method.sig.clone(),
-                block: Box::new(method.block.clone()),
+            let symbol = if let Some(trait_id) = &trait_impl {
+                traits::method_symbol(id, trait_id, &method.sig.ident.to_string())
+            } else {
+                format!("{id}::{}", method.sig.ident)
             };
+            let function = traits::impl_function(method);
             if definitions.insert(symbol.clone(), function).is_some() {
                 return Err(vec![unsupported_shape(
                     format!("duplicate declaration of '{symbol}'"),
@@ -453,9 +526,10 @@ fn lower_file<'g>(
                 )]);
             }
             names.local_functions.insert(symbol.clone(), symbol.clone());
-            if method.sig.receiver().is_some() {
+            if trait_impl.is_none() && method.sig.receiver().is_some() {
                 names.methods.insert(symbol.clone());
             }
+            locations.insert(symbol.clone(), location.clone());
             receiver_types.insert(symbol, ty.clone());
         }
     }
@@ -481,6 +555,7 @@ fn lower_file<'g>(
         if !processed.insert(name.clone()) {
             continue;
         }
+        names.module.clone_from(&locations[&name].module);
         let ty = &names.local_types[&name];
         let id = ty.named().unwrap();
         let item = items[0];
@@ -507,7 +582,7 @@ fn lower_file<'g>(
                 referenced.visit_item_enum(item);
             }
         }
-        if is_public(item.visibility()) {
+        if names.published(item.visibility()) {
             public_types.push(ty.clone());
         } else {
             layouts.private.insert(id.to_owned());
@@ -517,6 +592,7 @@ fn lower_file<'g>(
     let mut signatures = imports.functions.clone();
     let mut parameters = BTreeMap::new();
     for (name, function) in &definitions {
+        names.module.clone_from(&locations[name].module);
         names.self_type = receiver_types.get(name).cloned();
         let (params, signature) = lower_fn_signature(function, &names)?;
         let symbol = &names.local_functions[name];
@@ -546,18 +622,20 @@ fn lower_file<'g>(
             .cloned()
             .collect::<Vec<_>>();
         for ty in needed {
-            graph.include(&ty, &mut layouts, file.span())?;
+            graph.include(&ty, &mut layouts, file_span)?;
         }
         graph.record_layouts(&layouts);
     }
     let mut functions = BTreeMap::new();
     for (name, function) in definitions {
+        let location = &locations[&name];
+        names.module.clone_from(&location.module);
         names.self_type = receiver_types.get(&name).cloned();
         let symbol = &names.local_functions[&name];
         let params = parameters.remove(&name).unwrap();
         let fact = lower_fact(
             &function,
-            source_file,
+            &location.file,
             &names,
             symbol,
             params,
@@ -568,7 +646,7 @@ fn lower_file<'g>(
             signatures.insert(symbol, signature);
         }
         layouts = fact.layouts.unwrap_or(layouts);
-        if is_public(&function.vis) {
+        if names.published(&function.vis) {
             interface
                 .functions
                 .insert(symbol.clone(), fact.function.signature());
@@ -584,7 +662,7 @@ fn lower_file<'g>(
     crate::validate::validate_module(&program, &external).map_err(|error| {
         vec![LoweringError::PostconditionViolated {
             detail: error.to_string(),
-            span: to_provenance(source_file, file.span()).span,
+            span: to_provenance(&source.root, file_span).span,
         }]
     })?;
     for ty in public_types
@@ -594,17 +672,17 @@ fn lower_file<'g>(
         interface
             .layouts
             .include(ty, &program.layouts)
-            .map_err(|error| vec![unsupported_shape(error, file.span())])?;
+            .map_err(|error| vec![unsupported_shape(error, file_span)])?;
     }
     if let Some(graph) = graph {
-        graph.include_public_schemes(&mut interface, &program.layouts, file.span())?;
+        graph.include_public_schemes(&mut interface, &program.layouts, file_span)?;
     }
     names.self_type = None;
     Ok((
         LoweredRustUnit { program, interface },
         Owner {
             names,
-            source_file: source_file.to_owned(),
+            locations,
             signatures,
             templates: generic_functions,
         },
@@ -635,6 +713,19 @@ fn lower_fact(
             .map(|(i, name)| (name.clone(), i))
             .collect(),
         locals: BTreeMap::new(),
+        param_origins: function
+            .sig
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, arg)| {
+                let FnArg::Typed(arg) = arg else {
+                    return None;
+                };
+                Some((index, traits::type_parameter(&arg.ty, names)?))
+            })
+            .collect(),
+        local_origins: BTreeMap::new(),
         mutable_params: function
             .sig
             .inputs
@@ -741,6 +832,12 @@ fn path_name(path: &syn::Path) -> Result<String, Vec<LoweringError>> {
 }
 
 #[derive(Clone)]
+struct Location {
+    module: String,
+    file: PathBuf,
+}
+
+#[derive(Clone)]
 struct Names<'a> {
     unit: String,
     local_types: BTreeMap<String, ValueType>,
@@ -756,26 +853,154 @@ struct Names<'a> {
     generic_types: BTreeMap<String, String>,
     generic_functions: BTreeMap<String, String>,
     type_args: BTreeMap<String, ValueType>,
+    type_bounds: BTreeMap<String, BTreeSet<String>>,
+    traits: BTreeMap<String, String>,
+    module: String,
+    scopes: Option<std::sync::Arc<ModuleScopes>>,
+    module_uses: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Names<'_> {
+    fn published(&self, visibility: &syn::Visibility) -> bool {
+        is_public(visibility)
+            && self
+                .scopes
+                .as_ref()
+                .map_or(true, |scopes| scopes.public(&self.module))
+    }
+
+    fn scoped_path<'p>(
+        &self,
+        path: &'p str,
+        span: Span,
+    ) -> Result<Cow<'p, str>, Vec<LoweringError>> {
+        match &self.scopes {
+            Some(scopes)
+                if !matches!(path, "i32" | "i64" | "bool" | "Self")
+                    && !path.starts_with("Self::")
+                    && !self.type_args.contains_key(path) =>
+            {
+                let empty = BTreeMap::new();
+                scopes
+                    .path(
+                        &self.unit,
+                        &self.module,
+                        self.module_uses.get(&self.module).unwrap_or(&empty),
+                        path,
+                        span,
+                    )
+                    .map(Cow::Owned)
+            }
+            _ => Ok(Cow::Borrowed(path)),
+        }
+    }
+
+    fn resolve<'n>(
+        &self,
+        keys: &'n BTreeMap<String, String>,
+        path: &str,
+        span: Span,
+    ) -> Result<Option<&'n String>, Vec<LoweringError>> {
+        if self.scopes.is_some() {
+            Ok(path.contains("::").then(|| keys.get(path)).flatten())
+        } else {
+            generics::resolve(keys, path, span)
+        }
+    }
+
+    fn visible_traits(&self) -> BTreeSet<String> {
+        let local = self
+            .traits
+            .iter()
+            .filter(|(key, id)| {
+                if self.scopes.is_some() {
+                    id.split_once("::").is_some_and(|(owner, item)| {
+                        owner == self.unit
+                            && item.rsplit_once("::").map_or("", |(parent, _)| parent)
+                                == self.module
+                    })
+                } else {
+                    *key != *id
+                }
+            })
+            .map(|(_, id)| id);
+        let imports = self
+            .module_uses
+            .get(&self.module)
+            .into_iter()
+            .flat_map(|uses| uses.values())
+            .filter(|id| self.traits.contains_key(*id));
+        local.chain(imports).cloned().collect()
+    }
+
+    fn local_key<'p>(&self, id: &'p str) -> &'p str {
+        id.split_once("::")
+            .filter(|(owner, _)| *owner == self.unit)
+            .map_or(id, |(_, name)| name)
+    }
+
     fn is_local_type(&self, id: &str) -> bool {
         if let Some((base, _)) = id.split_once('<') {
-            return self
-                .generic_types
-                .get(short_name(base))
-                .is_some_and(|local| local == base)
-                && base
-                    .rsplit_once("::")
-                    .is_some_and(|(owner, _)| owner == self.unit);
+            return base
+                .split_once("::")
+                .is_some_and(|(owner, _)| owner == self.unit)
+                && self
+                    .generic_types
+                    .get(base)
+                    .is_some_and(|local| local == base);
         }
         self.local_types
-            .get(short_name(id))
+            .get(self.local_key(id))
             .and_then(ValueType::named)
             == Some(id)
     }
 
     fn add_use(&mut self, item: &syn::ItemUse, selective: bool) -> Result<(), Vec<LoweringError>> {
+        if let Some(scopes) = &self.scopes {
+            let mut errors = Vec::new();
+            reject_unsupported_attrs(&item.attrs, &mut errors);
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            let (path, alias) = modules::simple_import(item)?;
+            let id = self.scoped_path(&path, item.span())?.into_owned();
+            if !scopes.importable(&self.unit, &id)
+                && !self.imported_types.contains_key(&id)
+                && self.external_function(&id).is_none()
+                && !self.generic_types.contains_key(&id)
+                && !self.generic_functions.contains_key(&id)
+                && !self.traits.contains_key(&id)
+                && !self
+                    .imported_types
+                    .keys()
+                    .chain(self.imported_functions.keys())
+                    .chain(self.generic_types.keys())
+                    .chain(self.generic_functions.keys())
+                    .chain(self.traits.keys())
+                    .any(|name| {
+                        name.strip_prefix(&id)
+                            .is_some_and(|suffix| suffix.starts_with("::"))
+                    })
+            {
+                return Err(vec![unsupported_shape(
+                    format!("unknown or private import '{path}'"),
+                    item.span(),
+                )]);
+            }
+            if self
+                .module_uses
+                .entry(self.module.clone())
+                .or_default()
+                .insert(alias.clone(), id)
+                .is_some()
+            {
+                return Err(vec![unsupported_shape(
+                    format!("duplicate import '{alias}'"),
+                    item.span(),
+                )]);
+            }
+            return Ok(());
+        }
         let import = match &item.tree {
             syn::UseTree::Path(path)
                 if item.leading_colon.is_none()
@@ -804,7 +1029,13 @@ impl Names<'_> {
         let function = self.external_function(&id).cloned();
         let generic_ty = self.generic_types.get(&id).cloned();
         let generic_fn = self.generic_functions.get(&id).cloned();
-        if ty.is_none() && function.is_none() && generic_ty.is_none() && generic_fn.is_none() {
+        let trait_id = self.traits.get(&id).cloned();
+        if ty.is_none()
+            && function.is_none()
+            && generic_ty.is_none()
+            && generic_fn.is_none()
+            && trait_id.is_none()
+        {
             if selective {
                 return Ok(());
             }
@@ -819,6 +1050,7 @@ impl Names<'_> {
             return Err(errors);
         }
         for (found, aliases, local) in [
+            (trait_id, &mut self.traits, false),
             (
                 generic_ty,
                 &mut self.generic_types,
@@ -873,7 +1105,9 @@ impl Names<'_> {
         if let Some(ty) = self.type_args.get(path) {
             return Ok(ty.clone());
         }
-        let local = self.local_types.get(short_name(path));
+        let path = self.scoped_path(path, span)?;
+        let path = path.as_ref();
+        let local = self.local_types.get(self.local_key(path));
         let found = if path.contains("::") {
             if local.and_then(ValueType::named) == Some(path) {
                 local
@@ -882,9 +1116,11 @@ impl Names<'_> {
             }
         } else if let Some(ty) = local.or_else(|| self.type_uses.get(path)) {
             Some(ty)
-        } else {
+        } else if self.scopes.is_none() {
             unique_import(self.imported_types.keys(), path, span)?
                 .map(|id| &self.imported_types[id])
+        } else {
+            None
         };
         found.cloned().ok_or_else(|| {
             vec![unsupported_shape(
@@ -901,16 +1137,15 @@ impl Names<'_> {
             .or_else(|| self.dependency_names.as_ref()?.legacy_functions.get(path))
     }
 
-    fn local_enum_prefix(&self, path: &str) -> bool {
+    fn local_enum_prefix(&self, path: &str, span: Span) -> bool {
         let Some((prefix, _)) = path.rsplit_once("::") else {
             return false;
         };
-        matches!(
-            self.local_types
-                .get(prefix)
-                .or_else(|| self.type_uses.get(prefix)),
-            Some(ValueType::Enum(_))
-        ) || matches!(self.local_types.get(short_name(prefix)), Some(ValueType::Enum(id)) if id == prefix)
+        if self.scopes.is_none() && matches!(self.type_uses.get(prefix), Some(ValueType::Enum(_))) {
+            return true;
+        }
+        self.ty(prefix, span)
+            .is_ok_and(|ty| matches!(ty, ValueType::Enum(id) if self.is_local_type(&id)))
     }
 
     fn function(&self, path: &str, span: Span) -> Result<Option<String>, Vec<LoweringError>> {
@@ -926,23 +1161,32 @@ impl Names<'_> {
                 }
             }
         }
-        let local = self.local_functions.get(short_name(path));
-        let found = if let Some((unit, _)) = path.rsplit_once("::") {
-            local.filter(|_| unit == self.unit).or_else(|| {
-                (!unit.contains("::"))
-                    .then(|| self.external_function(path))
-                    .flatten()
-            })
-        } else if let Some(id) = local.or_else(|| self.function_uses.get(path)) {
+        let normalized = self.scoped_path(path, span)?;
+        let name = normalized.as_ref();
+        let found = if name.contains("::") {
+            self.local_functions
+                .get(self.local_key(name))
+                .filter(|_| {
+                    name.split_once("::")
+                        .is_some_and(|(owner, _)| owner == self.unit)
+                })
+                .or_else(|| self.external_function(name))
+        } else if let Some(id) = self
+            .local_functions
+            .get(name)
+            .or_else(|| self.function_uses.get(name))
+        {
             Some(id)
-        } else {
+        } else if self.scopes.is_none() {
             unique_import(
                 self.imported_functions
                     .keys()
                     .filter(|id| id.matches("::").count() <= 1),
-                path,
+                name,
                 span,
             )?
+        } else {
+            None
         };
         Ok(found.cloned())
     }
@@ -1231,6 +1475,8 @@ struct Ctx<'a> {
     params: BTreeMap<String, usize>,
     locals: BTreeMap<String, LocalId>,
     next_local: u32,
+    param_origins: BTreeMap<usize, String>,
+    local_origins: BTreeMap<LocalId, String>,
     mutable_params: BTreeSet<usize>,
     mutable_locals: BTreeSet<LocalId>,
     names: &'a Names<'a>,
@@ -1284,7 +1530,17 @@ impl Ctx<'_> {
             .map_err(|err| vec![unsupported_shape(err.to_string(), span)])
     }
 
+    fn type_parameter(&self, expr: &Expr) -> Option<&str> {
+        match expr {
+            Expr::Param(index, _) => self.param_origins.get(index).map(String::as_str),
+            Expr::Local(index, _) => self.local_origins.get(index).map(String::as_str),
+            Expr::Borrow(inner, ..) | Expr::Deref(inner, _) => self.type_parameter(inner),
+            _ => None,
+        }
+    }
+
     fn restore_local(&mut self, name: String, id: LocalId, previous: Option<LocalId>) {
+        self.local_origins.remove(&id);
         self.mutable_locals.remove(&id);
         self.types.locals.remove(&id);
         if let Some(previous) = previous {
@@ -1408,6 +1664,13 @@ fn lower_block(
                 }
                 let id = LocalId(ctx.next_local);
                 ctx.next_local += 1;
+                let origin = match &local.pat {
+                    Pat::Type(typed) => traits::type_parameter(&typed.ty, ctx.names),
+                    _ => ctx.type_parameter(&value).map(str::to_owned),
+                };
+                if let Some(origin) = origin {
+                    ctx.local_origins.insert(id, origin);
+                }
                 let previous = ctx.locals.insert(name.clone(), id);
                 ctx.types.locals.insert(id, ty);
                 if mutable_binding(pat) {
@@ -1728,10 +1991,38 @@ fn lower_expr(
             };
             let receiver = lower_expr(&call.receiver, ctx, receiver_hint)?;
             let ty = ctx.type_of(&receiver, call.receiver.span())?;
-            if let Some(id) = ty.referent().named() {
-                let symbol = format!("{id}::{method}");
-                if ctx.names.methods.contains(&symbol) && call.turbofish.is_none() {
+            let type_parameter = ctx.type_parameter(&receiver).map(str::to_owned);
+            let inherent = if type_parameter.is_none() {
+                ty.referent()
+                    .named()
+                    .map(|id| format!("{id}::{method}"))
+                    .filter(|symbol| ctx.names.methods.contains(symbol))
+            } else {
+                None
+            };
+            if call.turbofish.is_none() {
+                let resolved = if let Some(symbol) = inherent {
                     let signature = ctx.signature(&symbol, span)?;
+                    Some((symbol, signature))
+                } else if let Some(graph) = ctx.names.graph {
+                    graph.traits.dispatch(
+                        ctx.names,
+                        type_parameter.as_deref(),
+                        ty.referent(),
+                        &method,
+                        span,
+                    )?
+                } else {
+                    None
+                };
+                if let Some((symbol, signature)) = resolved {
+                    for ty in signature.types() {
+                        ctx.load_layout(ty, span)?;
+                    }
+                    ctx.types
+                        .signatures
+                        .to_mut()
+                        .insert(symbol.clone(), signature.clone());
                     let Some((receiver_type, params)) = signature.params.split_first() else {
                         return Err(vec![unsupported_shape(
                             format!("missing receiver for '{symbol}'"),
@@ -1742,7 +2033,9 @@ fn lower_expr(
                     let receiver = match receiver_type {
                         ValueType::Ref { mutable, .. } if *receiver_type != ty => {
                             let place = if matches!(ty, ValueType::Ref { .. }) {
-                                Expr::Deref(Box::new(receiver), provenance.clone())
+                                let place = Expr::Deref(Box::new(receiver), provenance.clone());
+                                ctx.place(&place, *mutable, span)?;
+                                place
                             } else if !mutable && ctx.place(&receiver, false, span).is_err() {
                                 let local = LocalId(ctx.next_local);
                                 ctx.next_local += 1;
@@ -1770,6 +2063,12 @@ fn lower_expr(
                         call
                     });
                 }
+            }
+            if let Some(param) = type_parameter {
+                return Err(vec![unsupported_shape(
+                    format!("no trait bound on '{param}' provides method '{method}'"),
+                    span,
+                )]);
             }
             if call.args.len() != 1 || call.turbofish.is_some() {
                 return Err(vec![unsupported_shape(
@@ -1805,7 +2104,7 @@ fn lower_expr(
                     span,
                 )]);
             }
-            if ctx.names.local_enum_prefix(&name) {
+            if ctx.names.local_enum_prefix(&name, span) {
                 return lower_variant(&name, Some(&call.args), ctx, provenance, span);
             }
             let Some(symbol) = ctx.names.function(&name, span)? else {
