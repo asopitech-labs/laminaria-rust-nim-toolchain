@@ -116,10 +116,10 @@ jobs:
       # via `nim c`, so Nim must already be on PATH before `cargo test`
       # runs, not only before the later Nim-fixture steps that used to
       # be the only consumer of this step.
-      - name: Install Nim
+      - name: Install Nim and Linux LLVM 14 test tools
         run: |
           if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
-            sudo apt-get update && sudo apt-get install -y nim
+            sudo apt-get update && sudo apt-get install -y nim llvm-14 clang-14 lld-14
           else
             brew install nim
           fi

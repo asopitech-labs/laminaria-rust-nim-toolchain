@@ -372,6 +372,164 @@ fn publish(cas: &Path, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Source and selected definitions for one A9 unit. Serialize this as the
+/// unit body. The interface is serialized separately as a map from exported
+/// names to their i32 parameter counts.
+#[cfg(target_os = "linux")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct LlvmSource {
+    pub language: LlvmSourceLanguage,
+    pub source: String,
+    pub definitions: Vec<String>,
+    /// Signatures selected by A7 for the concrete symbols used in this body.
+    #[serde(default)]
+    pub instantiation_imports: BTreeMap<String, usize>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum LlvmSourceLanguage {
+    Rust,
+    Nim,
+}
+
+/// A10 uses LLVM 14's native tools. A12 uses clang as the link driver for the
+/// host CRT and libc, with the selected ld.lld as its linker.
+#[cfg(target_os = "linux")]
+pub struct LlvmIrBackend {
+    pub llvm_bin: PathBuf,
+    pub scratch: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl LlvmIrBackend {
+    fn lower(
+        body: &[u8],
+        exports: Option<BTreeMap<String, usize>>,
+        interfaces: &[&[u8]],
+    ) -> io::Result<laminaria_ir::llvm_ir_target::LoweredModule> {
+        use laminaria_ir::{llvm_ir_target::LoweredModule, nim_frontend, rust_frontend};
+
+        let source: LlvmSource = serde_json::from_slice(body)?;
+        let mut imports = source.instantiation_imports;
+        for interface in interfaces {
+            for (name, arity) in serde_json::from_slice::<BTreeMap<String, usize>>(interface)? {
+                if imports.insert(name.clone(), arity).is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("multiple import owners for {name}"),
+                    ));
+                }
+            }
+        }
+        let definitions = source
+            .definitions
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let program = match source.language {
+            LlvmSourceLanguage::Rust => rust_frontend::lower_rust_source_with_externals(
+                Path::new("unit.rs"),
+                &source.source,
+                &definitions,
+                &imports,
+            ),
+            LlvmSourceLanguage::Nim => nim_frontend::lower_nim_source_with_externals(
+                Path::new("unit.nim"),
+                &source.source,
+                &definitions,
+                &imports,
+            ),
+        }
+        .map_err(|diagnostics| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{diagnostics:?}"))
+        })?;
+        let exports = match exports {
+            Some(exports) => {
+                for (name, arity) in &exports {
+                    if program.functions.get(name).map(|fact| fact.params.len()) != Some(*arity) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("definition of {name} does not match its published signature"),
+                        ));
+                    }
+                }
+                exports.into_keys().collect()
+            }
+            // A prepared instantiation names its A11 exports in its source.
+            None => program.functions.keys().cloned().collect(),
+        };
+        Ok(LoweredModule {
+            program,
+            exports,
+            imports,
+        })
+    }
+
+    fn codegen(&self, module: laminaria_ir::llvm_ir_target::LoweredModule) -> io::Result<Scratch> {
+        let scratch = Scratch::new(&self.scratch)?;
+        fs::write(scratch.0.join("unit.ll"), module.emit_llvm_ir()?)?;
+        for (tool, args) in [
+            ("llvm-as", &["unit.ll", "-o", "unit.bc"][..]),
+            ("opt", &["-O2", "unit.bc", "-o", "optimized.bc"]),
+            (
+                "llc",
+                &[
+                    "-filetype=obj",
+                    "-relocation-model=pic",
+                    "optimized.bc",
+                    "-o",
+                    "unit.o",
+                ],
+            ),
+        ] {
+            run_command(
+                std::process::Command::new(self.llvm_bin.join(tool))
+                    .current_dir(&scratch.0)
+                    .args(args),
+            )?;
+        }
+        Ok(scratch)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl NativeBackend for LlvmIrBackend {
+    fn compile(&mut self, unit: &RustUnit<'_>, interfaces: &[&[u8]]) -> io::Result<Vec<u8>> {
+        let exports = serde_json::from_slice(unit.interface)?;
+        let scratch = self.codegen(Self::lower(unit.body, Some(exports), interfaces)?)?;
+        fs::read(scratch.0.join("unit.o"))
+    }
+
+    fn compile_instantiation(
+        &mut self,
+        _key: &InstantiationKey,
+        body: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let scratch = self.codegen(Self::lower(body, None, &[])?)?;
+        Ok((
+            fs::read(scratch.0.join("optimized.bc"))?,
+            fs::read(scratch.0.join("unit.o"))?,
+        ))
+    }
+
+    fn link(&mut self, objects: &[PathBuf]) -> io::Result<Vec<u8>> {
+        let scratch = Scratch::new(&self.scratch)?;
+        let output = scratch.0.join("linked");
+        run_command(
+            std::process::Command::new(self.llvm_bin.join("clang"))
+                .arg(format!(
+                    "--ld-path={}",
+                    self.llvm_bin.join("ld.lld").display()
+                ))
+                .args(objects)
+                .arg("-o")
+                .arg(&output),
+        )?;
+        fs::read(output)
+    }
+}
+
 /// Linux native adapter for prepared Rust source units with an explicit
 /// object ABI. Each body is a Rust crate root. It may include `interface.rs`
 /// and `dependency_N.rs` (zero-based direct dependencies) to consume the

@@ -429,12 +429,30 @@ pub fn lower_nim_source(
     source_text: &str,
     requested_functions: &[&str],
 ) -> Result<Program, Vec<Diagnostic>> {
+    lower_nim_source_with_externals(
+        source_file,
+        source_text,
+        requested_functions,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// Lowers the requested definitions and permits calls to separately owned symbols.
+pub fn lower_nim_source_with_externals(
+    source_file: &Path,
+    source_text: &str,
+    requested_functions: &[&str],
+    external_functions: &std::collections::BTreeMap<String, usize>,
+) -> Result<Program, Vec<Diagnostic>> {
     let tokens = Lexer::new(source_text)
         .tokenize()
         .map_err(|e| vec![Diagnostic::from_lowering_error(e, SourceLanguage::Nim)])?;
 
-    let declared_functions: std::collections::BTreeSet<String> =
-        requested_functions.iter().map(|s| s.to_string()).collect();
+    let declared_functions: std::collections::BTreeSet<String> = requested_functions
+        .iter()
+        .map(|s| s.to_string())
+        .chain(external_functions.keys().cloned())
+        .collect();
 
     let mut parser = Parser {
         tokens,
@@ -455,7 +473,7 @@ pub fn lower_nim_source(
         if parser.is_ident("proc") && parser.tok().indent == Some(1) {
             match parse_proc(&mut parser) {
                 Ok(fact) => {
-                    if declared_functions.contains(&fact.name) {
+                    if requested_functions.contains(&fact.name.as_str()) {
                         found.insert(fact.name.clone());
                         program.insert(fact);
                     }
@@ -503,7 +521,7 @@ pub fn lower_nim_source(
     // A live postcondition (issue #27 A2: "検証はlowering後...で行う"),
     // not merely a comment claiming this lowering's output is
     // well-formed -- see `validate::validate_program`'s own doc comment.
-    if let Err(e) = crate::validate::validate_program(&program) {
+    if let Err(e) = crate::validate::validate_module(&program, external_functions) {
         return Err(vec![Diagnostic::from_lowering_error(
             LoweringError::PostconditionViolated {
                 detail: e.to_string(),

@@ -53,6 +53,7 @@ pub mod ffi_reachability;
 pub mod foreign_discover;
 pub mod interpreter;
 pub mod invalidation;
+pub mod llvm_ir_target;
 pub mod monomorphization;
 pub mod monomorphization_invalidation_link;
 pub mod native_aarch64;

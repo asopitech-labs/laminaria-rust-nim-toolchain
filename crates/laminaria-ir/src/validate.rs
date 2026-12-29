@@ -25,7 +25,7 @@
 //! unvalidated IR? -- no such executor exists in this crate yet; issue
 //! #27's stage C is where this type will actually gate execution).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{Expr, FnFact, FnId, IntWidth, LocalId, Program, Stmt};
 
@@ -159,10 +159,34 @@ impl ValidatedProgram {
 /// を検証する"), and every condition form appears only where this subset
 /// actually has a boolean-shaped position (A2: "条件/値の区別").
 pub fn validate_program(program: &Program) -> Result<ValidatedProgram, ProgramValidationError> {
-    for (name, fact) in &program.functions {
-        validate_fn(name, fact, program)?;
-    }
+    validate_module(program, &BTreeMap::new())?;
     Ok(ValidatedProgram(program.clone()))
+}
+
+/// Check an independently compiled module using the imported i32 signatures.
+pub(crate) fn validate_module(
+    program: &Program,
+    imports: &BTreeMap<String, usize>,
+) -> Result<(), ProgramValidationError> {
+    let signatures = module_signatures(program, imports);
+    for (name, fact) in &program.functions {
+        validate_fn(name, fact, &signatures)?;
+    }
+    Ok(())
+}
+
+fn module_signatures(
+    program: &Program,
+    imports: &BTreeMap<String, usize>,
+) -> BTreeMap<String, usize> {
+    let mut signatures = imports.clone();
+    signatures.extend(
+        program
+            .functions
+            .iter()
+            .map(|(name, fact)| (name.clone(), fact.params.len())),
+    );
+    signatures
 }
 
 /// Recheck functions whose bodies or visible signatures changed. The whole
@@ -185,19 +209,24 @@ pub fn revalidate_program(
             })
         });
     let mut retained = Vec::new();
+    let signatures = module_signatures(program, &BTreeMap::new());
     for (name, fact) in &program.functions {
         if signatures_match && fact.body == old[name].body {
             retained.push(name.clone());
         } else {
-            validate_fn(name, fact, program)?;
+            validate_fn(name, fact, &signatures)?;
         }
     }
     Ok((ValidatedProgram(program.clone()), retained))
 }
 
-fn validate_fn(name: &str, fact: &FnFact, program: &Program) -> Result<(), ProgramValidationError> {
+fn validate_fn(
+    name: &str,
+    fact: &FnFact,
+    signatures: &BTreeMap<String, usize>,
+) -> Result<(), ProgramValidationError> {
     let mut bound: BTreeSet<LocalId> = BTreeSet::new();
-    validate_stmt(name, &fact.body, fact.params.len(), &mut bound, program)
+    validate_stmt(name, &fact.body, fact.params.len(), &mut bound, signatures)
 }
 
 /// Binds/unbinds `local` around `f`, mirroring
@@ -224,15 +253,15 @@ fn validate_stmt(
     stmt: &Stmt,
     param_count: usize,
     bound: &mut BTreeSet<LocalId>,
-    program: &Program,
+    signatures: &BTreeMap<String, usize>,
 ) -> Result<(), ProgramValidationError> {
     match stmt {
         Stmt::Let {
             local, value, body, ..
         } => {
-            validate_expr(fn_name, value, param_count, bound, program, false)?;
+            validate_expr(fn_name, value, param_count, bound, signatures, false)?;
             with_bound(bound, *local, |bound| {
-                validate_stmt(fn_name, body, param_count, bound, program)
+                validate_stmt(fn_name, body, param_count, bound, signatures)
             })
         }
         Stmt::If {
@@ -250,11 +279,13 @@ fn validate_stmt(
                     function: fn_name.to_string(),
                 });
             }
-            validate_expr(fn_name, cond, param_count, bound, program, true)?;
-            validate_stmt(fn_name, then, param_count, bound, program)?;
-            validate_stmt(fn_name, els, param_count, bound, program)
+            validate_expr(fn_name, cond, param_count, bound, signatures, true)?;
+            validate_stmt(fn_name, then, param_count, bound, signatures)?;
+            validate_stmt(fn_name, els, param_count, bound, signatures)
         }
-        Stmt::Return(expr, _) => validate_expr(fn_name, expr, param_count, bound, program, false),
+        Stmt::Return(expr, _) => {
+            validate_expr(fn_name, expr, param_count, bound, signatures, false)
+        }
     }
 }
 
@@ -267,7 +298,7 @@ fn validate_expr(
     expr: &Expr,
     param_count: usize,
     bound: &mut BTreeSet<LocalId>,
-    program: &Program,
+    signatures: &BTreeMap<String, usize>,
     is_condition_position: bool,
 ) -> Result<(), ProgramValidationError> {
     match expr {
@@ -304,8 +335,8 @@ fn validate_expr(
             Ok(())
         }
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
-            validate_expr(fn_name, a, param_count, bound, program, false)?;
-            validate_expr(fn_name, b, param_count, bound, program, false)
+            validate_expr(fn_name, a, param_count, bound, signatures, false)?;
+            validate_expr(fn_name, b, param_count, bound, signatures, false)
         }
         Expr::NotEqZero(inner, _) => {
             if !is_condition_position {
@@ -313,34 +344,34 @@ fn validate_expr(
                     function: fn_name.to_string(),
                 });
             }
-            validate_expr(fn_name, inner, param_count, bound, program, false)
+            validate_expr(fn_name, inner, param_count, bound, signatures, false)
         }
         Expr::Call(FnId(callee_name), args, _) => {
-            let callee = program.functions.get(callee_name).ok_or_else(|| {
+            let &arity = signatures.get(callee_name).ok_or_else(|| {
                 ProgramValidationError::UnknownCallee {
                     function: fn_name.to_string(),
                     callee: callee_name.clone(),
                 }
             })?;
-            if callee.params.len() != args.len() {
+            if arity != args.len() {
                 return Err(ProgramValidationError::ArityMismatch {
                     function: fn_name.to_string(),
                     callee: callee_name.clone(),
-                    expected: callee.params.len(),
+                    expected: arity,
                     got: args.len(),
                 });
             }
             for arg in args {
-                validate_expr(fn_name, arg, param_count, bound, program, false)?;
+                validate_expr(fn_name, arg, param_count, bound, signatures, false)?;
             }
             Ok(())
         }
         Expr::Let {
             local, value, body, ..
         } => {
-            validate_expr(fn_name, value, param_count, bound, program, false)?;
+            validate_expr(fn_name, value, param_count, bound, signatures, false)?;
             with_bound(bound, *local, |bound| {
-                validate_expr(fn_name, body, param_count, bound, program, false)
+                validate_expr(fn_name, body, param_count, bound, signatures, false)
             })
         }
     }

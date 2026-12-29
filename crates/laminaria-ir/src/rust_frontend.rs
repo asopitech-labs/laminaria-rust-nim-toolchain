@@ -129,6 +129,21 @@ pub fn lower_rust_source(
     source_text: &str,
     requested_functions: &[&str],
 ) -> Result<Program, Vec<Diagnostic>> {
+    lower_rust_source_with_externals(
+        source_file,
+        source_text,
+        requested_functions,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// Lowers the requested definitions and permits calls to separately owned symbols.
+pub fn lower_rust_source_with_externals(
+    source_file: &Path,
+    source_text: &str,
+    requested_functions: &[&str],
+    external_functions: &std::collections::BTreeMap<String, usize>,
+) -> Result<Program, Vec<Diagnostic>> {
     let file = syn::parse_file(source_text).map_err(|e| {
         vec![Diagnostic::from_lowering_error(
             LoweringError::ParseError {
@@ -174,8 +189,11 @@ pub fn lower_rust_source(
             by_name.entry(f.sig.ident.to_string()).or_default().push(f);
         }
     }
-    let declared_functions: std::collections::BTreeSet<String> =
-        requested_functions.iter().map(|s| s.to_string()).collect();
+    let declared_functions: std::collections::BTreeSet<String> = requested_functions
+        .iter()
+        .map(|s| s.to_string())
+        .chain(external_functions.keys().cloned())
+        .collect();
 
     let mut program = Program::default();
     for name in requested_functions {
@@ -228,7 +246,7 @@ pub fn lower_rust_source(
     // A live postcondition (issue #27 A2: "検証はlowering後...で行う"),
     // not merely a comment claiming this lowering's output is
     // well-formed -- see `validate::validate_program`'s own doc comment.
-    if let Err(e) = crate::validate::validate_program(&program) {
+    if let Err(e) = crate::validate::validate_module(&program, external_functions) {
         return Err(vec![Diagnostic::from_lowering_error(
             LoweringError::PostconditionViolated {
                 detail: e.to_string(),
