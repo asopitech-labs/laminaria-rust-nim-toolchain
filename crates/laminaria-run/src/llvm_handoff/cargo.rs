@@ -3,6 +3,7 @@
 //! recipe against current CAS artifacts. Build scripts and proc macros need
 //! a Cargo execution boundary of their own and are rejected.
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -71,7 +72,26 @@ impl CargoHandoff {
             .other_options(vec!["--filter-platform".into(), self.host.clone()])
             .exec()
             .map_err(|error| invalid(error.to_string()))?;
-        let targets = resolved_targets(&metadata, package, binary, &self.cfg)?;
+        let mut targets = resolved_targets(&metadata, package, binary, &self.cfg)?;
+        // The dependency set is discovered at compile time. Advance the A6
+        // fingerprint on a change to the last successful snapshot, then
+        // commit the replacement snapshot only if A12 succeeds.
+        for target in &mut targets {
+            if let Some(previous) = self.graph.backend.inputs.get(&target.name) {
+                target.input_revision = previous.revision;
+                let current = previous.digest(target)?;
+                if current != previous.compiled {
+                    let mut revision = Sha256::new();
+                    add_field(&mut revision, &previous.revision);
+                    add_field(&mut revision, &current);
+                    target.input_revision = revision.finalize().into();
+                }
+            }
+            let mut interface = Sha256::new();
+            add_field(&mut interface, &target.interface);
+            add_field(&mut interface, &target.input_revision);
+            target.interface = interface.finalize().into();
+        }
         let dependency_names = targets
             .iter()
             .map(|target| {
@@ -96,6 +116,7 @@ impl CargoHandoff {
         let backend = &mut self.graph.backend;
         let old_libraries = backend.libraries.clone();
         let old_binary = backend.binary.clone();
+        let old_inputs = backend.inputs.clone();
         backend.targets = targets
             .iter()
             .map(|unit| (unit.name.clone(), unit.clone()))
@@ -107,9 +128,13 @@ impl CargoHandoff {
         if result.is_err() {
             backend.libraries = old_libraries;
             backend.binary = old_binary;
+            backend.inputs = old_inputs;
         } else {
             backend
                 .libraries
+                .retain(|name, _| backend.targets.contains_key(name));
+            backend
+                .inputs
                 .retain(|name, _| backend.targets.contains_key(name));
         }
         result
@@ -149,6 +174,8 @@ struct TargetInput {
     dependencies: Vec<(String, String)>,
     interface: Fingerprint,
     body: Fingerprint,
+    projected_files: BTreeSet<PathBuf>,
+    input_revision: Fingerprint,
     binary: bool,
 }
 
@@ -307,15 +334,16 @@ impl<'a> Resolver<'a> {
                 .iter()
                 .map(|feature| format!("feature = {feature:?}")),
         );
-        let (projection, body) = project(target.src_path.as_std_path(), &cfg)?;
+        let projection = project(target.src_path.as_std_path(), &cfg, binary)?;
         let mut identity = Sha256::new();
         add_field(&mut identity, package.id.repr.as_bytes());
         add_field(&mut identity, target.name.as_bytes());
         add_field(&mut identity, if binary { b"bin" } else { b"lib" });
         let identity = format!("{:x}", identity.finalize());
-        let env = package_env(package, target, binary);
+        let mut env = package_env(package, target, binary);
+        env.insert("RUSTC_BOOTSTRAP".into(), crate_name(target));
         let mut interface = Sha256::new();
-        add_field(&mut interface, &projection);
+        add_field(&mut interface, &projection.interface);
         add_field(&mut interface, identity.as_bytes());
         add_field(&mut interface, &fs::read(&package.manifest_path)?);
         for feature in &features {
@@ -333,7 +361,9 @@ impl<'a> Resolver<'a> {
             features,
             dependencies,
             interface: interface.finalize().into(),
-            body,
+            body: projection.body,
+            projected_files: projection.files,
+            input_revision: [0; 32],
             binary,
         })
     }
@@ -404,6 +434,128 @@ fn package_env(package: &Package, target: &Target, binary: bool) -> BTreeMap<Str
     vars
 }
 
+// The primary dep-info rule lists rustc's inputs, including those discovered
+// during expansion. Paths are relative to rustc's working directory.
+#[derive(Clone)]
+struct CompilerInputs {
+    files: BTreeSet<PathBuf>,
+    env: BTreeSet<String>,
+    compiled: Fingerprint,
+    revision: Fingerprint,
+}
+
+impl CompilerInputs {
+    fn read(dep_info: &Path, cwd: &Path, target: &TargetInput) -> io::Result<Self> {
+        let bytes = fs::read(dep_info)?;
+        let mut lines = bytes.split(|byte| *byte == b'\n');
+        let rule = lines.next().unwrap_or_default();
+        let prerequisites = rule
+            .strip_prefix(b"inputs.d: ")
+            .ok_or_else(|| invalid("missing primary rustc dep-info rule"))?;
+        let mut files = BTreeSet::new();
+        let mut path = Vec::new();
+        let mut bytes = prerequisites.iter().copied().peekable();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'\\' if bytes.peek() == Some(&b' ') => path.push(bytes.next().unwrap()),
+                b' ' if !path.is_empty() => {
+                    files.insert(cwd.join(OsStr::from_bytes(&path)));
+                    path.clear();
+                }
+                b' ' => (),
+                byte => path.push(byte),
+            }
+        }
+        if !path.is_empty() {
+            files.insert(cwd.join(OsStr::from_bytes(&path)));
+        }
+
+        for path in &files {
+            // Reject an input path we could not round-trip from rustc's
+            // dep-info instead of recording a permanently missing file.
+            fs::metadata(path)?;
+        }
+
+        let env = lines
+            .filter_map(|line| line.strip_prefix(b"# env-dep:"))
+            .map(|entry| {
+                let name = entry.split(|byte| *byte == b'=').next().unwrap();
+                dep_env_name(name)
+            })
+            .collect::<io::Result<_>>()?;
+        let mut inputs = Self {
+            files,
+            env,
+            compiled: [0; 32],
+            revision: target.input_revision,
+        };
+        inputs.compiled = inputs.digest(target)?;
+        fs::remove_file(dep_info)?;
+        Ok(inputs)
+    }
+
+    fn digest(&self, target: &TargetInput) -> io::Result<Fingerprint> {
+        let mut digest = Sha256::new();
+        for path in &self.files {
+            // Preserve BodyOnly for sources already covered by A6. Resolve
+            // again so a symlink redirected to another file is observed.
+            if path
+                .canonicalize()
+                .is_ok_and(|path| target.projected_files.contains(&path))
+            {
+                continue;
+            }
+            add_field(&mut digest, b"file");
+            add_field(&mut digest, path.as_os_str().as_bytes());
+            match fs::read(path) {
+                Ok(bytes) => {
+                    add_field(&mut digest, b"present");
+                    add_field(&mut digest, &bytes);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    add_field(&mut digest, b"missing");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for name in &self.env {
+            add_field(&mut digest, b"env");
+            add_field(&mut digest, name.as_bytes());
+            let value = target
+                .env
+                .get(name)
+                .map(OsString::from)
+                .or_else(|| env::var_os(name));
+            if let Some(value) = value {
+                add_field(&mut digest, b"present");
+                add_field(&mut digest, value.as_bytes());
+            } else {
+                add_field(&mut digest, b"missing");
+            }
+        }
+        Ok(digest.finalize().into())
+    }
+}
+
+fn dep_env_name(bytes: &[u8]) -> io::Result<String> {
+    let mut name = Vec::new();
+    let mut bytes = bytes.iter().copied();
+    while let Some(byte) = bytes.next() {
+        let decoded = if byte == b'\\' {
+            match bytes.next() {
+                Some(b'\\') => b'\\',
+                Some(b'n') => b'\n',
+                Some(b'r') => b'\r',
+                _ => return Err(invalid("invalid rustc dep-info environment escape")),
+            }
+        } else {
+            byte
+        };
+        name.push(decoded);
+    }
+    String::from_utf8(name).map_err(|error| invalid(error.to_string()))
+}
+
 struct Library {
     _scratch: Scratch,
     metadata: PathBuf,
@@ -421,6 +573,7 @@ struct CargoBackend {
     targets: BTreeMap<String, TargetInput>,
     order: Vec<String>,
     libraries: BTreeMap<String, Rc<Library>>,
+    inputs: BTreeMap<String, CompilerInputs>,
     binary: Option<Rc<Binary>>,
     binary_rebuilt: bool,
 }
@@ -432,6 +585,7 @@ impl CargoBackend {
             targets: BTreeMap::new(),
             order: Vec::new(),
             libraries: BTreeMap::new(),
+            inputs: BTreeMap::new(),
             binary: None,
             binary_rebuilt: false,
         }
@@ -445,13 +599,14 @@ impl CargoBackend {
         let target = &self.targets[unit.name];
         let scratch = Scratch::new(&self.scratch)?;
         let name = crate_name(&target.target);
+        let dep_info = scratch.0.join("inputs.d");
         let mut command = Command::new("rustc");
         // Keep implicit cross-crate sharing and non-annotated cross-crate
         // inlining out of the native ABI. Explicit A7 handoffs are independent.
         command
             .current_dir(&scratch.0)
             .envs(&target.env)
-            .env("RUSTC_BOOTSTRAP", &name)
+            .arg("--emit=link,dep-info=inputs.d")
             .args([
                 "-Zshare-generics=no",
                 "-Zcross-crate-inline-threshold=0",
@@ -485,6 +640,8 @@ impl CargoBackend {
 
         if target.binary {
             let (binary, object) = capture_binary(command, scratch)?;
+            let inputs = CompilerInputs::read(&dep_info, &binary.scratch.0, target)?;
+            self.inputs.insert(unit.name.to_owned(), inputs);
             self.binary = Some(Rc::new(binary));
             self.binary_rebuilt = true;
             return Ok(object);
@@ -493,13 +650,10 @@ impl CargoBackend {
         let metadata = scratch
             .0
             .join(format!("lib{name}-{}.rlib", target.identity));
-        run_command(
-            command
-                .args(["--crate-type=rlib", "--emit=link"])
-                .arg("-o")
-                .arg(&metadata),
-        )?;
+        run_command(command.arg("--crate-type=rlib").arg("-o").arg(&metadata))?;
         let archive = fs::read(&metadata)?;
+        let inputs = CompilerInputs::read(&dep_info, &scratch.0, target)?;
+        self.inputs.insert(unit.name.to_owned(), inputs);
         if !preserve_metadata || !self.libraries.contains_key(unit.name) {
             // The original metadata stays available for downstream rustc
             // invocations. Keep the native members only in the CAS.
@@ -630,7 +784,7 @@ fn capture_binary(mut command: Command, scratch: Scratch) -> io::Result<(Binary,
     fs::set_permissions(&capture, fs::Permissions::from_mode(0o700))?;
     run_command(
         command
-            .args(["--crate-type=bin", "--emit=link", "-Clinker-flavor=gcc"])
+            .args(["--crate-type=bin", "-Clinker-flavor=gcc"])
             .arg(format!("-Clinker={}", capture.display()))
             .arg("-o")
             .arg(scratch.0.join("unused")),

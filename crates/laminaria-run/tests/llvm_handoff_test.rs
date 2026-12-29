@@ -389,3 +389,389 @@ members = ["core", "mid", "app"]
         output(&changed, expected);
     }
 }
+
+#[cfg(target_os = "linux")]
+struct CargoOracle(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl CargoOracle {
+    fn new(case: &str, upstream: &str, mid: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("laminaria-a6-{}-{case}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Self(root);
+        fixture.write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"upstream\", \"mid\", \"app\"]",
+        );
+        for (name, dependencies) in [
+            ("upstream", ""),
+            ("mid", "upstream = { path = \"../upstream\" }"),
+            ("app", "mid = { path = \"../mid\" }"),
+        ] {
+            fixture.write(
+                &format!("{name}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n{dependencies}"
+                ),
+            );
+        }
+        fixture.write("upstream/src/lib.rs", upstream);
+        fixture.write("mid/src/lib.rs", mid);
+        fixture.write(
+            "app/src/main.rs",
+            "fn main() { println!(\"{:?}\", mid::run()); }",
+        );
+        fixture
+    }
+
+    fn write(&self, relative: &str, contents: &str) {
+        let path = self.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn compare(&self, edit: impl FnOnce(), check: impl Fn(&str, &str), reason: DirtyReason) {
+        use laminaria_run::llvm_handoff::cargo::CargoHandoff;
+
+        let mut graph = CargoHandoff::new(self.0.join("cas"), self.0.join("scratch")).unwrap();
+        let mut build = || {
+            let result = graph
+                .build(&self.0.join("Cargo.toml"), "app", "app")
+                .unwrap();
+            let cargo = Command::new("cargo")
+                .args(["build", "--offline", "-p", "app", "--target-dir"])
+                .arg(self.0.join("cargo-target"))
+                .current_dir(&self.0)
+                .output()
+                .unwrap();
+            assert!(
+                cargo.status.success(),
+                "{}",
+                String::from_utf8_lossy(&cargo.stderr)
+            );
+            let observe = |path: &std::path::Path| {
+                let output = Command::new(path)
+                    .current_dir(&self.0)
+                    .env("RUST_BACKTRACE", "0")
+                    .output()
+                    .unwrap();
+                if output.status.success() {
+                    String::from_utf8(output.stdout).unwrap()
+                } else {
+                    let stderr = String::from_utf8(output.stderr).unwrap();
+                    let (_, panic) = stderr
+                        .split_once("panicked at ")
+                        .unwrap_or_else(|| panic!("{stderr}"));
+                    // The handoff passes an absolute crate root to rustc.
+                    let workspace = format!("{}/", self.0.display());
+                    panic.strip_prefix(&workspace).unwrap_or(panic).to_owned()
+                }
+            };
+            let actual = observe(&result.executable);
+            assert_eq!(actual, observe(&self.0.join("cargo-target/debug/app")));
+            (result, actual)
+        };
+        let (_, before) = build();
+        edit();
+        let (changed, after) = build();
+        check(&before, &after);
+        let expected = if reason == DirtyReason::BodyOnly {
+            vec![("upstream".into(), reason)]
+        } else {
+            ["upstream", "mid", "app"]
+                .map(|name| (name.into(), reason))
+                .to_vec()
+        };
+        assert_eq!(changed.rebuilt, expected);
+        let unchanged = graph
+            .build(&self.0.join("Cargo.toml"), "app", "app")
+            .unwrap();
+        assert!(unchanged.rebuilt.is_empty(), "{:?}", unchanged.rebuilt);
+        assert!(!unchanged.relinked);
+    }
+
+    fn edit_source(&self, source: &str) {
+        self.compare(
+            || self.write("upstream/src/lib.rs", source),
+            |before, after| assert_ne!(before, after),
+            DirtyReason::InterfaceChanged,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CargoOracle {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_include_inside_macro() {
+    let fixture = CargoOracle::new(
+        "nested-include",
+        r#"#[inline(always)] pub fn value() -> String { format!("{}", include_str!("a b/d.txt")) }"#,
+        "pub fn run() -> String { upstream::value() }",
+    );
+    fixture.write("upstream/src/a b/d.txt", "before");
+    fixture.compare(
+        || fixture.write("upstream/src/a b/d.txt", "after"),
+        |before, after| assert_ne!(before, after),
+        DirtyReason::InterfaceChanged,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_qualified_includes() {
+    let fixture = CargoOracle::new(
+        "qualified-include",
+        r#"
+        pub const TEXT: &str = std::include_str!("text.txt");
+        pub const BYTES: &[u8] = core::include_bytes!("data.bin");
+        std::include!("extra.rs");
+        "#,
+        "pub fn run() -> (&'static str, u8, u32) { (upstream::TEXT, upstream::BYTES[0], upstream::EXTRA) }",
+    );
+    fixture.write("upstream/src/text.txt", "before");
+    fixture.write("upstream/src/data.bin", "a");
+    fixture.write("upstream/src/extra.rs", "pub const EXTRA: u32 = 1;");
+    for (path, content) in [
+        ("upstream/src/text.txt", "after"),
+        ("upstream/src/data.bin", "b"),
+        ("upstream/src/extra.rs", "pub const EXTRA: u32 = 2;"),
+    ] {
+        fixture.compare(
+            || fixture.write(path, content),
+            |before, after| assert_ne!(before, after),
+            DirtyReason::InterfaceChanged,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_macro_generated_module() {
+    let fixture = CargoOracle::new(
+        "macro-module",
+        "macro_rules! generate { () => { mod h; }; } generate!(); pub use h::VALUE;",
+        "pub fn run() -> u32 { upstream::VALUE }",
+    );
+    fixture.write("upstream/src/h.rs", "pub const VALUE: u32 = 1;");
+    fixture.compare(
+        || fixture.write("upstream/src/h.rs", "pub const VALUE: u32 = 2;"),
+        |before, after| assert_ne!(before, after),
+        DirtyReason::InterfaceChanged,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_rustc_environment_dependencies() {
+    const WORKER: &str = "LAMINARIA_A6_ENV_TEST_WORKER";
+    const OPTIONAL: &str = "LAMINARIA_A6_TEST\\OPTIONAL";
+    const REQUIRED: &str = "LAMINARIA_A6_TEST_REQUIRED";
+    if std::env::var_os(WORKER).is_none() {
+        // Limit environment mutation to a subprocess that runs just this test.
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "llvm_handoff_tracks_rustc_environment_dependencies",
+                "--test-threads=1",
+            ])
+            .env(WORKER, "1")
+            .env_remove(OPTIONAL)
+            .env(REQUIRED, "before")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        return;
+    }
+    let fixture = CargoOracle::new(
+        "env",
+        r#"
+        pub const OPTIONAL: Option<&str> = option_env!("LAMINARIA_A6_TEST\\OPTIONAL");
+        pub const REQUIRED: &str = env!("LAMINARIA_A6_TEST_REQUIRED");
+        "#,
+        "pub fn run() -> (Option<&'static str>, &'static str) { (upstream::OPTIONAL, upstream::REQUIRED) }",
+    );
+    for (name, value) in [(OPTIONAL, ""), (REQUIRED, "after\nwith\\escape")] {
+        fixture.compare(
+            || std::env::set_var(name, value),
+            |before, after| assert_ne!(before, after),
+            DirtyReason::InterfaceChanged,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_retains_nested_inline_impl() {
+    let source = |value| {
+        format!(
+        "pub struct T; pub fn define() {{ let _ = {{ impl T {{ #[inline(always)] pub fn value() -> u32 {{ {value} }} }} 0 }}; }}"
+    )
+    };
+    let fixture = CargoOracle::new(
+        "nested-inline",
+        &source(1),
+        "pub fn run() -> u32 { upstream::T::value() }",
+    );
+    fixture.edit_source(&source(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_retains_nested_trait_impl_constant() {
+    let source = |value| {
+        format!(
+        "pub struct T; pub trait Value {{ const VALUE: u32; }} pub fn define() {{ impl Value for T {{ const VALUE: u32 = {value}; }} }}"
+    )
+    };
+    let fixture = CargoOracle::new(
+        "nested-trait-constant",
+        &source(1),
+        "pub fn run() -> u32 { <upstream::T as upstream::Value>::VALUE }",
+    );
+    fixture.edit_source(&source(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_retains_nested_exported_macro() {
+    let source = |value| {
+        format!(
+            "pub fn define() {{ #[macro_export] macro_rules! value {{ () => {{ {value} }}; }} }}"
+        )
+    };
+    let fixture = CargoOracle::new(
+        "nested-exported-macro",
+        &source(1),
+        "pub fn run() -> u32 { upstream::value!() }",
+    );
+    fixture.edit_source(&source(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_const_line_after_body_edit() {
+    let source =
+        |insert| format!("pub fn ordinary() {{ {insert}\n}}\npub const LINE: u32 = line!();\n");
+    let fixture = CargoOracle::new(
+        "const-line",
+        &source(""),
+        "pub fn run() -> u32 { upstream::LINE }",
+    );
+    let with_comment = source("// added comment\n");
+    fixture.edit_source(&with_comment);
+    fixture.write("upstream/src/lib.rs", &with_comment);
+    fixture.edit_source(&source(""));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_generic_panic_location_after_body_edit() {
+    let source = |insert| {
+        format!(
+        "pub fn ordinary() {{ {insert}\n}}\npub fn fail<T>() -> u32 {{ panic!(\"generic failure\") }}\n"
+    )
+    };
+    let fixture = CargoOracle::new(
+        "generic-panic-line",
+        &source(""),
+        "pub fn run() -> u32 { upstream::fail::<u8>() }",
+    );
+    fixture.compare(
+        || fixture.write("upstream/src/lib.rs", &source("\n")),
+        |before, after| {
+            assert!(before.starts_with("upstream/src/lib.rs:3:"), "{before}");
+            assert!(after.starts_with("upstream/src/lib.rs:4:"), "{after}");
+        },
+        DirtyReason::InterfaceChanged,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_relinks_same_line_non_inline_edit() {
+    let fixture = CargoOracle::new(
+        "same-line",
+        "pub fn value() -> u32 { 1 }",
+        "pub fn run() -> u32 { upstream::value() }",
+    );
+    fixture.compare(
+        || fixture.write("upstream/src/lib.rs", "pub fn value() -> u32 { 200 }"),
+        |before, after| assert_ne!(before, after),
+        DirtyReason::BodyOnly,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_relinks_nested_non_inline_method_edit() {
+    let source = |value| {
+        format!(
+            "pub struct T; pub fn define() {{ impl T {{ pub fn value() -> u32 {{ {value} }} }} }}"
+        )
+    };
+    let fixture = CargoOracle::new(
+        "nested-non-inline",
+        &source(1),
+        "pub fn run() -> u32 { upstream::T::value() }",
+    );
+    fixture.compare(
+        || fixture.write("upstream/src/lib.rs", &source(2)),
+        |before, after| assert_ne!(before, after),
+        DirtyReason::BodyOnly,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_source_also_read_by_include() {
+    let source = |value| {
+        format!(
+            "macro_rules! read {{ ($reader:ident) => {{ $reader!(\"lib.rs\") }}; }}
+         pub const TEXT: &str = read!(include_str); pub fn ordinary() -> u32 {{ {value} }}"
+        )
+    };
+    let fixture = CargoOracle::new(
+        "include-source",
+        &source(1),
+        "pub fn run() -> &'static str { upstream::TEXT }",
+    );
+    fixture.edit_source(&source(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_source_read_by_imported_macro() {
+    let source = |value| {
+        format!(
+            "pub const TEXT: &str = reader::read_source!(); pub fn ordinary() -> u32 {{ {value} }}"
+        )
+    };
+    let fixture = CargoOracle::new(
+        "imported-include-source",
+        &source(1),
+        "pub fn run() -> &'static str { upstream::TEXT }",
+    );
+    fixture.write(
+        "reader/Cargo.toml",
+        "[package]\nname = \"reader\"\nversion = \"0.1.0\"\nedition = \"2021\"",
+    );
+    fixture.write(
+        "upstream/Cargo.toml",
+        "[package]\nname = \"upstream\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreader = { path = \"../reader\" }",
+    );
+    fixture.write(
+        "reader/src/lib.rs",
+        r#"#[macro_export] macro_rules! read_source { () => { include_str!("lib.rs") }; }"#,
+    );
+    fixture.edit_source(&source(2));
+}

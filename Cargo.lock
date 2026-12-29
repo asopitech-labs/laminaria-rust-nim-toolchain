@@ -544,6 +544,7 @@ dependencies = [
  "laminaria-ir",
  "laminaria-plan",
  "libc",
+ "proc-macro2",
  "quote",
  "serde",
  "serde_json",

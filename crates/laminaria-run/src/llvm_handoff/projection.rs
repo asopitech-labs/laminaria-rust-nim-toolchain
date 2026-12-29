@@ -2,25 +2,37 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use proc_macro2::{TokenStream, TokenTree};
 
 use quote::ToTokens;
 use sha2::{Digest, Sha256};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
-use syn::visit::{self, Visit};
+use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Attribute, Block, Expr, Item, Lit, Meta, Signature, Token};
 
 use super::cargo::invalid;
 use super::{add_field, Fingerprint};
 
+pub(super) struct ProjectedInputs {
+    pub interface: Fingerprint,
+    pub body: Fingerprint,
+    pub files: BTreeSet<PathBuf>,
+}
+
 pub(super) fn project(
     root: &Path,
     cfg: &BTreeSet<String>,
-) -> io::Result<(Fingerprint, Fingerprint)> {
+    binary: bool,
+) -> io::Result<ProjectedInputs> {
     let mut input = Projection {
         cfg,
+        binary,
+        files: BTreeSet::new(),
+        may_read_source_as_data: false,
         active: BTreeSet::new(),
         interface: Sha256::new(),
         body: Sha256::new(),
@@ -29,15 +41,26 @@ pub(super) fn project(
         .parent()
         .ok_or_else(|| invalid("crate root has no parent"))?;
     input.file(root, dir)?;
-    Ok((
-        input.interface.finalize().into(),
-        input.body.finalize().into(),
-    ))
+    Ok(ProjectedInputs {
+        interface: input.interface.finalize().into(),
+        body: input.body.finalize().into(),
+        // Expansion can also read a projected source as raw data, even
+        // through an imported macro. rustc deduplicates those paths in
+        // dep-info, so keep raw fingerprints when expansion could expose them.
+        files: if input.may_read_source_as_data {
+            BTreeSet::new()
+        } else {
+            input.files
+        },
+    })
 }
 
 struct Projection<'a> {
     cfg: &'a BTreeSet<String>,
-    active: BTreeSet<std::path::PathBuf>,
+    active: BTreeSet<PathBuf>,
+    files: BTreeSet<PathBuf>,
+    binary: bool,
+    may_read_source_as_data: bool,
     interface: Sha256,
     body: Sha256,
 }
@@ -58,30 +81,23 @@ impl Projection<'_> {
         add_field(&mut self.body, source.as_bytes());
         self.modules(&file.items, module_dir, path.parent().unwrap())?;
         let mut macros = InputMacros::default();
-        macros.visit_file(&file);
+        macros.scan(file.to_token_stream());
+        // rustc resolves these paths after expansion. Keep the invocations
+        // in the projection even when the surrounding body is stripped.
+        self.may_read_source_as_data |=
+            macros.mentions_include || (!self.binary && macros.has_invocation);
         for include in macros.includes {
-            let include = include.ok_or_else(|| {
-                invalid(format!(
-                    "{}: A6 requires a literal path in include!, include_str!, and include_bytes!",
-                    path.display()
-                ))
-            })?;
-            let bytes = fs::read(path.parent().unwrap().join(&include))?;
-            add_field(&mut self.body, include.as_bytes());
-            add_field(&mut self.body, &bytes);
-            add_field(&mut self.interface, include.as_bytes());
-            add_field(&mut self.interface, &bytes);
+            add_tokens(&mut self.interface, include);
         }
+        self.files.insert(canonical.clone());
         StripBodies {
             generic_impl: false,
             cfg: self.cfg,
+            binary: self.binary,
         }
         .visit_file_mut(&mut file);
         add_field(&mut self.interface, path.as_os_str().as_bytes());
-        add_field(
-            &mut self.interface,
-            file.to_token_stream().to_string().as_bytes(),
-        );
+        add_tokens(&mut self.interface, file.to_token_stream());
         self.active.remove(&canonical);
         Ok(())
     }
@@ -201,30 +217,102 @@ fn active_attrs(attrs: &[Attribute], cfg: &BTreeSet<String>) -> io::Result<Vec<M
     Ok(output)
 }
 
-#[derive(Default)]
-struct InputMacros {
-    includes: Vec<Option<String>>,
+fn add_tokens(digest: &mut Sha256, tokens: TokenStream) {
+    fn positions(digest: &mut Sha256, tokens: TokenStream) {
+        for token in tokens {
+            if let TokenTree::Group(group) = token {
+                add_field(digest, &group.span_open().start().line.to_le_bytes());
+                positions(digest, group.stream());
+                add_field(digest, &group.span_close().start().line.to_le_bytes());
+            } else {
+                let position = token.span().start();
+                add_field(digest, &position.line.to_le_bytes());
+                add_field(digest, &position.column.to_le_bytes());
+            }
+        }
+    }
+    add_field(digest, tokens.to_string().as_bytes());
+    positions(digest, tokens);
 }
 
-impl<'ast> Visit<'ast> for InputMacros {
-    fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if ["include", "include_str", "include_bytes"]
-            .iter()
-            .any(|name| node.path.is_ident(name))
-        {
+#[derive(Default)]
+struct InputMacros {
+    includes: Vec<TokenStream>,
+    mentions_include: bool,
+    has_invocation: bool,
+}
+
+fn is_include(name: &proc_macro2::Ident) -> bool {
+    ["include", "include_str", "include_bytes"]
+        .iter()
+        .any(|kind| name == kind)
+}
+
+impl InputMacros {
+    fn scan(&mut self, tokens: TokenStream) {
+        let tokens = tokens.into_iter().collect::<Vec<_>>();
+        for invocation in tokens.windows(3) {
+            if let [TokenTree::Ident(name), TokenTree::Punct(bang), TokenTree::Group(args)] =
+                invocation
+            {
+                self.record(name, bang, args);
+            }
+        }
+        for token in tokens {
+            match token {
+                TokenTree::Group(group) => self.scan(group.stream()),
+                // A caller can pass the built-in as an identifier to
+                // macro_rules and have it invoked only during expansion.
+                TokenTree::Ident(name) => self.mentions_include |= is_include(&name),
+                _ => (),
+            }
+        }
+    }
+
+    fn record(
+        &mut self,
+        name: &proc_macro2::Ident,
+        bang: &proc_macro2::Punct,
+        args: &proc_macro2::Group,
+    ) {
+        if bang.as_char() != '!' {
+            return;
+        }
+        self.has_invocation = true;
+        if is_include(name) {
             self.includes.push(
-                syn::parse2::<syn::LitStr>(node.tokens.clone())
-                    .ok()
-                    .map(|path| path.value()),
+                [
+                    TokenTree::Ident(name.clone()),
+                    TokenTree::Punct(bang.clone()),
+                    TokenTree::Group(args.clone()),
+                ]
+                .into_iter()
+                .collect(),
             );
         }
-        visit::visit_macro(self, node);
     }
 }
 
 struct StripBodies<'a> {
     generic_impl: bool,
     cfg: &'a BTreeSet<String>,
+    binary: bool,
+}
+
+struct NestedDefinitions {
+    found: bool,
+    binary: bool,
+}
+
+impl<'ast> Visit<'ast> for NestedDefinitions {
+    fn visit_item(&mut self, _: &'ast Item) {
+        self.found = true;
+    }
+
+    fn visit_macro(&mut self, _: &'ast syn::Macro) {
+        // A library macro invocation can expand to an item.
+        self.found |= !self.binary;
+    }
 }
 
 impl StripBodies<'_> {
@@ -250,9 +338,19 @@ impl StripBodies<'_> {
             }
     }
 
-    fn strip(&self, sig: &Signature, attrs: &[Attribute], block: &mut Block) {
+    fn strip(&mut self, sig: &Signature, attrs: &[Attribute], block: &mut Block) {
         if !self.retains_body(sig, attrs) {
-            block.stmts.clear();
+            block.stmts.retain(|statement| {
+                let mut definitions = NestedDefinitions {
+                    found: false,
+                    binary: self.binary,
+                };
+                definitions.visit_stmt(statement);
+                definitions.found
+            });
+            // Keep each statement's scope and attributes. Nested ordinary
+            // functions can still have their own bodies stripped.
+            self.visit_block_mut(block);
         }
     }
 }

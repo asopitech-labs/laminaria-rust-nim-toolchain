@@ -32,5 +32,6 @@ sha2 = "0.10"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 syn = { version = "2", features = ["full", "visit", "visit-mut"] }
