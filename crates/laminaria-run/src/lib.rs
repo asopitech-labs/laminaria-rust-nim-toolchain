@@ -61,6 +61,7 @@ pub mod incremental_executor;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod incremental_ir;
 pub mod incremental_session_client;
+pub mod llvm_handoff;
 pub mod nim_telemetry;
 pub mod nim_wrapper;
 pub mod project_build;
