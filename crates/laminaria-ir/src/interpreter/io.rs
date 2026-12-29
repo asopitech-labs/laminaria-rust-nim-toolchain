@@ -53,6 +53,30 @@ fn utf8(value: &Value) -> Result<String, EvalError> {
     String::from_utf8(bytes(value)?).map_err(|_| EvalError::InvalidValue("expected UTF-8 storage"))
 }
 
+fn native_path(value: &Value) -> Result<std::path::PathBuf, EvalError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(std::ffi::OsString::from_vec(bytes(value)?).into())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(utf8(value)?.into())
+    }
+}
+
+fn native_bytes(path: std::ffi::OsString) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        path.into_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
 fn result(ty: ValueType, value: io::Result<Value>) -> Value {
     let ty = IoOp::result(ty);
     match value {
@@ -102,23 +126,58 @@ pub(super) fn operation(op: IoOp, values: &[Value]) -> Result<Value, EvalError> 
             _ => Value::PathBuf(sequence(bytes(value)?)),
         },
         PathJoin => {
-            let mut base = std::path::PathBuf::from(utf8(value)?);
-            base.push(utf8(&values[1])?);
+            let mut base = native_path(value)?;
+            base.push(native_path(&values[1])?);
             release(&values[1])?;
-            Value::PathBuf(sequence(
-                base.into_os_string()
-                    .into_string()
-                    .map_err(|_| EvalError::InvalidValue("expected UTF-8 path"))?
-                    .into_bytes(),
-            ))
+            Value::PathBuf(sequence(native_bytes(base.into_os_string())))
         }
-        PathToStr => Value::Prelude(
-            ValueType::option(ValueType::Str),
-            0,
-            vec![Value::Str(view(value.clone())?)],
-        ),
+        PathToStr => {
+            let ty = ValueType::option(ValueType::Str);
+            if std::str::from_utf8(&bytes(value)?).is_ok() {
+                Value::Prelude(ty, 0, vec![Value::Str(view(value.clone())?)])
+            } else {
+                Value::Prelude(ty, 1, Vec::new())
+            }
+        }
+        EnvVar { os } => {
+            let key = native_path(value)?;
+            let found = std::env::var_os(key.as_os_str());
+            release(value)?;
+            let ty = IoOp::env_result(os);
+            match found {
+                Some(value) if os => {
+                    Value::Prelude(ty, 0, vec![Value::PathBuf(sequence(native_bytes(value)))])
+                }
+                Some(value) => match value.into_string() {
+                    Ok(text) => {
+                        Value::Prelude(ty, 0, vec![Value::String(sequence(text.into_bytes()))])
+                    }
+                    Err(_) => {
+                        Value::Prelude(ty, 1, vec![Value::IoError(crate::types::ENV_NOT_UNICODE)])
+                    }
+                },
+                None if os => Value::Prelude(ty, 1, Vec::new()),
+                None => Value::Prelude(ty, 1, vec![Value::IoError(crate::types::ENV_NOT_PRESENT)]),
+            }
+        }
+        Exit => {
+            let Value::I32(code) = value else {
+                return Err(EvalError::InvalidValue("expected process exit code"));
+            };
+            return Err(EvalError::ProcessExit(*code));
+        }
+        Print { stderr } => {
+            let text = bytes(value)?;
+            if stderr {
+                let _ = std::io::stderr().write_all(&text);
+            } else {
+                let _ = std::io::stdout().write_all(&text);
+            }
+            release(value)?;
+            Value::Unit
+        }
         FileOpen { create } => {
-            let path = utf8(value)?;
+            let path = native_path(value)?;
             let opened = if create {
                 File::create(path)
             } else {
@@ -131,7 +190,7 @@ pub(super) fn operation(op: IoOp, values: &[Value]) -> Result<Value, EvalError> 
             )
         }
         Read => {
-            let path = utf8(value)?;
+            let path = native_path(value)?;
             let read = fs::read(path);
             release(value)?;
             result(
@@ -140,13 +199,13 @@ pub(super) fn operation(op: IoOp, values: &[Value]) -> Result<Value, EvalError> 
             )
         }
         Write => {
-            let written = fs::write(utf8(value)?, bytes(&values[1])?);
+            let written = fs::write(native_path(value)?, bytes(&values[1])?);
             release(value)?;
             release(&values[1])?;
             result(ValueType::Unit, written.map(|()| Value::Unit))
         }
         Remove => {
-            let removed = fs::remove_file(utf8(value)?);
+            let removed = fs::remove_file(native_path(value)?);
             release(value)?;
             result(ValueType::Unit, removed.map(|()| Value::Unit))
         }

@@ -1227,6 +1227,8 @@ impl TypeContext<'_> {
             }
             (FileOpen { .. }, [path]) if IoOp::path(path) => IoOp::result(ValueType::File),
             (Read, [path]) if IoOp::path(path) => IoOp::result(byte_vec),
+            (EnvVar { os }, [key]) if IoOp::path(key) => IoOp::env_result(os),
+            (Print { .. }, [ValueType::String]) | (Exit, [ValueType::I32]) => ValueType::Unit,
             (Remove, [path]) if IoOp::path(path) => IoOp::result(ValueType::Unit),
             (Write, [path, bytes]) if IoOp::path(path) && IoOp::bytes(bytes) => {
                 IoOp::result(ValueType::Unit)

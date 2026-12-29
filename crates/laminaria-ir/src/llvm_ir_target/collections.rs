@@ -5,6 +5,7 @@ use crate::types::ConstantValue;
 pub(super) struct Runtime {
     pub(super) vtables: super::objects::Vtables,
     pub(super) fs: bool,
+    pub(super) utf8: bool,
     pub(super) intrinsics: BTreeSet<String>,
     literals: BTreeMap<Vec<u8>, usize>,
     statics: BTreeMap<String, ConstantValue>,
@@ -19,6 +20,9 @@ impl Runtime {
     pub(super) fn declarations(self, out: &mut String) {
         if self.fs {
             out.push_str(super::filesystem::DECLARATIONS);
+        }
+        if self.utf8 {
+            out.push_str(super::filesystem::UTF8_VALIDATOR);
         }
         for intrinsic in &self.intrinsics {
             writeln!(out, "declare {intrinsic}").unwrap();

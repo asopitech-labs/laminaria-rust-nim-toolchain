@@ -1,6 +1,8 @@
 use super::collections::{byte_pointer, usize_operand};
 use super::*;
-use crate::types::{IoOp, IO_ERROR_KINDS, IO_INVALID_PATH, IO_WRITE_ZERO};
+use crate::types::{
+    IoOp, ENV_NOT_PRESENT, ENV_NOT_UNICODE, IO_ERROR_KINDS, IO_INVALID_PATH, IO_WRITE_ZERO,
+};
 
 pub(super) const DECLARATIONS: &str = "
 declare i32 @open(i8*, i32, ...)
@@ -9,7 +11,66 @@ declare i32 @unlink(i8*)
 declare i64 @read(i32, i8*, i64)
 declare i64 @write(i32, i8*, i64)
 declare i8* @memchr(i8*, i32, i64)
+declare i8* @getenv(i8*)
+declare i64 @strlen(i8*)
+declare void @exit(i32) noreturn
 declare i32* @__errno_location()
+";
+
+// The continuation bounds reject overlong scalars, surrogates and values above U+10FFFF.
+pub(super) const UTF8_VALIDATOR: &str = "
+define internal i1 @__laminaria$valid_utf8(i8* %data, i64 %len) {
+entry:
+  br label %scan
+scan:
+  %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %remaining = phi i8 [ 0, %entry ], [ %left, %advance ]
+  %lo = phi i8 [ 128, %entry ], [ %nextlo, %advance ]
+  %hi = phi i8 [ 191, %entry ], [ %nexthi, %advance ]
+  %end = icmp eq i64 %i, %len
+  %boundary = icmp eq i8 %remaining, 0
+  br i1 %end, label %finish, label %byte
+byte:
+  %p = getelementptr i8, i8* %data, i64 %i
+  %b = load i8, i8* %p
+  br i1 %boundary, label %start, label %continuation
+start:
+  %ascii = icmp ult i8 %b, 128
+  %min = icmp uge i8 %b, 194
+  %max = icmp ule i8 %b, 244
+  %multibyte = and i1 %min, %max
+  %valid = or i1 %ascii, %multibyte
+  %two = icmp ult i8 %b, 224
+  %three = icmp ult i8 %b, 240
+  %long = select i1 %three, i8 2, i8 3
+  %count = select i1 %two, i8 1, i8 %long
+  %startleft = select i1 %ascii, i8 0, i8 %count
+  %e0 = icmp eq i8 %b, 224
+  %ed = icmp eq i8 %b, 237
+  %f0 = icmp eq i8 %b, 240
+  %f4 = icmp eq i8 %b, 244
+  %base_lo = select i1 %f0, i8 144, i8 128
+  %base_hi = select i1 %f4, i8 143, i8 191
+  %startlo = select i1 %e0, i8 160, i8 %base_lo
+  %starthi = select i1 %ed, i8 159, i8 %base_hi
+  br i1 %valid, label %advance, label %invalid
+continuation:
+  %low_ok = icmp uge i8 %b, %lo
+  %high_ok = icmp ule i8 %b, %hi
+  %in_range = and i1 %low_ok, %high_ok
+  %contleft = sub i8 %remaining, 1
+  br i1 %in_range, label %advance, label %invalid
+advance:
+  %left = phi i8 [ %startleft, %start ], [ %contleft, %continuation ]
+  %nextlo = phi i8 [ %startlo, %start ], [ 128, %continuation ]
+  %nexthi = phi i8 [ %starthi, %start ], [ 191, %continuation ]
+  %next = add i64 %i, 1
+  br label %scan
+finish:
+  ret i1 %boundary
+invalid:
+  ret i1 false
+}
 ";
 
 fn i32_value(n: i32) -> Operand {
@@ -39,7 +100,23 @@ impl Function<'_> {
             PathJoin => self.path_join(first, args[1].clone()),
             PathToStr => {
                 let text = self.byte_view(first, ValueType::Str);
-                self.variant(ValueType::option(ValueType::Str), 0, &[text])
+                let (data, len) = self.storage(text.clone());
+                let valid = self.valid_utf8(&data, &len);
+                let ty = ValueType::option(ValueType::Str);
+                let some = self.variant(ty.clone(), 0, &[text]);
+                let none = self.variant(ty, 1, &[]);
+                self.select(&valid, &some, &none)
+            }
+            EnvVar { os } => self.env_var(first, os),
+            Exit => {
+                self.runtime.fs = true;
+                writeln!(self.output, "  call void @exit({})", first.typed()).unwrap();
+                Operand::unit()
+            }
+            Print { stderr } => {
+                self.write_all(&i32_value(if stderr { 2 } else { 1 }), first.clone());
+                self.drop_value(first);
+                Operand::unit()
             }
             FileOpen { create } => {
                 self.with_path(first, ValueType::File, Some(create), |function, fd| {
@@ -192,6 +269,108 @@ impl Function<'_> {
         self.load(out)
     }
 
+    fn valid_utf8(&mut self, data: &Operand, len: &Operand) -> Operand {
+        self.runtime.utf8 = true;
+        self.instruction(
+            ValueType::Bool,
+            format!(
+                "call i1 @__laminaria$valid_utf8({}, {})",
+                data.typed(),
+                len.typed()
+            ),
+        )
+    }
+
+    fn c_string(&mut self, value: Operand) -> (Operand, Operand, Operand) {
+        let (data, len) = self.storage(value.clone());
+        let owned = self.empty_owner(ValueType::String);
+        let view = self.aggregate(ValueType::Str, &[data, len.clone()]);
+        self.push(owned.clone(), view, true);
+        let nul = self.bytes(b"\0", false);
+        self.push(owned.clone(), nul, true);
+        self.drop_value(value);
+        let owned = self.load(owned);
+        let (data, _) = self.storage(owned.clone());
+        (owned, data, len)
+    }
+
+    fn contains_byte(&mut self, data: &Operand, len: &Operand, byte: u8) -> Operand {
+        let found = self.instruction(
+            byte_pointer(),
+            format!(
+                "call i8* @memchr({}, i32 {byte}, {})",
+                data.typed(),
+                len.typed()
+            ),
+        );
+        self.instruction(ValueType::Bool, format!("icmp ne {}, null", found.typed()))
+    }
+
+    fn env_var(&mut self, key: Operand, os: bool) -> Operand {
+        self.runtime.fs = true;
+        let (owned, data, len) = self.c_string(key);
+        let nul = self.contains_byte(&data, &len, 0);
+        let equal = self.contains_byte(&data, &len, b'=');
+        let invalid = self.instruction(
+            ValueType::Bool,
+            format!("or {}, {}", nul.typed(), equal.value),
+        );
+        let ty = IoOp::env_result(os);
+        let result = self.allocate(&ty);
+        let id = self.fresh();
+        let absent = format!("env_absent{id}");
+        let lookup = format!("env_lookup{id}");
+        let present = format!("env_present{id}");
+        let copy = format!("env_copy{id}");
+        let done = format!("env_done{id}");
+        self.branch_if(&invalid, &absent, &lookup);
+        self.label(&lookup);
+        let value = self.instruction(
+            byte_pointer(),
+            format!("call i8* @getenv({})", data.typed()),
+        );
+        let missing = self.instruction(ValueType::Bool, format!("icmp eq {}, null", value.typed()));
+        self.branch_if(&missing, &absent, &present);
+        self.label(&absent);
+        let errors = if os {
+            Vec::new()
+        } else {
+            vec![error(ENV_NOT_PRESENT)]
+        };
+        let absent = self.variant(ty.clone(), 1, &errors);
+        self.store(&result, &absent);
+        self.jump(&done);
+        self.label(&present);
+        let len = self.instruction(
+            ValueType::Usize,
+            format!("call i64 @strlen({})", value.typed()),
+        );
+        if !os {
+            let valid = self.valid_utf8(&value, &len);
+            let non_unicode = format!("env_non_unicode{id}");
+            self.branch_if(&valid, &copy, &non_unicode);
+            self.label(&non_unicode);
+            let residual = self.variant(ty.clone(), 1, &[error(ENV_NOT_UNICODE)]);
+            self.store(&result, &residual);
+            self.jump(&done);
+            self.label(&copy);
+        }
+        let view = self.aggregate(ValueType::Str, &[value, len]);
+        let storage = self.empty_owner(if os {
+            ValueType::PathBuf
+        } else {
+            ValueType::String
+        });
+        self.push(storage.clone(), view, true);
+        let stored = self.load(storage);
+        let success = self.variant(ty, 0, &[stored]);
+        self.store(&result, &success);
+        self.jump(&done);
+        self.label(&done);
+        self.drop_value(owned);
+        self.load(result)
+    }
+
     fn with_path(
         &mut self,
         path: Operand,
@@ -200,23 +379,8 @@ impl Function<'_> {
         success: impl FnOnce(&mut Self, Operand) -> Operand,
     ) -> Operand {
         self.runtime.fs = true;
-        let c_string = self.empty_owner(ValueType::String);
-        let (data, len) = self.storage(path.clone());
-        let view = self.aggregate(ValueType::Str, &[data, len.clone()]);
-        self.push(c_string.clone(), view, true);
-        let nul = self.bytes(b"\0", false);
-        self.push(c_string.clone(), nul, true);
-        self.drop_value(path);
-        let c_string = self.load(c_string);
-        let (data, _) = self.storage(c_string.clone());
-        let nul_in_path = self.instruction(
-            byte_pointer(),
-            format!("call i8* @memchr({}, i32 0, {})", data.typed(), len.typed()),
-        );
-        let invalid = self.instruction(
-            ValueType::Bool,
-            format!("icmp ne {}, null", nul_in_path.typed()),
-        );
+        let (c_string, data, len) = self.c_string(path);
+        let invalid = self.contains_byte(&data, &len, 0);
         let ty = IoOp::result(payload);
         let result = self.allocate(&ty);
         let id = self.fresh();

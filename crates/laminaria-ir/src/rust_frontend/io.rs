@@ -44,9 +44,9 @@ pub(super) fn type_shape<T>(
     );
     let name = scoped(&base, names);
     let ty = match name.as_deref() {
-        Some("$lib::path::PathBuf") => ValueType::PathBuf,
+        Some("$lib::path::PathBuf" | "$lib::ffi::OsString") => ValueType::PathBuf,
         Some("$lib::fs::File") => ValueType::File,
-        Some("$lib::io::Error") => ValueType::IoError,
+        Some("$lib::io::Error" | "$lib::env::VarError") => ValueType::IoError,
         Some("$lib::io::ErrorKind") => ValueType::IoErrorKind,
         Some("$lib::io::Result") => {
             let args = collections::type_arguments(&arguments)?;
@@ -94,6 +94,9 @@ pub(super) fn call(path: &syn::Path, args: &Args, ctx: &mut Ctx) -> Result<Optio
     owner.segments.pop_punct();
     let name = member.ident.to_string();
     let operation = match scoped(path, ctx.names).as_deref() {
+        Some("$lib::process::exit") => IoOp::Exit,
+        Some("$lib::env::var") => IoOp::EnvVar { os: false },
+        Some("$lib::env::var_os") => IoOp::EnvVar { os: true },
         Some("$lib::fs::read") => IoOp::Read,
         Some("$lib::fs::write") => IoOp::Write,
         Some("$lib::fs::remove_file") => IoOp::Remove,
@@ -125,7 +128,7 @@ pub(super) fn call(path: &syn::Path, args: &Args, ctx: &mut Ctx) -> Result<Optio
         1
     };
     generics::check_arity(&name, args.len(), arity, span)?;
-    let hint = (operation == IoOp::ErrorFromCode).then_some(ValueType::I32);
+    let hint = matches!(operation, IoOp::ErrorFromCode | IoOp::Exit).then_some(ValueType::I32);
     let mut values = vec![lower_expr(&args[0], ctx, hint.as_ref())?];
     if arity == 2 {
         values.push(lower_expr(&args[1], ctx, None)?);
@@ -171,9 +174,35 @@ pub(super) fn method(
 }
 
 pub(super) fn format(mac: &syn::Macro, ctx: &mut Ctx) -> Result<Expr> {
+    let print = !mac.path.is_ident("format");
+    let formatted = format_text(mac, print, ctx)?;
+    if print {
+        emit(
+            IoOp::Print {
+                stderr: mac.path.is_ident("eprintln"),
+            },
+            vec![formatted],
+            ctx,
+            mac.span(),
+        )
+        .map(Option::unwrap)
+    } else {
+        Ok(formatted)
+    }
+}
+
+fn format_text(mac: &syn::Macro, newline: bool, ctx: &mut Ctx) -> Result<Expr> {
     let args = Args::parse_terminated
         .parse2(mac.tokens.clone())
         .map_err(|error| vec![unsupported_shape(error.to_string(), error.span())])?;
+    if args.is_empty() && newline {
+        return collections::op(
+            CollectionOp::Library(LibraryOp::Format(vec!["\n".into()])),
+            Vec::new(),
+            ctx,
+            mac.span(),
+        );
+    }
     let Some(SynExpr::Lit(syn::ExprLit {
         lit: Lit::Str(template),
         ..
@@ -206,6 +235,9 @@ pub(super) fn format(mac: &syn::Macro, ctx: &mut Ctx) -> Result<Expr> {
             }
             _ => text.push(ch),
         }
+    }
+    if newline {
+        text.push('\n');
     }
     fragments.push(text);
     generics::check_arity("format!", args.len() - 1, fragments.len() - 1, mac.span())?;

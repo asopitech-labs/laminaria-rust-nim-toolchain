@@ -259,6 +259,9 @@ pub(crate) const IO_ERROR_KINDS: &[(&str, &[i32])] = &[
 ];
 
 pub(crate) const IO_WRITE_ZERO: i64 = i64::MAX;
+pub(crate) const ENV_NOT_PRESENT: i64 = 0x1_0000_0002;
+pub(crate) const ENV_NOT_UNICODE: i64 = 0x1_0000_0003;
+
 pub(crate) const IO_INVALID_PATH: i64 = i64::MAX - 1;
 
 #[derive(
@@ -1229,11 +1232,22 @@ pub enum IoOp {
     ErrorCode,
     ErrorKind,
     ErrorFromCode,
+    EnvVar { os: bool },
+    Print { stderr: bool },
+    Exit,
 }
 
 impl IoOp {
     pub(crate) fn result(ty: ValueType) -> ValueType {
         ValueType::Result(Box::new(ty), Box::new(ValueType::IoError))
+    }
+
+    pub(crate) fn env_result(os: bool) -> ValueType {
+        if os {
+            ValueType::option(ValueType::PathBuf)
+        } else {
+            Self::result(ValueType::String)
+        }
     }
 
     pub(crate) fn bytes(ty: &ValueType) -> bool {

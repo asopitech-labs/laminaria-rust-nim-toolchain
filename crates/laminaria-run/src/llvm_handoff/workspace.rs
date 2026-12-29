@@ -21,6 +21,8 @@ struct Manifest {
     bins: Vec<Target>,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
+    #[serde(default, rename = "build-dependencies")]
+    build_dependencies: BTreeMap<String, Dependency>,
     #[serde(default, rename = "target")]
     targets: BTreeMap<String, TargetDependencies>,
     #[serde(default)]
@@ -31,6 +33,8 @@ struct Manifest {
 struct TargetDependencies {
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
+    #[serde(default, rename = "build-dependencies")]
+    build_dependencies: BTreeMap<String, Dependency>,
 }
 
 #[derive(Default, Deserialize)]
@@ -147,6 +151,7 @@ struct FeatureRules {
     local: BTreeMap<String, Vec<String>>,
     declared: BTreeMap<String, bool>,
     edges: BTreeMap<String, Vec<DependencyRule>>,
+    build_edges: BTreeMap<String, Vec<DependencyRule>>,
 }
 
 struct ResolvedPackage {
@@ -155,6 +160,7 @@ struct ResolvedPackage {
     requested: BTreeSet<String>,
     active: BTreeSet<String>,
     dependencies: BTreeMap<String, ResolvedDependency>,
+    build_dependencies: BTreeMap<String, ResolvedDependency>,
 }
 
 struct ResolvedDependency {
@@ -177,6 +183,9 @@ pub struct RustWorkspaceCrate {
     pub manifest: PathBuf,
     pub proc_macro: bool,
     pub build_script: Option<PathBuf>,
+    pub build_dependencies: BTreeMap<String, String>,
+    pub package_name: String,
+    pub package_version: String,
 }
 
 struct Loader {
@@ -262,8 +271,12 @@ impl Loader {
             local: manifest.features.clone(),
             declared: BTreeMap::new(),
             edges: BTreeMap::new(),
+            build_edges: BTreeMap::new(),
         };
-        let mut tables = vec![(true, &manifest.dependencies)];
+        let package = manifest.package.as_ref().unwrap();
+        let uses_build_script = package.build_script(path).is_some();
+        let mut tables = vec![(true, false, &manifest.dependencies)];
+        tables.push((uses_build_script, true, &manifest.build_dependencies));
         for (selector, target) in &manifest.targets {
             let matching = if let Some(predicate) = selector
                 .strip_prefix("cfg(")
@@ -278,9 +291,14 @@ impl Loader {
             } else {
                 false
             };
-            tables.push((matching, &target.dependencies));
+            tables.push((matching, false, &target.dependencies));
+            tables.push((
+                matching && uses_build_script,
+                true,
+                &target.build_dependencies,
+            ));
         }
-        for (matching, dependencies) in tables {
+        for (matching, build, dependencies) in tables {
             for (key, dependency) in dependencies {
                 let fields = dependency.fields();
                 rules
@@ -290,7 +308,12 @@ impl Loader {
                     .or_insert(fields.optional);
                 if matching {
                     let rule = self.dependency_rule(path, key, dependency)?;
-                    rules.edges.entry(key.clone()).or_default().push(rule);
+                    let edges = if build {
+                        &mut rules.build_edges
+                    } else {
+                        &mut rules.edges
+                    };
+                    edges.entry(key.clone()).or_default().push(rule);
                 }
             }
         }
@@ -319,6 +342,7 @@ impl Loader {
             requested: BTreeSet::new(),
             active: BTreeSet::new(),
             dependencies: BTreeMap::new(),
+            build_dependencies: BTreeMap::new(),
         })
     }
 
@@ -372,24 +396,40 @@ impl Loader {
         while let Some(path) = pending.pop_first() {
             let package = &self.packages[&path];
             let (active, enabled, forwarded) = package.rules.activate(&path, &package.requested)?;
-            let unresolved = enabled
-                .iter()
-                .filter(|key| !package.dependencies.contains_key(*key))
-                .map(|key| (key.clone(), package.rules.edges[key].clone()))
-                .collect::<Vec<_>>();
-            for (key, rules) in unresolved {
+            let unresolved = [
+                (false, &package.rules.edges, &package.dependencies),
+                (
+                    true,
+                    &package.rules.build_edges,
+                    &package.build_dependencies,
+                ),
+            ]
+            .into_iter()
+            .flat_map(|(build, rules, resolved)| {
+                let enabled = &enabled;
+                rules.iter().filter_map(move |(key, rules)| {
+                    let required = rules.iter().any(|rule| !rule.fields.optional);
+                    (!resolved.contains_key(key) && (required || enabled.contains(key)))
+                        .then(|| (build, key.clone(), rules.clone()))
+                })
+            })
+            .collect::<Vec<_>>();
+            for (build, key, rules) in unresolved {
                 let edge = self.resolve_dependency(&path, &key, &rules)?;
-                self.packages
-                    .get_mut(&path)
-                    .unwrap()
-                    .dependencies
-                    .insert(key, edge);
+                let package = self.packages.get_mut(&path).unwrap();
+                let resolved = if build {
+                    &mut package.build_dependencies
+                } else {
+                    &mut package.dependencies
+                };
+                resolved.insert(key, edge);
             }
             let package = self.packages.get_mut(&path).unwrap();
             package.active = active;
             let requests = package
                 .dependencies
                 .iter()
+                .chain(&package.build_dependencies)
                 .map(|(key, edge)| {
                     let mut features = edge.features.clone();
                     features.extend(forwarded.get(key).into_iter().flatten().cloned());
@@ -604,28 +644,19 @@ impl Loader {
         let mut identities = BTreeSet::new();
         for path in order {
             let package = &self.packages[path];
-            let mut dependencies = BTreeMap::new();
-            for edge in package.dependencies.values() {
-                insert_alias(
-                    path,
-                    &mut dependencies,
-                    &edge.alias,
-                    self.identity(&edge.path),
-                )?;
-            }
+            let mut dependencies = self.aliases(path, &package.dependencies)?;
+            let build_dependencies = self.aliases(path, &package.build_dependencies)?;
             if let Some((target_name, lib_source)) = library_source(path, &package.manifest) {
                 let name = self.identity(path);
                 if !identities.insert(name.clone()) {
                     return Err(invalid(path, format!("duplicate crate identity '{name}'")));
                 }
                 require_source(path, &lib_source)?;
-                units.push(package.unit(
+                units.push(self.unit(
                     path,
-                    name.clone(),
-                    target_name.clone(),
-                    lib_source,
+                    (name.clone(), target_name.clone(), lib_source, false),
                     dependencies.clone(),
-                    false,
+                    build_dependencies.clone(),
                 ));
                 if path == root {
                     insert_alias(path, &mut dependencies, &target_name, name)?;
@@ -636,17 +667,27 @@ impl Loader {
                 if identities.contains(&name) {
                     name.push_str("[bin]");
                 }
-                units.push(package.unit(
+                units.push(self.unit(
                     path,
-                    name,
-                    binary.clone(),
-                    source.clone(),
+                    (name, binary.clone(), source.clone(), true),
                     dependencies,
-                    true,
+                    build_dependencies,
                 ));
             }
         }
         Ok(units)
+    }
+
+    fn aliases(
+        &self,
+        path: &Path,
+        edges: &BTreeMap<String, ResolvedDependency>,
+    ) -> io::Result<BTreeMap<String, String>> {
+        let mut aliases = BTreeMap::new();
+        for edge in edges.values() {
+            insert_alias(path, &mut aliases, &edge.alias, self.identity(&edge.path))?;
+        }
+        Ok(aliases)
     }
 
     fn identity(&self, path: &Path) -> String {
@@ -672,7 +713,12 @@ impl Loader {
                 "cycle in path dependencies or locked registry dependencies",
             ));
         }
-        for edge in self.packages[path].dependencies.values() {
+        let package = &self.packages[path];
+        for edge in package
+            .dependencies
+            .values()
+            .chain(package.build_dependencies.values())
+        {
             self.order(&edge.path, active, visited, order)?;
         }
         active.remove(path);
@@ -704,12 +750,7 @@ impl FeatureRules {
     fn activate(&self, path: &Path, requested: &BTreeSet<String>) -> io::Result<ActiveFeatures> {
         let mut pending = requested.clone();
         let mut active = BTreeSet::new();
-        let mut enabled = self
-            .edges
-            .iter()
-            .filter(|(_, rules)| rules.iter().any(|rule| !rule.fields.optional))
-            .map(|(name, _)| name.clone())
-            .collect::<BTreeSet<_>>();
+        let mut enabled = BTreeSet::new();
         let mut forwarded = BTreeMap::<String, BTreeSet<String>>::new();
         while let Some(name) = pending.pop_first() {
             if !active.insert(name.clone()) {
@@ -727,7 +768,9 @@ impl FeatureRules {
                             format!("feature '{name}' requires optional dependency '{dependency}'"),
                         ));
                     }
-                    if self.edges.contains_key(dependency) {
+                    if self.edges.contains_key(dependency)
+                        || self.build_edges.contains_key(dependency)
+                    {
                         enabled.insert(dependency.into());
                     }
                 } else if let Some((dependency, feature)) = member.split_once('/') {
@@ -747,7 +790,9 @@ impl FeatureRules {
                             format!("weak feature '{member}' requires an optional dependency"),
                         ));
                     }
-                    if self.edges.contains_key(dependency) {
+                    if self.edges.contains_key(dependency)
+                        || self.build_edges.contains_key(dependency)
+                    {
                         if optional.is_none() {
                             enabled.insert(dependency.into());
                             if *declared && self.local.contains_key(dependency) {
@@ -768,36 +813,50 @@ impl FeatureRules {
     }
 }
 
-impl ResolvedPackage {
+impl Loader {
     fn unit(
         &self,
         manifest: &Path,
-        name: String,
-        target_name: String,
-        root: PathBuf,
+        (name, target_name, root, entry_point): (String, String, PathBuf, bool),
         dependencies: BTreeMap<String, String>,
-        entry_point: bool,
+        build_dependencies: BTreeMap<String, String>,
     ) -> RustWorkspaceCrate {
-        let base = directory(manifest);
-        let default_build = base.join("build.rs");
-        let package = self.manifest.package.as_ref().unwrap();
-        let build_script = match &package.build {
-            Some(BuildScript::Path(path)) => Some(base.join(path)),
-            Some(BuildScript::Flag(true)) => Some(default_build),
-            Some(BuildScript::Flag(false)) => None,
-            None => default_build.is_file().then_some(default_build),
-        };
+        let resolved = &self.packages[manifest];
+        let package = resolved.manifest.package.as_ref().unwrap();
         RustWorkspaceCrate {
             name,
             target_name,
             root,
             dependencies,
             entry_point,
-            features: self.active.clone(),
+            features: resolved.active.clone(),
             manifest: manifest.into(),
             proc_macro: !entry_point
-                && self.manifest.lib.as_ref().is_some_and(|lib| lib.proc_macro),
-            build_script,
+                && resolved
+                    .manifest
+                    .lib
+                    .as_ref()
+                    .is_some_and(|lib| lib.proc_macro),
+            build_script: package.build_script(manifest),
+            build_dependencies,
+            package_name: package.name.clone(),
+            package_version: package
+                .version(self.workspace.package.as_ref())
+                .unwrap_or("0.0.0")
+                .to_owned(),
+        }
+    }
+}
+
+impl Package {
+    fn build_script(&self, manifest: &Path) -> Option<PathBuf> {
+        let base = directory(manifest);
+        let default = base.join("build.rs");
+        match &self.build {
+            Some(BuildScript::Path(path)) => Some(base.join(path)),
+            Some(BuildScript::Flag(true)) => Some(default),
+            Some(BuildScript::Flag(false)) => None,
+            None => default.is_file().then_some(default),
         }
     }
 }

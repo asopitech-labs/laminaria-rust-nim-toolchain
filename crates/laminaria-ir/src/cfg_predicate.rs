@@ -7,7 +7,7 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{LitStr, Token};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A parsed `#[cfg(...)]` predicate tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,14 +68,130 @@ impl Parse for CfgPredicate {
     }
 }
 
-/// The real, observed activation facts a `CfgPredicate` evaluates
-/// against -- never invented, always supplied by a caller that
-/// actually determined them (e.g. from a real target triple and real
-/// `cargo metadata` default-feature resolution).
+/// Activation facts resolved from the target, the manifest and build-script cfg directives.
 #[derive(Debug, Clone, Default)]
 pub struct CfgContext {
     pub true_idents: BTreeSet<String>,
     pub active_features: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RustCustomCfg {
+    active: BTreeMap<String, BTreeSet<Option<String>>>,
+    expected: BTreeMap<String, Option<BTreeSet<Option<String>>>>,
+    allow_unknown: bool,
+}
+
+impl RustCustomCfg {
+    pub fn activate(&mut self, input: &str) -> syn::Result<()> {
+        let (key, value) = match CfgPredicate::parse(input)? {
+            CfgPredicate::Ident(key) => (key, None),
+            CfgPredicate::KeyValue(key, value) => (key, Some(value)),
+            _ => {
+                return Err(syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    "expected a cfg name or key-value pair",
+                ))
+            }
+        };
+        self.active.entry(key).or_default().insert(value);
+        Ok(())
+    }
+
+    pub fn expect(&mut self, input: &str) -> syn::Result<()> {
+        use syn::parse::Parser;
+
+        let parse = |input: ParseStream| {
+            let cfg: syn::Ident = input.parse()?;
+            if cfg != "cfg" {
+                return Err(syn::Error::new(cfg.span(), "expected cfg(...)"));
+            }
+            let content;
+            syn::parenthesized!(content in input);
+            let mut names = Vec::new();
+            let mut values = Some(BTreeSet::from([None]));
+            while !content.is_empty() {
+                let name: syn::Ident = content.parse()?;
+                if content.peek(syn::token::Paren) {
+                    let args;
+                    syn::parenthesized!(args in content);
+                    if name == "any" && names.is_empty() && args.is_empty() && content.is_empty() {
+                        self.allow_unknown = true;
+                        break;
+                    }
+                    if name != "values" || names.is_empty() {
+                        return Err(syn::Error::new(
+                            name.span(),
+                            "expected cfg names followed by values(...)",
+                        ));
+                    }
+                    let mut declared = BTreeSet::new();
+                    let mut any = false;
+                    while !args.is_empty() {
+                        if args.peek(LitStr) {
+                            declared.insert(Some(args.parse::<LitStr>()?.value()));
+                        } else {
+                            let kind: syn::Ident = args.parse()?;
+                            let empty;
+                            syn::parenthesized!(empty in args);
+                            if !empty.is_empty()
+                                || !matches!(kind.to_string().as_str(), "none" | "any")
+                            {
+                                return Err(syn::Error::new(
+                                    kind.span(),
+                                    "expected a string, none() or any()",
+                                ));
+                            }
+                            any |= kind == "any";
+                            if kind == "none" {
+                                declared.insert(None);
+                            }
+                        }
+                        if !args.is_empty() {
+                            args.parse::<Token![,]>()?;
+                        }
+                    }
+                    values = (!any).then_some(declared);
+                    if !content.is_empty() {
+                        content.parse::<Token![,]>()?;
+                    }
+                    if !content.is_empty() {
+                        return Err(content.error("values(...) must be the last cfg argument"));
+                    }
+                    break;
+                }
+                names.push(name.to_string());
+                if !content.is_empty() {
+                    content.parse::<Token![,]>()?;
+                }
+            }
+            for name in names {
+                let expected = self.expected.entry(name).or_insert_with(|| values.clone());
+                match (&mut *expected, &values) {
+                    (Some(expected), Some(values)) => expected.extend(values.iter().cloned()),
+                    (_, None) => *expected = None,
+                    (None, Some(_)) => (),
+                }
+            }
+            Ok(())
+        };
+        parse.parse_str(input)
+    }
+
+    fn evaluate(&self, name: &str, value: Option<String>) -> Result<bool, String> {
+        if let Some(Some(expected)) = self.expected.get(name) {
+            if !expected.contains(&value) {
+                return Err(format!("unexpected cfg value for '{name}': {value:?}"));
+            }
+        }
+        if let Some(active) = self.active.get(name) {
+            return Ok(active.contains(&value));
+        }
+        if self.expected.contains_key(name) || self.allow_unknown {
+            return Ok(false);
+        }
+        Err(format!("unsupported cfg predicate '{name}'"))
+    }
 }
 
 impl CfgPredicate {
@@ -89,6 +205,7 @@ impl CfgPredicate {
     pub(crate) fn evaluate_rust(
         &self,
         ctx: &CfgContext,
+        custom: &RustCustomCfg,
         target: &RustTarget,
         manifest: bool,
     ) -> Result<bool, String> {
@@ -112,7 +229,7 @@ impl CfgPredicate {
                 let all = matches!(self, Self::All(_));
                 let mut result = all;
                 for item in items {
-                    let value = item.evaluate_rust(ctx, target, manifest)?;
+                    let value = item.evaluate_rust(ctx, custom, target, manifest)?;
                     result = if all {
                         result && value
                     } else {
@@ -121,13 +238,12 @@ impl CfgPredicate {
                 }
                 Ok(result)
             }
-            Self::Not(item) => Ok(!item.evaluate_rust(ctx, target, manifest)?),
+            Self::Not(item) => Ok(!item.evaluate_rust(ctx, custom, target, manifest)?),
             // Manifest selectors test the host's declared cfg set. Custom
             // cfgs that were never supplied have no activation there.
             _ if manifest => Ok(false),
-            Self::Ident(key) | Self::KeyValue(key, _) => {
-                Err(format!("unsupported cfg predicate '{key}'"))
-            }
+            Self::Ident(key) => custom.evaluate(key, None),
+            Self::KeyValue(key, value) => custom.evaluate(key, Some(value.clone())),
         }
     }
 
@@ -247,11 +363,12 @@ impl RustTarget {
                 "unknown"
             };
         }
-        for part in target.split('-').skip(1) {
+        for (index, part) in target.split('-').enumerate().skip(1) {
             match part {
                 "apple" => result.vendor = "apple",
                 "pc" => result.vendor = "pc",
                 "uwp" => result.vendor = "uwp",
+                "unknown" if index == 1 => result.vendor = "unknown",
                 "gnu" => result.environment = "gnu",
                 "musl" => result.environment = "musl",
                 "msvc" => result.environment = "msvc",

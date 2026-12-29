@@ -8,6 +8,8 @@
 //! accepts prepared units directly. The Linux Cargo adapter extracts projections
 //! and maintains the compiler metadata view separately from native link inputs.
 #[cfg(target_os = "linux")]
+mod build_script;
+#[cfg(target_os = "linux")]
 pub mod cargo;
 #[cfg(target_os = "linux")]
 mod projection;
@@ -30,8 +32,7 @@ use laminaria_ir::monomorphization::{
 use laminaria_ir::{
     llvm_ir_target::LoweredModule,
     rust_frontend::{
-        lower_rust_crates_configured, lower_rust_graph, LoweredRustGraph, RustConfiguration,
-        RustCrateSource, RustDependencyNames, RustGraphModule, RustGraphUnit,
+        lower_rust_graph, LoweredRustGraph, RustDependencyNames, RustGraphModule, RustGraphUnit,
     },
     types::{FnSignature, PublicInterface, TypeLayouts},
 };
@@ -133,6 +134,10 @@ pub struct BuildResult {
     pub relinked: bool,
     /// A7 instance code generation count. Unit work is recorded in `rebuilt`.
     pub llvm_invocations: usize,
+    /// Workspace build-script executions, including scripts on build dependencies.
+    pub build_script_executions: usize,
+    /// Build-script entry units compiled by LLVM. Library and A7 work is separate.
+    pub build_script_compilations: usize,
     pub instantiations: BTreeMap<InstantiationKey, InstantiationArtifacts>,
 }
 
@@ -582,6 +587,8 @@ impl<B: NativeBackend> LlvmHandoff<B> {
             executable,
             relinked,
             llvm_invocations,
+            build_script_executions: 0,
+            build_script_compilations: 0,
             instantiations: live_instantiations,
         })
     }
@@ -886,12 +893,18 @@ enum LlvmBody {
         features: BTreeSet<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         included_files: BTreeMap<PathBuf, [u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_input: Option<Fingerprint>,
     },
     Source(Box<LlvmSource>),
 }
 
 #[cfg(target_os = "linux")]
-fn encode_graph_module(module: RustGraphModule, features: BTreeSet<String>) -> io::Result<Vec<u8>> {
+fn encode_graph_module(
+    module: RustGraphModule,
+    features: BTreeSet<String>,
+    workspace_input: Option<Fingerprint>,
+) -> io::Result<Vec<u8>> {
     // The graph can call an ordinary private helper from an A7 owner without
     // making the helper visible in the unit's Rust interface. All symbols
     // except main are qualified and reserved to this link closure.
@@ -899,6 +912,7 @@ fn encode_graph_module(module: RustGraphModule, features: BTreeSet<String>) -> i
     Ok(serde_json::to_vec(&LlvmBody::Owned {
         features,
         included_files: module.included_files,
+        workspace_input,
         owned_ir: Box::new(LoweredModule {
             program: module.program,
             exports,
@@ -917,6 +931,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         self.build_lowered_graph(
             graph,
             sources.iter().map(|unit| (unit.name, unit.dependencies)),
+            &BTreeMap::new(),
             &BTreeMap::new(),
         )
     }
@@ -950,78 +965,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         source_roots: &[PathBuf],
     ) -> io::Result<BuildResult> {
         let crates = inspect_rust_workspace(manifest, binary, features, source_roots)?;
-        for unit in &crates {
-            if unit.proc_macro || unit.build_script.is_some() {
-                let detail = if unit.proc_macro {
-                    "proc-macro target is unsupported".into()
-                } else {
-                    format!(
-                        "build.rs execution is unsupported ({})",
-                        unit.build_script.as_ref().unwrap().display()
-                    )
-                };
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "{}: crate '{}': {detail}",
-                        unit.manifest.display(),
-                        unit.name
-                    ),
-                ));
-            }
-        }
-        let aliases = crates
-            .iter()
-            .map(|unit| {
-                unit.dependencies
-                    .iter()
-                    .map(|(alias, owner)| (alias.as_str(), owner.as_str()))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let sources = crates
-            .iter()
-            .zip(&aliases)
-            .map(|(unit, dependencies)| {
-                let mut configuration = RustConfiguration::host();
-                configuration.features.clone_from(&unit.features);
-                (
-                    RustCrateSource {
-                        name: &unit.name,
-                        root: &unit.root,
-                        dependencies,
-                        entry_point: unit.entry_point,
-                    },
-                    configuration,
-                )
-            })
-            .collect::<Vec<_>>();
-        let graph =
-            lower_rust_crates_configured(&sources, &format!("{}-linux", std::env::consts::ARCH))
-                .map_err(llvm_diagnostics)?;
-        let dependencies = aliases
-            .iter()
-            .map(|aliases| {
-                aliases
-                    .iter()
-                    .map(|(_, owner)| *owner)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let active = crates
-            .iter()
-            .map(|unit| (unit.name.as_str(), &unit.features))
-            .collect();
-        self.build_lowered_graph(
-            graph,
-            sources
-                .iter()
-                .zip(&dependencies)
-                .map(|((unit, _), deps)| (unit.name, deps.as_slice())),
-            &active,
-        )
+        self.build_resolved_workspace(&crates)
     }
 
     fn build_lowered_graph<'a>(
@@ -1029,6 +973,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         graph: LoweredRustGraph,
         units: impl Iterator<Item = (&'a str, &'a [&'a str])>,
         active: &BTreeMap<&str, &BTreeSet<String>>,
+        inputs: &BTreeMap<&str, Fingerprint>,
     ) -> io::Result<BuildResult> {
         let features = |owner: &str| {
             active
@@ -1045,7 +990,7 @@ impl LlvmHandoff<LlvmIrBackend> {
                     name,
                     dependencies,
                     serde_json::to_vec(&interface)?,
-                    encode_graph_module(module, features(name))?,
+                    encode_graph_module(module, features(name), inputs.get(name).copied())?,
                 ))
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -1063,7 +1008,8 @@ impl LlvmHandoff<LlvmIrBackend> {
             .into_iter()
             .map(|(key, module)| {
                 let (owner, _) = key.declaration_id.split_once("::").unwrap();
-                let body = encode_graph_module(module, features(owner))?;
+                let body =
+                    encode_graph_module(module, features(owner), inputs.get(owner).copied())?;
                 Ok((key, body))
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -1329,7 +1275,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"14";
+        const IR_OUTPUT_VERSION: &[u8] = b"15";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);

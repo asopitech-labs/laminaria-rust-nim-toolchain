@@ -3076,7 +3076,13 @@ fn lower_expr_inner(
             }
             Ok(Expr::Field(Box::new(base), field_name, provenance))
         }
-        SynExpr::Macro(mac) if mac.mac.path.is_ident("format") => io::format(&mac.mac, ctx),
+        SynExpr::Macro(mac)
+            if ["format", "println", "eprintln"]
+                .iter()
+                .any(|name| mac.mac.path.is_ident(name)) =>
+        {
+            io::format(&mac.mac, ctx)
+        }
         other => Err(vec![unsupported(describe_expr_kind(other), span)]),
     }
 }

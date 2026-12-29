@@ -2214,6 +2214,10 @@ fn evaluate_lowered_workspace(
 }
 
 fn run_with_native_tools_only(test: &str) -> bool {
+    run_with_native_tools_only_env(test, |_| ())
+}
+
+fn run_with_native_tools_only_env(test: &str, configure: impl FnOnce(&mut Command)) -> bool {
     const CHILD: &str = "LAMINARIA_LLVM_ONLY_TEST";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         return false;
@@ -2223,12 +2227,13 @@ fn run_with_native_tools_only(test: &str) -> bool {
         std::os::unix::fs::symlink(Path::new("/usr/bin").join(tool), fixture.root.join(tool))
             .unwrap();
     }
-    let output = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, test)
-        .env("PATH", &fixture.root)
-        .output()
-        .unwrap();
+        .env("PATH", &fixture.root);
+    configure(&mut child);
+    let output = child.output().unwrap();
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}
@@ -5077,12 +5082,12 @@ pub fn score() -> i32 {
         ),
         (
             codec_manifest.replace("build = false", ""),
-            "build.rs execution is unsupported",
+            "build script",
             Some("build.rs"),
         ),
         (
             codec_manifest.replace("build = false", "build = 'scripts/gen.rs'"),
-            "build.rs execution is unsupported",
+            "scripts/gen.rs",
             Some("scripts/gen.rs"),
         ),
     ] {
@@ -5220,4 +5225,357 @@ pub(in super) fn extra() -> i32 { include_bytes!("../data.bin")[0] as i32 }
         "{error}"
     );
     fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_step_25c_build_script_outputs_only_rebuild_owner() {
+    use laminaria_ir::rust_frontend::{
+        lower_rust_crates_configured, RustConfiguration, RustCrateSource,
+    };
+    use std::os::unix::ffi::OsStrExt;
+
+    const TEST: &str = "llvm_ir_backend_step_25c_build_script_outputs_only_rebuild_owner";
+    const WATCH: &str = "LAMINARIA_STEP_25C_WATCH";
+    const REOPEN: &str = "LAMINARIA_STEP_25C_REOPEN";
+    if run_with_native_tools_only_env(TEST, |child| {
+        child.env_remove(WATCH).env_remove(REOPEN).env(
+            "LAMINARIA_STEP_25C_BYTES",
+            std::ffi::OsStr::from_bytes(b"\xf0\x80\x80\xaf"),
+        );
+    }) {
+        return;
+    }
+    let assert_output = |executable: &Path, expected| {
+        let output = Command::new(executable).output().unwrap();
+        assert_eq!(output.status.code(), Some(expected));
+        assert_eq!(output.stdout, format!("{expected}\n").into_bytes());
+    };
+    if let Some(root) = std::env::var_os(REOPEN).map(PathBuf::from) {
+        let backend = LlvmIrBackend {
+            llvm_bin: root.join("bin"),
+            scratch: root.join("scratch"),
+        };
+        let result = LlvmHandoff::new(backend, root.join("cas"))
+            .build_rust_workspace_with_source_roots(
+                &root.join("Cargo.toml"),
+                "app",
+                &RustWorkspaceFeatures::default(),
+                &[root.join("registry")],
+            )
+            .unwrap();
+        assert_eq!(result.build_script_executions, 1);
+        assert_eq!(result.build_script_compilations, 0);
+        assert_eq!(result.rebuilt, [("engine".into(), DirtyReason::BodyOnly)]);
+        assert!(result.relinked);
+        assert_output(&result.executable, 29);
+        return;
+    }
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    let checksum = "af".repeat(32);
+    let lib = r#"
+#[cfg(all(laminaria_generated, generator = "native", not(generator = "other"), not(alternative)))]
+include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+const STAMP: &str = env!("LAMINARIA_STAMP");
+pub fn score() -> i32 {
+    let absent = option_env!("LAMINARIA_STEP_25C_UNSET");
+    let present = option_env!("LAMINARIA_STAMP");
+    let included = include!("number.rs");
+    if STAMP == concat!(env!("CARGO_PKG_VERSION"), concat!('=', 1))
+        && present.unwrap() == STAMP && absent.is_none()
+        && concat!(0x2, true, 'é', 3.5f32, -7) == "2trueé3.5-7"
+        && std::env::var("PATH").is_ok() && std::env::var("BAD=KEY").is_err()
+        && std::env::var_os("BAD=KEY").is_none()
+        && std::env::var("LAMINARIA_STEP_25C_BYTES").is_err()
+        && std::env::var_os("LAMINARIA_STEP_25C_BYTES").unwrap().to_str().is_none()
+    {
+        generated() + included
+    } else { 0 }
+}
+"#;
+    let app = r#"fn main() -> i32 { let score = engine::score(); println!("{}", score); score }"#;
+    let units = [("engine", &[][..], lib), ("app", &["engine"][..], app)];
+    write_rust_workspace_fixture(&fixture, &units);
+    write_workspace_file(
+        &fixture.root,
+        "engine/Cargo.toml",
+        r#"
+[package]
+name = "engine"
+version = "1.2.3"
+build = "scripts/generate.rs"
+[features]
+default = ["special-mode"]
+special-mode = []
+[dependencies]
+helper = { path = "../inactive-helper", optional = true }
+[build-dependencies]
+helper = { path = "../helper" }
+source = { package = "locked-helper", version = "0.1" }
+"#,
+    );
+    write_workspace_file(
+        &fixture.root,
+        "app/Cargo.toml",
+        "[package]\nname = 'app'\n[dependencies]\nengine = { path = '../engine' }\n",
+    );
+    write_workspace_file(
+        &fixture.root,
+        "helper/Cargo.toml",
+        "[package]\nname = 'helper'\n",
+    );
+    write_workspace_file(
+        &fixture.root,
+        "helper/src/lib.rs",
+        "pub fn offset() -> i32 { 2 }",
+    );
+    write_workspace_file(
+        &fixture.root,
+        "Cargo.lock",
+        &format!(
+            r#"
+version = 4
+[[package]]
+name = "engine"
+version = "1.2.3"
+dependencies = ["locked-helper"]
+[[package]]
+name = "locked-helper"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{checksum}"
+"#
+        ),
+    );
+    write_workspace_file(
+        &registry,
+        "locked-helper-0.1.0/Cargo.toml",
+        "[package]\nname = 'locked-helper'\nversion = '0.1.0'\n",
+    );
+    write_workspace_file(
+        &registry,
+        "locked-helper-0.1.0/src/lib.rs",
+        "pub fn offset() -> i32 { 3 }",
+    );
+    write_workspace_file(
+        &fixture.root,
+        "engine/src/number.rs",
+        "include!(\"nested.rs\")",
+    );
+    write_workspace_file(&fixture.root, "engine/src/nested.rs", "5");
+    write_workspace_file(&fixture.root, "engine/input.txt", "abc");
+    write_workspace_file(
+        &fixture.root,
+        "engine/scripts/generate.rs",
+        r#"
+use std::{env, fs, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let input = fs::read("input.txt").unwrap();
+    let extra = if env::var("LAMINARIA_STEP_25C_WATCH").is_ok() { 10 } else { 0 };
+    let body = input.len() as i32 + helper::offset() + source::offset() + extra;
+    let name = env!("CARGO_PKG_NAME");
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let enabled = env::var("CARGO_FEATURE_SPECIAL_MODE").unwrap();
+    if name == "engine" && env::var("HOST").unwrap() == env::var("TARGET").unwrap()
+        && env::var("CARGO_MANIFEST_DIR").unwrap().as_str() == env!("CARGO_MANIFEST_DIR")
+        && env::var("OPT_LEVEL").unwrap().as_str() == "2"
+        && env::var("PROFILE").unwrap().as_str() == "release"
+    {
+        fs::write(out.join("generated.rs"), format!("pub fn generated() -> i32 {{ {} }}", body)).unwrap();
+    }
+    println!("cargo::rustc-cfg=laminaria_generated");
+    println!("cargo:rustc-cfg=generator=\"native\"");
+    println!("cargo::rustc-check-cfg=cfg(alternative)");
+    println!("cargo:rustc-check-cfg=cfg(generator, values(\"native\", \"other\"))");
+    println!("cargo::rustc-env=LAMINARIA_STAMP={}={}", version, enabled);
+    println!("cargo::rerun-if-changed=input.txt");
+    println!("cargo:rerun-if-env-changed=LAMINARIA_STEP_25C_WATCH");
+}
+"#,
+    );
+    let manifest = fixture.root.join("Cargo.toml");
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>| {
+        handoff
+            .build_rust_workspace_with_source_roots(
+                &manifest,
+                "app",
+                &RustWorkspaceFeatures::default(),
+                std::slice::from_ref(&registry),
+            )
+            .unwrap()
+    };
+    let first = build(&mut fixture.handoff());
+    assert_eq!(first.build_script_executions, 1);
+    assert_eq!(first.build_script_compilations, 1);
+    assert_eq!(
+        first
+            .rebuilt
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["engine", "app"]
+    );
+    assert_output(&first.executable, 13);
+    fixture.assert_calls(5, 2);
+
+    let mut handoff = fixture.handoff();
+    let cached = build(&mut handoff);
+    assert_eq!(cached.build_script_executions, 0);
+    assert_eq!(cached.build_script_compilations, 0);
+    assert!(cached.rebuilt.is_empty() && !cached.relinked);
+    fixture.assert_calls(0, 0);
+
+    fs::write(fixture.root.join("engine/input.txt"), "changed").unwrap();
+    let changed = build(&mut handoff);
+    assert_eq!(changed.build_script_executions, 1);
+    assert_eq!(changed.build_script_compilations, 0);
+    assert_eq!(changed.rebuilt, [("engine".into(), DirtyReason::BodyOnly)]);
+    assert!(changed.relinked);
+    fixture.assert_calls(1, 1);
+
+    let mut script_caches = fs::read_dir(fixture.cas().join("build-scripts")).unwrap();
+    let out = script_caches.next().unwrap().unwrap().path().join("out");
+    assert!(script_caches.next().is_none());
+    let engine = fixture.root.join("engine/src/lib.rs");
+    let app = fixture.root.join("app/src/main.rs");
+    let mut config = RustConfiguration::host();
+    config.environment.extend([
+        ("OUT_DIR".into(), out.to_str().unwrap().into()),
+        ("CARGO_PKG_VERSION".into(), "1.2.3".into()),
+        ("LAMINARIA_STAMP".into(), "1.2.3=1".into()),
+    ]);
+    config.custom_cfg = vec!["laminaria_generated".into(), "generator=\"native\"".into()];
+    config.check_cfg = vec![
+        "cfg(alternative)".into(),
+        "cfg(generator, values(\"native\", \"other\"))".into(),
+    ];
+    let graph = lower_rust_crates_configured(
+        &[
+            (
+                RustCrateSource {
+                    name: "engine",
+                    root: &engine,
+                    dependencies: &[],
+                    entry_point: false,
+                },
+                config,
+            ),
+            (
+                RustCrateSource {
+                    name: "app",
+                    root: &app,
+                    dependencies: &[("engine", "engine")],
+                    entry_point: true,
+                },
+                RustConfiguration::host(),
+            ),
+        ],
+        &format!("{}-linux", std::env::consts::ARCH),
+    )
+    .unwrap();
+    let interpreted = evaluate_lowered_workspace(graph).unwrap();
+    assert_eq!(interpreted, 17);
+    assert_output(&changed.executable, interpreted);
+
+    fs::write(
+        fixture.root.join("helper/src/lib.rs"),
+        "pub fn offset() -> i32 { 4 }",
+    )
+    .unwrap();
+    let changed_dependency = build(&mut handoff);
+    assert_eq!(changed_dependency.build_script_executions, 1);
+    assert_eq!(changed_dependency.build_script_compilations, 0);
+    assert_eq!(
+        changed_dependency.rebuilt,
+        [("engine".into(), DirtyReason::BodyOnly)]
+    );
+    assert_output(&changed_dependency.executable, 19);
+    fixture.assert_calls(2, 2);
+
+    fs::remove_file(out.join("generated.rs")).unwrap();
+    let repaired = build(&mut handoff);
+    assert_eq!(repaired.build_script_executions, 1);
+    assert_output(&repaired.executable, 19);
+    assert!(repaired.rebuilt.is_empty() && !repaired.relinked);
+    fixture.assert_calls(0, 0);
+
+    let reopened = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(REOPEN, &fixture.root)
+        .env(WATCH, "changed")
+        .output()
+        .unwrap();
+    assert!(
+        reopened.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reopened.stderr)
+    );
+    fixture.assert_calls(1, 1);
+}
+
+#[test]
+fn llvm_ir_backend_step_25c_build_script_and_macro_diagnostics() {
+    if run_with_native_tools_only("llvm_ir_backend_step_25c_build_script_and_macro_diagnostics") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("Cargo.toml");
+    write_workspace_file(&fixture.root, "Cargo.toml", "[package]\nname = 'app'\n");
+    write_workspace_file(&fixture.root, "src/main.rs", "fn main() -> i32 { 0 }");
+    write_workspace_file(
+        &fixture.root,
+        "build.rs",
+        r#"fn main() { println!("script stdout"); eprintln!("script stderr"); std::process::exit(7); }"#,
+    );
+    let mut handoff = fixture.handoff();
+    let mut build = || handoff.build_rust_workspace(&manifest, "app");
+    for expected_calls in [(1, 1), (0, 0)] {
+        let error = build().unwrap_err().to_string();
+        for expected in [
+            "build.rs",
+            "exit status: 7",
+            "script stdout",
+            "script stderr",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        fixture.assert_calls(expected_calls.0, expected_calls.1);
+    }
+
+    fs::write(&manifest, "[package]\nname = 'app'\nbuild = false\n").unwrap();
+    write_workspace_file(&fixture.root, "src/malformed.rs", "pub fn {");
+    write_workspace_file(
+        &fixture.root,
+        "src/recursive.rs",
+        r#"mod nested { include!("recursive.rs"); }"#,
+    );
+    for (source, expected) in [
+        (
+            r#"fn main() { let _ = env!("MISSING_VAR", "custom environment diagnostic"); }"#,
+            "custom environment diagnostic",
+        ),
+        (
+            r#"fn main() { let _ = env!("MISSING_VAR"); }"#,
+            "environment variable 'MISSING_VAR' is not defined",
+        ),
+        (
+            r#"fn main() { let _ = include!("missing.rs"); }"#,
+            "include! cannot read",
+        ),
+        (
+            r#"fn main() { let _ = include!("\0"); }"#,
+            "include! invalid file path",
+        ),
+        (r#"include!("malformed.rs"); fn main() {}"#, "include!"),
+        (
+            r#"include!("recursive.rs"); fn main() {}"#,
+            "recursive include!",
+        ),
+    ] {
+        fs::write(fixture.root.join("src/main.rs"), source).unwrap();
+        let error = build().unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        fixture.assert_calls(0, 0);
+    }
 }

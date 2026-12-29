@@ -8,6 +8,7 @@ use super::*;
 pub(super) struct SourceTree {
     pub root: PathBuf,
     pub files: Vec<SourceModule>,
+    pub source_files: BTreeMap<PathBuf, [u8; 32]>,
     pub scopes: Option<Arc<ModuleScopes>>,
     pub entry_point: bool,
 }
@@ -72,6 +73,9 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
     ("mem", &["swap", "replace"]),
     ("convert", &["From", "Into"]),
     ("path", &["Path", "PathBuf"]),
+    ("env", &["var", "var_os", "VarError"]),
+    ("ffi", &["OsString"]),
+    ("process", &["exit"]),
     ("fs", &["File", "read", "write", "remove_file"]),
     ("io", &["Error", "ErrorKind", "Result", "Read", "Write"]),
     ("hash", &["Hash"]),
@@ -205,6 +209,7 @@ impl SourceTree {
                 path: path.to_owned(),
                 file,
             }],
+            source_files: BTreeMap::new(),
             scopes: None,
             entry_point: true,
         })
@@ -225,6 +230,7 @@ impl SourceTree {
         };
         let mut reader = ModuleReader {
             files: Vec::new(),
+            source_files: BTreeMap::new(),
             scopes,
             ancestors: BTreeSet::new(),
         };
@@ -233,16 +239,11 @@ impl SourceTree {
         Ok(Self {
             root: path.to_owned(),
             files: reader.files,
+            source_files: reader.source_files,
             scopes: Some(Arc::new(reader.scopes)),
             entry_point,
         })
     }
-}
-
-fn read_file(path: &Path) -> Result<syn::File, Vec<LoweringError>> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|error| module_error(path, error.to_string(), Span::call_site()))?;
-    syn::parse_file(&source).map_err(|error| module_error(path, error.to_string(), error.span()))
 }
 
 fn module_error(path: &Path, detail: String, span: Span) -> Vec<LoweringError> {
@@ -298,6 +299,7 @@ fn module_path(
 
 struct ModuleReader {
     files: Vec<SourceModule>,
+    source_files: BTreeMap<PathBuf, [u8; 32]>,
     scopes: ModuleScopes,
     ancestors: BTreeSet<PathBuf>,
 }
@@ -320,13 +322,20 @@ impl ModuleReader {
                 Span::call_site(),
             ));
         }
+        let source = std::fs::read_to_string(&canonical)
+            .map_err(|error| module_error(path, error.to_string(), Span::call_site()))?;
+        use sha2::{Digest, Sha256};
+        self.source_files
+            .insert(path.to_owned(), Sha256::digest(source.as_bytes()).into());
+        let file = syn::parse_file(&source)
+            .map_err(|error| module_error(path, error.to_string(), error.span()))?;
         preprocess.set_source_path(path);
         self.read_module(
             name,
             path,
             directory,
             source_directory(path),
-            read_file(path)?,
+            file,
             preprocess,
         )?;
         self.ancestors.remove(&canonical);
@@ -353,7 +362,7 @@ impl ModuleReader {
         for raw in std::mem::take(&mut file.items) {
             let items = preprocess.item(raw);
             preprocess.take_errors()?;
-            for item in items {
+            for (item, origin) in items {
                 let declaration = match &item {
                     Item::Mod(item) => Some((&item.ident, &item.vis)),
                     Item::Fn(item) => Some((&item.sig.ident, &item.vis)),
@@ -380,10 +389,28 @@ impl ModuleReader {
                     }
                 }
                 let Item::Mod(mut item) = item else {
-                    file.items.push(item);
+                    if origin == path {
+                        file.items.push(item);
+                    } else {
+                        self.files.push(SourceModule {
+                            name: name.clone(),
+                            path: origin,
+                            file: syn::File {
+                                shebang: None,
+                                attrs: Vec::new(),
+                                items: vec![item],
+                            },
+                        });
+                    }
                     continue;
                 };
-                let custom_path = module_path(&mut item, path)?
+                let (module_directory, attribute_directory) = if origin == path {
+                    (directory, attribute_directory)
+                } else {
+                    let included_directory = source_directory(&origin);
+                    (included_directory, included_directory)
+                };
+                let custom_path = module_path(&mut item, &origin)?
                     .map(|relative| attribute_directory.join(relative));
                 reject_unsupported_attrs(&item.attrs, &mut errors);
                 if !errors.is_empty() {
@@ -392,13 +419,23 @@ impl ModuleReader {
                 let child = item.ident.to_string();
                 let module = qualify(&name, &child);
                 self.scopes.modules.insert(module.clone());
-                let child_directory = directory.join(child.strip_prefix("r#").unwrap_or(&child));
+                let child_directory =
+                    module_directory.join(child.strip_prefix("r#").unwrap_or(&child));
                 let scope = preprocess.save_scope();
+                let from_include = origin != path;
+                if from_include && !self.ancestors.insert(origin.clone()) {
+                    return Err(module_error(
+                        &origin,
+                        "recursive include!".into(),
+                        item.span(),
+                    ));
+                }
                 if let Some((_, items)) = item.content {
                     let child_directory = custom_path.unwrap_or(child_directory);
+                    preprocess.set_source_path(&origin);
                     self.read_module(
                         module,
-                        path,
+                        &origin,
                         &child_directory,
                         &child_directory,
                         syn::File {
@@ -423,7 +460,7 @@ impl ModuleReader {
                         (false, true) => nested,
                         (true, true) => {
                             return Err(module_error(
-                                path,
+                                &origin,
                                 format!(
                                     "ambiguous module '{module}' at {} and {}",
                                     sibling.display(),
@@ -434,7 +471,7 @@ impl ModuleReader {
                         }
                         (false, false) => {
                             return Err(module_error(
-                                path,
+                                &origin,
                                 format!(
                                     "missing module '{module}' at {} or {}",
                                     sibling.display(),
@@ -445,6 +482,9 @@ impl ModuleReader {
                         }
                     };
                     self.read(module, &child_path, &child_directory, preprocess)?;
+                }
+                if from_include {
+                    self.ancestors.remove(&origin);
                 }
                 preprocess.restore_scope(scope);
                 preprocess.set_source_path(path);

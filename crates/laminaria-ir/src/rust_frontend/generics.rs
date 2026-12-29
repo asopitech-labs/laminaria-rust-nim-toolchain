@@ -29,6 +29,8 @@ pub struct RustGraphModule {
     pub imports: BTreeMap<String, FnSignature>,
     /// Files read by compile-time includes in the owning source unit.
     pub included_files: BTreeMap<std::path::PathBuf, [u8; 32]>,
+    /// Rust module sources read while lowering a disk crate.
+    pub source_files: BTreeMap<std::path::PathBuf, [u8; 32]>,
 }
 
 pub struct LoweredRustGraph {
@@ -229,6 +231,7 @@ fn lower_graph<'a>(
             .insert(name.to_owned(), owner.names.clone());
         let mut module = project_module(lowered.program, &owner.signatures)?;
         module.included_files = included_files;
+        module.source_files = source.source_files;
         positions.insert(name, modules.len());
         owners.insert(name, owner);
         modules.push((lowered.interface, module));
@@ -374,6 +377,7 @@ fn project_module(
         program,
         imports,
         included_files: BTreeMap::new(),
+        source_files: BTreeMap::new(),
     })
 }
 

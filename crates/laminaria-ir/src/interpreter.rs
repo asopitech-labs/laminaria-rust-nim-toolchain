@@ -427,6 +427,7 @@ pub enum EvalError {
     },
     UnboundLocal(LocalId),
     InvalidValue(&'static str),
+    ProcessExit(i32),
 }
 
 enum Flow {
