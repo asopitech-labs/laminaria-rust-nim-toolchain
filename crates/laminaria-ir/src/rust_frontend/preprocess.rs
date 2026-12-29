@@ -216,7 +216,9 @@ impl<'a> Preprocessor<'a> {
             .iter()
             .map(|part| part.ident.clone())
             .collect::<Vec<_>>();
-        let Some((definition, owner)) = self.lookup(&path) else {
+        let definition = self.lookup(&path);
+        let builtin = call.path.is_ident("matches");
+        if definition.is_none() && !builtin {
             self.error(syn::Error::new(
                 call.span(),
                 format!(
@@ -228,11 +230,13 @@ impl<'a> Preprocessor<'a> {
                 ),
             ));
             return None;
-        };
+        }
         self.depth += 1;
-        let result = definition
-            .expand(call, owner)
-            .and_then(|tokens| parse(tokens, self));
+        let tokens = match definition {
+            Some((definition, owner)) => definition.expand(call, owner),
+            None => super::patterns::expand_matches(call),
+        };
+        let result = tokens.and_then(|tokens| parse(tokens, self));
         self.depth -= 1;
         match result {
             Ok(value) => Some(value),

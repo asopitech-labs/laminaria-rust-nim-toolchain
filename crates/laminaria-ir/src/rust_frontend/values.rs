@@ -282,11 +282,12 @@ pub(super) fn binary(
             | BinOp::ShlAssign(_)
             | BinOp::ShrAssign(_)
     );
-    let hint = expected.filter(|ty| ty.is_integer() && !op.is_some_and(IntOp::comparison));
+    let hint = expected
+        .filter(|ty| (ty.is_integer() || ty.is_float()) && !op.is_some_and(IntOp::comparison));
     let (left, right) = if !shift
         && hint.is_none()
-        && generics::unsuffixed_integer(&expr.left)
-        && !generics::unsuffixed_integer(&expr.right)
+        && generics::unsuffixed_number(&expr.left)
+        && !generics::unsuffixed_number(&expr.right)
     {
         let right = lower_expr(&expr.right, ctx, None)?;
         let ty = ctx.type_of(&right, expr.right.span())?;
@@ -299,7 +300,7 @@ pub(super) fn binary(
     };
     if let Some(op @ (IntOp::Eq | IntOp::Ne)) = op {
         let left_type = ctx.type_of(&left, span)?;
-        if !left_type.is_integer() {
+        if !left_type.is_integer() && !left_type.is_float() && left_type != ValueType::Char {
             let equal = derives::operation(CollectionOp::Equal, vec![left, right], ctx, span)?;
             return Ok(if op == IntOp::Ne {
                 Expr::BoolNot(Box::new(equal), provenance)

@@ -36,6 +36,9 @@ pub struct LoweredRustGraph {
     pub instances: BTreeMap<InstantiationKey, RustGraphModule>,
 }
 
+pub(super) type DefinitionScopes<'a> =
+    std::rc::Weak<std::cell::RefCell<BTreeMap<String, Names<'a>>>>;
+
 pub(super) struct Owner<'a> {
     pub names: Names<'a>,
     pub(super) locations: BTreeMap<String, Location>,
@@ -141,6 +144,7 @@ fn lower_graph<'a>(
     };
     let mut modules: Vec<(PublicInterface, RustGraphModule)> = Vec::new();
     let mut owners = BTreeMap::new();
+    let definition_scopes = std::rc::Rc::new(RefCell::new(BTreeMap::new()));
     let mut positions = BTreeMap::new();
     let mut exported_macros = BTreeMap::new();
     for unit in units {
@@ -203,8 +207,18 @@ fn lower_graph<'a>(
         };
         let macros = preprocess.exports;
         exported_macros.insert(name.to_owned(), macros);
-        let (lowered, owner) =
-            lower_file(name, &source, None, &imports, Some(&names), Some(graph))?;
+        let (lowered, owner) = lower_file(
+            name,
+            &source,
+            None,
+            &imports,
+            Some(&names),
+            Some(graph),
+            std::rc::Rc::downgrade(&definition_scopes),
+        )?;
+        definition_scopes
+            .borrow_mut()
+            .insert(name.to_owned(), owner.names.clone());
         let module = project_module(lowered.program, &owner.signatures)?;
         positions.insert(name, modules.len());
         owners.insert(name, owner);
@@ -446,6 +460,9 @@ pub(super) fn pattern(
         }
     }
     if let Type::Path(path) = ty {
+        if let Some(projection) = traits::symbolic_projection(path, names, params)? {
+            return Ok(projection);
+        }
         if path.qself.is_none() {
             let (base, args) = split_path(&path.path)?;
             if let Some(index) = params.get(&base).filter(|_| args.is_none()) {
@@ -556,6 +573,8 @@ impl GenericGraph {
                 )]);
             }
             check_fn_shape(item)?;
+            let (bounds, associated_bounds) =
+                traits::bounds(&item.sig.generics, &mut names, &params)?;
             let inputs = item
                 .sig
                 .inputs
@@ -574,7 +593,8 @@ impl GenericGraph {
             };
             let signature = GenericFunctionSignature {
                 parameters: params.len(),
-                bounds: traits::bounds(&item.sig.generics, &names, &params)?,
+                bounds,
+                associated_bounds,
                 inputs,
                 result,
             };
@@ -607,7 +627,10 @@ impl GenericGraph {
                 TypePattern::Concrete(ty) => layouts
                     .include(ty, all_layouts)
                     .map_err(|error| vec![unsupported_shape(error, span)])?,
-                TypePattern::Ref(inner, _)
+                TypePattern::Projection {
+                    receiver: inner, ..
+                }
+                | TypePattern::Ref(inner, _)
                 | TypePattern::Array(inner, _)
                 | TypePattern::Slice(inner, _)
                 | TypePattern::Boxed(inner)
@@ -647,7 +670,13 @@ impl GenericGraph {
         let roots = interface
             .generic_functions
             .values()
-            .flat_map(|scheme| scheme.inputs.iter().chain(std::iter::once(&scheme.result)))
+            .flat_map(|scheme| {
+                scheme
+                    .inputs
+                    .iter()
+                    .chain(std::iter::once(&scheme.result))
+                    .chain(scheme.associated_bounds.iter().map(|bound| &bound.expected))
+            })
             .chain(interface.aliases.values().map(|alias| &alias.target))
             .chain(
                 interface
@@ -657,6 +686,12 @@ impl GenericGraph {
                     .flat_map(|(_, scheme)| {
                         scheme.inputs.iter().chain(std::iter::once(&scheme.result))
                     }),
+            )
+            .chain(
+                interface
+                    .traits
+                    .values()
+                    .flat_map(|declaration| declaration.constants.values().map(|item| &item.ty)),
             )
             .chain(
                 interface
@@ -675,6 +710,17 @@ impl GenericGraph {
                 layouts,
                 span,
             )?;
+        }
+        for ty in interface
+            .trait_impl_items
+            .values()
+            .flat_map(|implementations| implementations.values())
+            .flat_map(|items| items.types.values())
+        {
+            interface
+                .layouts
+                .include(ty, layouts)
+                .map_err(|error| vec![unsupported_shape(error, span)])?;
         }
         Ok(())
     }
@@ -714,6 +760,15 @@ impl GenericGraph {
     ) -> LoweringResult<Option<ValueType>> {
         match pattern {
             TypePattern::Parameter(index) => Ok(params[*index].clone()),
+            TypePattern::Projection {
+                receiver,
+                trait_id,
+                item,
+            } => self
+                .apply(receiver, params, span, expanding)?
+                .map(|ty| self.traits.project(&ty, trait_id, item, span))
+                .transpose(),
+
             TypePattern::Concrete(ty) => Ok(Some(ty.clone())),
             TypePattern::Ref(inner, mutable) => Ok(self
                 .apply(inner, params, span, expanding)?
@@ -833,6 +888,14 @@ impl GenericGraph {
                 }
             },
             (TypePattern::Concrete(expected), actual) if expected == actual => {}
+            (TypePattern::Projection { .. }, actual) => {
+                if self
+                    .apply(pattern, params, span, &mut Vec::new())?
+                    .is_some_and(|ty| ty != *actual)
+                {
+                    return Err(type_mismatch(pattern, actual, span));
+                }
+            }
             (
                 TypePattern::Ref(pattern, mutable),
                 ValueType::Ref {
@@ -890,8 +953,24 @@ impl GenericGraph {
         caller: &str,
         span: Span,
     ) -> LoweringResult<String> {
-        for (ty, bounds) in types.iter().zip(&self.functions.borrow()[id].bounds) {
+        let schemes = self.functions.borrow();
+        let signature = &schemes[id];
+        for (ty, bounds) in types.iter().zip(&signature.bounds) {
             self.traits.check_bounds(ty, bounds, span)?;
+        }
+        for bound in &signature.associated_bounds {
+            let actual =
+                self.traits
+                    .project(&types[bound.parameter], &bound.trait_id, &bound.item, span)?;
+            let arguments = types.iter().cloned().map(Some).collect::<Vec<_>>();
+            let expected = self
+                .apply(&bound.expected, &arguments, span, &mut Vec::new())?
+                .unwrap();
+            if actual != expected {
+                return Err(vec![unsupported_shape(
+                    format!("associated type mismatch for '{}::{}': expected {expected:?}, found {actual:?}", bound.trait_id, bound.item), span,
+                )]);
+            }
         }
         let key = InstantiationKey {
             declaration_id: id.into(),
@@ -940,6 +1019,9 @@ fn type_id(ty: &ValueType) -> String {
     match ty {
         ValueType::Unit => "()".into(),
         ValueType::Bool => "bool".into(),
+        ValueType::Char => "char".into(),
+        ValueType::F32 => "f32".into(),
+        ValueType::F64 => "f64".into(),
         ValueType::Struct(id) | ValueType::Enum(id) => id.clone(),
         ValueType::Ref { target, mutable } => {
             format!("&{}{}", if *mutable { "mut " } else { "" }, type_id(target))
@@ -1045,6 +1127,20 @@ fn finish_args(
     })
 }
 
+pub(super) fn unsuffixed_number(expr: &SynExpr) -> bool {
+    match expr {
+        SynExpr::Paren(expr) => unsuffixed_number(&expr.expr),
+        SynExpr::Group(expr) => unsuffixed_number(&expr.expr),
+        SynExpr::Unary(expr) if matches!(expr.op, syn::UnOp::Neg(_)) => {
+            unsuffixed_number(&expr.expr)
+        }
+        SynExpr::Lit(expr) if matches!(&expr.lit, Lit::Float(lit) if lit.suffix().is_empty()) => {
+            true
+        }
+        _ => unsuffixed_integer(expr),
+    }
+}
+
 pub(super) fn unsuffixed_integer(expr: &SynExpr) -> bool {
     match expr {
         SynExpr::Lit(expr) => matches!(&expr.lit, Lit::Int(value) if value.suffix().is_empty()),
@@ -1066,7 +1162,7 @@ fn infer_operands<'e>(
     ctx: &mut Ctx,
 ) -> LoweringResult<Vec<Expr>> {
     let mut operands = operands.enumerate().collect::<Vec<_>>();
-    operands.sort_by_key(|(_, (expr, _))| unsuffixed_integer(expr));
+    operands.sort_by_key(|(_, (expr, _))| unsuffixed_number(expr));
     let mut lowered = Vec::new();
     for (index, (expr, pattern)) in operands {
         let known = graph.apply(pattern, params, expr.span(), &mut Vec::new())?;

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 
 use super::*;
+use crate::interpreter::{eval_float, FloatOp, Value};
 use crate::types::TypePattern;
 
 type Result<T> = std::result::Result<T, Vec<LoweringError>>;
@@ -12,6 +13,12 @@ struct Constant {
     expr: Box<SynExpr>,
 }
 
+struct InherentConstant {
+    receiver: ValueType,
+    scope: String,
+    declaration: syn::ImplItemConst,
+}
+
 #[derive(Default)]
 struct Evaluated {
     constants: BTreeMap<String, ConstantValue>,
@@ -20,6 +27,7 @@ struct Evaluated {
 }
 
 pub(super) struct Declarations {
+    inherent: RefCell<BTreeMap<String, InherentConstant>>,
     constants: BTreeMap<String, Constant>,
     aliases: BTreeMap<String, (Location, syn::ItemType)>,
     statics: BTreeSet<String>,
@@ -29,6 +37,7 @@ pub(super) struct Declarations {
 impl Declarations {
     pub fn new(imports: &PublicInterface) -> Self {
         Self {
+            inherent: RefCell::default(),
             constants: BTreeMap::new(),
             aliases: BTreeMap::new(),
             statics: imports.statics.clone(),
@@ -73,6 +82,96 @@ impl Declarations {
             )]);
         }
         Ok(())
+    }
+
+    pub fn inherent(&self, ty: &ValueType, names: &Names, item: &syn::ImplItemConst) -> Result<()> {
+        check_attrs(&item.attrs)?;
+        if item.defaultness.is_some()
+            || !item.generics.params.is_empty()
+            || item.generics.where_clause.is_some()
+        {
+            return Err(vec![unsupported(
+                "generic or default inherent constant",
+                item.span(),
+            )]);
+        }
+        let id = format!("{}::{}", ty.named().unwrap(), item.ident);
+        if self
+            .inherent
+            .borrow_mut()
+            .insert(
+                id.clone(),
+                InherentConstant {
+                    receiver: ty.clone(),
+                    scope: names.module.clone(),
+                    declaration: item.clone(),
+                },
+            )
+            .is_some()
+        {
+            return Err(vec![unsupported_shape(
+                format!("duplicate constant '{id}'"),
+                item.span(),
+            )]);
+        }
+        Ok(())
+    }
+
+    pub fn inherent_value(
+        &self,
+        receiver: &str,
+        item: &str,
+        names: &Names,
+        span: Span,
+    ) -> Result<Option<ConstantValue>> {
+        let id = format!("{receiver}::{item}");
+        // The visibility check also applies when the local value was cached.
+        if let Some(entry) = self.inherent.borrow().get(&id) {
+            let access = modules::access(&entry.declaration.vis, &entry.scope)?;
+            if !access.allows(&names.module) {
+                return Err(vec![unsupported_shape(
+                    format!("private associated constant '{id}'"),
+                    span,
+                )]);
+            }
+        }
+        self.associated_value(&id, names, span)
+    }
+
+    fn associated_value(
+        &self,
+        id: &str,
+        names: &Names,
+        span: Span,
+    ) -> Result<Option<ConstantValue>> {
+        if let Some(value) = self.evaluated.borrow().constants.get(id).cloned() {
+            return Ok(Some(value));
+        }
+        let (receiver, module, item) = {
+            let constants = self.inherent.borrow();
+            let Some(entry) = constants.get(id) else {
+                return Ok(None);
+            };
+            (
+                entry.receiver.clone(),
+                entry.scope.clone(),
+                entry.declaration.clone(),
+            )
+        };
+        let value = self.resolve(id, span, || {
+            let scope = names
+                .in_definition(&names.unit, &module)
+                .with_receiver(receiver, None);
+            let ty = lower_type(&item.ty, &scope)?;
+            let value = evaluate(&item.expr, &scope, Some(&ty))?;
+            require_type(&value, &ty, item.expr.span())?;
+            Ok(value)
+        })?;
+        self.evaluated
+            .borrow_mut()
+            .constants
+            .insert(id.into(), value.clone());
+        Ok(Some(value))
     }
 
     pub fn alias(&mut self, location: &Location, item: &syn::ItemType) -> Result<()> {
@@ -198,6 +297,17 @@ impl Declarations {
                 interface.aliases.insert(id.clone(), scheme);
             }
         }
+        for (id, entry) in self.inherent.borrow().iter() {
+            let value = self
+                .associated_value(id, names, entry.declaration.span())?
+                .unwrap();
+            if is_public(&entry.declaration.vis)
+                && (names.scopes.is_none()
+                    || names.exposed.contains(entry.receiver.named().unwrap()))
+            {
+                interface.constants.insert(id.clone(), value);
+            }
+        }
         interface.statics.extend(
             interface
                 .constants
@@ -307,9 +417,15 @@ pub(super) fn expression(path: &str, ctx: &Ctx, span: Span) -> Result<Option<Exp
     let Some(value) = ctx.names.declarations.value(&id, ctx.names, span)? else {
         return Ok(None);
     };
-    let p = ctx.prov(span);
-    Ok(Some(match value {
+    Ok(Some(constant_expr(value, ctx.prov(span))))
+}
+
+pub(super) fn constant_expr(value: ConstantValue, p: Provenance) -> Expr {
+    match value {
         ConstantValue::Integer(value, width) => Expr::IntLit(value, width, p),
+        ConstantValue::WideInteger(value, width) => Expr::WideIntLit(value, width, p),
+        ConstantValue::Float(value) => Expr::FloatLit(value, p),
+        ConstantValue::Char(value) => Expr::CharLit(value, p),
         ConstantValue::Bool(value) => Expr::BoolLit(value, p),
         ConstantValue::Str(value) => {
             Expr::Collection(CollectionOp::Bytes(value.into_bytes(), false), vec![], p)
@@ -327,7 +443,7 @@ pub(super) fn expression(path: &str, ctx: &Ctx, span: Span) -> Result<Option<Exp
             )],
             p,
         ),
-    }))
+    }
 }
 
 fn static_reference(id: String, ctx: &Ctx, span: Span) -> Result<Expr> {
@@ -343,7 +459,7 @@ fn static_reference(id: String, ctx: &Ctx, span: Span) -> Result<Expr> {
     ))
 }
 
-fn require_type(value: &ConstantValue, expected: &ValueType, span: Span) -> Result<()> {
+pub(super) fn require_type(value: &ConstantValue, expected: &ValueType, span: Span) -> Result<()> {
     let actual = value.ty();
     if actual == *expected {
         Ok(())
@@ -355,40 +471,46 @@ fn require_type(value: &ConstantValue, expected: &ValueType, span: Span) -> Resu
     }
 }
 
+fn const_overflow(span: Span) -> Vec<LoweringError> {
+    vec![unsupported_shape(
+        "constant arithmetic overflow or division by zero",
+        span,
+    )]
+}
+
 fn checked_int(value: Option<i128>, width: IntWidth, span: Span) -> Result<ConstantValue> {
-    let (min, max) = width.bounds();
     let value = value
-        .filter(|value| (min..=max).contains(value))
-        .ok_or_else(|| {
-            vec![unsupported_shape(
-                "constant arithmetic overflow or division by zero",
-                span,
-            )]
-        })?;
-    Ok(ConstantValue::Integer(value as i64, width))
+        .filter(|value| *value >= width.min() && (*value < 0 || *value as u128 <= width.max()))
+        .ok_or_else(|| const_overflow(span))?;
+    Ok(truncate(value as u128, width))
 }
 
-fn int_value(value: i64, width: IntWidth) -> i128 {
-    if width.signed() {
-        value.into()
-    } else {
-        (value as u64).into()
+fn int_value(value: &ConstantValue) -> Option<(u128, IntWidth)> {
+    Some(match value {
+        ConstantValue::Integer(value, width) if width.signed() => (*value as i128 as u128, *width),
+        ConstantValue::Integer(value, width) => (*value as u64 as u128, *width),
+        ConstantValue::WideInteger(value, width) => (value.bits(), *width),
+        _ => return None,
+    })
+}
+
+fn truncate(value: u128, width: IntWidth) -> ConstantValue {
+    if width.bits() == 128 {
+        return ConstantValue::WideInteger(crate::types::WideInteger::new(value), width);
     }
-}
-
-fn truncate(value: i128, width: IntWidth) -> ConstantValue {
-    let bits = width.bits();
-    let mask = (1i128 << bits) - 1;
-    let value = value & mask;
-    let value = if width.signed() && value >= 1i128 << (bits - 1) {
-        value - (1i128 << bits)
-    } else {
-        value
-    };
+    let mask = (1u128 << width.bits()) - 1;
+    let mut value = value & mask;
+    if width.signed() && value >= 1u128 << (width.bits() - 1) {
+        value |= !mask;
+    }
     ConstantValue::Integer(value as i64, width)
 }
 
-fn evaluate(expr: &SynExpr, names: &Names, hint: Option<&ValueType>) -> Result<ConstantValue> {
+pub(super) fn evaluate(
+    expr: &SynExpr,
+    names: &Names,
+    hint: Option<&ValueType>,
+) -> Result<ConstantValue> {
     use ConstantValue::*;
     let span = expr.span();
     let unsupported_expr = || vec![unsupported("constant expression", span)];
@@ -398,12 +520,17 @@ fn evaluate(expr: &SynExpr, names: &Names, hint: Option<&ValueType>) -> Result<C
         SynExpr::Lit(value) => match &value.lit {
             Lit::Int(literal) => literal_int(literal, false, names, hint),
             Lit::Bool(value) => Ok(Bool(value.value)),
+            Lit::Float(value) => Ok(Float(float_literal(value, hint)?)),
+            Lit::Char(value) => Ok(Char(value.value())),
             Lit::Byte(value) => Ok(Integer(value.value().into(), IntWidth::U8)),
             Lit::Str(value) => Ok(Str(value.value())),
             Lit::ByteStr(value) => Ok(Bytes(value.value())),
             _ => Err(unsupported_expr()),
         },
-        SynExpr::Path(path) if path.qself.is_none() => {
+        SynExpr::Path(path) => {
+            if let Some(value) = traits::constant(path, names)? {
+                return Ok(value);
+            }
             let path = path_name(&path.path)?;
             lookup(&path, names, span)?.ok_or_else(|| {
                 vec![unsupported_shape(
@@ -424,23 +551,48 @@ fn evaluate(expr: &SynExpr, names: &Names, hint: Option<&ValueType>) -> Result<C
             }
             match (&unary.op, evaluate(&unary.expr, names, hint)?) {
                 (syn::UnOp::Not(_), Bool(flag)) => Ok(Bool(!flag)),
-                (syn::UnOp::Not(_), Integer(value, width)) => {
-                    Ok(truncate(!int_value(value, width), width))
+                (syn::UnOp::Not(_), value) if int_value(&value).is_some() => {
+                    let (bits, width) = int_value(&value).unwrap();
+                    Ok(truncate(!bits, width))
                 }
-                (syn::UnOp::Neg(_), Integer(value, width)) if width.signed() => {
-                    checked_int(int_value(value, width).checked_neg(), width, span)
+                (syn::UnOp::Neg(_), Float(crate::types::FloatValue::F32(bits))) => {
+                    Ok(Float(crate::types::FloatValue::F32(bits ^ (1 << 31))))
+                }
+                (syn::UnOp::Neg(_), Float(crate::types::FloatValue::F64(bits))) => {
+                    Ok(Float(crate::types::FloatValue::F64(bits ^ (1 << 63))))
+                }
+                (syn::UnOp::Neg(_), value)
+                    if int_value(&value).is_some_and(|(_, width)| width.signed()) =>
+                {
+                    let (bits, width) = int_value(&value).unwrap();
+                    checked_int((bits as i128).checked_neg(), width, span)
                 }
                 _ => Err(unsupported_expr()),
             }
         }
         SynExpr::Cast(cast) => {
-            let ty = lower_type(&cast.ty, names)?;
-            let width = ty.integer().ok_or_else(unsupported_expr)?;
-            match evaluate(&cast.expr, names, None)? {
-                Integer(value, source) => Ok(truncate(int_value(value, source), width)),
-                Bool(value) => Ok(Integer(i64::from(value), width)),
-                _ => Err(unsupported_expr()),
+            let target = lower_type(&cast.ty, names)?;
+            let value = evaluate(&cast.expr, names, None)?;
+            if !value.ty().casts_to(&target) {
+                return Err(unsupported_expr());
             }
+            let cast = match value {
+                Float(value) => Value::Float(value),
+                Char(value) => Value::Char(value),
+                Bool(value) => Value::Bool(value),
+                value => {
+                    let (bits, width) = int_value(&value).ok_or_else(unsupported_expr)?;
+                    Value::from_integer(width, bits as i128)
+                }
+            };
+            Ok(match cast.cast(&target).map_err(|_| unsupported_expr())? {
+                Value::Float(value) => Float(value),
+                Value::Char(value) => Char(value),
+                value => {
+                    let (width, bits) = value.integer().map_err(|_| unsupported_expr())?;
+                    truncate(bits as u128, width)
+                }
+            })
         }
         SynExpr::Binary(binary) => binary_value(binary, names, hint),
         SynExpr::Block(block) if block.label.is_none() => const_block(&block.block, names, hint),
@@ -501,17 +653,17 @@ fn literal_int(
     hint: Option<&ValueType>,
 ) -> Result<ConstantValue> {
     let span = literal.span();
-    let Expr::IntLit(value, width, _) = integer_literal(
+    match integer_literal(
         literal,
         negate,
         hint,
         to_provenance(Path::new(&names.module), span),
         span,
-    )?
-    else {
-        unreachable!()
-    };
-    Ok(ConstantValue::Integer(value, width))
+    )? {
+        Expr::IntLit(value, width, _) => Ok(ConstantValue::Integer(value, width)),
+        Expr::WideIntLit(value, width, _) => Ok(ConstantValue::WideInteger(value, width)),
+        _ => unreachable!(),
+    }
 }
 
 fn binary_value(
@@ -529,8 +681,8 @@ fn binary_value(
     let hint = hint.filter(|_| !comparison);
     let (left, right) = if !shift
         && hint.is_none()
-        && generics::unsuffixed_integer(&expr.left)
-        && !generics::unsuffixed_integer(&expr.right)
+        && generics::unsuffixed_number(&expr.left)
+        && !generics::unsuffixed_number(&expr.right)
     {
         let right = evaluate(&expr.right, names, None)?;
         let left = evaluate(&expr.left, names, Some(&right.ty()))?;
@@ -564,26 +716,87 @@ fn binary_value(
             BinOp::BitXor(_) => a ^ b,
             _ => return Err(invalid()),
         })),
-        (Integer(a, width), Integer(b, rhs)) => {
-            let a = int_value(a, width);
-            let b = int_value(b, rhs);
+        (Float(a), Float(b)) => {
+            use crate::types::IntOp;
+            let op = match expr.op {
+                BinOp::Add(_) => FloatOp::Add,
+                BinOp::Sub(_) => FloatOp::Sub,
+                BinOp::Mul(_) => FloatOp::Mul,
+                BinOp::Div(_) => FloatOp::Binary(IntOp::Div),
+                BinOp::Eq(_) => FloatOp::Binary(IntOp::Eq),
+                BinOp::Ne(_) => FloatOp::Binary(IntOp::Ne),
+                BinOp::Lt(_) => FloatOp::Binary(IntOp::Lt),
+                BinOp::Le(_) => FloatOp::Binary(IntOp::Le),
+                BinOp::Gt(_) => FloatOp::Binary(IntOp::Gt),
+                BinOp::Ge(_) => FloatOp::Binary(IntOp::Ge),
+                _ => return Err(invalid()),
+            };
+            match eval_float(a, b, op).map_err(|_| invalid())? {
+                Value::Float(value) => Ok(Float(value)),
+                Value::Bool(value) => Ok(Bool(value)),
+                _ => unreachable!(),
+            }
+        }
+        (Char(a), Char(b)) => Ok(Bool(match expr.op {
+            BinOp::Eq(_) => a == b,
+            BinOp::Ne(_) => a != b,
+            BinOp::Lt(_) => a < b,
+            BinOp::Le(_) => a <= b,
+            BinOp::Gt(_) => a > b,
+            BinOp::Ge(_) => a >= b,
+            _ => return Err(invalid()),
+        })),
+        (a, b) if int_value(&a).is_some() && int_value(&b).is_some() => {
+            let (a, width) = int_value(&a).unwrap();
+            let (b, _) = int_value(&b).unwrap();
+            if !width.signed() {
+                let value = match expr.op {
+                    BinOp::Add(_) => a.checked_add(b),
+                    BinOp::Sub(_) => a.checked_sub(b),
+                    BinOp::Mul(_) => a.checked_mul(b),
+                    BinOp::Div(_) => a.checked_div(b),
+                    BinOp::Rem(_) => a.checked_rem(b),
+                    BinOp::BitAnd(_) => Some(a & b),
+                    BinOp::BitOr(_) => Some(a | b),
+                    BinOp::BitXor(_) => Some(a ^ b),
+                    BinOp::Shl(_) if b < u128::from(width.bits()) => {
+                        return Ok(truncate(a << b, width))
+                    }
+                    BinOp::Shr(_) if b < u128::from(width.bits()) => {
+                        return Ok(truncate(a >> b, width))
+                    }
+                    BinOp::Shl(_) | BinOp::Shr(_) => None,
+                    BinOp::Eq(_) => return Ok(Bool(a == b)),
+                    BinOp::Ne(_) => return Ok(Bool(a != b)),
+                    BinOp::Lt(_) => return Ok(Bool(a < b)),
+                    BinOp::Le(_) => return Ok(Bool(a <= b)),
+                    BinOp::Gt(_) => return Ok(Bool(a > b)),
+                    BinOp::Ge(_) => return Ok(Bool(a >= b)),
+                    _ => return Err(invalid()),
+                };
+                return value
+                    .filter(|n| *n <= width.max())
+                    .map(|n| truncate(n, width))
+                    .ok_or_else(|| const_overflow(span));
+            }
+            let (a, b) = (a as i128, b as i128);
             let checked = match expr.op {
                 BinOp::Add(_) => a.checked_add(b),
                 BinOp::Sub(_) => a.checked_sub(b),
                 BinOp::Mul(_) => a.checked_mul(b),
                 BinOp::Div(_) => a.checked_div(b),
-                BinOp::Rem(_) if width.signed() && (a, b) == (width.bounds().0, -1) => None,
+                BinOp::Rem(_) if width.signed() && (a, b) == (width.min(), -1) => None,
                 BinOp::Rem(_) => a.checked_rem(b),
                 BinOp::BitAnd(_) => Some(a & b),
                 BinOp::BitOr(_) => Some(a | b),
                 BinOp::BitXor(_) => Some(a ^ b),
                 BinOp::Shl(_) | BinOp::Shr(_) if (0..i128::from(width.bits())).contains(&b) => {
                     return Ok(truncate(
-                        if matches!(expr.op, BinOp::Shl(_)) {
+                        (if matches!(expr.op, BinOp::Shl(_)) {
                             a << b
                         } else {
                             a >> b
-                        },
+                        }) as u128,
                         width,
                     ));
                 }

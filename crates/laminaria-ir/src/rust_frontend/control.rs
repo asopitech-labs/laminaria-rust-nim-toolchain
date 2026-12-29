@@ -609,8 +609,9 @@ pub(super) fn combinator(
             MatchArm {
                 pattern: MatchPattern::Variant {
                     index,
-                    bindings: payload.into_iter().map(Some).collect(),
+                    fields: payload.into_iter().map(MatchPattern::Binding).collect(),
                 },
+                guard: None,
                 body,
             }
         })

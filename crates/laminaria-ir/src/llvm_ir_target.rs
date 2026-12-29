@@ -5,8 +5,8 @@ use std::fmt::Write;
 use std::io;
 
 use crate::types::{
-    CollectionOp, Expr, FnId, FnSignature, IntOp, IntWidth, LocalId, MatchArm, MatchPattern,
-    Program, Stmt, TypeLayouts, ValueType,
+    CollectionOp, ConstantValue, Expr, FnId, FnSignature, IntOp, IntWidth, LocalId, MatchArm,
+    MatchPattern, Program, Stmt, TypeLayouts, ValueType,
 };
 use crate::validate::validate_module;
 
@@ -213,12 +213,19 @@ fn symbol(name: &str, external: bool) -> String {
     quoted_name("@\"laminaria.", name)
 }
 
+fn llvm_float(value: f64) -> String {
+    format!("0x{:016X}", value.to_bits())
+}
+
 fn llvm_type(ty: &ValueType) -> String {
     if let Some(width) = ty.integer() {
         return format!("i{}", width.bits());
     }
     match ty {
         ValueType::Bool => "i1".into(),
+        ValueType::Char => "i32".into(),
+        ValueType::F32 => "float".into(),
+        ValueType::F64 => "double".into(),
         ValueType::Unit => "{}".into(),
         ValueType::Struct(name) => struct_type(name),
         ValueType::Enum(name) => enum_type(name),
@@ -250,6 +257,13 @@ fn llvm_result(ty: &ValueType, entry: bool) -> String {
         ValueType::Unit => "void".into(),
         _ => llvm_type(ty),
     }
+}
+
+#[derive(Default)]
+struct MatchCase {
+    tests: Vec<Operand>,
+    bindings: Vec<(LocalId, Operand)>,
+    ignored: Vec<Operand>,
 }
 
 #[derive(Clone)]
@@ -441,7 +455,27 @@ impl Function<'_> {
     fn value_inner(&mut self, expr: &Expr, consume: bool) -> Operand {
         match expr {
             Expr::IntLit(value, width, _) => Operand::new((*width).into(), value.to_string()),
+            Expr::WideIntLit(value, width, _) => {
+                Operand::new((*width).into(), value.bits().to_string())
+            }
+            Expr::FloatLit(value, _) => Operand::new(value.ty(), llvm_float(value.as_f64())),
+            Expr::CharLit(value, _) => Operand::new(ValueType::Char, u32::from(*value).to_string()),
+            Expr::Neg(value, _) => {
+                let value = self.expr(value);
+                let operation = if value.ty.is_float() {
+                    format!("fneg {}", value.typed())
+                } else {
+                    format!("sub {} 0, {}", llvm_type(&value.ty), value.value)
+                };
+                self.instruction(value.ty, operation)
+            }
             Expr::BoolLit(value, _) => Operand::new(ValueType::Bool, value.to_string()),
+            Expr::Branch(body, _) => {
+                let label = format!("branch_join{}", self.fresh());
+                self.stmt(body, Some((&label, self.cleanups.len())));
+                writeln!(self.output, "{label}:").unwrap();
+                Operand::unit()
+            }
             Expr::Unit(_) => Operand::unit(),
             Expr::Param(index, _) => match self.param_slots.get(index).cloned() {
                 Some(slot) => self.read_slot(slot, consume),
@@ -486,9 +520,10 @@ impl Function<'_> {
                 };
                 let lhs = self.expr(lhs);
                 let rhs = self.expr(rhs);
+                let prefix = if lhs.ty.is_float() { "f" } else { "" };
                 self.instruction(
                     lhs.ty.clone(),
-                    format!("{op} {}, {}", lhs.typed(), rhs.value),
+                    format!("{prefix}{op} {}, {}", lhs.typed(), rhs.value),
                 )
             }
             Expr::NotEqZero(value, _) => {
@@ -498,11 +533,15 @@ impl Function<'_> {
             Expr::IntBinary(op, lhs, rhs, _) => {
                 let lhs = self.expr(lhs);
                 let rhs = self.expr(rhs);
-                self.int_binary(*op, lhs, rhs)
+                if lhs.ty.is_float() {
+                    self.float_binary(*op, lhs, rhs)
+                } else {
+                    self.int_binary(*op, lhs, rhs)
+                }
             }
-            Expr::Cast(value, width, _) => {
+            Expr::Cast(value, target, _) => {
                 let value = self.expr(value);
-                self.cast(value, *width)
+                self.cast(value, target.clone())
             }
             Expr::Tuple(fields, _) => {
                 let fields = fields
@@ -617,16 +656,129 @@ impl Function<'_> {
         }
     }
 
-    fn cast(&mut self, value: Operand, target: IntWidth) -> Operand {
-        let source = value.ty.integer().unwrap();
-        let ty = target.into();
-        let op = match source.bits().cmp(&target.bits()) {
-            std::cmp::Ordering::Equal => return Operand::new(ty, value.value),
-            std::cmp::Ordering::Greater => "trunc",
-            std::cmp::Ordering::Less if source.signed() => "sext",
-            std::cmp::Ordering::Less => "zext",
+    fn cast(&mut self, value: Operand, target: ValueType) -> Operand {
+        if value.ty == target {
+            return value;
+        }
+        let destination = llvm_type(&target);
+        let op = match (&value.ty, &target) {
+            (ValueType::F32, ValueType::F64) => "fpext",
+            (ValueType::F64, ValueType::F32) => "fptrunc",
+            (from, to) if from.is_float() => {
+                return self.float_to_integer(value, to.integer().unwrap())
+            }
+            (from, to) if to.is_float() => {
+                if from.integer().unwrap().signed() {
+                    "sitofp"
+                } else {
+                    "uitofp"
+                }
+            }
+            (from, to) => {
+                let (source_bits, signed) = match from {
+                    ValueType::Char => (32, false),
+                    ValueType::Bool => (1, false),
+                    ty => {
+                        let width = ty.integer().unwrap();
+                        (width.bits(), width.signed())
+                    }
+                };
+                let target_bits = to.integer().map_or(32, IntWidth::bits);
+                match source_bits.cmp(&target_bits) {
+                    std::cmp::Ordering::Equal => return Operand::new(target, value.value),
+                    std::cmp::Ordering::Greater => "trunc",
+                    std::cmp::Ordering::Less if signed => "sext",
+                    std::cmp::Ordering::Less => "zext",
+                }
+            }
         };
-        self.instruction(ty, format!("{op} {} to i{}", value.typed(), target.bits()))
+        self.instruction(target, format!("{op} {} to {destination}", value.typed()))
+    }
+
+    fn float_to_integer(&mut self, value: Operand, width: IntWidth) -> Operand {
+        let ty = ValueType::from(width);
+        let integer = llvm_type(&ty);
+        let signed = width.signed();
+        let op = if signed { "fptosi" } else { "fptoui" };
+        let converted =
+            self.instruction(ty.clone(), format!("{op} {} to {integer}", value.typed()));
+        // Out-of-range conversion produces poison in LLVM. Select away that
+        // result before any use, matching Rust's saturating cast and NaN -> 0.
+        let limit = 2_f64.powi((width.bits() - u32::from(signed)) as i32);
+        let limit = if value.ty == ValueType::F32 {
+            f64::from(limit as f32)
+        } else {
+            limit
+        };
+        let upper = self.instruction(
+            ValueType::Bool,
+            format!("fcmp oge {}, {}", value.typed(), llvm_float(limit)),
+        );
+        let lower = self.instruction(
+            ValueType::Bool,
+            format!(
+                "fcmp ole {}, {}",
+                value.typed(),
+                llvm_float(width.min() as f64)
+            ),
+        );
+        let nan = self.instruction(
+            ValueType::Bool,
+            format!("fcmp uno {}, {}", value.typed(), value.value),
+        );
+        let high = self.instruction(
+            ty.clone(),
+            format!(
+                "select {}, {integer} {}, {}",
+                upper.typed(),
+                width.max(),
+                converted.typed()
+            ),
+        );
+        let low = self.instruction(
+            ty.clone(),
+            format!(
+                "select {}, {integer} {}, {}",
+                lower.typed(),
+                width.min(),
+                high.typed()
+            ),
+        );
+        self.instruction(
+            ty,
+            format!("select {}, {integer} 0, {}", nan.typed(), low.typed()),
+        )
+    }
+
+    fn float_binary(&mut self, op: IntOp, lhs: Operand, rhs: Operand) -> Operand {
+        let opcode = match op {
+            IntOp::Div => "fdiv",
+            IntOp::Eq => "fcmp oeq",
+            IntOp::Ne => "fcmp one",
+            IntOp::Lt => "fcmp olt",
+            IntOp::Le => "fcmp ole",
+            IntOp::Gt => "fcmp ogt",
+            IntOp::Ge => "fcmp oge",
+            _ => unreachable!("validated floating-point operator"),
+        };
+        let ty = if op.comparison() {
+            ValueType::Bool
+        } else {
+            lhs.ty.clone()
+        };
+        let result = self.instruction(ty, format!("{opcode} {}, {}", lhs.typed(), rhs.value));
+        if op == IntOp::Ne {
+            let unordered = self.instruction(
+                ValueType::Bool,
+                format!("fcmp uno {}, {}", lhs.typed(), rhs.value),
+            );
+            self.instruction(
+                ValueType::Bool,
+                format!("or {}, {}", result.typed(), unordered.value),
+            )
+        } else {
+            result
+        }
     }
 
     fn guard(&mut self, invalid: Operand) {
@@ -639,7 +791,7 @@ impl Function<'_> {
     }
 
     fn int_binary(&mut self, op: IntOp, lhs: Operand, mut rhs: Operand) -> Operand {
-        let width = lhs.ty.integer().unwrap();
+        let width = lhs.ty.integer().unwrap_or(IntWidth::U32);
         let signed = width.signed();
         if op.shift() {
             let invalid = self.instruction(
@@ -647,14 +799,14 @@ impl Function<'_> {
                 format!("icmp uge {}, {}", rhs.typed(), width.bits()),
             );
             self.guard(invalid);
-            rhs = self.cast(rhs, width);
+            rhs = self.cast(rhs, width.into());
         }
         if matches!(op, IntOp::Div | IntOp::Rem) {
             let zero = self.instruction(ValueType::Bool, format!("icmp eq {}, 0", rhs.typed()));
             let invalid = if signed {
                 let min = self.instruction(
                     ValueType::Bool,
-                    format!("icmp eq {}, {}", lhs.typed(), width.bounds().0),
+                    format!("icmp eq {}, {}", lhs.typed(), width.min()),
                 );
                 let minus_one =
                     self.instruction(ValueType::Bool, format!("icmp eq {}, -1", rhs.typed()));
@@ -782,64 +934,66 @@ impl Function<'_> {
 
     fn match_expr(&mut self, value: &Expr, arms: &[MatchArm]) -> Operand {
         let value = self.expr(value);
-        let variants = self
-            .layouts
-            .variants(&value.ty)
-            .expect("validated enum match");
-        let tag = self.instruction(ValueType::I32, format!("extractvalue {}, 0", value.typed()));
+        let outer_depth = self.cleanups.len();
+        let owner = self.layouts.needs_drop(&value.ty).then(|| {
+            let address = self.slot(value.clone());
+            self.cleanups.push(address.clone());
+            address
+        });
         let label = self.fresh();
-        let wildcard = arms
-            .iter()
-            .position(|arm| matches!(arm.pattern, MatchPattern::Wildcard));
-        let default = match wildcard {
-            Some(i) => format!("arm{label}_{i}"),
-            None => format!("invalid{label}"),
-        };
-        writeln!(self.output, "  switch {}, label %{default} [", tag.typed()).unwrap();
-        for (i, arm) in arms.iter().enumerate() {
-            if let MatchPattern::Variant { index, .. } = arm.pattern {
-                writeln!(self.output, "    i32 {index}, label %arm{label}_{i}").unwrap();
-            }
-        }
-        writeln!(self.output, "  ]").unwrap();
-        if wildcard.is_none() {
-            writeln!(self.output, "invalid{label}:\n  unreachable").unwrap();
-        }
         let mut results = Vec::new();
-        for (i, arm) in arms.iter().enumerate() {
-            writeln!(self.output, "arm{label}_{i}:").unwrap();
-            let depth = self.cleanups.len();
-            let mut bound = Vec::new();
-            if let MatchPattern::Variant { index, bindings } = &arm.pattern {
-                let payload = &variants[*index].payload;
-                let slot = index + 1;
-                for (field, (binding, ty)) in bindings.iter().zip(payload).enumerate() {
-                    if binding.is_some() || self.layouts.needs_drop(ty) {
-                        let operand = self.instruction(
-                            ty.clone(),
-                            format!("extractvalue {}, {slot}, {field}", value.typed()),
-                        );
-                        if let Some(id) = binding {
-                            bound.push((*id, self.bind(*id, operand)));
-                        } else {
-                            self.drop_value(operand);
-                        }
+        for arm in arms {
+            for pattern in arm.pattern.alternatives() {
+                let i = results.len();
+                let mut case = MatchCase::default();
+                self.pattern(&pattern, value.clone(), &mut case);
+                let flag = case
+                    .tests
+                    .into_iter()
+                    .reduce(|a, b| {
+                        self.instruction(ValueType::Bool, format!("and {}, {}", a.typed(), b.value))
+                    })
+                    .unwrap_or_else(|| Operand::new(ValueType::Bool, "true"));
+                writeln!(
+                    self.output,
+                    "  br i1 {}, label %arm{label}_{i}, label %next{label}_{i}\narm{label}_{i}:",
+                    flag.value
+                )
+                .unwrap();
+                let depth = self.cleanups.len();
+                let mut bound = Vec::new();
+                let mut owning = Vec::new();
+                for (id, operand) in case.bindings {
+                    if self.layouts.needs_drop(&operand.ty) {
+                        owning.push((id, operand));
+                    } else {
+                        bound.push((id, self.bind(id, operand)));
                     }
                 }
-            } else {
-                self.drop_value(value.clone());
+                if let Some(guard) = &arm.guard {
+                    let flag = self.condition(guard);
+                    writeln!(self.output, "  br i1 {}, label %guard_pass{label}_{i}, label %next{label}_{i}\nguard_pass{label}_{i}:", flag.value).unwrap();
+                }
+                if let Some(address) = &owner {
+                    self.store(address, &Operand::new(value.ty.clone(), "zeroinitializer"));
+                }
+                for (id, operand) in owning {
+                    bound.push((id, self.bind(id, operand)));
+                }
+                for operand in case.ignored {
+                    self.drop_value(operand);
+                }
+                results.push(self.expr(&arm.body));
+                self.cleanup_to(depth);
+                self.cleanups.truncate(depth);
+                for (id, old) in bound.into_iter().rev() {
+                    self.restore(id, old);
+                }
+                writeln!(self.output, "  br label %arm_exit{label}_{i}\narm_exit{label}_{i}:\n  br label %match_join{label}\nnext{label}_{i}:").unwrap();
             }
-            results.push(self.expr(&arm.body));
-            self.cleanup_to(depth);
-            self.cleanups.truncate(depth);
-            for (id, old) in bound.into_iter().rev() {
-                self.restore(id, old);
-            }
-            // A nested match can end in its own join block. Give every
-            // incoming value a known phi predecessor.
-            writeln!(self.output, "  br label %arm_exit{label}_{i}\narm_exit{label}_{i}:\n  br label %match_join{label}").unwrap();
         }
-        writeln!(self.output, "match_join{label}:").unwrap();
+        writeln!(self.output, "  unreachable\nmatch_join{label}:").unwrap();
+        self.cleanups.truncate(outer_depth);
         let ty = results[0].ty.clone();
         if ty == ValueType::Unit {
             return Operand::unit();
@@ -851,6 +1005,68 @@ impl Function<'_> {
             .collect::<Vec<_>>()
             .join(", ");
         self.instruction(ty.clone(), format!("phi {} {incoming}", llvm_type(&ty)))
+    }
+
+    fn pattern(&mut self, pattern: &MatchPattern, value: Operand, case: &mut MatchCase) {
+        let (patterns, types, variant) = match pattern {
+            MatchPattern::Wildcard => {
+                case.ignored.push(value);
+                return;
+            }
+            MatchPattern::Binding(id) => {
+                case.bindings.push((*id, value));
+                return;
+            }
+            MatchPattern::Literal(literal) => {
+                let bits = match literal {
+                    ConstantValue::Bool(flag) => flag.to_string(),
+                    ConstantValue::Integer(bits, _) => bits.to_string(),
+                    ConstantValue::WideInteger(bits, _) => bits.bits().to_string(),
+                    ConstantValue::Char(ch) => u32::from(*ch).to_string(),
+                    _ => unreachable!("validated literal pattern"),
+                };
+                case.tests.push(self.instruction(
+                    ValueType::Bool,
+                    format!("icmp eq {}, {bits}", value.typed()),
+                ));
+                return;
+            }
+            MatchPattern::Product(patterns) => {
+                let types = match &value.ty {
+                    ValueType::Unit => vec![],
+                    ValueType::Tuple(types) => types.clone(),
+                    ValueType::Struct(name) => self.layouts.structs[name]
+                        .iter()
+                        .map(|field| field.ty.clone())
+                        .collect(),
+                    _ => unreachable!("validated product pattern"),
+                };
+                (patterns, types, None)
+            }
+            MatchPattern::Variant { index, fields } => {
+                let tag = self.extract(&value, 0, ValueType::I32);
+                case.tests.push(
+                    self.instruction(ValueType::Bool, format!("icmp eq {}, {index}", tag.typed())),
+                );
+                (
+                    fields,
+                    self.layouts.variants(&value.ty).unwrap()[*index]
+                        .payload
+                        .clone(),
+                    Some(index + 1),
+                )
+            }
+            MatchPattern::Or(_) => unreachable!("expanded pattern"),
+        };
+        for (index, (pattern, ty)) in patterns.iter().zip(types).enumerate() {
+            if matches!(pattern, MatchPattern::Wildcard) && !self.layouts.needs_drop(&ty) {
+                continue;
+            }
+            let indices =
+                variant.map_or_else(|| index.to_string(), |slot| format!("{slot}, {index}"));
+            let field = self.instruction(ty, format!("extractvalue {}, {indices}", value.typed()));
+            self.pattern(pattern, field, case);
+        }
     }
 
     fn restore(&mut self, local: LocalId, previous: Option<LocalBinding>) {

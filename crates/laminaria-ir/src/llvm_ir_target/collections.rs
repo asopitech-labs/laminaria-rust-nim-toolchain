@@ -28,6 +28,9 @@ impl Runtime {
         for (name, value) in &self.statics {
             let initializer = match value {
                 ConstantValue::Integer(value, _) => value.to_string(),
+                ConstantValue::WideInteger(value, _) => value.bits().to_string(),
+                ConstantValue::Float(value) => super::llvm_float(value.as_f64()),
+                ConstantValue::Char(value) => u32::from(*value).to_string(),
                 ConstantValue::Bool(value) => u8::from(*value).to_string(),
                 ConstantValue::Str(value) => self.static_view(value.as_bytes()),
                 ConstantValue::Bytes(value) => self.static_view(value),
@@ -79,7 +82,7 @@ fn byte_pointer() -> ValueType {
 }
 
 impl Function<'_> {
-    fn extract(&mut self, value: &Operand, index: usize, ty: ValueType) -> Operand {
+    pub(super) fn extract(&mut self, value: &Operand, index: usize, ty: ValueType) -> Operand {
         self.instruction(ty, format!("extractvalue {}, {index}", value.typed()))
     }
 
@@ -770,6 +773,9 @@ impl Function<'_> {
     fn equal_value(&mut self, left: Operand, right: Operand) -> Operand {
         match left.ty.clone() {
             ValueType::Unit => Operand::new(ValueType::Bool, "true"),
+            ValueType::F32 | ValueType::F64 => {
+                self.float_binary(crate::types::IntOp::Eq, left, right)
+            }
             ValueType::Ref { .. } => {
                 let left = self.load(left);
                 let right = self.load(right);

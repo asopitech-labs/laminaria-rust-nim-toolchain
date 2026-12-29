@@ -3686,3 +3686,234 @@ fn llvm_ir_backend_leaf_workspace_rejects_privacy_and_const_counterexamples() {
         );
     }
 }
+
+#[test]
+fn llvm_ir_backend_step_24b_primitives_patterns_and_body_only_relink() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_24b_primitives_patterns_and_body_only_relink",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        pub struct Data { pub ratio: f64, pub marker: char, pub pair: (i8, i16) }
+        pub enum Kind { A, B, C }
+        pub fn data(x: f32, a: i8, b: i16) -> Data {
+            let y: f32 = -x * 0.25_f32 + 1.5;
+            let z: f64 = (y as f64 - 1.0) / 0.25;
+            Data { ratio: z, marker: 'λ', pair: (a, b) }
+        }
+        pub fn numbers(a: i128, b: u128, c: u16) -> i32 {
+            let result = (a / 4) + (b >> 127) as i128 + c as i128;
+            let unsigned = (b / 3) % 7;
+            let max: u128 = 340282366920938463463374607431768211455u128;
+            let min = -170141183460469231731687303715884105728i128;
+            let f = (result as f64 + unsigned as f64) as f32;
+            let zero = f - f;
+            let nan = zero / zero;
+            let huge = 1.0_f64 / zero as f64;
+            if max != b { return 100; }
+            if min != i128::MIN { return 101; }
+            if (huge as u16) != 65535 { return 102; }
+            if ((-huge) as i8) != -128 { return 103; }
+            if (nan as u128) != 0 { return 104; }
+            if (97u8 as char) != 'a' { return 111; }
+            if ('λ' as u32) != 955 { return 112; }
+            if f <= 0.0 { return 105; }
+            if f < 5.0 { return 106; }
+            if f > 20.0 { return 107; }
+            if f >= 21.0 { return 108; }
+            if nan == nan { return 109; }
+            if nan != nan { (f as i16) as i32 } else { 110 }
+        }
+        pub fn next(n: &mut i16) -> Option<i16> {
+            if *n > 0 {
+                let current = *n;
+                *n = current - 1;
+                Some(current)
+            } else { None }
+        }
+        pub fn guard(count: &mut i16, x: i16) -> bool { *count += 1; x > 1 }
+        pub fn bonus() -> i32 { 1 }
+    "#;
+    let mid = r#"
+        use core::{Data, Kind};
+        pub fn score(kind: Kind) -> i32 {
+            let data = core::data(2.0, -5, 7);
+            let n = match data {
+                Data { ratio, marker: 'λ', pair: (a, b) } if ratio == 0.0 => b + a as i16,
+                Data { marker, .. } if marker > 'a' => 33,
+                _ => 34,
+            };
+            let start = match kind { Kind::A | Kind::B => n, Kind::C => 40 };
+            let mut pending = 3i16;
+            let mut sum = 0i16;
+            while let Some(x) = core::next(&mut pending) {
+                if x == 2 { continue; }
+                sum += x;
+            }
+            if let Some(x) = core::next(&mut pending) { sum += x; }
+            let guarded = match Some(sum) {
+                Some(x) if x < 0 => 45,
+                Some(x) if x > 0 => x as i32,
+                _ => 46,
+            };
+            let selected = if let Some(x) = Some(start) { x as i32 } else { 47 };
+            let letters = matches!('a', 'x' | 'a') as i32;
+            let bound = matches!((1, 6), (1 | 2 | 3, x) if x > 5) as i32;
+            let fallback = matches!(Some(1), Some(x) if x > 5) as i32;
+            let renamed = match (1, 3) { (x, 0) | (1, x) => x, _ => 0 };
+            let mut attempts = 0i16;
+            let ordered = matches!((1i16, 2i16), (x, 2) | (1, x) if core::guard(&mut attempts, x));
+            if !ordered { return 113; }
+            if attempts != 2 { return 114; }
+            let Data { pair: (_, last), .. } = core::data(2.0, -5, 7);
+            if last != 7 { return 115; }
+            selected + guarded + letters + bound + fallback + renamed
+                + core::numbers(-16, 340282366920938463463374607431768211455u128, 12)
+                + core::bonus()
+        }
+        pub fn run() -> i32 { score(Kind::B) }
+    "#;
+    let app = "fn main() -> i32 { mid::run() }";
+    let units = [
+        ("core", &[][..], core),
+        ("mid", &["core"][..], mid),
+        ("app", &["mid"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    // 2 from the struct, 4 from the loop, two successful matches,
+    // 3 from the second OR alternative, 10 from the wide operands and 1 bonus.
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 22);
+    assert_eq!(exit_code(&first.executable), 22);
+    fixture.assert_calls(3, 1);
+
+    let edited = core.replace("bonus() -> i32 { 1 }", "bonus() -> i32 { 2 }");
+    write_workspace_file(&fixture.root, "core/src/lib.rs", &edited);
+    let rebuilt = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(rebuilt.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(rebuilt.llvm_invocations, 0);
+    assert!(rebuilt.relinked);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 23);
+    assert_eq!(exit_code(&rebuilt.executable), 23);
+    fixture.assert_calls(1, 1);
+}
+
+#[test]
+fn llvm_ir_backend_step_24b_associated_items_share_one_workspace_instantiation() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_24b_associated_items_share_one_workspace_instantiation",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        fn offset() -> u32 { 3 }
+        pub trait Base { fn base(&self) -> u32; }
+        pub trait Codec: Base {
+            type Output;
+            const VERSION: u32 = 2;
+            fn encode(&self) -> Self::Output;
+            fn encoded_plus_ver(&self) -> u32 { self.base() + Self::VERSION + offset() }
+        }
+        pub struct Item(pub u32);
+        impl Codec for Item {
+            type Output = u32;
+            fn encode(&self) -> Self::Output { self.0 * 2 }
+        }
+        impl Base for Item { fn base(&self) -> u32 { self.0 + 1 } }
+        impl Item {
+            pub const MAX: u32 = Self::LIMIT + 2;
+            const LIMIT: u32 = 3;
+        }
+        pub struct Override;
+        impl Base for Override { fn base(&self) -> u32 { 1 } }
+        impl Codec for Override {
+            type Output = i32;
+            const VERSION: u32 = 4;
+            fn encode(&self) -> Self::Output { 0 }
+            fn encoded_plus_ver(&self) -> u32 { Self::VERSION + 3 }
+        }
+        pub fn score<T>(x: &T) -> T::Output where T: Codec<Output = u32> {
+            x.encode() + x.encoded_plus_ver() + x.base() + T::VERSION
+        }
+    "#;
+    let left = r#"
+        use core::{Base, Codec, Item};
+        struct Foreign;
+        impl Base for Foreign { fn base(&self) -> u32 { 1 } }
+        impl Codec for Foreign {
+            type Output = u32;
+            const VERSION: u32 = 8;
+            fn encode(&self) -> <Self as Codec>::Output { 4 }
+        }
+        pub fn run() -> u32 {
+            let item = Item(3);
+            core::score(&item) + Foreign.encoded_plus_ver() + Item::MAX
+        }
+    "#;
+    let right = r#"
+        use core::{Codec, Item, Override};
+        pub fn run() -> u32 {
+            let item = Item(5);
+            core::score::<Item>(&item) + Override.encoded_plus_ver()
+        }
+    "#;
+    let app = "fn main() -> i32 { (left::run() + right::run()) as i32 }";
+    let units = [
+        ("core", &[][..], core),
+        ("left", &["core"][..], left),
+        ("right", &["core"][..], right),
+        ("app", &["left", "right"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 74);
+    assert_eq!(exit_code(&first.executable), 74);
+    assert_eq!(first.llvm_invocations, 1);
+    assert_eq!(first.instantiations.len(), 1);
+    let key = first.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "core::score");
+    assert_eq!(key.type_arguments, ["core::Item"]);
+    fixture.assert_calls(5, 1);
+
+    let unchanged = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(unchanged.llvm_invocations, 0);
+    fixture.assert_calls(0, 0);
+
+    for (source, diagnostic) in [
+        (
+            core.replace(
+                "impl Base for Item { fn base(&self) -> u32 { self.0 + 1 } }",
+                "",
+            ),
+            "does not implement supertrait",
+        ),
+        (
+            core.replace(
+                "fn encode(&self) -> Self::Output { self.0 * 2 }",
+                "fn encode(&self) -> i32 { 0 }",
+            ),
+            "signature mismatch for trait method",
+        ),
+    ] {
+        write_workspace_file(&fixture.root, "core/src/lib.rs", &source);
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+    write_workspace_file(&fixture.root, "core/src/lib.rs", core);
+    let invalid = "pub fn run() -> u32 { let value = core::Override; core::score(&value) as u32 }";
+    write_workspace_file(&fixture.root, "right/src/lib.rs", invalid);
+    let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+    assert!(
+        error.to_string().contains("associated type mismatch"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+}

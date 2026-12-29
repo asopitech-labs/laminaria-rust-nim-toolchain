@@ -192,9 +192,13 @@ fn lower_expr(
             return Err(CodegenError::UnsupportedReferences)
         }
         Expr::Match(..) => return Err(CodegenError::UnsupportedMatch),
-        Expr::IntBinary(..) | Expr::Cast(..) => {
-            return Err(CodegenError::UnsupportedOperation("integer operator"))
-        }
+        Expr::IntBinary(..)
+        | Expr::Cast(..)
+        | Expr::Neg(..)
+        | Expr::Branch(..)
+        | Expr::WideIntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::CharLit(..) => return Err(CodegenError::UnsupportedOperation("integer operator")),
         Expr::Tuple(..) | Expr::TupleField(..) => {
             return Err(CodegenError::UnsupportedOperation("tuple"))
         }

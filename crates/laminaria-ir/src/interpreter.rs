@@ -13,8 +13,8 @@
 use std::collections::BTreeMap;
 
 use crate::types::{
-    CollectionOp, Expr, FnId, IntOp, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt,
-    ValueType,
+    CollectionOp, ConstantValue, Expr, FloatValue, FnId, IntOp, IntWidth, LocalId, MatchArm,
+    MatchPattern, Program, Stmt, ValueType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +67,13 @@ pub use collections::{Sequence, SliceValue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
+    Float(FloatValue),
+    Char(char),
+    I8(i8),
+    I16(i16),
+    U16(u16),
+    I128(i128),
+    U128(u128),
     I32(i32),
     I64(i64),
     U8(u8),
@@ -195,8 +202,13 @@ impl Value {
         }
     }
 
-    fn from_integer(width: IntWidth, value: i128) -> Self {
+    pub(crate) fn from_integer(width: IntWidth, value: i128) -> Self {
         match width {
+            IntWidth::I8 => Self::I8(value as i8),
+            IntWidth::I16 => Self::I16(value as i16),
+            IntWidth::U16 => Self::U16(value as u16),
+            IntWidth::I128 => Self::I128(value),
+            IntWidth::U128 => Self::U128(value as u128),
             IntWidth::I32 => Self::I32(value as i32),
             IntWidth::I64 => Self::I64(value as i64),
             IntWidth::U8 => Self::U8(value as u8),
@@ -207,8 +219,13 @@ impl Value {
         }
     }
 
-    fn integer(&self) -> Result<(IntWidth, i128), EvalError> {
+    pub(crate) fn integer(&self) -> Result<(IntWidth, i128), EvalError> {
         Ok(match self {
+            Self::I8(n) => (IntWidth::I8, i128::from(*n)),
+            Self::I16(n) => (IntWidth::I16, i128::from(*n)),
+            Self::U16(n) => (IntWidth::U16, i128::from(*n)),
+            Self::I128(n) => (IntWidth::I128, *n),
+            Self::U128(n) => (IntWidth::U128, *n as i128),
             Self::I32(n) => (IntWidth::I32, i128::from(*n)),
             Self::I64(n) => (IntWidth::I64, i128::from(*n)),
             Self::U8(n) => (IntWidth::U8, i128::from(*n)),
@@ -218,6 +235,39 @@ impl Value {
             Self::Isize(n) => (IntWidth::Isize, i128::from(*n)),
             _ => return Err(EvalError::InvalidValue("expected an integer")),
         })
+    }
+
+    pub(crate) fn cast(&self, target: &ValueType) -> Result<Self, EvalError> {
+        if let Some(width) = target.integer() {
+            let bits = match self {
+                Self::Float(value) if width.signed() => {
+                    let n = value.as_f64() as i128;
+                    n.clamp(width.min(), width.max() as i128)
+                }
+                Self::Float(value) => (value.as_f64() as u128).min(width.max()) as i128,
+                Self::Char(value) => i128::from(u32::from(*value)),
+                Self::Bool(value) => i128::from(*value),
+                _ => self.integer()?.1,
+            };
+            return Ok(Self::from_integer(width, bits));
+        }
+        if let (Self::U8(value), ValueType::Char) = (self, target) {
+            return Ok(Self::Char(char::from(*value)));
+        }
+        if let Self::Float(value) = self {
+            return Ok(Self::Float(match target {
+                ValueType::F32 => FloatValue::F32((value.as_f64() as f32).to_bits()),
+                _ => FloatValue::F64(value.as_f64().to_bits()),
+            }));
+        }
+        let (width, bits) = self.integer()?;
+        Ok(Self::Float(match target {
+            ValueType::F32 if width.signed() => FloatValue::F32((bits as f32).to_bits()),
+            ValueType::F32 => FloatValue::F32((bits as u128 as f32).to_bits()),
+            ValueType::F64 if width.signed() => FloatValue::F64((bits as f64).to_bits()),
+            ValueType::F64 => FloatValue::F64((bits as u128 as f64).to_bits()),
+            _ => return Err(EvalError::InvalidValue("invalid cast")),
+        }))
     }
 
     fn scalar(&self) -> Result<i64, EvalError> {
@@ -230,7 +280,14 @@ impl Value {
 
     fn matches(&self, ty: &ValueType, program: &Program) -> bool {
         match (self, ty) {
-            (Self::I32(_), ValueType::I32)
+            (Self::Float(value), ty) => value.ty() == *ty,
+            (Self::Char(_), ValueType::Char)
+            | (Self::I8(_), ValueType::I8)
+            | (Self::I16(_), ValueType::I16)
+            | (Self::U16(_), ValueType::U16)
+            | (Self::I128(_), ValueType::I128)
+            | (Self::U128(_), ValueType::U128)
+            | (Self::I32(_), ValueType::I32)
             | (Self::I64(_), ValueType::I64)
             | (Self::U8(_), ValueType::U8)
             | (Self::U32(_), ValueType::U32)
@@ -530,34 +587,112 @@ impl EvalState<'_> {
     }
 
     fn match_expr(&mut self, value: &Expr, arms: &[MatchArm]) -> Result<Value, Flow> {
-        let (tag, values) = match self.expr(value)? {
-            Value::Enum(_, tag, values) | Value::Prelude(_, tag, values) => (tag, values),
-            _ => return Err(EvalError::InvalidValue("match requires an enum").into()),
-        };
-        let arm = arms
-            .iter()
-            .find(|arm| match &arm.pattern {
-                MatchPattern::Wildcard => true,
-                MatchPattern::Variant { index, .. } => *index == tag,
-            })
-            .ok_or(EvalError::InvalidValue("non-exhaustive match"))?;
-        let mut bound = Vec::new();
-        for (index, value) in values.into_iter().enumerate() {
-            if let Some(Some(id)) = arm.pattern.bindings().get(index) {
-                bound.push((*id, self.locals.insert(*id, slot(value))));
-            } else {
-                collections::release(&value)?;
+        let value = self.expr(value)?;
+        for arm in arms {
+            for pattern in arm.pattern.alternatives() {
+                let mut bindings = Vec::new();
+                let mut ignored = Vec::new();
+                if !self.pattern(&pattern, &value, &mut bindings, &mut ignored) {
+                    continue;
+                }
+                let mut active = Vec::new();
+                for (id, value) in bindings.iter().filter(|(_, value)| !value.owns_heap()) {
+                    active.push((*id, self.locals.insert(*id, slot((*value).clone()))));
+                }
+                let guard = match &arm.guard {
+                    Some(expr) => self.expr(expr).and_then(|value| match value {
+                        Value::Bool(flag) => Ok(flag),
+                        _ => Err(EvalError::InvalidValue("guard requires a bool").into()),
+                    }),
+                    None => Ok(true),
+                };
+                if matches!(guard, Ok(true)) {
+                    for (id, value) in bindings.into_iter().filter(|(_, value)| value.owns_heap()) {
+                        active.push((id, self.locals.insert(id, slot(value.clone()))));
+                    }
+                    for value in ignored {
+                        collections::release(value)?;
+                    }
+                    let result = self.expr(&arm.body);
+                    self.end_match_bindings(active)?;
+                    return result;
+                }
+                self.end_match_bindings(active)?;
+                if let Err(flow) = guard {
+                    collections::release(&value)?;
+                    return Err(flow);
+                }
             }
         }
-        let result = self.expr(&arm.body);
-        for (id, old) in bound.into_iter().rev() {
+        collections::release(&value)?;
+        Err(EvalError::InvalidValue("non-exhaustive match").into())
+    }
+
+    fn end_match_bindings(
+        &mut self,
+        bindings: Vec<(LocalId, Option<Slot>)>,
+    ) -> Result<(), EvalError> {
+        for (id, old) in bindings.into_iter().rev() {
             let current = self.locals.remove(&id).expect("active match binding");
             if let Some(old) = old {
                 self.locals.insert(id, old);
             }
             collections::release(&current.borrow())?;
         }
-        result
+        Ok(())
+    }
+
+    fn pattern<'a>(
+        &self,
+        pat: &MatchPattern,
+        value: &'a Value,
+        bindings: &mut Vec<(LocalId, &'a Value)>,
+        ignored: &mut Vec<&'a Value>,
+    ) -> bool {
+        let (patterns, values) = match (pat, value) {
+            (MatchPattern::Wildcard, value) => {
+                ignored.push(value);
+                return true;
+            }
+            (MatchPattern::Binding(id), value) => {
+                bindings.push((*id, value));
+                return true;
+            }
+            (MatchPattern::Literal(literal), value) => {
+                return match literal {
+                    ConstantValue::Integer(bits, width) => {
+                        *value == Value::from_integer(*width, i128::from(*bits))
+                    }
+                    ConstantValue::WideInteger(bits, width) => {
+                        *value == Value::from_integer(*width, bits.bits() as i128)
+                    }
+                    ConstantValue::Bool(flag) => *value == Value::Bool(*flag),
+                    ConstantValue::Char(ch) => *value == Value::Char(*ch),
+                    _ => false,
+                };
+            }
+            (
+                MatchPattern::Variant { index, fields },
+                Value::Enum(_, tag, values) | Value::Prelude(_, tag, values),
+            ) if index == tag => (fields, values.iter().collect::<Vec<_>>()),
+            (MatchPattern::Product(patterns), Value::Tuple(values)) => {
+                (patterns, values.iter().collect())
+            }
+            (MatchPattern::Product(patterns), Value::Struct(name, values)) => (
+                patterns,
+                self.program.layouts.structs[name]
+                    .iter()
+                    .map(|field| &values[&field.name])
+                    .collect(),
+            ),
+            (MatchPattern::Product(patterns), Value::Unit) => return patterns.is_empty(),
+            _ => return false,
+        };
+        patterns.len() == values.len()
+            && patterns
+                .iter()
+                .zip(values)
+                .all(|(pat, value)| self.pattern(pat, value, bindings, ignored))
     }
 
     fn place(&mut self, expr: &Expr) -> Result<Reference, Flow> {
@@ -612,7 +747,31 @@ impl EvalState<'_> {
         match expr {
             Expr::Collection(op, args, _) => self.collection(op, args, consume),
             Expr::IntLit(value, width, _) => Ok(Value::from_integer(*width, i128::from(*value))),
+            Expr::WideIntLit(value, width, _) => {
+                Ok(Value::from_integer(*width, value.bits() as i128))
+            }
+            Expr::FloatLit(value, _) => Ok(Value::Float(*value)),
+            Expr::CharLit(value, _) => Ok(Value::Char(*value)),
+            Expr::Neg(value, _) => {
+                let value = self.expr(value)?;
+                Ok(match value {
+                    Value::Float(FloatValue::F32(bits)) => {
+                        Value::Float(FloatValue::F32(bits ^ (1 << 31)))
+                    }
+                    Value::Float(FloatValue::F64(bits)) => {
+                        Value::Float(FloatValue::F64(bits ^ (1 << 63)))
+                    }
+                    _ => {
+                        let (width, bits) = value.integer()?;
+                        Value::from_integer(width, bits.wrapping_neg())
+                    }
+                })
+            }
             Expr::BoolLit(value, _) => Ok(Value::Bool(*value)),
+            Expr::Branch(body, _) => {
+                self.stmt(body)?;
+                Ok(Value::Unit)
+            }
             Expr::Unit(_) => Ok(Value::Unit),
             Expr::Param(..) | Expr::Local(..) | Expr::Deref(..) => {
                 Ok(self.place(expr)?.read_value(consume)?)
@@ -642,8 +801,21 @@ impl EvalState<'_> {
             Expr::WrappingAdd(a, b, _)
             | Expr::WrappingSub(a, b, _)
             | Expr::WrappingMul(a, b, _) => {
-                let (width, lhs) = self.expr(a)?.integer()?;
-                let (other, rhs) = self.expr(b)?.integer()?;
+                let left = self.expr(a)?;
+                let right = self.expr(b)?;
+                if let (Value::Float(lhs), Value::Float(rhs)) = (&left, &right) {
+                    return Ok(eval_float(
+                        *lhs,
+                        *rhs,
+                        match expr {
+                            Expr::WrappingAdd(..) => FloatOp::Add,
+                            Expr::WrappingSub(..) => FloatOp::Sub,
+                            _ => FloatOp::Mul,
+                        },
+                    )?);
+                }
+                let (width, lhs) = left.integer()?;
+                let (other, rhs) = right.integer()?;
                 if width != other {
                     return Err(EvalError::InvalidValue(
                         "arithmetic requires matching integer types",
@@ -660,12 +832,15 @@ impl EvalState<'_> {
             Expr::IntBinary(op, a, b, _) => {
                 let lhs = self.expr(a)?;
                 let rhs = self.expr(b)?;
-                Ok(eval_int_op(*op, &lhs, &rhs)?)
+                Ok(match (&lhs, &rhs) {
+                    (Value::Float(a), Value::Float(b)) => eval_float(*a, *b, FloatOp::Binary(*op))?,
+                    (Value::Char(a), Value::Char(b)) => {
+                        eval_int_op(*op, &Value::U32(u32::from(*a)), &Value::U32(u32::from(*b)))?
+                    }
+                    _ => eval_int_op(*op, &lhs, &rhs)?,
+                })
             }
-            Expr::Cast(value, width, _) => {
-                let (_, value) = self.expr(value)?.integer()?;
-                Ok(Value::from_integer(*width, value))
-            }
+            Expr::Cast(value, target, _) => Ok(self.expr(value)?.cast(target)?),
             Expr::NotEqZero(inner, _) => Ok(Value::Bool(self.expr(inner)?.integer()?.1 != 0)),
             Expr::BoolNot(inner, _) => match self.expr(inner)? {
                 Value::Bool(value) => Ok(Value::Bool(!value)),
@@ -782,6 +957,50 @@ impl EvalState<'_> {
     }
 }
 
+pub(crate) enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Binary(IntOp),
+}
+
+pub(crate) fn eval_float(
+    lhs: FloatValue,
+    rhs: FloatValue,
+    op: FloatOp,
+) -> Result<Value, EvalError> {
+    macro_rules! apply {
+        ($a:expr, $b:expr, $variant:ident) => {{
+            let (a, b) = ($a, $b);
+            let value = match op {
+                FloatOp::Add => a + b,
+                FloatOp::Sub => a - b,
+                FloatOp::Mul => a * b,
+                FloatOp::Binary(IntOp::Div) => a / b,
+                FloatOp::Binary(IntOp::Eq) => return Ok(Value::Bool(a == b)),
+                FloatOp::Binary(IntOp::Ne) => return Ok(Value::Bool(a != b)),
+                FloatOp::Binary(IntOp::Lt) => return Ok(Value::Bool(a < b)),
+                FloatOp::Binary(IntOp::Le) => return Ok(Value::Bool(a <= b)),
+                FloatOp::Binary(IntOp::Gt) => return Ok(Value::Bool(a > b)),
+                FloatOp::Binary(IntOp::Ge) => return Ok(Value::Bool(a >= b)),
+                _ => return Err(EvalError::InvalidValue("invalid float operator")),
+            };
+            Ok(Value::Float(FloatValue::$variant(value.to_bits())))
+        }};
+    }
+    match (lhs, rhs) {
+        (FloatValue::F32(a), FloatValue::F32(b)) => {
+            apply!(f32::from_bits(a), f32::from_bits(b), F32)
+        }
+        (FloatValue::F64(a), FloatValue::F64(b)) => {
+            apply!(f64::from_bits(a), f64::from_bits(b), F64)
+        }
+        _ => Err(EvalError::InvalidValue(
+            "operator requires matching floating-point types",
+        )),
+    }
+}
+
 fn eval_int_op(op: IntOp, left: &Value, right: &Value) -> Result<Value, EvalError> {
     let (width, lhs) = left.integer()?;
     let (other, rhs) = right.integer()?;
@@ -795,12 +1014,30 @@ fn eval_int_op(op: IntOp, left: &Value, right: &Value) -> Result<Value, EvalErro
         ));
     }
     if matches!(op, IntOp::Div | IntOp::Rem)
-        && (rhs == 0 || (width.signed() && lhs == width.bounds().0 && rhs == -1))
+        && (rhs == 0 || (width.signed() && lhs == width.min() && rhs == -1))
     {
         return Err(EvalError::InvalidValue(
             "integer division or remainder overflow",
         ));
     }
+    if width == IntWidth::U128 {
+        let (lhs, rhs) = (lhs as u128, rhs as u128);
+        let result = match op {
+            IntOp::Div => lhs / rhs,
+            IntOp::Rem => lhs % rhs,
+            IntOp::Shr => lhs >> rhs,
+            IntOp::Lt => return Ok(Value::Bool(lhs < rhs)),
+            IntOp::Le => return Ok(Value::Bool(lhs <= rhs)),
+            IntOp::Gt => return Ok(Value::Bool(lhs > rhs)),
+            IntOp::Ge => return Ok(Value::Bool(lhs >= rhs)),
+            _ => return eval_integer_bits(op, width, lhs as i128, rhs as i128),
+        };
+        return Ok(Value::U128(result));
+    }
+    eval_integer_bits(op, width, lhs, rhs)
+}
+
+fn eval_integer_bits(op: IntOp, width: IntWidth, lhs: i128, rhs: i128) -> Result<Value, EvalError> {
     let result = match op {
         IntOp::Div => lhs / rhs,
         IntOp::Rem => lhs % rhs,

@@ -29,9 +29,7 @@ pub mod checked_inline;
 #[cfg(test)]
 mod composition_fuzz;
 
-use crate::types::{
-    Expr, FnFact, FnId, LocalId, MatchArm, MatchPattern, Program, Provenance, Stmt,
-};
+use crate::types::{Expr, FnFact, FnId, LocalId, MatchArm, Program, Provenance, Stmt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransformError {
@@ -96,6 +94,8 @@ fn unsupported_inline_node(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::IntBinary(..)
+            | Expr::Branch(..)
+            | Expr::Neg(..)
             | Expr::Cast(..)
             | Expr::Tuple(..)
             | Expr::TupleField(..)
@@ -148,6 +148,8 @@ fn alpha_rename_callee_body(
         | Expr::Deref(..)
         | Expr::Assign(..)
         | Expr::IntBinary(..)
+        | Expr::Branch(..)
+        | Expr::Neg(..)
         | Expr::Cast(..)
         | Expr::Tuple(..)
         | Expr::TupleField(..)
@@ -157,7 +159,13 @@ fn alpha_rename_callee_body(
         | Expr::Loop { .. } => {
             unreachable!("unsupported inline callee")
         }
-        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Param(..) => expr.clone(),
+        Expr::IntLit(..)
+        | Expr::WideIntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::CharLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Unit(..)
+        | Expr::Param(..) => expr.clone(),
         Expr::Local(id, p) => {
             let renamed = remap.get(id).copied().unwrap_or(*id);
             Expr::Local(renamed, p.clone())
@@ -213,14 +221,19 @@ fn alpha_rename_callee_body(
                 .map(|arm| {
                     let mut previous = Vec::new();
                     let mut pattern = arm.pattern.clone();
-                    if let MatchPattern::Variant { bindings, .. } = &mut pattern {
-                        for id in bindings.iter_mut().flatten() {
+                    let mut ids = std::collections::BTreeMap::new();
+                    pattern.visit_bindings(&mut |id| {
+                        *id = *ids.entry(*id).or_insert_with(|| {
                             let new_id = LocalId(*next_local);
                             *next_local += 1;
                             previous.push((*id, remap.insert(*id, new_id)));
-                            *id = new_id;
-                        }
-                    }
+                            new_id
+                        });
+                    });
+                    let guard = arm
+                        .guard
+                        .as_ref()
+                        .map(|guard| alpha_rename_callee_body(guard, remap, next_local));
                     let body = alpha_rename_callee_body(&arm.body, remap, next_local);
                     for (id, old) in previous.into_iter().rev() {
                         if let Some(old) = old {
@@ -229,7 +242,11 @@ fn alpha_rename_callee_body(
                             remap.remove(&id);
                         }
                     }
-                    MatchArm { pattern, body }
+                    MatchArm {
+                        pattern,
+                        guard,
+                        body,
+                    }
                 })
                 .collect(),
             p.clone(),
@@ -317,6 +334,8 @@ fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
         | Expr::Deref(..)
         | Expr::Assign(..)
         | Expr::IntBinary(..)
+        | Expr::Branch(..)
+        | Expr::Neg(..)
         | Expr::Cast(..)
         | Expr::Tuple(..)
         | Expr::TupleField(..)
@@ -327,7 +346,13 @@ fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
             unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => usize::from(*i == target),
-        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => 0,
+        Expr::IntLit(..)
+        | Expr::WideIntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::CharLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Unit(..)
+        | Expr::Local(..) => 0,
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             count_param_occurrences(a, target) + count_param_occurrences(b, target)
         }
@@ -342,7 +367,13 @@ fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
             count_param_occurrences(value, target)
                 + arms
                     .iter()
-                    .map(|arm| count_param_occurrences(&arm.body, target))
+                    .map(|arm| {
+                        count_param_occurrences(&arm.body, target)
+                            + arm
+                                .guard
+                                .as_ref()
+                                .map_or(0, |guard| count_param_occurrences(guard, target))
+                    })
                     .sum::<usize>()
         }
         Expr::Call(_, args, _) | Expr::Variant(_, _, args, _) => args
@@ -366,6 +397,8 @@ fn param_evaluation_order(expr: &Expr, out: &mut Vec<usize>) {
         | Expr::Deref(..)
         | Expr::Assign(..)
         | Expr::IntBinary(..)
+        | Expr::Branch(..)
+        | Expr::Neg(..)
         | Expr::Cast(..)
         | Expr::Tuple(..)
         | Expr::TupleField(..)
@@ -376,7 +409,13 @@ fn param_evaluation_order(expr: &Expr, out: &mut Vec<usize>) {
             unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => out.push(*i),
-        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {}
+        Expr::IntLit(..)
+        | Expr::WideIntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::CharLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Unit(..)
+        | Expr::Local(..) => {}
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             param_evaluation_order(a, out);
             param_evaluation_order(b, out);
@@ -435,6 +474,8 @@ fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
         | Expr::Deref(..)
         | Expr::Assign(..)
         | Expr::IntBinary(..)
+        | Expr::Branch(..)
+        | Expr::Neg(..)
         | Expr::Cast(..)
         | Expr::Tuple(..)
         | Expr::TupleField(..)
@@ -445,7 +486,13 @@ fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
             unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => out.push(ObservedEvent::Param(*i)),
-        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {}
+        Expr::IntLit(..)
+        | Expr::WideIntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::CharLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Unit(..)
+        | Expr::Local(..) => {}
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             observed_event_order(a, out);
             observed_event_order(b, out);
@@ -467,6 +514,9 @@ fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
             observed_event_order(value, out);
             // A call in any arm can occur before a subsequent parameter use.
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    observed_event_order(guard, out);
+                }
                 observed_event_order(&arm.body, out);
             }
         }
@@ -492,6 +542,8 @@ fn substitute_params_verbatim(callee_body: &Expr, args: &[Expr]) -> Expr {
         | Expr::Deref(..)
         | Expr::Assign(..)
         | Expr::IntBinary(..)
+        | Expr::Branch(..)
+        | Expr::Neg(..)
         | Expr::Cast(..)
         | Expr::Tuple(..)
         | Expr::TupleField(..)
@@ -502,9 +554,13 @@ fn substitute_params_verbatim(callee_body: &Expr, args: &[Expr]) -> Expr {
             unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => args[*i].clone(),
-        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {
-            callee_body.clone()
-        }
+        Expr::IntLit(..)
+        | Expr::WideIntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::CharLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Unit(..)
+        | Expr::Local(..) => callee_body.clone(),
         Expr::WrappingAdd(a, b, p) => Expr::WrappingAdd(
             Box::new(substitute_params_verbatim(a, args)),
             Box::new(substitute_params_verbatim(b, args)),
@@ -550,6 +606,10 @@ fn substitute_params_verbatim(callee_body: &Expr, args: &[Expr]) -> Expr {
             arms.iter()
                 .map(|arm| MatchArm {
                     pattern: arm.pattern.clone(),
+                    guard: arm
+                        .guard
+                        .as_ref()
+                        .map(|guard| substitute_params_verbatim(guard, args)),
                     body: substitute_params_verbatim(&arm.body, args),
                 })
                 .collect(),
@@ -595,6 +655,8 @@ fn substitute_params_with_locals(
         | Expr::Deref(..)
         | Expr::Assign(..)
         | Expr::IntBinary(..)
+        | Expr::Branch(..)
+        | Expr::Neg(..)
         | Expr::Cast(..)
         | Expr::Tuple(..)
         | Expr::TupleField(..)
@@ -605,9 +667,13 @@ fn substitute_params_with_locals(
             unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => Expr::Local(locals[*i], provenance.clone()),
-        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {
-            callee_body.clone()
-        }
+        Expr::IntLit(..)
+        | Expr::WideIntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::CharLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Unit(..)
+        | Expr::Local(..) => callee_body.clone(),
         Expr::WrappingAdd(a, b, p) => Expr::WrappingAdd(
             Box::new(substitute_params_with_locals(a, locals, provenance)),
             Box::new(substitute_params_with_locals(b, locals, provenance)),
@@ -659,6 +725,10 @@ fn substitute_params_with_locals(
             arms.iter()
                 .map(|arm| MatchArm {
                     pattern: arm.pattern.clone(),
+                    guard: arm
+                        .guard
+                        .as_ref()
+                        .map(|guard| substitute_params_with_locals(guard, locals, provenance)),
                     body: substitute_params_with_locals(&arm.body, locals, provenance),
                 })
                 .collect(),
@@ -769,9 +839,17 @@ fn rewrite_calls_in_expr(
             Box::new(rewrite_calls_in_expr(rhs, callee_name, replace)?),
             p.clone(),
         ),
+        Expr::Branch(body, p) => Expr::Branch(
+            Box::new(rewrite_calls_in_stmt(body, callee_name, replace)?),
+            p.clone(),
+        ),
+        Expr::Neg(value, p) => Expr::Neg(
+            Box::new(rewrite_calls_in_expr(value, callee_name, replace)?),
+            p.clone(),
+        ),
         Expr::Cast(value, width, p) => Expr::Cast(
             Box::new(rewrite_calls_in_expr(value, callee_name, replace)?),
-            *width,
+            width.clone(),
             p.clone(),
         ),
         Expr::Tuple(fields, p) => Expr::Tuple(
@@ -835,6 +913,9 @@ fn rewrite_calls_in_expr(
         }
 
         Expr::IntLit(..)
+        | Expr::WideIntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::CharLit(..)
         | Expr::BoolLit(..)
         | Expr::Unit(..)
         | Expr::Param(..)
@@ -890,6 +971,11 @@ fn rewrite_calls_in_expr(
                 .map(|arm| {
                     Ok(MatchArm {
                         pattern: arm.pattern.clone(),
+                        guard: arm
+                            .guard
+                            .as_ref()
+                            .map(|guard| rewrite_calls_in_expr(guard, callee_name, replace))
+                            .transpose()?,
                         body: rewrite_calls_in_expr(&arm.body, callee_name, replace)?,
                     })
                 })

@@ -498,13 +498,13 @@ impl TypeContext<'_> {
             Expr::Match(value, arms, _) => {
                 let persistent = self.view_origin(value);
                 arms.iter().all(|arm| {
-                    let ids = arm.pattern.bindings().iter().flatten();
+                    let ids = arm.pattern.binding_ids();
                     let previous = self.returned_views.clone();
                     for id in ids {
                         if persistent {
-                            self.returned_views.insert(*id);
+                            self.returned_views.insert(id);
                         } else {
-                            self.returned_views.remove(id);
+                            self.returned_views.remove(&id);
                         }
                     }
                     let result = self.view_origin(&arm.body);
@@ -600,8 +600,11 @@ impl TypeContext<'_> {
     pub(crate) fn expr(&mut self, expr: &Expr) -> Result<ValueType, ProgramValidationError> {
         match expr {
             Expr::IntLit(value, width, _) => {
-                let (min, max) = width.bounds();
-                if width.bits() < 64 && !(min..=max).contains(&i128::from(*value)) {
+                if width.bits() == 128
+                    || (width.bits() < 64
+                        && (i128::from(*value) < width.min()
+                            || (*value >= 0 && *value as u128 > width.max())))
+                {
                     return Err(ProgramValidationError::ValueOutOfRange {
                         function: self.function.into(),
                         value: *value,
@@ -609,6 +612,22 @@ impl TypeContext<'_> {
                     });
                 }
                 Ok((*width).into())
+            }
+            Expr::WideIntLit(_, width, _) if width.bits() == 128 => Ok((*width).into()),
+            Expr::WideIntLit(..) => Err(self.invalid("wide literal requires a 128-bit type")),
+            Expr::FloatLit(value, _) => Ok(value.ty()),
+            Expr::CharLit(..) => Ok(ValueType::Char),
+            Expr::Neg(value, _) => {
+                let ty = self.expr(value)?;
+                if ty.is_float() || ty.integer().is_some_and(IntWidth::signed) {
+                    Ok(ty)
+                } else {
+                    Err(self.invalid("negation requires a signed integer or float"))
+                }
+            }
+            Expr::Branch(body, _) => {
+                self.stmt(body, true)?;
+                Ok(ValueType::Unit)
             }
             Expr::Unit(_) => Ok(ValueType::Unit),
             Expr::BoolLit(..) => Ok(ValueType::Bool),
@@ -631,8 +650,11 @@ impl TypeContext<'_> {
             Expr::WrappingAdd(a, b, _)
             | Expr::WrappingSub(a, b, _)
             | Expr::WrappingMul(a, b, _) => {
-                let lhs = self.integer(a)?;
-                let rhs = self.integer(b)?;
+                let lhs = self.expr(a)?;
+                if !lhs.is_float() && !lhs.is_integer() {
+                    self.integer(a)?;
+                }
+                let rhs = self.expr(b)?;
                 self.require(&lhs, rhs)?;
                 Ok(lhs)
             }
@@ -641,6 +663,18 @@ impl TypeContext<'_> {
                 Ok(ValueType::Bool)
             }
             Expr::IntBinary(op, a, b, _) => {
+                let lhs = self.expr(a)?;
+                if (lhs.is_float() && (*op == crate::types::IntOp::Div || op.comparison()))
+                    || (lhs == ValueType::Char && op.comparison())
+                {
+                    let rhs = self.expr(b)?;
+                    self.require(&lhs, rhs)?;
+                    return Ok(if op.comparison() {
+                        ValueType::Bool
+                    } else {
+                        lhs
+                    });
+                }
                 let lhs = self.integer(a)?;
                 let rhs = self.integer(b)?;
                 if !op.shift() {
@@ -653,9 +687,14 @@ impl TypeContext<'_> {
                 })
             }
             Expr::Collection(op, args, _) => self.collection(op, args),
-            Expr::Cast(value, width, _) => {
-                self.integer(value)?;
-                Ok((*width).into())
+            Expr::Cast(value, target, _) => {
+                let source = self.expr(value)?;
+                if !source.casts_to(target) {
+                    return Err(
+                        self.invalid(format!("invalid as cast from {source:?} to {target:?}"))
+                    );
+                }
+                Ok(target.clone())
             }
             Expr::Tuple(fields, _) => {
                 let types = fields
@@ -962,58 +1001,136 @@ impl TypeContext<'_> {
         Ok(ty)
     }
 
+    fn pattern_bindings(
+        &self,
+        pattern: &MatchPattern,
+        ty: &ValueType,
+        bound: &mut BTreeMap<LocalId, ValueType>,
+    ) -> Result<(), ProgramValidationError> {
+        let (fields, types) = match pattern {
+            MatchPattern::Wildcard => return Ok(()),
+            MatchPattern::Binding(id) => {
+                return if bound.insert(*id, ty.clone()).is_none() {
+                    Ok(())
+                } else {
+                    Err(self.invalid("duplicate match binding"))
+                };
+            }
+            MatchPattern::Literal(value) => {
+                if !ty.is_integer() && !matches!(ty, ValueType::Char | ValueType::Bool) {
+                    return Err(self.invalid("invalid literal pattern type"));
+                }
+                return self.require(ty, value.ty());
+            }
+            MatchPattern::Or(_) => unreachable!("expanded pattern"),
+            MatchPattern::Product(fields) => {
+                let types = self
+                    .product_fields(ty)
+                    .ok_or_else(|| self.invalid("invalid product pattern type"))?;
+                (fields, types)
+            }
+            MatchPattern::Variant { index, fields } => {
+                let types = self
+                    .layouts
+                    .variants(ty)
+                    .and_then(|variants| {
+                        variants.get(*index).map(|variant| variant.payload.clone())
+                    })
+                    .ok_or_else(|| self.invalid(format!("unknown variant {index} of {ty:?}")))?;
+                (fields, types)
+            }
+        };
+        if fields.len() != types.len() {
+            return Err(self.invalid("wrong pattern arity"));
+        }
+        for (field, ty) in fields.iter().zip(types) {
+            self.pattern_bindings(field, &ty, bound)?;
+        }
+        Ok(())
+    }
+
+    fn product_fields(&self, ty: &ValueType) -> Option<Vec<ValueType>> {
+        Some(match ty {
+            ValueType::Unit => vec![],
+            ValueType::Tuple(fields) => fields.clone(),
+            ValueType::Struct(name) => self
+                .layouts
+                .structs
+                .get(name)?
+                .iter()
+                .map(|field| field.ty.clone())
+                .collect(),
+            _ => return None,
+        })
+    }
+
     fn match_expr(
         &mut self,
         value: &Expr,
         arms: &[MatchArm],
     ) -> Result<ValueType, ProgramValidationError> {
         let ty = self.consume(value)?;
-        let name = ty.named().map_or_else(|| format!("{ty:?}"), str::to_owned);
-        let variants = self
-            .layouts
-            .variants(&ty)
-            .ok_or_else(|| self.invalid("match requires an enum"))?
-            .into_owned();
-        let mut seen = BTreeSet::new();
-        let mut wildcard = false;
+        let persistent = self.layouts.contains_borrow(&ty) && self.view_origin(value);
+        let mut rows = Vec::new();
         let mut result = None;
         for arm in arms {
-            if wildcard || seen.len() == variants.len() {
+            if !matches!(arm.pattern, MatchPattern::Wildcard)
+                && self.exhaustive(&rows, std::slice::from_ref(&ty))
+            {
                 return Err(self.invalid("unreachable match arm"));
             }
-            let mut bound = Vec::new();
-            match &arm.pattern {
-                MatchPattern::Wildcard => wildcard = true,
-                MatchPattern::Variant { index, bindings } => {
-                    let variant = variants.get(*index).ok_or_else(|| {
-                        self.invalid(format!("unknown variant {index} of enum {name}"))
-                    })?;
-                    if !seen.insert(*index) {
-                        return Err(
-                            self.invalid(format!("duplicate match arm {name}::{}", variant.name))
-                        );
-                    }
-                    if bindings.len() != variant.payload.len() {
-                        return Err(self
-                            .invalid(format!("wrong pattern arity for {name}::{}", variant.name)));
-                    }
-                    let mut ids = BTreeSet::new();
-                    for (binding, ty) in bindings.iter().zip(&variant.payload) {
-                        if let Some(id) = binding {
-                            if !ids.insert(*id) {
-                                return Err(self.invalid("duplicate match binding"));
-                            }
-                            bound.push((*id, self.locals.insert(*id, ty.clone())));
-                        }
-                    }
+            let mut bindings = None;
+            let alternatives = arm.pattern.alternatives();
+            for pattern in &alternatives {
+                if !matches!(pattern, MatchPattern::Wildcard | MatchPattern::Binding(_))
+                    && rows.contains(&vec![pattern.clone()])
+                {
+                    return Err(self.invalid("duplicate match arm"));
                 }
+                let mut current = BTreeMap::new();
+                self.pattern_bindings(pattern, &ty, &mut current)?;
+                if bindings.as_ref().is_some_and(|bound| *bound != current) {
+                    return Err(self.invalid("OR alternatives bind different locals or types"));
+                }
+                bindings = Some(current);
             }
-            let arm_type = self.consume(&arm.body);
-            for (id, old) in bound.into_iter().rev() {
+            let bindings = bindings.ok_or_else(|| self.invalid("empty OR pattern"))?;
+            let mut scope = Vec::new();
+            for (id, ty) in &bindings {
+                let view = self.returned_views.remove(id);
+                if persistent {
+                    self.returned_views.insert(*id);
+                }
+                scope.push((*id, self.locals.insert(*id, ty.clone()), view));
+            }
+            let arm_type = (|| {
+                if let Some(guard) = &arm.guard {
+                    // A failed guard leaves the scrutinee available to later arms.
+                    // Owned bindings cannot be used from a guard in this subset.
+                    let mut uses_owned = false;
+                    guard.walk(&mut |expr| {
+                        if let Expr::Local(id, _) = expr {
+                            uses_owned |= bindings
+                                .get(id)
+                                .is_some_and(|ty| self.layouts.needs_drop(ty));
+                        }
+                    });
+                    if uses_owned {
+                        return Err(self.invalid("guard cannot access an owning pattern binding"));
+                    }
+                    let flag = self.expr(guard)?;
+                    self.require(&ValueType::Bool, flag)?;
+                }
+                self.consume(&arm.body)
+            })();
+            for (id, old, view) in scope {
+                self.locals.remove(&id);
+                self.returned_views.remove(&id);
                 if let Some(old) = old {
                     self.locals.insert(id, old);
-                } else {
-                    self.locals.remove(&id);
+                }
+                if view {
+                    self.returned_views.insert(id);
                 }
             }
             let arm_type = arm_type?;
@@ -1021,19 +1138,110 @@ impl TypeContext<'_> {
                 Some(expected) => self.require(expected, arm_type)?,
                 None => result = Some(arm_type),
             }
+            if arm.guard.is_none() {
+                rows.extend(alternatives.into_iter().map(|pat| vec![pat]));
+            }
         }
-        if !wildcard && seen.len() != variants.len() {
-            let missing = variants
-                .iter()
+        if !self.exhaustive(&rows, std::slice::from_ref(&ty)) {
+            let missing = self
+                .layouts
+                .variants(&ty)
+                .into_iter()
+                .flat_map(|variants| variants.into_owned())
                 .enumerate()
-                .filter(|(index, _)| !seen.contains(index))
-                .map(|(_, variant)| variant.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(self.invalid(format!("non-exhaustive match on {name}; missing {missing}")));
+                .filter(|(index, variant)| {
+                    !self.exhaustive(
+                        &specialize(&rows, Constructor::Variant(*index), variant.payload.len()),
+                        &variant.payload,
+                    )
+                })
+                .map(|(_, variant)| variant.name.clone())
+                .collect::<Vec<_>>();
+            return Err(self.invalid(format!(
+                "non-exhaustive match on {ty:?}; missing {}",
+                if missing.is_empty() {
+                    "a fallback arm".into()
+                } else {
+                    missing.join(", ")
+                }
+            )));
         }
         result.ok_or_else(|| self.invalid("match has no arms"))
     }
+
+    // Specialize one column at a time so rows such as (true, _) and
+    // (false, true | false) cover the full product.
+    fn exhaustive(&self, rows: &[Vec<MatchPattern>], types: &[ValueType]) -> bool {
+        if rows.is_empty() {
+            return false;
+        }
+        let Some((ty, rest)) = types.split_first() else {
+            return true;
+        };
+        let default = specialize(rows, Constructor::Default, 0);
+        if self.exhaustive(&default, rest) {
+            return true;
+        }
+        let cases = if let Some(variants) = self.layouts.variants(ty) {
+            variants
+                .iter()
+                .enumerate()
+                .map(|(i, variant)| (Constructor::Variant(i), variant.payload.clone()))
+                .collect()
+        } else if let Some(fields) = self.product_fields(ty) {
+            vec![(Constructor::Product, fields)]
+        } else if *ty == ValueType::Bool {
+            vec![
+                (Constructor::Bool(true), vec![]),
+                (Constructor::Bool(false), vec![]),
+            ]
+        } else {
+            return false;
+        };
+        cases.into_iter().all(|(constructor, mut fields)| {
+            let specialized = specialize(rows, constructor, fields.len());
+            fields.extend_from_slice(rest);
+            self.exhaustive(&specialized, &fields)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Constructor {
+    Default,
+    Variant(usize),
+    Product,
+    Bool(bool),
+}
+
+fn specialize(
+    rows: &[Vec<MatchPattern>],
+    constructor: Constructor,
+    arity: usize,
+) -> Vec<Vec<MatchPattern>> {
+    rows.iter()
+        .filter_map(|row| {
+            let (first, rest) = row.split_first()?;
+            let mut row = match (first, constructor) {
+                (MatchPattern::Wildcard | MatchPattern::Binding(_), _) => {
+                    vec![MatchPattern::Wildcard; arity]
+                }
+                (MatchPattern::Variant { index, fields }, Constructor::Variant(expected))
+                    if *index == expected =>
+                {
+                    fields.clone()
+                }
+                (MatchPattern::Product(fields), Constructor::Product) => fields.clone(),
+                (
+                    MatchPattern::Literal(crate::types::ConstantValue::Bool(value)),
+                    Constructor::Bool(expected),
+                ) if *value == expected => vec![],
+                _ => return None,
+            };
+            row.extend_from_slice(rest);
+            Some(row)
+        })
+        .collect()
 }
 
 #[cfg(test)]

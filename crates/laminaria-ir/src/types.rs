@@ -82,6 +82,11 @@ impl Default for Provenance {
 /// LLVM lane's 64-bit ABI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IntWidth {
+    I8,
+    I16,
+    U16,
+    I128,
+    U128,
     I32,
     I64,
     U8,
@@ -94,6 +99,11 @@ pub enum IntWidth {
 impl IntWidth {
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
+            "i8" => Self::I8,
+            "i16" => Self::I16,
+            "u16" => Self::U16,
+            "i128" => Self::I128,
+            "u128" => Self::U128,
             "i32" => Self::I32,
             "i64" => Self::I64,
             "u8" => Self::U8,
@@ -107,6 +117,11 @@ impl IntWidth {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::U16 => "u16",
+            Self::I128 => "i128",
+            Self::U128 => "u128",
             Self::I32 => "i32",
             Self::I64 => "i64",
             Self::U8 => "u8",
@@ -119,23 +134,31 @@ impl IntWidth {
 
     pub fn bits(self) -> u32 {
         match self {
-            Self::U8 => 8,
+            Self::I8 | Self::U8 => 8,
+            Self::I16 | Self::U16 => 16,
+            Self::I128 | Self::U128 => 128,
             Self::I32 | Self::U32 => 32,
             Self::I64 | Self::U64 | Self::Usize | Self::Isize => 64,
         }
     }
 
     pub fn signed(self) -> bool {
-        matches!(self, Self::I32 | Self::I64 | Self::Isize)
+        matches!(
+            self,
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Isize | Self::I128
+        )
     }
 
-    pub fn bounds(self) -> (i128, i128) {
+    pub fn min(self) -> i128 {
         if self.signed() {
-            let magnitude = 1_i128 << (self.bits() - 1);
-            (-magnitude, magnitude - 1)
+            -1_i128 << (self.bits() - 1)
         } else {
-            (0, (1_i128 << self.bits()) - 1)
+            0
         }
+    }
+
+    pub fn max(self) -> u128 {
+        u128::MAX >> (128 - self.bits() + u32::from(self.signed()))
     }
 }
 
@@ -171,6 +194,14 @@ impl IntOp {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum ValueType {
+    F32,
+    F64,
+    Char,
+    I8,
+    I16,
+    U16,
+    I128,
+    U128,
     I32,
     I64,
     Bool,
@@ -198,6 +229,27 @@ pub enum ValueType {
 }
 
 impl ValueType {
+    pub(crate) fn primitive(name: &str) -> Option<Self> {
+        Some(match name {
+            "f32" => Self::F32,
+            "f64" => Self::F64,
+            "char" => Self::Char,
+            "bool" => Self::Bool,
+            _ => IntWidth::from_name(name)?.into(),
+        })
+    }
+
+    pub(crate) fn is_float(&self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+
+    pub(crate) fn casts_to(&self, target: &Self) -> bool {
+        let numeric = |ty: &Self| ty.is_integer() || ty.is_float();
+        (numeric(self) && numeric(target))
+            || (matches!(self, Self::Char | Self::Bool) && target.is_integer())
+            || (*self == Self::U8 && *target == Self::Char)
+    }
+
     pub fn reference(target: Self, mutable: bool) -> Self {
         Self::Ref {
             target: Box::new(target),
@@ -237,6 +289,11 @@ impl ValueType {
 
     pub fn integer(&self) -> Option<IntWidth> {
         Some(match self {
+            Self::I8 => IntWidth::I8,
+            Self::I16 => IntWidth::I16,
+            Self::U16 => IntWidth::U16,
+            Self::I128 => IntWidth::I128,
+            Self::U128 => IntWidth::U128,
             Self::I32 => IntWidth::I32,
             Self::I64 => IntWidth::I64,
             Self::U8 => IntWidth::U8,
@@ -275,6 +332,11 @@ impl ValueType {
 impl From<IntWidth> for ValueType {
     fn from(width: IntWidth) -> Self {
         match width {
+            IntWidth::I8 => Self::I8,
+            IntWidth::I16 => Self::I16,
+            IntWidth::U16 => Self::U16,
+            IntWidth::I128 => Self::I128,
+            IntWidth::U128 => Self::U128,
             IntWidth::I32 => Self::I32,
             IntWidth::I64 => Self::I64,
             IntWidth::U8 => Self::U8,
@@ -363,6 +425,7 @@ impl TypeLayouts {
                 Clone | Copy => !mutable,
                 PartialEq | Eq => self.supports_inner(inner, capability, visiting),
             },
+            ValueType::F32 | ValueType::F64 if capability == Eq => false,
             ValueType::String if capability == Copy => false,
             ValueType::Boxed(_) | ValueType::Vec(_) if capability == Copy => false,
             ValueType::Struct(name) | ValueType::Enum(name) => {
@@ -555,6 +618,8 @@ pub struct PublicInterface {
     pub traits: BTreeMap<String, TraitSignature>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trait_impls: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trait_impl_items: BTreeMap<String, BTreeMap<String, TraitImplItems>>,
     #[serde(flatten)]
     pub layouts: TypeLayouts,
 }
@@ -565,9 +630,49 @@ pub enum StructConstructor {
     Unit,
 }
 
+/// A bit-exact literal payload, including NaNs and signed zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FloatValue {
+    F32(u32),
+    F64(u64),
+}
+
+impl FloatValue {
+    pub fn ty(self) -> ValueType {
+        match self {
+            Self::F32(_) => ValueType::F32,
+            Self::F64(_) => ValueType::F64,
+        }
+    }
+
+    pub(crate) fn as_f64(self) -> f64 {
+        match self {
+            Self::F32(bits) => f64::from(f32::from_bits(bits)),
+            Self::F64(bits) => f64::from_bits(bits),
+        }
+    }
+}
+
+/// Two portable JSON words retain all 128 bits in the CAS payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WideInteger(u64, u64);
+
+impl WideInteger {
+    pub(crate) fn new(bits: u128) -> Self {
+        Self((bits >> 64) as u64, bits as u64)
+    }
+
+    pub(crate) fn bits(self) -> u128 {
+        (u128::from(self.0) << 64) | u128::from(self.1)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConstantValue {
     Integer(i64, IntWidth),
+    WideInteger(WideInteger, IntWidth),
+    Float(FloatValue),
+    Char(char),
     Bool(bool),
     Str(String),
     Bytes(Vec<u8>),
@@ -576,7 +681,9 @@ pub enum ConstantValue {
 impl ConstantValue {
     pub(crate) fn ty(&self) -> ValueType {
         match self {
-            Self::Integer(_, width) => (*width).into(),
+            Self::Integer(_, width) | Self::WideInteger(_, width) => (*width).into(),
+            Self::Float(value) => value.ty(),
+            Self::Char(_) => ValueType::Char,
             Self::Bool(_) => ValueType::Bool,
             Self::Str(_) => ValueType::Str,
             Self::Bytes(_) => ValueType::Slice(Box::new(ValueType::U8), false),
@@ -595,6 +702,11 @@ pub struct TypeAlias {
 pub enum TypePattern {
     Concrete(ValueType),
     Parameter(usize),
+    Projection {
+        receiver: Box<TypePattern>,
+        trait_id: String,
+        item: String,
+    },
     Struct(String, Vec<TypePattern>),
     Ref(Box<TypePattern>, bool),
     Tuple(Vec<TypePattern>),
@@ -610,6 +722,15 @@ impl TypePattern {
     pub(crate) fn substitute(&self, args: &[Self]) -> Self {
         match self {
             Self::Parameter(index) => args[*index].clone(),
+            Self::Projection {
+                receiver,
+                trait_id,
+                item,
+            } => Self::Projection {
+                receiver: Box::new(receiver.substitute(args)),
+                trait_id: trait_id.clone(),
+                item: item.clone(),
+            },
             Self::Concrete(ty) => Self::Concrete(ty.clone()),
             Self::Struct(id, fields) => Self::Struct(
                 id.clone(),
@@ -637,6 +758,8 @@ pub struct GenericFunctionSignature {
     pub parameters: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bounds: Vec<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub associated_bounds: Vec<AssociatedTypeBound>,
     pub inputs: Vec<TypePattern>,
     pub result: TypePattern,
 }
@@ -646,6 +769,36 @@ pub struct GenericFunctionSignature {
 pub struct TraitSignature {
     pub public: bool,
     pub methods: BTreeMap<String, GenericFunctionSignature>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub supertraits: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub associated_types: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constants: BTreeMap<String, AssociatedConstSignature>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub default_methods: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AssociatedTypeBound {
+    pub parameter: usize,
+    pub trait_id: String,
+    pub item: String,
+    pub expected: TypePattern,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AssociatedConstSignature {
+    pub ty: TypePattern,
+    pub has_default: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TraitImplItems {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub types: BTreeMap<String, ValueType>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constants: BTreeMap<String, ConstantValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -686,26 +839,73 @@ pub struct FnId(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MatchPattern {
-    Variant {
-        index: usize,
-        /// An ignored payload slot has no binding.
-        bindings: Vec<Option<LocalId>>,
-    },
+    Variant { index: usize, fields: Vec<Self> },
+    Product(Vec<Self>),
+    Literal(ConstantValue),
+    Binding(LocalId),
+    Or(Vec<Self>),
     Wildcard,
 }
 
 impl MatchPattern {
-    pub fn bindings(&self) -> &[Option<LocalId>] {
+    pub(crate) fn visit_bindings(&mut self, visit: &mut impl FnMut(&mut LocalId)) {
         match self {
-            Self::Variant { bindings, .. } => bindings,
-            Self::Wildcard => &[],
+            Self::Binding(id) => visit(id),
+            Self::Variant { fields, .. } | Self::Product(fields) | Self::Or(fields) => {
+                for field in fields {
+                    field.visit_bindings(visit);
+                }
+            }
+            Self::Literal(_) | Self::Wildcard => {}
         }
+    }
+
+    pub(crate) fn binding_ids(&self) -> BTreeSet<LocalId> {
+        match self {
+            Self::Binding(id) => BTreeSet::from([*id]),
+            Self::Variant { fields, .. } | Self::Product(fields) | Self::Or(fields) => {
+                fields.iter().flat_map(Self::binding_ids).collect()
+            }
+            Self::Literal(_) | Self::Wildcard => BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn alternatives(&self) -> Vec<Self> {
+        let (index, fields) = match self {
+            Self::Or(patterns) => return patterns.iter().flat_map(Self::alternatives).collect(),
+            Self::Variant { index, fields } => (Some(*index), fields),
+            Self::Product(fields) => (None, fields),
+            pattern => return vec![pattern.clone()],
+        };
+        let mut choices = vec![Vec::new()];
+        for field in fields {
+            let column = field.alternatives();
+            choices = choices
+                .into_iter()
+                .flat_map(|row| {
+                    column.iter().map(move |pattern| {
+                        let mut row = row.clone();
+                        row.push(pattern.clone());
+                        row
+                    })
+                })
+                .collect();
+        }
+        choices
+            .into_iter()
+            .map(|fields| match index {
+                Some(index) => Self::Variant { index, fields },
+                None => Self::Product(fields),
+            })
+            .collect()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MatchArm {
     pub pattern: MatchPattern,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<Expr>,
     pub body: Expr,
 }
 
@@ -756,6 +956,12 @@ impl CollectionOp {
 pub enum Expr {
     /// Unsigned 64-bit literals use the full bit pattern of the i64 field.
     IntLit(i64, IntWidth, #[serde(skip)] Provenance),
+    WideIntLit(WideInteger, IntWidth, #[serde(skip)] Provenance),
+    FloatLit(FloatValue, #[serde(skip)] Provenance),
+    CharLit(char, #[serde(skip)] Provenance),
+    Neg(Box<Expr>, #[serde(skip)] Provenance),
+    /// A statement branch in expression position. Fallthrough yields unit.
+    Branch(Box<Stmt>, #[serde(skip)] Provenance),
     BoolLit(bool, #[serde(skip)] Provenance),
     Unit(#[serde(skip)] Provenance),
     /// Field initializers retain source evaluation order.
@@ -797,7 +1003,7 @@ pub enum Expr {
         provenance: Provenance,
     },
     IntBinary(IntOp, Box<Expr>, Box<Expr>, #[serde(skip)] Provenance),
-    Cast(Box<Expr>, IntWidth, #[serde(skip)] Provenance),
+    Cast(Box<Expr>, ValueType, #[serde(skip)] Provenance),
     Tuple(Vec<Expr>, #[serde(skip)] Provenance),
     TupleField(Box<Expr>, usize, #[serde(skip)] Provenance),
     PreludeVariant(ValueType, usize, Vec<Expr>, #[serde(skip)] Provenance),
@@ -818,6 +1024,9 @@ impl Expr {
         visit(self);
         match self {
             Self::IntLit(..)
+            | Self::WideIntLit(..)
+            | Self::FloatLit(..)
+            | Self::CharLit(..)
             | Self::BoolLit(..)
             | Self::Unit(..)
             | Self::Param(..)
@@ -829,6 +1038,7 @@ impl Expr {
             | Self::Borrow(value, ..)
             | Self::Deref(value, _)
             | Self::NotEqZero(value, _)
+            | Self::Neg(value, _)
             | Self::BoolNot(value, _) => value.walk(visit),
             Self::Assign(a, b, _)
             | Self::IntBinary(_, a, b, _)
@@ -858,9 +1068,13 @@ impl Expr {
             Self::Match(value, arms, _) => {
                 value.walk(visit);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        guard.walk(visit);
+                    }
                     arm.body.walk(visit);
                 }
             }
+            Self::Branch(body, _) => body.walk_exprs(visit),
             Self::Loop {
                 condition, body, ..
             } => {
@@ -875,6 +1089,11 @@ impl Expr {
     pub fn provenance(&self) -> &Provenance {
         match self {
             Expr::IntLit(_, _, p)
+            | Expr::WideIntLit(_, _, p)
+            | Expr::FloatLit(_, p)
+            | Expr::CharLit(_, p)
+            | Expr::Neg(_, p)
+            | Expr::Branch(_, p)
             | Expr::BoolLit(_, p)
             | Expr::Unit(p)
             | Expr::Struct(_, _, p)
@@ -1068,13 +1287,20 @@ pub fn stmt_contains_call(stmt: &Stmt) -> bool {
 /// read of the original variable resolve to the new one instead.
 pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
     match expr {
-        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Param(..) => None,
+        Expr::IntLit(..)
+        | Expr::WideIntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::CharLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Unit(..)
+        | Expr::Param(..) => None,
         Expr::Local(id, _) => Some(id.0),
         Expr::IntBinary(_, a, b, _)
         | Expr::WrappingAdd(a, b, _)
         | Expr::WrappingSub(a, b, _)
         | Expr::WrappingMul(a, b, _) => max_opt(max_local_id_in_expr(a), max_local_id_in_expr(b)),
-        Expr::NotEqZero(inner, _)
+        Expr::Neg(inner, _)
+        | Expr::NotEqZero(inner, _)
         | Expr::BoolNot(inner, _)
         | Expr::Field(inner, ..)
         | Expr::TupleField(inner, ..)
@@ -1098,12 +1324,14 @@ pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
             let arm_max = arms
                 .iter()
                 .filter_map(|arm| {
-                    let bindings = arm.pattern.bindings().iter().flatten().map(|id| id.0).max();
-                    max_opt(bindings, max_local_id_in_expr(&arm.body))
+                    let bindings = arm.pattern.binding_ids().iter().map(|id| id.0).max();
+                    let guard = arm.guard.as_ref().and_then(max_local_id_in_expr);
+                    max_opt(max_opt(bindings, guard), max_local_id_in_expr(&arm.body))
                 })
                 .max();
             max_opt(max_local_id_in_expr(value), arm_max)
         }
+        Expr::Branch(body, _) => max_local_id_in_stmt(body),
         Expr::Loop {
             condition, body, ..
         } => max_opt(

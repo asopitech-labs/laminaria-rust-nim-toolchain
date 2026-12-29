@@ -202,6 +202,11 @@ impl EvalState<'_> {
                             ConstantValue::Integer(value, width) => {
                                 Value::from_integer(*width, i128::from(*value))
                             }
+                            ConstantValue::WideInteger(value, width) => {
+                                Value::from_integer(*width, value.bits() as i128)
+                            }
+                            ConstantValue::Float(value) => Value::Float(*value),
+                            ConstantValue::Char(value) => Value::Char(*value),
                             ConstantValue::Bool(value) => Value::Bool(*value),
                             ConstantValue::Str(value) => {
                                 Value::Str(SliceValue::bytes(value.as_bytes()))
@@ -322,6 +327,7 @@ fn equal_values(a: &[Value], b: &[Value]) -> Result<bool, EvalError> {
 
 fn equal_value(a: &Value, b: &Value) -> Result<bool, EvalError> {
     match (a, b) {
+        (Value::Float(a), Value::Float(b)) => Ok(a.as_f64() == b.as_f64()),
         (Value::Struct(_, a), Value::Struct(_, b)) => {
             for (left, right) in a.values().zip(b.values()) {
                 if !equal_value(left, right)? {
