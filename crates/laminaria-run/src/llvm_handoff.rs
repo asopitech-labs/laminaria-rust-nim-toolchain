@@ -16,7 +16,9 @@ mod projection;
 #[cfg(target_os = "linux")]
 mod workspace;
 #[cfg(target_os = "linux")]
-pub use workspace::{inspect_rust_workspace, RustWorkspaceCrate, RustWorkspaceFeatures};
+pub use workspace::{
+    inspect_rust_workspace, RustProcMacroBoundary, RustWorkspaceCrate, RustWorkspaceFeatures,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1275,7 +1277,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"15";
+        const IR_OUTPUT_VERSION: &[u8] = b"16";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);

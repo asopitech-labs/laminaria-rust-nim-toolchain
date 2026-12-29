@@ -284,3 +284,35 @@ pub(super) fn format(fragments: &[String], args: &[Value]) -> Result<Value, Eval
     }
     Ok(Value::String(sequence(out.into_bytes())))
 }
+
+pub(super) fn string_from_utf8(value: &Value) -> Result<Value, EvalError> {
+    let ty = ValueType::Result(Box::new(ValueType::String), Box::new(ValueType::Unit));
+    let bytes = bytes(value)?;
+    Ok(if std::str::from_utf8(&bytes).is_ok() {
+        Value::Prelude(ty, 0, vec![Value::String(sequence(bytes))])
+    } else {
+        Value::Prelude(ty, 1, vec![Value::Unit])
+    })
+}
+
+pub(super) fn quote_debug(value: &Value) -> Result<Value, EvalError> {
+    let read = match value {
+        Value::Ref(reference) => reference.read()?,
+        value => value.clone(),
+    };
+    let (quote, text) = match read {
+        Value::Char(character) => ('\'', character.to_string()),
+        _ => ('"', utf8(&read)?),
+    };
+    let quote = quote as u8;
+    let mut out = vec![quote];
+    for &byte in text.as_bytes() {
+        if let Some(escaped) = crate::types::debug_ascii_escape(byte, quote) {
+            out.extend(escaped.bytes());
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(quote);
+    Ok(Value::String(sequence(out)))
+}

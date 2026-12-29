@@ -70,6 +70,19 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
             "PartialEq",
         ],
     ),
+    ("cmp::Ord", &["cmp"]),
+    ("cmp::PartialOrd", &["partial_cmp"]),
+    ("default", &["Default"]),
+    ("default::Default", &["default"]),
+    ("fmt", &["Debug", "Display"]),
+    (
+        "serde",
+        &["Serialize", "Deserialize", "to_vec", "from_slice"],
+    ),
+    ("serde::Serialize", &["serialize"]),
+    ("serde::Deserialize", &["deserialize"]),
+    ("error", &["Error"]),
+    ("thiserror", &["Error"]),
     ("mem", &["swap", "replace"]),
     ("convert", &["From", "Into"]),
     ("path", &["Path", "PathBuf"]),
@@ -90,6 +103,7 @@ fn library_children(target: &str) -> Option<Vec<(&'static str, String)>> {
         return Some(
             LIBRARY_MODULES
                 .iter()
+                .filter(|(name, _)| !name.contains("::"))
                 .map(|(name, _)| (*name, qualify(LIBRARY, name)))
                 .collect(),
         );
@@ -685,6 +699,7 @@ impl ModuleScopes {
             }
             _ => match self.dependencies.get(head) {
                 Some(dep) => (dep.clone(), tail),
+                None if matches!(head, "serde" | "thiserror") => (qualify(LIBRARY, head), tail),
                 None if library_root(head)
                     && (tail.is_empty() || library_path(LIBRARY, split(tail).0).is_some()) =>
                 {
@@ -757,7 +772,7 @@ impl ModuleScopes {
         if target == LIBRARY
             || LIBRARY_MODULES
                 .iter()
-                .any(|(name, _)| qualify(LIBRARY, name) == target)
+                .any(|(name, _)| !name.contains("::") && qualify(LIBRARY, name) == target)
         {
             true
         } else if let Some(local) = self.local(unit, target) {

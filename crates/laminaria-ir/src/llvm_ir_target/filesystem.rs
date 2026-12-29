@@ -589,6 +589,69 @@ impl Function<'_> {
         self.load(error_slot)
     }
 
+    pub(super) fn string_from_utf8(&mut self, bytes: Operand) -> Operand {
+        let (data, len) = self.storage(bytes);
+        let valid = self.valid_utf8(&data, &len);
+        let ty = ValueType::Result(Box::new(ValueType::String), Box::new(ValueType::Unit));
+        let bad = self.variant(ty.clone(), 1, &[Operand::unit()]);
+        let result = self.slot(bad);
+        let id = self.fresh();
+        let work = format!("utf8_valid{id}");
+        let done = format!("utf8_done{id}");
+        self.branch_if(&valid, &work, &done);
+        self.label(&work);
+        let owner = self.empty_owner(ValueType::String);
+        let text = self.aggregate(ValueType::Str, &[data, len]);
+        self.push(owner.clone(), text, true);
+        let text = self.load(owner);
+        let good = self.variant(ty, 0, &[text]);
+        self.store(&result, &good);
+        self.jump(&done);
+        self.label(&done);
+        self.load(result)
+    }
+
+    pub(super) fn quote_debug(&mut self, value: Operand) -> Operand {
+        let read = self.read_scalar(value);
+        let (quote, text) = if read.ty == ValueType::Char {
+            (b'\'', self.utf8_char(read))
+        } else {
+            (b'"', self.byte_view(read, ValueType::Str))
+        };
+        let mut escapes = Vec::with_capacity(256 * 8);
+        for byte in 0..=u8::MAX {
+            let mut entry = [0; 8];
+            if let Some(replacement) = crate::types::debug_ascii_escape(byte, quote) {
+                entry[0] = replacement.len() as u8;
+                entry[1..=replacement.len()].copy_from_slice(replacement.as_bytes());
+            } else {
+                entry[0] = 1;
+                entry[1] = byte;
+            }
+            escapes.extend(entry);
+        }
+        let table = self.bytes(&escapes, false);
+        let (table, _) = self.storage(table);
+        let out = self.empty_owner(ValueType::String);
+        let quote = self.bytes(&[quote], false);
+        self.push(out.clone(), quote.clone(), true);
+        let (data, len) = self.storage(text);
+        self.each(&len, |this, index| {
+            let ptr = this.pointer_offset(&data, &index);
+            let byte = this.load(ptr);
+            let byte = this.cast(byte, ValueType::Usize);
+            let entry = this.instruction(ValueType::Usize, format!("shl {}, 3", byte.typed()));
+            let base = this.pointer_offset(&table, &entry);
+            let width = this.load(base.clone());
+            let width = this.cast(width, ValueType::Usize);
+            let text = this.pointer_offset(&base, &usize_operand(1));
+            let fragment = this.aggregate(ValueType::Str, &[text, width]);
+            this.push(out.clone(), fragment, true);
+        });
+        self.push(out.clone(), quote, true);
+        self.load(out)
+    }
+
     pub(super) fn format_text(&mut self, fragments: &[String], values: &[Operand]) -> Operand {
         let out = self.empty_owner(ValueType::String);
         let first = self.bytes(fragments[0].as_bytes(), false);

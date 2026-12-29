@@ -92,6 +92,36 @@ fn pattern(
             ValueType::Tuple(types) => Ok(MatchPattern::Product(fields(&pat.elems, types)?)),
             _ => Err(invalid("tuple pattern requires a tuple")),
         },
+        Pat::Struct(pat) if pat.qself.is_none() && matches!(ty, ValueType::Enum(_)) => {
+            let (owner, index, variant) = variant_path(&path_name(&pat.path)?, ctx, span)?;
+            if *ty != ValueType::Enum(owner) {
+                return Err(invalid("enum pattern type mismatch"));
+            }
+            let names = variant
+                .field_names
+                .ok_or_else(|| invalid("expected a record variant"))?;
+            let mut slots = vec![MatchPattern::Wildcard; names.len()];
+            let mut selected = BTreeSet::new();
+            for field in &pat.fields {
+                let name = field.member.to_token_stream().to_string();
+                let field_index = names
+                    .iter()
+                    .position(|field| *field == name)
+                    .ok_or_else(|| invalid("unknown enum pattern field"))?;
+                if !selected.insert(field_index) {
+                    return Err(invalid("duplicate enum pattern field"));
+                }
+                slots[field_index] =
+                    pattern(&field.pat, &variant.payload[field_index], ctx, bindings)?;
+            }
+            if pat.rest.is_none() && selected.len() != names.len() {
+                return Err(invalid("missing fields in enum pattern"));
+            }
+            Ok(MatchPattern::Variant {
+                index,
+                fields: slots,
+            })
+        }
         Pat::Struct(pat) if pat.qself.is_none() => {
             let (arity, fields) = named_fields(pat, ty, ctx)?;
             let mut slots = vec![MatchPattern::Wildcard; arity];
@@ -220,6 +250,12 @@ fn variant(
         if *ty != ValueType::Enum(owner.clone()) {
             return Err(vec![unsupported_shape(
                 format!("expected a variant of '{ty:?}', got '{owner}'"),
+                span,
+            )]);
+        }
+        if declaration.field_names.is_some() {
+            return Err(vec![unsupported_shape(
+                "expected named enum pattern fields",
                 span,
             )]);
         }

@@ -5579,3 +5579,316 @@ fn llvm_ir_backend_step_25c_build_script_and_macro_diagnostics() {
         fixture.assert_calls(0, 0);
     }
 }
+
+#[test]
+fn llvm_ir_backend_step_25d_native_derives_and_body_only_relink() {
+    use laminaria_run::llvm_handoff::{inspect_rust_workspace, RustProcMacroBoundary};
+
+    if run_with_native_tools_only("llvm_ir_backend_step_25d_native_derives_and_body_only_relink") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    let roots = [registry.clone()];
+    let manifest = fixture.root.join("Cargo.toml");
+    let rendered = fixture.root.join("rendered");
+    let checksum = "7b".repeat(32);
+    let engine = r#"
+        use serde::{Deserialize, Serialize};
+
+        #[derive(std::fmt::Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct Key {
+            pub first_item: i32,
+            #[serde(rename = "text", default)]
+            pub label: String,
+            #[serde(skip)]
+            pub scratch: i32,
+        }
+
+        #[derive(Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum Choice {
+            #[default]
+            Empty,
+            #[serde(rename = "duo")]
+            Pair(i32, i32),
+            NamedEntry { item: i32 },
+        }
+
+        #[derive(Debug, Default)]
+        pub struct Token(pub i32);
+        #[derive(Debug, Default, Serialize, Deserialize)]
+        pub struct Unit;
+
+        #[derive(Debug, Default, Serialize, Deserialize)]
+        pub struct Nested(pub Vec<Option<String>>, pub [bool; 2]);
+
+        #[derive(PartialEq, PartialOrd)]
+        pub struct Measurement(pub f64, pub i32);
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("bad item {item}")]
+        pub struct Inner { pub item: i32 }
+
+        #[derive(Debug, thiserror::Error)]
+        pub enum Outer {
+            #[error("wrapped: {0}")]
+            Wrap(#[from] Inner),
+            #[error(transparent)]
+            Forward { #[source] cause: Inner },
+        }
+
+        #[derive(Serialize)]
+        pub struct Older {
+            #[serde(rename = "firstItem")]
+            pub item: i32,
+        }
+
+        pub fn order<T: Ord>(a: &T, b: &T) -> std::cmp::Ordering { Ord::cmp(a, b) }
+
+        fn inner() -> Result<i32, Inner> { Err(Inner { item: 7 }) }
+        pub fn failure() -> Result<i32, Outer> { Ok(inner()?) }
+        pub fn bonus() -> i32 { 40 }
+    "#;
+    let app = r#"
+        use engine::{Key, Choice, Token, Unit, Inner, Outer, Older, Nested, Measurement};
+        use std::{cmp::Ordering, collections::{HashMap, HashSet}};
+
+        fn main() -> i32 {
+            let default: Key = Default::default();
+            let key = Key { first_item: 7, label: String::from("α\n"), scratch: 9 };
+            if !(default < key && default <= key && key > default && key >= default) { return 1; }
+            if key.partial_cmp(&default) != Some(Ordering::Greater) { return 2; }
+            if engine::order(&default, &key) != Ordering::Less { return 3; }
+            if PartialOrd::partial_cmp(&key, &key) != Some(Ordering::Equal) { return 4; }
+            let mut keys: HashMap<Key, i32> = HashMap::new();
+            keys.insert(key, 3);
+            let key = Key { first_item: 7, label: String::from("α\n"), scratch: 9 };
+            if *keys.get(&key).unwrap() != 3 { return 5; }
+            let mut choices: HashSet<Choice> = HashSet::new();
+            choices.insert(Choice::Pair(1, 2));
+            if !choices.contains(&Choice::Pair(1, 2)) || choices.contains(&Choice::Pair(2, 1)) { return 6; }
+            let choice = Choice::default();
+            if choice != Choice::Empty || Choice::Pair(1, 7).cmp(&Choice::NamedEntry { item: -9 }) != Ordering::Less { return 7; }
+
+            let key_bytes = serde::to_vec(&key).unwrap();
+            let decoded = serde::from_slice::<Key>(key_bytes.as_slice()).unwrap();
+            if decoded.first_item != 7 || decoded.label.as_str() != "α\n" || decoded.scratch != 0 { return 8; }
+            let older = Older { item: 9 }.serialize().unwrap();
+            let from_old = Key::deserialize(older.as_slice()).unwrap();
+            if from_old.first_item != 9 || !from_old.label.is_empty() || from_old.scratch != 0 { return 9; }
+            if Key::deserialize(&key_bytes.as_slice()[..4usize]).is_ok() { return 10; }
+            let out = Choice::NamedEntry { item: 12 };
+            let bytes = out.serialize().unwrap();
+            if &bytes.as_slice()[8usize..19usize] != b"named-entry" { return 11; }
+            if Choice::deserialize(bytes.as_slice()).unwrap() != out { return 12; }
+            let pair = Choice::Pair(-1, 4);
+            let pair_bytes = pair.serialize().unwrap();
+            if &pair_bytes.as_slice()[8usize..11usize] != b"duo" { return 13; }
+            if Choice::deserialize(pair_bytes.as_slice()).unwrap() != pair { return 14; }
+
+            let unit_bytes = Unit::default().serialize().unwrap();
+            if Unit::deserialize(unit_bytes.as_slice()).is_err() { return 19; }
+            let empty_bytes = choice.serialize().unwrap();
+            if Choice::deserialize(empty_bytes.as_slice()).unwrap() != Choice::Empty { return 20; }
+
+            let ordinary = Measurement(1.0f64, 0);
+            let unordered = Measurement(f64::from_bits(0x7ff8000000000000u64), 0);
+            if unordered.partial_cmp(&ordinary).is_some() || unordered < ordinary || unordered <= ordinary || unordered > ordinary || unordered >= ordinary { return 17; }
+            let mut values = Vec::<Option<String>>::new();
+            values.push(Some(String::from("ready")));
+            values.push(None);
+            let nested = Nested(values, [true, false]);
+            let nested_bytes = nested.serialize().unwrap();
+            let nested = Nested::deserialize(nested_bytes.as_slice()).unwrap();
+            let nested_text = format!("{:?}", nested);
+            if nested_text.as_str() != "Nested([Some(\"ready\"), None], [true, false])" { return 18; }
+
+            let failure = engine::failure();
+            if failure.is_ok() { return 15; }
+            let error = match failure {
+                Ok(_) => Outer::Forward { cause: Inner { item: 0 } },
+                Err(error) => error,
+            };
+            let display = error.to_string();
+            let transparent = Outer::Forward { cause: Inner { item: 8 } };
+            let text = format!("{:?}|{:?}|{:?}|{:?}|{}|{}", decoded, out, Token::default(), Unit::default(), display, transparent);
+            if std::fs::write("OUTPUT", text.as_bytes()).is_err() { return 16; }
+            engine::bonus() + 2
+        }
+    "#.replace("OUTPUT", rendered.to_str().unwrap());
+    let units = [
+        ("engine", &[][..], engine),
+        ("app", &["engine"][..], app.as_str()),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    write_workspace_file(
+        &fixture.root,
+        "engine/Cargo.toml",
+        r#"
+[package]
+name = "engine"
+version = "0.1.0"
+[dependencies]
+thiserror-impl = "0.1"
+serde_derive = "0.1"
+"#,
+    );
+    let mut lock = String::from(
+        r#"
+version = 4
+[[package]]
+name = "engine"
+version = "0.1.0"
+dependencies = ["thiserror-impl", "serde_derive"]
+"#,
+    );
+    for name in ["thiserror-impl", "serde_derive"] {
+        lock.push_str(&format!(
+            r#"
+[[package]]
+name = "{name}"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{checksum}"
+"#
+        ));
+        let source = registry.join(format!("{name}-0.1.0"));
+        write_workspace_file(
+            &source,
+            "Cargo.toml",
+            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\n[lib]\nproc-macro = true\n"),
+        );
+        write_workspace_file(
+            &source,
+            "src/lib.rs",
+            "proc-macro source must never be lowered",
+        );
+        write_workspace_file(
+            &source,
+            "build.rs",
+            "proc-macro build script must never run",
+        );
+        write_workspace_file(
+            &source,
+            ".cargo-checksum.json",
+            &format!(r#"{{"package":"{checksum}"}}"#),
+        );
+    }
+    write_workspace_file(&fixture.root, "Cargo.lock", &lock);
+    let features = RustWorkspaceFeatures::default();
+    let inspected = inspect_rust_workspace(&manifest, "app", &features, &roots).unwrap();
+    let native = inspected
+        .iter()
+        .filter(|unit| unit.proc_macro)
+        .map(|unit| (unit.package_name.as_str(), unit.proc_macro_boundary))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        native,
+        BTreeMap::from([
+            ("serde_derive", RustProcMacroBoundary::Native),
+            ("thiserror-impl", RustProcMacroBoundary::Native),
+        ])
+    );
+
+    let assert_output = |result: &BuildResult, expected| {
+        let interpreted = interpret_rust_workspace_fixture(&fixture, &units);
+        assert_eq!(interpreted, expected);
+        let text = fs::read(&rendered).unwrap();
+        assert_eq!(text, "Key { first_item: 7, label: \"α\\n\", scratch: 0 }|NamedEntry { item: 12 }|Token(0)|Unit|wrapped: bad item 7|bad item 8".as_bytes());
+        fs::remove_file(&rendered).unwrap();
+        assert_eq!(exit_code(&result.executable), interpreted);
+        assert_eq!(fs::read(&rendered).unwrap(), text);
+    };
+
+    let mut handoff = fixture.handoff();
+    let first = handoff
+        .build_rust_workspace_with_source_roots(&manifest, "app", &features, &roots)
+        .unwrap();
+    assert_output(&first, 42);
+    assert_eq!(first.instantiations.len(), 1);
+    assert_eq!(first.build_script_executions, 0);
+    fixture.assert_calls(3, 1);
+
+    let changed = engine.replace("bonus() -> i32 { 40 }", "bonus() -> i32 { 41 }");
+    write_workspace_file(&fixture.root, "engine/src/lib.rs", &changed);
+    let second = handoff
+        .build_rust_workspace_with_source_roots(&manifest, "app", &features, &roots)
+        .unwrap();
+    assert_output(&second, 43);
+    assert_eq!(second.rebuilt, [("engine".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(second.llvm_invocations, 0);
+    assert!(second.relinked);
+    fixture.assert_calls(1, 1);
+}
+
+#[test]
+fn llvm_ir_backend_step_25d_rejects_unknown_macros_and_undeclared_cfg_values() {
+    use laminaria_run::llvm_handoff::{inspect_rust_workspace, RustProcMacroBoundary};
+
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_25d_rejects_unknown_macros_and_undeclared_cfg_values",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("Cargo.toml");
+    let units = [
+        ("custom_macro", &[][..], "macro code must not reach LLVM"),
+        ("app", &["custom_macro"][..], "fn main() -> i32 { 0 }"),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    write_workspace_file(
+        &fixture.root,
+        "custom_macro/Cargo.toml",
+        "[package]\nname = 'custom_macro'\n[lib]\nproc-macro = true\n",
+    );
+    let inspected =
+        inspect_rust_workspace(&manifest, "app", &RustWorkspaceFeatures::default(), &[]).unwrap();
+    assert_eq!(
+        inspected[0].proc_macro_boundary,
+        RustProcMacroBoundary::Unsupported
+    );
+
+    let mut handoff = fixture.handoff();
+    let error = handoff
+        .build_rust_workspace(&manifest, "app")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("custom_macro") && error.contains("proc-macro target is unsupported"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+
+    write_rust_workspace_fixture(&fixture, &[("app", &[], "fn main() -> i32 { 0 }")]);
+    write_workspace_file(
+        &fixture.root,
+        "app/build.rs",
+        r#"fn main() {
+        println!("cargo:rustc-check-cfg=cfg(mode, values(\"known\"))");
+        println!("cargo:rustc-cfg=mode=\"known\"");
+        println!("cargo:rerun-if-changed=build.rs");
+    }"#,
+    );
+    handoff.build_rust_workspace(&manifest, "app").unwrap();
+    fixture.assert_calls(2, 2);
+    write_workspace_file(
+        &fixture.root,
+        "app/src/main.rs",
+        r#"
+        #[cfg(mode = "typo")] fn broken() -> i32 { 1 }
+        fn main() -> i32 { 0 }
+    "#,
+    );
+    let error = handoff
+        .build_rust_workspace(&manifest, "app")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unexpected cfg value for 'mode'") && error.contains("typo"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+}

@@ -213,51 +213,97 @@ fn format_text(mac: &syn::Macro, newline: bool, ctx: &mut Ctx) -> Result<Expr> {
             mac.span(),
         )]);
     };
-    let template = template.value();
-    let mut chars = template.chars().peekable();
-    let mut fragments = Vec::new();
-    let mut text = String::new();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '{' | '}' if chars.peek() == Some(&ch) => {
-                chars.next();
-                text.push(ch);
-            }
-            '{' if chars.peek() == Some(&'}') => {
-                chars.next();
-                fragments.push(std::mem::take(&mut text));
-            }
-            '{' | '}' => {
-                return Err(vec![unsupported(
-                    "format! supports {} and escaped braces",
-                    mac.span(),
-                )])
-            }
-            _ => text.push(ch),
-        }
-    }
+    let (mut fragments, placeholders) = format_placeholders(&template.value(), template.span())?;
     if newline {
-        text.push('\n');
+        fragments.last_mut().unwrap().push('\n');
     }
-    fragments.push(text);
-    generics::check_arity("format!", args.len() - 1, fragments.len() - 1, mac.span())?;
-    let values = args
+    let mut next = 1;
+    let values = placeholders
         .iter()
-        .skip(1)
-        .map(|arg| {
-            let value = lower_expr(arg, ctx, None)?;
-            let ty = ctx.type_of(&value, arg.span())?;
-            if ty == ValueType::String && ctx.place(&value, false, arg.span()).is_ok() {
-                collections::borrow(value, false, ctx, arg.span())
+        .map(|(name, debug)| {
+            let arg = if name.is_empty() {
+                let index = next;
+                next += 1;
+                args.get(index)
+                    .cloned()
+                    .ok_or_else(|| vec![unsupported_shape("missing format argument", mac.span())])?
             } else {
-                Ok(value)
-            }
+                let ident = syn::parse_str::<syn::Ident>(name).map_err(|_| {
+                    vec![unsupported_shape(
+                        "expected a named format capture",
+                        mac.span(),
+                    )]
+                })?;
+                syn::parse_quote_spanned!(mac.span()=> #ident)
+            };
+            let value = lower_expr(&arg, ctx, None)?;
+            derives::render(value, *debug, ctx, arg.span())
         })
         .collect::<Result<_>>()?;
+    generics::check_arity("format!", args.len() - 1, next - 1, mac.span())?;
     collections::op(
         CollectionOp::Library(LibraryOp::Format(fragments)),
         values,
         ctx,
         mac.span(),
     )
+}
+
+type Placeholders = (Vec<String>, Vec<(String, bool)>);
+
+pub(super) fn format_placeholders(template: &str, span: Span) -> Result<Placeholders> {
+    let mut chars = template.chars().peekable();
+    let mut fragments = Vec::new();
+    let mut placeholders = Vec::new();
+    let mut text = String::new();
+    let invalid = || {
+        vec![unsupported_shape(
+            "expected {}, {:?}, a positional or named field, or escaped braces",
+            span,
+        )]
+    };
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' | '}' if chars.peek() == Some(&ch) => {
+                chars.next();
+                text.push(ch);
+            }
+            '{' => {
+                let mut name = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(c) if c.is_alphanumeric() || matches!(c, '_' | ':' | '?') => {
+                            name.push(c)
+                        }
+                        _ => return Err(invalid()),
+                    }
+                }
+                let debug = name.ends_with(":?");
+                if debug {
+                    name.truncate(name.len() - 2);
+                }
+                if name.contains([':', '?']) {
+                    return Err(invalid());
+                }
+                fragments.push(std::mem::take(&mut text));
+                placeholders.push((name, debug));
+            }
+            '}' => return Err(invalid()),
+            _ => text.push(ch),
+        }
+    }
+    fragments.push(text);
+    Ok((fragments, placeholders))
+}
+
+pub(super) fn format_template(fragments: &[String], placeholders: &[(String, bool)]) -> String {
+    let mut template = String::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        template.push_str(&fragment.replace('{', "{{").replace('}', "}}"));
+        if let Some((_, debug)) = placeholders.get(index) {
+            template.push_str(if *debug { "{:?}" } else { "{}" });
+        }
+    }
+    template
 }

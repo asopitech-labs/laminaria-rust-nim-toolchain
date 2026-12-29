@@ -565,6 +565,24 @@ fn lower_file<'g>(
             &mut interface,
         )?;
     }
+    let mut generated = Vec::new();
+    if requested.is_none() {
+        for (name, items) in &types {
+            if let [item] = items.as_slice() {
+                let location = &locations[name];
+                generated.extend(
+                    derives::expand(item)?
+                        .into_iter()
+                        .map(|item| (location.clone(), item)),
+                );
+            }
+        }
+    }
+    impls.extend(
+        generated
+            .iter()
+            .map(|(location, item)| (location.clone(), item)),
+    );
     for (location, item) in impls {
         names.module.clone_from(&location.module);
         let mut errors = Vec::new();
@@ -1556,7 +1574,7 @@ fn lower_struct(
         .enumerate()
         .map(|(index, field)| {
             let mut errors = Vec::new();
-            reject_unsupported_attrs(&field.attrs, &mut errors);
+            derives::reject_other_attrs(&field.attrs, &mut errors);
             if !errors.is_empty() {
                 return Err(errors);
             }
@@ -1573,7 +1591,7 @@ fn lower_enum(item: &syn::ItemEnum, names: &Names) -> Result<Vec<EnumVariant>, V
     struct Attributes(Vec<LoweringError>);
     impl<'ast> Visit<'ast> for Attributes {
         fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-            reject_unsupported_attrs(std::slice::from_ref(attr), &mut self.0);
+            derives::reject_other_attrs(std::slice::from_ref(attr), &mut self.0);
         }
     }
     let mut attrs = Attributes(Vec::new());
@@ -1595,23 +1613,27 @@ fn lower_enum(item: &syn::ItemEnum, names: &Names) -> Result<Vec<EnumVariant>, V
                     variant.span(),
                 )]);
             }
+            let field_names = match &variant.fields {
+                syn::Fields::Named(fields) => Some(
+                    fields
+                        .named
+                        .iter()
+                        .map(|field| field.ident.as_ref().unwrap().to_string())
+                        .collect(),
+                ),
+                _ => None,
+            };
             let payload = match &variant.fields {
                 syn::Fields::Unit => Vec::new(),
-                syn::Fields::Unnamed(fields) if !fields.unnamed.is_empty() => fields
-                    .unnamed
+                fields => fields
                     .iter()
                     .map(|field| lower_type(&field.ty, names))
                     .collect::<Result<_, _>>()?,
-                _ => {
-                    return Err(vec![unsupported(
-                        "enum variant requires unit or nonempty tuple fields",
-                        variant.span(),
-                    )])
-                }
             };
             Ok(EnumVariant {
                 name: variant.ident.to_string(),
                 payload,
+                field_names,
             })
         })
         .collect()
@@ -1897,7 +1919,9 @@ impl Ctx<'_, '_> {
         let allowed = match expr {
             Expr::Local(id, _) => !mutable || self.mutable_locals.contains(id),
             Expr::Param(index, _) => !mutable || self.mutable_params.contains(index),
-            Expr::Field(base, ..) => return self.place(base, mutable, span),
+            Expr::Field(base, ..) | Expr::TupleField(base, ..) => {
+                return self.place(base, mutable, span)
+            }
             Expr::Collection(CollectionOp::Index, args, _) => {
                 match self.type_of(&args[0], span)? {
                     ValueType::Ref {
@@ -2930,6 +2954,13 @@ fn lower_expr_inner(
                     span,
                 )]);
             }
+            if method == "to_string" && call.args.is_empty() && call.turbofish.is_none() {
+                if let Some(value) =
+                    derives::borrowed_call(receiver.clone(), "__laminaria_display", ctx, span)?
+                {
+                    return Ok(value);
+                }
+            }
             if let Some(value) = numeric::method(call, &receiver, &ty, ctx)? {
                 return Ok(value);
             }
@@ -2964,6 +2995,14 @@ fn lower_expr_inner(
             {
                 return Ok(value);
             }
+            if let Some(value) = derives::associated_call(&path.path, &call.args, ctx, expected)? {
+                return Ok(value);
+            }
+            if let Some(value) =
+                conversions::associated_call(&path.path, &call.args, ctx, expected, span)?
+            {
+                return Ok(value);
+            }
             if let Some(call) =
                 generics::call(&path.path, &call.args, ctx, expected, &provenance, span)?
             {
@@ -2981,15 +3020,12 @@ fn lower_expr_inner(
             {
                 return Ok(value);
             }
-            if ctx.names.local_enum_prefix(&name, span) {
+            // In the legacy flat scope a local enum or its alias can shadow
+            // a function with the same qualified spelling.
+            if ctx.names.local_enum_prefix(&name, span) && variant_path(&name, ctx, span).is_ok() {
                 return lower_variant(&name, Some(&call.args), ctx, provenance, span);
             }
             let Some(symbol) = ctx.names.function(&name, span)? else {
-                if let Some(value) =
-                    conversions::associated_call(&name, &call.args, ctx, expected, span)?
-                {
-                    return Ok(value);
-                }
                 if name.contains("::") {
                     return lower_variant(&name, Some(&call.args), ctx, provenance, span);
                 }
@@ -3007,6 +3043,52 @@ fn lower_expr_inner(
                 return Ok(value);
             }
             let path = path_name(&literal.path)?;
+            if ctx.names.local_enum_prefix(&path, span)
+                || path.rsplit_once("::").is_some_and(|(owner, _)| {
+                    matches!(ctx.names.ty(owner, span), Ok(ValueType::Enum(_)))
+                })
+            {
+                let (owner, index, variant) = variant_path(&path, ctx, span)?;
+                let names = variant
+                    .field_names
+                    .as_ref()
+                    .ok_or_else(|| vec![unsupported_shape("expected a record variant", span)])?;
+                let mut values = vec![None; names.len()];
+                let mut bindings = Vec::new();
+                for field in &literal.fields {
+                    let name = field.member.to_token_stream().to_string();
+                    let index = names
+                        .iter()
+                        .position(|field| *field == name)
+                        .ok_or_else(|| {
+                            vec![unsupported_shape("unknown enum field", field.span())]
+                        })?;
+                    if values[index].is_some() {
+                        return Err(vec![unsupported_shape(
+                            "duplicate enum field",
+                            field.span(),
+                        )]);
+                    }
+                    let id = ctx.fresh_local();
+                    let value = lower_expr(&field.expr, ctx, Some(&variant.payload[index]))?;
+                    bindings.push((id, value));
+                    values[index] = Some(Expr::Local(id, provenance.clone()));
+                }
+                let args = values
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| vec![unsupported_shape("missing enum field", span)])?;
+                let variant = Expr::Variant(owner, index, args, provenance.clone());
+                return Ok(bindings
+                    .into_iter()
+                    .rev()
+                    .fold(variant, |body, (local, value)| Expr::Let {
+                        local,
+                        value: Box::new(value),
+                        body: Box::new(body),
+                        provenance: provenance.clone(),
+                    }));
+            }
             let ty = ctx.names.ty(&path, span)?;
             ctx.load_layout(&ty, span)?;
             let ValueType::Struct(name) = ty else {
@@ -3075,6 +3157,17 @@ fn lower_expr_inner(
                 )]);
             }
             Ok(Expr::Field(Box::new(base), field_name, provenance))
+        }
+        SynExpr::Macro(mac)
+            if mac
+                .mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|part| part.ident.to_string().starts_with("__laminaria_")) =>
+        {
+            derives::intrinsic(&mac.mac, ctx)?
+                .ok_or_else(|| vec![unsupported("derive intrinsic", span)])
         }
         SynExpr::Macro(mac)
             if ["format", "println", "eprintln"]
@@ -3271,6 +3364,9 @@ fn lower_variant(
     span: Span,
 ) -> Result<Expr, Vec<LoweringError>> {
     let (name, index, variant) = variant_path(path, ctx, span)?;
+    if variant.field_names.is_some() {
+        return Err(vec![unsupported_shape("expected named enum fields", span)]);
+    }
     let values = match args {
         None if variant.payload.is_empty() => Vec::new(),
         Some(args) if !variant.payload.is_empty() && args.len() == variant.payload.len() => args

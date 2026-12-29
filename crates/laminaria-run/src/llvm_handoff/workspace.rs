@@ -171,6 +171,14 @@ struct ResolvedDependency {
 }
 
 /// One library or binary selected by the workspace resolver.
+/// How this target participates in the LAMINARIA graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustProcMacroBoundary {
+    Ordinary,
+    Native,
+    Unsupported,
+}
+
 #[derive(Debug)]
 pub struct RustWorkspaceCrate {
     /// Unique identity used for this crate in the compilation graph.
@@ -182,6 +190,7 @@ pub struct RustWorkspaceCrate {
     pub features: BTreeSet<String>,
     pub manifest: PathBuf,
     pub proc_macro: bool,
+    pub proc_macro_boundary: RustProcMacroBoundary,
     pub build_script: Option<PathBuf>,
     pub build_dependencies: BTreeMap<String, String>,
     pub package_name: String,
@@ -823,6 +832,19 @@ impl Loader {
     ) -> RustWorkspaceCrate {
         let resolved = &self.packages[manifest];
         let package = resolved.manifest.package.as_ref().unwrap();
+        let proc_macro = !entry_point
+            && resolved
+                .manifest
+                .lib
+                .as_ref()
+                .is_some_and(|lib| lib.proc_macro);
+        let proc_macro_boundary = match (proc_macro, package.name.as_str()) {
+            (true, "thiserror-impl" | "serde_derive" | "serde_core") => {
+                RustProcMacroBoundary::Native
+            }
+            (true, _) => RustProcMacroBoundary::Unsupported,
+            (false, _) => RustProcMacroBoundary::Ordinary,
+        };
         RustWorkspaceCrate {
             name,
             target_name,
@@ -831,12 +853,8 @@ impl Loader {
             entry_point,
             features: resolved.active.clone(),
             manifest: manifest.into(),
-            proc_macro: !entry_point
-                && resolved
-                    .manifest
-                    .lib
-                    .as_ref()
-                    .is_some_and(|lib| lib.proc_macro),
+            proc_macro,
+            proc_macro_boundary,
             build_script: package.build_script(manifest),
             build_dependencies,
             package_name: package.name.clone(),

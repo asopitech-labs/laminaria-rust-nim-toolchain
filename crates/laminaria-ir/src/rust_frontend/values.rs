@@ -322,6 +322,17 @@ pub(super) fn binary(
             });
         }
     }
+    if let Some(op @ (IntOp::Lt | IntOp::Le | IntOp::Gt | IntOp::Ge)) = op {
+        let ty = ctx.type_of(&left, span)?;
+        if !ty.is_integer() && !ty.is_float() && ty != ValueType::Char {
+            return derives::operation(
+                CollectionOp::Library(crate::types::LibraryOp::CompareTest(op)),
+                vec![left, right],
+                ctx,
+                span,
+            );
+        }
+    }
     let (left, right, assignment) = if compound {
         ctx.place(&left, true, expr.left.span())?;
         let rhs = ctx.fresh_local();

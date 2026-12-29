@@ -121,7 +121,23 @@ pub(super) fn call(
     expected: Option<&ValueType>,
 ) -> Result<Option<Expr>> {
     let span = callee.span();
-    if let Some(resolved) = path(callee, ctx.names) {
+    let name = path_name(callee).ok();
+    let resolved = path(callee, ctx.names);
+    let comparison = match resolved.as_deref().or(name.as_deref()) {
+        Some("$lib::cmp::Ord::cmp" | "Ord::cmp") => Some(LibraryOp::Compare),
+        Some("$lib::cmp::PartialOrd::partial_cmp" | "PartialOrd::partial_cmp") => {
+            Some(LibraryOp::PartialCompare)
+        }
+        _ => None,
+    };
+    if let Some(operation) = comparison {
+        generics::check_arity("comparison", args.len(), 2, span)?;
+        let (left, left_type) = comparison_arg(&args[0], ctx, None)?;
+        let (right, right_type) = comparison_arg(&args[1], ctx, Some(left_type.referent()))?;
+        return compare_call(operation, (left, left_type), (right, right_type), ctx, span)
+            .map(Some);
+    }
+    if let Some(resolved) = resolved {
         let operation = match resolved.as_str() {
             "$lib::cmp::min" => Some(LibraryOp::MinMax { max: false }),
             "$lib::cmp::max" => Some(LibraryOp::MinMax { max: true }),
@@ -376,20 +392,30 @@ pub(super) fn method(
             })
             .map(Some);
         }
-        (_, "cmp")
+        (_, "cmp" | "partial_cmp")
             if !base
                 .named()
-                .is_some_and(|id| ctx.names.methods.contains(&format!("{id}::cmp")))
-                && ctx
-                    .types
-                    .layouts
-                    .supports(base, crate::types::BuiltinTrait::Eq) =>
+                .is_some_and(|id| ctx.names.methods.contains(&format!("{id}::{method}")))
+                && ctx.types.layouts.supports(
+                    base,
+                    if method == "cmp" {
+                        BuiltinTrait::Ord
+                    } else {
+                        BuiltinTrait::PartialOrd
+                    },
+                ) =>
         {
-            (
-                LibraryOp::Compare,
-                vec![ValueType::reference(base.clone(), false)],
-                false,
-            )
+            generics::check_arity(&method, call.args.len(), 1, span)?;
+            if call.turbofish.is_some() {
+                return Err(error(format!("wrong arguments for '{method}'"), span));
+            }
+            let operation = if method == "cmp" {
+                LibraryOp::Compare
+            } else {
+                LibraryOp::PartialCompare
+            };
+            let right = comparison_arg(&call.args[0], ctx, Some(base))?;
+            return compare_call(operation, (recv(), ty.clone()), right, ctx, span).map(Some);
         }
         _ => return Ok(None),
     };
@@ -467,4 +493,62 @@ pub(super) fn method(
     let mut operands = vec![borrow(recv(), mutable, ctx, span)?];
     operands.extend(lower_call_args(&call.args, &params, ctx)?);
     emit(operation, operands, ctx, span).map(Some)
+}
+
+fn comparison_arg(
+    arg: &SynExpr,
+    ctx: &mut Ctx,
+    target: Option<&ValueType>,
+) -> Result<(Expr, ValueType)> {
+    let value = match arg {
+        SynExpr::Reference(reference) if reference.mutability.is_none() => {
+            lower_expr(&reference.expr, ctx, target)?
+        }
+        _ => {
+            let value = lower_expr(arg, ctx, None)?;
+            if !matches!(ctx.type_of(&value, arg.span())?, ValueType::Ref { .. }) {
+                return Err(error("comparison requires a borrowed argument", arg.span()));
+            }
+            value
+        }
+    };
+    let ty = ctx.type_of(&value, arg.span())?;
+    Ok((value, ty))
+}
+
+fn compare_call(
+    operation: LibraryOp,
+    left: (Expr, ValueType),
+    right: (Expr, ValueType),
+    ctx: &mut Ctx,
+    span: Span,
+) -> Result<Expr> {
+    let p = ctx.prov(span);
+    let mut bindings = Vec::new();
+    let mut operands = Vec::new();
+    for (value, ty) in [left, right] {
+        let address =
+            if matches!(ty, ValueType::Ref { .. }) || ctx.place(&value, false, span).is_ok() {
+                borrow(value, false, ctx, span)?
+            } else {
+                let id = ctx.fresh_local();
+                bindings.push((id, value));
+                Expr::Borrow(Box::new(Expr::Local(id, p.clone())), false, p.clone())
+            };
+        let id = ctx.fresh_local();
+        bindings.push((id, address));
+        operands.push(Expr::Local(id, p.clone()));
+    }
+    let body = Expr::Collection(CollectionOp::Library(operation), operands, p.clone());
+    let value = bindings
+        .into_iter()
+        .rev()
+        .fold(body, |body, (local, value)| Expr::Let {
+            local,
+            value: Box::new(value),
+            body: Box::new(body),
+            provenance: p.clone(),
+        });
+    ctx.type_of(&value, span)?;
+    Ok(value)
 }

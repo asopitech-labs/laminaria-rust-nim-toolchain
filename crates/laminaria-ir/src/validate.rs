@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    BuiltinTrait, CollectionOp, DynKind, Expr, FnFact, FnId, FnSignature, IntWidth, IoOp,
+    BuiltinTrait, CollectionOp, DynKind, Expr, FnFact, FnId, FnSignature, IntOp, IntWidth, IoOp,
     LibraryOp, LocalId, MatchArm, MatchPattern, Program, Stmt, TableKind, TableOp, TypeLayouts,
     ValueType,
 };
@@ -472,7 +472,8 @@ impl TypeContext<'_> {
                 | CollectionOp::AsStr
                 | CollectionOp::CloneValue
                 | CollectionOp::Library(
-                    LibraryOp::Table(TableOp::Get)
+                    LibraryOp::EnumField(..)
+                    | LibraryOp::Table(TableOp::Get)
                     | LibraryOp::Unwrap
                     | LibraryOp::DynUpcast { .. }
                     | LibraryOp::DynBorrow(_)
@@ -1116,9 +1117,23 @@ impl TypeContext<'_> {
                 }
                 _ => Err(wrong()),
             },
-            (Compare, [left @ ValueType::Ref { target, .. }, right]) if is_key(target) => {
+            (Compare, [left @ ValueType::Ref { target, .. }, right])
+                if self.layouts.supports(target, BuiltinTrait::Ord) =>
+            {
                 self.require(left, right.clone())?;
                 Ok(ValueType::Ordering)
+            }
+            (PartialCompare, [left @ ValueType::Ref { target, .. }, right])
+                if self.layouts.supports(target, BuiltinTrait::PartialOrd) =>
+            {
+                self.require(left, right.clone())?;
+                Ok(ValueType::option(ValueType::Ordering))
+            }
+            (CompareTest(IntOp::Lt | IntOp::Le | IntOp::Gt | IntOp::Ge), [left, right])
+                if self.layouts.supports(left, BuiltinTrait::PartialOrd) =>
+            {
+                self.require(left, right.clone())?;
+                Ok(ValueType::Bool)
             }
             (MinMax { .. }, [left, right]) if is_key(left) => {
                 self.require(left, right.clone())?;
@@ -1187,6 +1202,32 @@ impl TypeContext<'_> {
                 }
                 _ => Err(wrong()),
             },
+            (EnumTag, [ValueType::Ref { target, .. }])
+                if self.layouts.variants(target).is_some() =>
+            {
+                Ok(ValueType::I32)
+            }
+            (EnumField(index, field), [ValueType::Ref { target, .. }]) => self
+                .layouts
+                .variants(target)
+                .and_then(|variants| variants.get(*index)?.payload.get(*field).cloned())
+                .map(|ty| ValueType::reference(ty, false))
+                .ok_or_else(wrong),
+            (StringFromUtf8, [ValueType::Slice(inner, false)]) if **inner == ValueType::U8 => Ok(
+                ValueType::Result(Box::new(ValueType::String), Box::new(ValueType::Unit)),
+            ),
+            (CharFromCode, [ValueType::U32]) => Ok(ValueType::Result(
+                Box::new(ValueType::Char),
+                Box::new(ValueType::Unit),
+            )),
+            (QuoteDebug, [ty])
+                if matches!(
+                    ty.referent(),
+                    ValueType::Char | ValueType::Str | ValueType::String
+                ) =>
+            {
+                Ok(ValueType::String)
+            }
             (Io(operation), args) => Self::io(*operation, args).ok_or_else(wrong),
             (Format(fragments), args)
                 if fragments.len() == args.len() + 1

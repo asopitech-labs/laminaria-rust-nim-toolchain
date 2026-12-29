@@ -515,6 +515,8 @@ pub struct StructField {
 pub struct EnumVariant {
     pub name: String,
     pub payload: Vec<ValueType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_names: Option<Vec<String>>,
 }
 
 /// Compiler-provided traits whose implementations are determined by layout.
@@ -529,6 +531,8 @@ pub enum BuiltinTrait {
     PartialOrd,
     Ord,
     Hash,
+    Debug,
+    Default,
 }
 
 /// Named layouts use the defining unit's identity. Field and variant order
@@ -550,6 +554,7 @@ impl TypeLayouts {
         let variant = |name: &str, ty: Option<&ValueType>| EnumVariant {
             name: name.into(),
             payload: ty.into_iter().cloned().collect(),
+            field_names: None,
         };
         Some(match ty {
             ValueType::Enum(name) => Cow::Borrowed(self.enums.get(name)?),
@@ -614,6 +619,10 @@ impl TypeLayouts {
                     || !visiting.insert(name)
                 {
                     return false;
+                }
+                if capability == BuiltinTrait::Default {
+                    visiting.remove(name.as_str());
+                    return true;
                 }
                 let result = self
                     .structs
@@ -1195,6 +1204,8 @@ pub enum LibraryOp {
     SharedNew(SharedKind),
     Lock(SharedKind, ValueType),
     Compare,
+    PartialCompare,
+    CompareTest(IntOp),
     MinMax {
         max: bool,
     },
@@ -1202,6 +1213,11 @@ pub enum LibraryOp {
     Replace,
     Unwrap,
     IsSuccess(bool),
+    EnumTag,
+    EnumField(usize, usize),
+    StringFromUtf8,
+    CharFromCode,
+    QuoteDebug,
     DynUpcast {
         kind: DynKind,
         trait_id: String,
@@ -1279,7 +1295,16 @@ impl CollectionOp {
             self,
             Self::CloneValue
                 | Self::Equal
-                | Self::Library(LibraryOp::Compare | LibraryOp::IsSuccess(_))
+                | Self::Library(
+                    LibraryOp::Compare
+                        | LibraryOp::PartialCompare
+                        | LibraryOp::CompareTest(_)
+                        | LibraryOp::IsSuccess(_)
+                        | LibraryOp::EnumTag
+                        | LibraryOp::EnumField(..)
+                        | LibraryOp::StringFromUtf8
+                        | LibraryOp::QuoteDebug
+                )
         ) || (index == 0
             && matches!(
                 self,
@@ -1741,4 +1766,17 @@ fn max_opt(a: Option<u32>, b: Option<u32>) -> Option<u32> {
         (None, Some(b)) => Some(b),
         (None, None) => None,
     }
+}
+
+pub(crate) fn debug_ascii_escape(byte: u8, quote: u8) -> Option<String> {
+    Some(match byte {
+        0 => r"\0".into(),
+        b'\t' => r"\t".into(),
+        b'\n' => r"\n".into(),
+        b'\r' => r"\r".into(),
+        b'\\' => r"\\".into(),
+        byte if byte == quote => format!("\\{}", char::from(byte)),
+        byte if byte.is_ascii_control() => format!("\\u{{{byte:x}}}"),
+        _ => return None,
+    })
 }

@@ -29,17 +29,78 @@ impl Function<'_> {
             Table(op) => self.table(*op, &values),
             SharedNew(kind) => self.new_shared(*kind, values[0].clone()),
             Lock(guard, inner) => self.lock_shared(*guard, inner, values[0].clone()),
-            Compare => {
+            EnumTag => {
+                let value = self.load(values[0].clone());
+                self.extract(&value, 0, ValueType::I32)
+            }
+            EnumField(index, field) => {
+                let value = self.load(values[0].clone());
+                let tag = self.extract(&value, 0, ValueType::I32);
+                let wrong = self.cmp("ne", &tag, &i32_operand(*index as i32));
+                self.guard(wrong);
+                let ty = self.layouts.variants(&value.ty).unwrap()[*index].payload[*field].clone();
+                self.instruction(
+                    ValueType::reference(ty, false),
+                    format!(
+                        "getelementptr inbounds {}, {}, i32 0, i32 {}, i32 {field}",
+                        llvm_type(&value.ty),
+                        values[0].typed(),
+                        index + 1
+                    ),
+                )
+            }
+            StringFromUtf8 => self.string_from_utf8(values[0].clone()),
+            CharFromCode => {
+                let code = &values[0];
+                let max = self.cmp("ugt", code, &Operand::new(ValueType::U32, "1114111"));
+                let offset =
+                    self.instruction(ValueType::U32, format!("sub {}, 55296", code.typed()));
+                let surrogate = self.cmp("ult", &offset, &Operand::new(ValueType::U32, "2048"));
+                let invalid = self.instruction(
+                    ValueType::Bool,
+                    format!("or {}, {}", max.typed(), surrogate.value),
+                );
+                let ty = ValueType::Result(Box::new(ValueType::Char), Box::new(ValueType::Unit));
+                let value = self.variant(
+                    ty.clone(),
+                    0,
+                    &[Operand::new(ValueType::Char, code.value.clone())],
+                );
+                let error = self.variant(ty, 1, &[Operand::unit()]);
+                self.select(&invalid, &error, &value)
+            }
+            QuoteDebug => self.quote_debug(values[0].clone()),
+            Compare | PartialCompare => {
                 let order = self.compare(values[0].clone(), values[1].clone());
                 let tag = self.instruction(ValueType::I32, format!("add {}, 1", order.typed()));
-                self.instruction(
+                let ordered = self.instruction(
                     ValueType::Ordering,
                     format!(
                         "insertvalue {} zeroinitializer, {}, 0",
                         llvm_type(&ValueType::Ordering),
                         tag.typed()
                     ),
-                )
+                );
+                if matches!(op, Compare) {
+                    return ordered;
+                }
+                let ty = ValueType::option(ValueType::Ordering);
+                let some = self.variant(ty.clone(), 0, &[ordered]);
+                let none = self.variant(ty, 1, &[]);
+                let unordered = self.cmp("eq", &order, &i32_operand(2));
+                self.select(&unordered, &none, &some)
+            }
+            CompareTest(test) => {
+                use crate::types::IntOp::*;
+                let order = self.compare(values[0].clone(), values[1].clone());
+                let (predicate, bound) = match test {
+                    Lt => ("eq", -1),
+                    Le => ("sle", 0),
+                    Gt => ("eq", 1),
+                    Ge => ("ult", 2),
+                    _ => unreachable!("validated comparison predicate"),
+                };
+                self.cmp(predicate, &order, &i32_operand(bound))
             }
             MinMax { max } => self.min_max(*max, values[0].clone(), values[1].clone()),
             Swap => {
@@ -571,6 +632,17 @@ impl Function<'_> {
     fn compare(&mut self, a: Operand, b: Operand) -> Operand {
         match a.ty.clone() {
             ValueType::Unit => i32_operand(0),
+            ValueType::F32 | ValueType::F64 => {
+                let less = self.float_binary(crate::types::IntOp::Lt, a.clone(), b.clone());
+                let greater = self.float_binary(crate::types::IntOp::Gt, a.clone(), b.clone());
+                let unordered = self.instruction(
+                    ValueType::Bool,
+                    format!("fcmp uno {}, {}", a.typed(), b.value),
+                );
+                let positive = self.select(&greater, &i32_operand(1), &i32_operand(0));
+                let ordered = self.select(&less, &i32_operand(-1), &positive);
+                self.select(&unordered, &i32_operand(2), &ordered)
+            }
             ValueType::Ref { .. } | ValueType::Boxed(_) => {
                 let a = self.load(Operand::new(
                     ValueType::reference(a.ty.deref_target().unwrap().0.clone(), false),
@@ -630,7 +702,11 @@ impl Function<'_> {
             ty @ (ValueType::Enum(_) | ValueType::Option(_) | ValueType::Result(..)) => {
                 let left = self.extract(&a, 0, ValueType::I32);
                 let right = self.extract(&b, 0, ValueType::I32);
-                let by_tag = self.compare_scalars(&left, &right, false);
+                let by_tag = if matches!(ty, ValueType::Option(_)) {
+                    self.compare_scalars(&right, &left, false)
+                } else {
+                    self.compare_scalars(&left, &right, false)
+                };
                 let order = self.slot(by_tag);
                 let tied = self.cmp("eq", &left, &right);
                 let id = self.fresh();

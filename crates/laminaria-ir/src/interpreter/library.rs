@@ -61,6 +61,7 @@ impl TableValue {
             let entry = &entries[mid];
             let order = if ordered {
                 compare(&entry.key, &key, layouts)?
+                    .ok_or(EvalError::InvalidValue("unordered BTreeMap key"))?
             } else {
                 entry.hash.cmp(&hash)
             };
@@ -233,52 +234,57 @@ fn compare_sequence(
     a: &[Value],
     b: &[Value],
     layouts: &TypeLayouts,
-) -> Result<Ordering, EvalError> {
+) -> Result<Option<Ordering>, EvalError> {
     for (a, b) in a.iter().zip(b) {
         let order = compare(a, b, layouts)?;
-        if order != Ordering::Equal {
+        if order != Some(Ordering::Equal) {
             return Ok(order);
         }
     }
-    Ok(a.len().cmp(&b.len()))
+    Ok(Some(a.len().cmp(&b.len())))
 }
 
-fn compare(a: &Value, b: &Value, layouts: &TypeLayouts) -> Result<Ordering, EvalError> {
-    Ok(match (a, b) {
+fn compare(a: &Value, b: &Value, layouts: &TypeLayouts) -> Result<Option<Ordering>, EvalError> {
+    Ok(Some(match (a, b) {
+        (Value::Float(a), Value::Float(b)) => return Ok(a.as_f64().partial_cmp(&b.as_f64())),
         (Value::Unit, Value::Unit) => Ordering::Equal,
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Char(a), Value::Char(b)) => a.cmp(b),
         (Value::Struct(name, a), Value::Struct(_, b)) => {
-            let mut order = Ordering::Equal;
+            let mut order = Some(Ordering::Equal);
             for field in &layouts.structs[name] {
                 order = compare(&a[&field.name], &b[&field.name], layouts)?;
-                if order != Ordering::Equal {
+                if order != Some(Ordering::Equal) {
                     break;
                 }
             }
-            order
+            return Ok(order);
+        }
+        (Value::Prelude(ValueType::Option(_), tag, _), Value::Prelude(_, other_tag, _))
+            if tag != other_tag =>
+        {
+            other_tag.cmp(tag)
         }
         (Value::Enum(_, tag, a), Value::Enum(_, other_tag, b))
         | (Value::Prelude(_, tag, a), Value::Prelude(_, other_tag, b)) => {
             if tag == other_tag {
-                compare_sequence(a, b, layouts)?
-            } else {
-                tag.cmp(other_tag)
+                return compare_sequence(a, b, layouts);
             }
+            tag.cmp(other_tag)
         }
         (Value::Ref(a), Value::Ref(b)) | (Value::Boxed(a), Value::Boxed(b)) => {
-            a.with(|a| b.with(|b| compare(a, b, layouts)))?
+            return a.with(|a| b.with(|b| compare(a, b, layouts)));
         }
         (Value::Vec(_, a), Value::Vec(_, b)) | (Value::String(a), Value::String(b)) => {
             let a = a.0.read()?;
             let b = b.0.read()?;
-            compare(&a, &b, layouts)?
+            return compare(&a, &b, layouts);
         }
         (Value::Slice(a), Value::Slice(b)) | (Value::Str(a), Value::Str(b)) => {
-            compare_sequence(&a.copy()?, &b.copy()?, layouts)?
+            return compare_sequence(&a.copy()?, &b.copy()?, layouts);
         }
         (Value::Array(a), Value::Array(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
-            compare_sequence(a, b, layouts)?
+            return compare_sequence(a, b, layouts);
         }
         _ => {
             let (width, a) = a.integer()?;
@@ -289,7 +295,7 @@ fn compare(a: &Value, b: &Value, layouts: &TypeLayouts) -> Result<Ordering, Eval
                 (a as u128).cmp(&(b as u128))
             }
         }
-    })
+    }))
 }
 
 fn hash_mix(hash: u64, bits: u64) -> u64 {
@@ -377,20 +383,59 @@ impl EvalState<'_> {
                 );
                 Value::Prelude(ty, 0, vec![Value::Shared(*guard, owner)])
             }
-            (Compare, [a, b]) => {
-                let index = match compare(a, b, layouts)? {
-                    Ordering::Less => 0,
-                    Ordering::Equal => 1,
-                    Ordering::Greater => 2,
-                };
-                Value::Prelude(ValueType::Ordering, index, vec![])
+            (EnumTag, [Value::Ref(value)]) => value.with(|value| match value {
+                Value::Enum(_, index, _) | Value::Prelude(_, index, _) => {
+                    Ok(Value::I32(*index as i32))
+                }
+                _ => Err(EvalError::InvalidValue("expected an enum")),
+            })?,
+            (EnumField(index, field), [Value::Ref(value)]) => {
+                let mut reference = value.clone();
+                reference.mutable = false;
+                reference
+                    .fields
+                    .push(super::Projection::Variant(*index, *field));
+                reference.with(|_| Ok(()))?;
+                Value::Ref(reference)
+            }
+            (StringFromUtf8, [value]) => super::io::string_from_utf8(value)?,
+            (CharFromCode, [Value::U32(code)]) => {
+                let value = char::from_u32(*code).map(Value::Char);
+                let ty = ValueType::Result(Box::new(ValueType::Char), Box::new(ValueType::Unit));
+                match value {
+                    Some(value) => Value::Prelude(ty, 0, vec![value]),
+                    None => Value::Prelude(ty, 1, vec![Value::Unit]),
+                }
+            }
+            (QuoteDebug, [value]) => super::io::quote_debug(value)?,
+            (Compare | PartialCompare, [a, b]) => {
+                let order = compare(a, b, layouts)?.map(|order| {
+                    Value::Prelude(ValueType::Ordering, (order as i8 + 1) as usize, vec![])
+                });
+                match operation {
+                    Compare => order.ok_or(EvalError::InvalidValue("unordered Ord operands"))?,
+                    _ => Value::Prelude(
+                        ValueType::option(ValueType::Ordering),
+                        usize::from(order.is_none()),
+                        order.into_iter().collect(),
+                    ),
+                }
+            }
+            (CompareTest(test), [a, b]) => {
+                use crate::types::IntOp::*;
+                Value::Bool(matches!(
+                    (test, compare(a, b, layouts)?),
+                    (Lt | Le, Some(Ordering::Less))
+                        | (Le | Ge, Some(Ordering::Equal))
+                        | (Gt | Ge, Some(Ordering::Greater))
+                ))
             }
             (MinMax { max }, [a, b]) => {
                 let order = compare(a, b, layouts)?;
                 let choose_first = if *max {
-                    order == Ordering::Greater
+                    order == Some(Ordering::Greater)
                 } else {
-                    order != Ordering::Greater
+                    order != Some(Ordering::Greater)
                 };
                 let (winner, loser) = if choose_first { (a, b) } else { (b, a) };
                 release(loser)?;

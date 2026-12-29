@@ -580,7 +580,7 @@ impl GenericGraph {
                 )]);
             }
             let params = parameters(&item.generics)?;
-            let derives = derives::declarations(&item.attrs)?;
+            let derives = derives::generic_declarations(item)?;
             let syn::Fields::Named(fields) = &item.fields else {
                 return Err(vec![unsupported(
                     "generic struct without named fields",

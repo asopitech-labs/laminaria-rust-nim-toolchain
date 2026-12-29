@@ -149,15 +149,21 @@ pub(super) fn residual(value: &Expr, ctx: &mut Ctx, span: Span) -> Result<Option
 }
 
 pub(super) fn associated_call(
-    name: &str,
+    path: &syn::Path,
     args: &syn::punctuated::Punctuated<SynExpr, syn::Token![,]>,
     ctx: &mut Ctx,
     expected: Option<&ValueType>,
     span: Span,
 ) -> Result<Option<Expr>> {
+    let Ok(name) = path_name(path) else {
+        return Ok(None);
+    };
     let Some(prefix) = name.strip_suffix("::from") else {
         return Ok(None);
     };
+    if ctx.names.function(&name, span).ok().flatten().is_some() {
+        return Ok(None);
+    }
     let target = if prefix == "From"
         || ctx.names.scoped_path(prefix, span).ok().as_deref() == Some("$lib::convert::From")
     {
@@ -171,7 +177,7 @@ pub(super) fn associated_call(
     let Some(target) = target else {
         return Ok(None);
     };
-    generics::check_arity(name, args.len(), 1, span)?;
+    generics::check_arity(&name, args.len(), 1, span)?;
     let source_hint = ctx.names.graph.and_then(|graph| {
         let impls = graph.conversions.0.borrow();
         let mut sources = impls

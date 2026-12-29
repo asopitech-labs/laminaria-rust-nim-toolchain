@@ -127,6 +127,7 @@ pub struct Reference {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Projection {
+    Variant(usize, usize),
     Field(String),
     Index(usize),
     Tuple(usize),
@@ -157,6 +158,10 @@ impl Reference {
         for field in &self.fields {
             value = match (value, field) {
                 (Value::Struct(_, fields), Projection::Field(field)) => fields.get(field),
+                (
+                    Value::Enum(_, tag, fields) | Value::Prelude(_, tag, fields),
+                    Projection::Variant(index, field),
+                ) if tag == index => fields.get(*field),
                 (Value::Array(values), Projection::Index(index))
                 | (Value::Tuple(values), Projection::Tuple(index)) => values.get(*index),
                 _ => None,

@@ -130,14 +130,19 @@ struct ScriptWork {
 struct Source<'a> {
     name: &'a str,
     path: &'a Path,
-    aliases: &'a BTreeMap<String, String>,
+    aliases: BTreeMap<String, String>,
     entry_point: bool,
     config: RustConfiguration,
     generated: Option<Fingerprint>,
 }
 
 impl<'a> Source<'a> {
-    fn new(unit: &'a RustWorkspaceCrate, output: Option<&ScriptOutput>, target: &str) -> Self {
+    fn new(
+        unit: &'a RustWorkspaceCrate,
+        output: Option<&ScriptOutput>,
+        target: &str,
+        native: &BTreeSet<&str>,
+    ) -> Self {
         let mut config = RustConfiguration::for_target(target);
         config.features.clone_from(&unit.features);
         config.environment = package_environment(unit);
@@ -147,7 +152,12 @@ impl<'a> Source<'a> {
         Self {
             name: &unit.name,
             path: &unit.root,
-            aliases: &unit.dependencies,
+            aliases: unit
+                .dependencies
+                .iter()
+                .filter(|(_, owner)| !native.contains(owner.as_str()))
+                .map(|(alias, owner)| (alias.clone(), owner.clone()))
+                .collect(),
             entry_point: unit.entry_point,
             config,
             generated: output.map(|output| output.receipt.output),
@@ -236,17 +246,23 @@ fn compile(
     )
 }
 
-/// Select ordinary library edges only. Both the application and individual
-/// scripts are linked against their own closures in the resolved unit order.
+/// Select units in dependency order. Native expansions terminate executable
+/// dependencies, so their helper crates do not enter the build closure.
 fn closure<'a>(
     crates: &'a [RustWorkspaceCrate],
     roots: impl Iterator<Item = &'a String>,
+    include_build: bool,
 ) -> impl Iterator<Item = &'a RustWorkspaceCrate> {
     let mut wanted: BTreeSet<_> = roots.map(String::as_str).collect();
     let mut selected = Vec::new();
     for unit in crates.iter().rev() {
-        if wanted.contains(unit.name.as_str()) {
+        if wanted.contains(unit.name.as_str())
+            && unit.proc_macro_boundary != RustProcMacroBoundary::Native
+        {
             wanted.extend(unit.dependencies.values().map(String::as_str));
+            if include_build && unit.build_script.is_some() {
+                wanted.extend(unit.build_dependencies.values().map(String::as_str));
+            }
             selected.push(unit);
         }
     }
@@ -259,7 +275,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         crates: &[RustWorkspaceCrate],
     ) -> io::Result<BuildResult> {
         for unit in crates {
-            if unit.proc_macro {
+            if unit.proc_macro_boundary == RustProcMacroBoundary::Unsupported {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!(
@@ -271,24 +287,29 @@ impl LlvmHandoff<LlvmIrBackend> {
             }
         }
         let target = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+        let native = crates
+            .iter()
+            .filter(|unit| unit.proc_macro_boundary == RustProcMacroBoundary::Native)
+            .map(|unit| unit.name.as_str())
+            .collect();
         let mut outputs = BTreeMap::new();
         let mut work = ScriptWork::default();
-        for unit in crates {
+        let entry_point = crates
+            .last()
+            .expect("resolver supplies the selected binary");
+        for unit in closure(crates, std::iter::once(&entry_point.name), true) {
             if let Some(script) = &unit.build_script {
                 if !outputs.contains_key(&unit.manifest) {
-                    let libs = closure(crates, unit.build_dependencies.values())
-                        .map(|lib| Source::new(lib, outputs.get(&lib.manifest), &target))
+                    let libs = closure(crates, unit.build_dependencies.values(), false)
+                        .map(|lib| Source::new(lib, outputs.get(&lib.manifest), &target, &native))
                         .collect();
                     let output = self.run_build_script(unit, script, libs, &target, &mut work)?;
                     outputs.insert(unit.manifest.clone(), output);
                 }
             }
         }
-        let entry_point = crates
-            .last()
-            .expect("resolver supplies the selected binary");
-        let sources = closure(crates, std::iter::once(&entry_point.name))
-            .map(|unit| Source::new(unit, outputs.get(&unit.manifest), &target))
+        let sources = closure(crates, std::iter::once(&entry_point.name), false)
+            .map(|unit| Source::new(unit, outputs.get(&unit.manifest), &target, &native))
             .collect::<Vec<_>>();
         let graph = lower(&sources, &target)?;
         let mut result = compile(self, &sources, graph, false)?;
@@ -320,7 +341,12 @@ impl LlvmHandoff<LlvmIrBackend> {
         sources.push(Source {
             name: SCRIPT_UNIT,
             path: script,
-            aliases: &unit.build_dependencies,
+            aliases: unit
+                .build_dependencies
+                .iter()
+                .filter(|(_, owner)| sources.iter().any(|source| source.name == *owner))
+                .map(|(alias, owner)| (alias.clone(), owner.clone()))
+                .collect(),
             entry_point: true,
             config,
             generated: None,
@@ -352,7 +378,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         );
         for (source, (_, module)) in sources.iter().zip(&graph.units) {
             add_field(&mut input, source.name.as_bytes());
-            add_field(&mut input, &serde_json::to_vec(source.aliases)?);
+            add_field(&mut input, &serde_json::to_vec(&source.aliases)?);
             add_field(&mut input, &serde_json::to_vec(&source.config.features)?);
             add_field(&mut input, &serde_json::to_vec(&source.config.environment)?);
             add_field(&mut input, &serde_json::to_vec(&source.generated)?);
