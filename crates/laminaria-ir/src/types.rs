@@ -78,11 +78,95 @@ impl Default for Provenance {
     }
 }
 
-/// Fixed integer bit width carried by an integer literal.
+/// Integer type carried by a literal. Pointer-sized integers use the native
+/// LLVM lane's 64-bit ABI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IntWidth {
     I32,
     I64,
+    U8,
+    U32,
+    U64,
+    Usize,
+    Isize,
+}
+
+impl IntWidth {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "i32" => Self::I32,
+            "i64" => Self::I64,
+            "u8" => Self::U8,
+            "u32" => Self::U32,
+            "u64" => Self::U64,
+            "usize" => Self::Usize,
+            "isize" => Self::Isize,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::U8 => "u8",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::Usize => "usize",
+            Self::Isize => "isize",
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::U8 => 8,
+            Self::I32 | Self::U32 => 32,
+            Self::I64 | Self::U64 | Self::Usize | Self::Isize => 64,
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(self, Self::I32 | Self::I64 | Self::Isize)
+    }
+
+    pub fn bounds(self) -> (i128, i128) {
+        if self.signed() {
+            let magnitude = 1_i128 << (self.bits() - 1);
+            (-magnitude, magnitude - 1)
+        } else {
+            (0, (1_i128 << self.bits()) - 1)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum IntOp {
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+}
+
+impl IntOp {
+    pub fn comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
+        )
+    }
+
+    pub fn shift(self) -> bool {
+        matches!(self, Self::Shl | Self::Shr)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -97,6 +181,14 @@ pub enum ValueType {
         target: Box<ValueType>,
         mutable: bool,
     },
+    U8,
+    U32,
+    U64,
+    Usize,
+    Isize,
+    Tuple(Vec<ValueType>),
+    Option(Box<ValueType>),
+    Result(Box<ValueType>, Box<ValueType>),
 }
 
 impl ValueType {
@@ -122,7 +214,39 @@ impl ValueType {
     }
 
     pub fn is_integer(&self) -> bool {
-        matches!(self, Self::I32 | Self::I64)
+        self.integer().is_some()
+    }
+
+    pub fn integer(&self) -> Option<IntWidth> {
+        Some(match self {
+            Self::I32 => IntWidth::I32,
+            Self::I64 => IntWidth::I64,
+            Self::U8 => IntWidth::U8,
+            Self::U32 => IntWidth::U32,
+            Self::U64 => IntWidth::U64,
+            Self::Usize => IntWidth::Usize,
+            Self::Isize => IntWidth::Isize,
+            _ => return None,
+        })
+    }
+
+    pub fn structural_children(&self) -> Vec<&Self> {
+        match self {
+            Self::Tuple(fields) => fields.iter().collect(),
+            Self::Option(inner) => vec![inner],
+            Self::Result(ok, err) => vec![ok, err],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The success payload of `?` when the enclosing return type accepts
+    /// this residual. Error conversions are outside the owned subset.
+    pub fn try_success(&self, result: &Self) -> Option<&Self> {
+        match (self, result) {
+            (Self::Option(inner), Self::Option(_)) => Some(inner),
+            (Self::Result(ok, err), Self::Result(_, returned)) if err == returned => Some(ok),
+            _ => None,
+        }
     }
 }
 
@@ -131,6 +255,11 @@ impl From<IntWidth> for ValueType {
         match width {
             IntWidth::I32 => Self::I32,
             IntWidth::I64 => Self::I64,
+            IntWidth::U8 => Self::U8,
+            IntWidth::U32 => Self::U32,
+            IntWidth::U64 => Self::U64,
+            IntWidth::Usize => Self::Usize,
+            IntWidth::Isize => Self::Isize,
         }
     }
 }
@@ -160,6 +289,25 @@ pub struct TypeLayouts {
 }
 
 impl TypeLayouts {
+    pub fn variants(&self, ty: &ValueType) -> Option<std::borrow::Cow<'_, [EnumVariant]>> {
+        use std::borrow::Cow;
+        let variant = |name: &str, ty: Option<&ValueType>| EnumVariant {
+            name: name.into(),
+            payload: ty.into_iter().cloned().collect(),
+        };
+        Some(match ty {
+            ValueType::Enum(name) => Cow::Borrowed(self.enums.get(name)?),
+            // Success is tag zero for both prelude enums.
+            ValueType::Option(inner) => {
+                Cow::Owned(vec![variant("Some", Some(inner)), variant("None", None)])
+            }
+            ValueType::Result(ok, err) => {
+                Cow::Owned(vec![variant("Ok", Some(ok)), variant("Err", Some(err))])
+            }
+            _ => return None,
+        })
+    }
+
     pub fn types(&self) -> impl Iterator<Item = ValueType> + '_ {
         self.structs
             .keys()
@@ -194,7 +342,12 @@ impl TypeLayouts {
                         .collect(),
                 )
             }
-            _ => return Ok(()),
+            _ => {
+                for child in ty.structural_children() {
+                    self.include(child, available)?;
+                }
+                return Ok(());
+            }
         };
         if available.private.contains(name) {
             self.private.insert(name.clone());
@@ -251,6 +404,9 @@ pub enum TypePattern {
     Parameter(usize),
     Struct(String, Vec<TypePattern>),
     Ref(Box<TypePattern>, bool),
+    Tuple(Vec<TypePattern>),
+    Option(Box<TypePattern>),
+    Result(Box<TypePattern>, Box<TypePattern>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -332,6 +488,7 @@ pub struct MatchArm {
 /// of the exact source construct it was lowered from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Expr {
+    /// Unsigned 64-bit literals use the full bit pattern of the i64 field.
     IntLit(i64, IntWidth, #[serde(skip)] Provenance),
     BoolLit(bool, #[serde(skip)] Provenance),
     Unit(#[serde(skip)] Provenance),
@@ -373,6 +530,19 @@ pub enum Expr {
         #[serde(skip)]
         provenance: Provenance,
     },
+    IntBinary(IntOp, Box<Expr>, Box<Expr>, #[serde(skip)] Provenance),
+    Cast(Box<Expr>, IntWidth, #[serde(skip)] Provenance),
+    Tuple(Vec<Expr>, #[serde(skip)] Provenance),
+    TupleField(Box<Expr>, usize, #[serde(skip)] Provenance),
+    PreludeVariant(ValueType, usize, Vec<Expr>, #[serde(skip)] Provenance),
+    Try(Box<Expr>, #[serde(skip)] Provenance),
+    Loop {
+        condition: Option<Box<Expr>>,
+        body: Box<Stmt>,
+        result: ValueType,
+        #[serde(skip)]
+        provenance: Provenance,
+    },
 }
 
 impl Expr {
@@ -386,11 +556,15 @@ impl Expr {
             | Self::Param(..)
             | Self::Local(..) => {}
             Self::Field(value, ..)
+            | Self::TupleField(value, ..)
+            | Self::Cast(value, ..)
+            | Self::Try(value, _)
             | Self::Borrow(value, ..)
             | Self::Deref(value, _)
             | Self::NotEqZero(value, _)
             | Self::BoolNot(value, _) => value.walk(visit),
             Self::Assign(a, b, _)
+            | Self::IntBinary(_, a, b, _)
             | Self::WrappingAdd(a, b, _)
             | Self::WrappingSub(a, b, _)
             | Self::WrappingMul(a, b, _)
@@ -400,7 +574,10 @@ impl Expr {
                 a.walk(visit);
                 b.walk(visit);
             }
-            Self::Call(_, args, _) | Self::Variant(_, _, args, _) => {
+            Self::Call(_, args, _)
+            | Self::Variant(_, _, args, _)
+            | Self::Tuple(args, _)
+            | Self::PreludeVariant(_, _, args, _) => {
                 for arg in args {
                     arg.walk(visit);
                 }
@@ -415,6 +592,14 @@ impl Expr {
                 for arm in arms {
                     arm.body.walk(visit);
                 }
+            }
+            Self::Loop {
+                condition, body, ..
+            } => {
+                if let Some(condition) = condition {
+                    condition.walk(visit);
+                }
+                body.walk_exprs(visit);
             }
         }
     }
@@ -439,6 +624,13 @@ impl Expr {
             | Expr::NotEqZero(_, p)
             | Expr::BoolNot(_, p)
             | Expr::Call(_, _, p)
+            | Expr::IntBinary(_, _, _, p)
+            | Expr::Cast(_, _, p)
+            | Expr::Tuple(_, p)
+            | Expr::TupleField(_, _, p)
+            | Expr::PreludeVariant(_, _, _, p)
+            | Expr::Try(_, p)
+            | Expr::Loop { provenance: p, .. }
             | Expr::Let { provenance: p, .. } => p,
         }
     }
@@ -489,13 +681,15 @@ pub enum Stmt {
     Fallthrough(#[serde(skip)] Provenance),
     Return(Expr, #[serde(skip)] Provenance),
     ReturnUnit(#[serde(skip)] Provenance),
+    Break(Expr, #[serde(skip)] Provenance),
+    Continue(#[serde(skip)] Provenance),
 }
 
 impl Stmt {
     pub fn walk_exprs(&self, visit: &mut impl FnMut(&Expr)) {
         match self {
-            Self::Return(expr, _) => expr.walk(visit),
-            Self::ReturnUnit(_) | Self::Fallthrough(_) => {}
+            Self::Return(expr, _) | Self::Break(expr, _) => expr.walk(visit),
+            Self::ReturnUnit(_) | Self::Fallthrough(_) | Self::Continue(_) => {}
             Self::Let { value, body, .. }
             | Self::Eval {
                 expr: value, body, ..
@@ -532,7 +726,11 @@ impl Stmt {
             Stmt::Let { provenance: p, .. } => p,
             Stmt::If { provenance: p, .. } => p,
             Stmt::IfThen { provenance: p, .. } | Stmt::Eval { provenance: p, .. } => p,
-            Stmt::Return(_, p) | Stmt::ReturnUnit(p) | Stmt::Fallthrough(p) => p,
+            Stmt::Return(_, p)
+            | Stmt::ReturnUnit(p)
+            | Stmt::Fallthrough(p)
+            | Stmt::Break(_, p)
+            | Stmt::Continue(p) => p,
         }
     }
 }
@@ -573,53 +771,15 @@ impl Program {
 /// Detects calls for consumers of the call trace. Transformations that
 /// reason about memory effects also check for address and storage operations.
 pub fn expr_contains_call(expr: &Expr) -> bool {
-    match expr {
-        Expr::IntLit(..)
-        | Expr::BoolLit(..)
-        | Expr::Unit(..)
-        | Expr::Param(..)
-        | Expr::Local(..) => false,
-        Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
-            expr_contains_call(a) || expr_contains_call(b)
-        }
-        Expr::NotEqZero(inner, _)
-        | Expr::BoolNot(inner, _)
-        | Expr::Field(inner, ..)
-        | Expr::Borrow(inner, ..)
-        | Expr::Deref(inner, _) => expr_contains_call(inner),
-        Expr::Assign(place, value, _) => expr_contains_call(place) || expr_contains_call(value),
-        Expr::Struct(_, fields, _) => fields.iter().any(|(_, value)| expr_contains_call(value)),
-        Expr::Variant(_, _, args, _) => args.iter().any(expr_contains_call),
-        Expr::Match(value, arms, _) => {
-            expr_contains_call(value) || arms.iter().any(|arm| expr_contains_call(&arm.body))
-        }
-        Expr::Call(..) => true,
-        Expr::Let { value, body, .. } => expr_contains_call(value) || expr_contains_call(body),
-    }
+    let mut found = false;
+    expr.walk(&mut |expr| found |= matches!(expr, Expr::Call(..)));
+    found
 }
 
 pub fn stmt_contains_call(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Let { value, body, .. } => expr_contains_call(value) || stmt_contains_call(body),
-        Stmt::If {
-            cond, then, els, ..
-        } => expr_contains_call(cond) || stmt_contains_call(then) || stmt_contains_call(els),
-        Stmt::IfThen {
-            cond,
-            then,
-            els,
-            next,
-            ..
-        } => {
-            expr_contains_call(cond)
-                || stmt_contains_call(then)
-                || stmt_contains_call(els)
-                || stmt_contains_call(next)
-        }
-        Stmt::Eval { expr, body, .. } => expr_contains_call(expr) || stmt_contains_call(body),
-        Stmt::Return(expr, _) => expr_contains_call(expr),
-        Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) => false,
-    }
+    let mut found = false;
+    stmt.walk_exprs(&mut |expr| found |= matches!(expr, Expr::Call(..)));
+    found
 }
 
 /// The highest [`LocalId`] number referenced or bound anywhere in `expr`
@@ -638,12 +798,16 @@ pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
     match expr {
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Param(..) => None,
         Expr::Local(id, _) => Some(id.0),
-        Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
-            max_opt(max_local_id_in_expr(a), max_local_id_in_expr(b))
-        }
+        Expr::IntBinary(_, a, b, _)
+        | Expr::WrappingAdd(a, b, _)
+        | Expr::WrappingSub(a, b, _)
+        | Expr::WrappingMul(a, b, _) => max_opt(max_local_id_in_expr(a), max_local_id_in_expr(b)),
         Expr::NotEqZero(inner, _)
         | Expr::BoolNot(inner, _)
         | Expr::Field(inner, ..)
+        | Expr::TupleField(inner, ..)
+        | Expr::Cast(inner, ..)
+        | Expr::Try(inner, _)
         | Expr::Borrow(inner, ..)
         | Expr::Deref(inner, _) => max_local_id_in_expr(inner),
         Expr::Assign(place, value, _) => {
@@ -653,9 +817,10 @@ pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
             .iter()
             .filter_map(|(_, value)| max_local_id_in_expr(value))
             .max(),
-        Expr::Call(_, args, _) | Expr::Variant(_, _, args, _) => {
-            args.iter().filter_map(max_local_id_in_expr).max()
-        }
+        Expr::Call(_, args, _)
+        | Expr::Variant(_, _, args, _)
+        | Expr::PreludeVariant(_, _, args, _)
+        | Expr::Tuple(args, _) => args.iter().filter_map(max_local_id_in_expr).max(),
         Expr::Match(value, arms, _) => {
             let arm_max = arms
                 .iter()
@@ -666,6 +831,12 @@ pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
                 .max();
             max_opt(max_local_id_in_expr(value), arm_max)
         }
+        Expr::Loop {
+            condition, body, ..
+        } => max_opt(
+            condition.as_deref().and_then(max_local_id_in_expr),
+            max_local_id_in_stmt(body),
+        ),
         Expr::Let {
             local, value, body, ..
         } => max_opt(
@@ -689,7 +860,7 @@ pub fn max_local_id_in_stmt(stmt: &Stmt) -> Option<u32> {
             max_local_id_in_expr(cond),
             max_opt(max_local_id_in_stmt(then), max_local_id_in_stmt(els)),
         ),
-        Stmt::Return(expr, _) => max_local_id_in_expr(expr),
+        Stmt::Return(expr, _) | Stmt::Break(expr, _) => max_local_id_in_expr(expr),
         Stmt::IfThen {
             cond,
             then,
@@ -708,7 +879,7 @@ pub fn max_local_id_in_stmt(stmt: &Stmt) -> Option<u32> {
         Stmt::Eval { expr, body, .. } => {
             max_opt(max_local_id_in_expr(expr), max_local_id_in_stmt(body))
         }
-        Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) => None,
+        Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) | Stmt::Continue(_) => None,
     }
 }
 

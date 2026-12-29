@@ -17,15 +17,7 @@ use std::collections::BTreeMap;
 use crate::types::{Expr, FnFact, FnId, IntWidth, LocalId, Stmt, ValueType};
 use crate::validate::ValidatedProgram;
 
-/// No variant is constructed by this module today -- every `Expr`/
-/// `Stmt`/`IntWidth` case the current IR can produce maps onto the WASM
-/// ISA fixed by the T0 doc's §4 (confirmed by the exhaustive matches
-/// below). Kept as a real `Result` for interface stability (the T0 doc's
-/// own §9 signature), not because a failure exists today: `IntWidth` has
-/// exactly one variant, so `UnsupportedIntWidth` cannot be constructed
-/// until a second variant is added -- at which point the compiler forces
-/// a new match arm to decide what happens, rather than silently
-/// mis-encoding the new width as `i32`.
+/// Operations outside the scalar WebAssembly subset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodegenError {
     UnsupportedIntWidth(IntWidth),
@@ -33,11 +25,15 @@ pub enum CodegenError {
     UnsupportedFieldAccess,
     UnsupportedMatch,
     UnsupportedReferences,
+    UnsupportedOperation(&'static str),
 }
 
 impl std::fmt::Display for CodegenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CodegenError::UnsupportedOperation(operation) => {
+                write!(f, "wasm_target: unsupported operation: {operation}")
+            }
             CodegenError::UnsupportedReferences => {
                 write!(f, "wasm_target: unsupported reference operation")
             }
@@ -196,6 +192,15 @@ fn lower_expr(
             return Err(CodegenError::UnsupportedReferences)
         }
         Expr::Match(..) => return Err(CodegenError::UnsupportedMatch),
+        Expr::IntBinary(..) | Expr::Cast(..) => {
+            return Err(CodegenError::UnsupportedOperation("integer operator"))
+        }
+        Expr::Tuple(..) | Expr::TupleField(..) => {
+            return Err(CodegenError::UnsupportedOperation("tuple"))
+        }
+        Expr::PreludeVariant(ty, ..) => return Err(CodegenError::UnsupportedType(ty.clone())),
+        Expr::Try(..) => return Err(CodegenError::UnsupportedOperation("?")),
+        Expr::Loop { .. } => return Err(CodegenError::UnsupportedOperation("loop")),
         Expr::Field(..) => return Err(CodegenError::UnsupportedFieldAccess),
         Expr::Param(index, _) => {
             out.push(OP_LOCAL_GET);
@@ -309,6 +314,9 @@ fn lower_stmt(
             lower_stmt(next, ctx, out, can_fall_through)?;
         }
         Stmt::Fallthrough(_) => {}
+        Stmt::Break(..) | Stmt::Continue(_) => {
+            return Err(CodegenError::UnsupportedOperation("loop exit"))
+        }
         Stmt::ReturnUnit(_) => return Err(CodegenError::UnsupportedType(ValueType::Unit)),
         Stmt::Return(expr, _) => {
             lower_expr(expr, ctx, out)?;

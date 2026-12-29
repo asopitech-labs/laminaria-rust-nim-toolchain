@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use crate::types::{
-    Expr, FnId, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt, ValueType,
+    Expr, FnId, IntOp, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt, ValueType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +65,13 @@ pub fn observed_calls(effects: &[CallEvent], observed_fn_name: &str) -> Vec<i64>
 pub enum Value {
     I32(i32),
     I64(i64),
+    U8(u8),
+    U32(u32),
+    U64(u64),
+    Usize(u64),
+    Isize(i64),
+    Tuple(Vec<Value>),
+    Prelude(ValueType, usize, Vec<Value>),
     Bool(bool),
     Unit,
     Struct(String, BTreeMap<String, Value>),
@@ -137,15 +144,36 @@ impl Reference {
 }
 
 impl Value {
+    fn from_integer(width: IntWidth, value: i128) -> Self {
+        match width {
+            IntWidth::I32 => Self::I32(value as i32),
+            IntWidth::I64 => Self::I64(value as i64),
+            IntWidth::U8 => Self::U8(value as u8),
+            IntWidth::U32 => Self::U32(value as u32),
+            IntWidth::U64 => Self::U64(value as u64),
+            IntWidth::Usize => Self::Usize(value as u64),
+            IntWidth::Isize => Self::Isize(value as i64),
+        }
+    }
+
+    fn integer(&self) -> Result<(IntWidth, i128), EvalError> {
+        Ok(match self {
+            Self::I32(n) => (IntWidth::I32, i128::from(*n)),
+            Self::I64(n) => (IntWidth::I64, i128::from(*n)),
+            Self::U8(n) => (IntWidth::U8, i128::from(*n)),
+            Self::U32(n) => (IntWidth::U32, i128::from(*n)),
+            Self::U64(n) => (IntWidth::U64, i128::from(*n)),
+            Self::Usize(n) => (IntWidth::Usize, i128::from(*n)),
+            Self::Isize(n) => (IntWidth::Isize, i128::from(*n)),
+            _ => return Err(EvalError::InvalidValue("expected an integer")),
+        })
+    }
+
     fn scalar(&self) -> Result<i64, EvalError> {
         match self {
-            Self::I32(value) => Ok(i64::from(*value)),
-            Self::I64(value) => Ok(*value),
             Self::Bool(value) => Ok(i64::from(*value)),
             Self::Unit => Ok(0),
-            Self::Struct(..) | Self::Enum(..) | Self::Ref(..) => {
-                Err(EvalError::InvalidValue("expected a scalar value"))
-            }
+            _ => self.integer().map(|(_, value)| value as i64),
         }
     }
 
@@ -153,6 +181,11 @@ impl Value {
         match (self, ty) {
             (Self::I32(_), ValueType::I32)
             | (Self::I64(_), ValueType::I64)
+            | (Self::U8(_), ValueType::U8)
+            | (Self::U32(_), ValueType::U32)
+            | (Self::U64(_), ValueType::U64)
+            | (Self::Usize(_), ValueType::Usize)
+            | (Self::Isize(_), ValueType::Isize)
             | (Self::Bool(_), ValueType::Bool)
             | (Self::Unit, ValueType::Unit) => true,
             (Self::Ref(reference), ValueType::Ref { target, mutable }) => {
@@ -171,22 +204,34 @@ impl Value {
                         })
                 })
             }
-            (Self::Enum(name, index, values), ValueType::Enum(expected)) if name == expected => {
-                program
-                    .layouts
-                    .enums
-                    .get(name)
-                    .and_then(|variants| variants.get(*index))
-                    .is_some_and(|variant| {
-                        values.len() == variant.payload.len()
-                            && values
-                                .iter()
-                                .zip(&variant.payload)
-                                .all(|(value, ty)| value.matches(ty, program))
-                    })
+            (Self::Tuple(values), ValueType::Tuple(types)) => {
+                Self::matches_fields(values, types, program)
             }
+            (Self::Enum(name, index, values), ValueType::Enum(expected)) if name == expected => {
+                Self::matches_variant(ty, *index, values, program)
+            }
+            (
+                Self::Prelude(actual, index, values),
+                ValueType::Option(_) | ValueType::Result(..),
+            ) if actual == ty => Self::matches_variant(ty, *index, values, program),
             _ => false,
         }
+    }
+
+    fn matches_fields(values: &[Self], types: &[ValueType], program: &Program) -> bool {
+        values.len() == types.len()
+            && values
+                .iter()
+                .zip(types)
+                .all(|(value, ty)| value.matches(ty, program))
+    }
+
+    fn matches_variant(ty: &ValueType, index: usize, values: &[Self], program: &Program) -> bool {
+        program.layouts.variants(ty).is_some_and(|variants| {
+            variants
+                .get(index)
+                .is_some_and(|variant| Self::matches_fields(values, &variant.payload, program))
+        })
     }
 }
 
@@ -214,8 +259,22 @@ pub enum EvalError {
     InvalidValue(&'static str),
 }
 
+enum Flow {
+    Error(EvalError),
+    Return(Value),
+    Break(Value),
+    Continue,
+}
+
+impl From<EvalError> for Flow {
+    fn from(error: EvalError) -> Self {
+        Self::Error(error)
+    }
+}
+
 struct EvalState<'a> {
     program: &'a Program,
+    return_type: &'a ValueType,
     params: Vec<Slot>,
     locals: BTreeMap<LocalId, Slot>,
     effects: &'a mut Vec<TypedCallEvent>,
@@ -243,13 +302,15 @@ pub fn eval_function(
         .iter()
         .zip(args)
         .map(|((_, ty), value)| match ty {
-            ValueType::I32 => Ok(Value::I32(*value as i32)),
-            ValueType::I64 => Ok(Value::I64(*value)),
+            ty if ty.is_integer() => Ok(Value::from_integer(
+                ty.integer().unwrap(),
+                i128::from(*value),
+            )),
             ValueType::Bool => Ok(Value::Bool(*value != 0)),
             ValueType::Unit => Ok(Value::Unit),
-            ValueType::Struct(_) | ValueType::Enum(_) | ValueType::Ref { .. } => Err(
-                EvalError::InvalidValue("use eval_typed_function for aggregate arguments"),
-            ),
+            _ => Err(EvalError::InvalidValue(
+                "use eval_typed_function for aggregate arguments",
+            )),
         })
         .collect::<Result<Vec<_>, _>>()?;
     let outcome = eval_typed_function(program, function_name, &args)?;
@@ -314,13 +375,19 @@ fn eval_call(
     }
     let mut state = EvalState {
         program,
+        return_type: &fact.return_type,
         params: args.iter().cloned().map(slot).collect(),
         locals: BTreeMap::new(),
         effects,
     };
-    let value = state
-        .stmt(&fact.body)?
-        .ok_or(EvalError::InvalidValue("function fell through"))?;
+    let value = match state.stmt(&fact.body) {
+        Err(Flow::Return(value)) => value,
+        Err(Flow::Error(error)) => return Err(error),
+        Err(Flow::Break(_) | Flow::Continue) => {
+            return Err(EvalError::InvalidValue("loop exit outside a loop"))
+        }
+        Ok(()) => return Err(EvalError::InvalidValue("function fell through")),
+    };
     if !value.matches(&fact.return_type, program) {
         return Err(EvalError::InvalidValue(
             "return value does not match the declared type",
@@ -334,8 +401,8 @@ impl EvalState<'_> {
         &mut self,
         local: LocalId,
         value: Value,
-        eval: impl FnOnce(&mut Self) -> Result<T, EvalError>,
-    ) -> Result<T, EvalError> {
+        eval: impl FnOnce(&mut Self) -> Result<T, Flow>,
+    ) -> Result<T, Flow> {
         let previous = self.locals.insert(local, slot(value));
         let result = eval(self);
         if let Some(previous) = previous {
@@ -346,15 +413,15 @@ impl EvalState<'_> {
         result
     }
 
-    fn branch(&mut self, cond: &Expr, then: &Stmt, els: &Stmt) -> Result<Option<Value>, EvalError> {
+    fn branch(&mut self, cond: &Expr, then: &Stmt, els: &Stmt) -> Result<(), Flow> {
         match self.expr(cond)? {
             Value::Bool(true) => self.stmt(then),
             Value::Bool(false) => self.stmt(els),
-            _ => Err(EvalError::InvalidValue("condition requires a bool")),
+            _ => Err(EvalError::InvalidValue("condition requires a bool").into()),
         }
     }
 
-    fn stmt(&mut self, stmt: &Stmt) -> Result<Option<Value>, EvalError> {
+    fn stmt(&mut self, stmt: &Stmt) -> Result<(), Flow> {
         match stmt {
             Stmt::Let {
                 local, value, body, ..
@@ -371,23 +438,26 @@ impl EvalState<'_> {
                 els,
                 next,
                 ..
-            } => match self.branch(cond, then, els)? {
-                None => self.stmt(next),
-                returned => Ok(returned),
-            },
+            } => {
+                self.branch(cond, then, els)?;
+                self.stmt(next)
+            }
             Stmt::Eval { expr, body, .. } => {
                 self.expr(expr)?;
                 self.stmt(body)
             }
-            Stmt::Fallthrough(_) => Ok(None),
-            Stmt::Return(expr, _) => self.expr(expr).map(Some),
-            Stmt::ReturnUnit(_) => Ok(Some(Value::Unit)),
+            Stmt::Fallthrough(_) => Ok(()),
+            Stmt::Return(expr, _) => Err(Flow::Return(self.expr(expr)?)),
+            Stmt::ReturnUnit(_) => Err(Flow::Return(Value::Unit)),
+            Stmt::Break(expr, _) => Err(Flow::Break(self.expr(expr)?)),
+            Stmt::Continue(_) => Err(Flow::Continue),
         }
     }
 
-    fn match_expr(&mut self, value: &Expr, arms: &[MatchArm]) -> Result<Value, EvalError> {
-        let Value::Enum(_, tag, values) = self.expr(value)? else {
-            return Err(EvalError::InvalidValue("match requires an enum"));
+    fn match_expr(&mut self, value: &Expr, arms: &[MatchArm]) -> Result<Value, Flow> {
+        let (tag, values) = match self.expr(value)? {
+            Value::Enum(_, tag, values) | Value::Prelude(_, tag, values) => (tag, values),
+            _ => return Err(EvalError::InvalidValue("match requires an enum").into()),
         };
         let arm = arms
             .iter()
@@ -414,46 +484,45 @@ impl EvalState<'_> {
         result
     }
 
-    fn place(&mut self, expr: &Expr) -> Result<Reference, EvalError> {
+    fn place(&mut self, expr: &Expr) -> Result<Reference, Flow> {
         match expr {
             Expr::Param(index, _) => self
                 .params
                 .get(*index)
                 .cloned()
                 .map(Reference::root)
-                .ok_or(EvalError::InvalidValue("parameter index out of range")),
+                .ok_or_else(|| EvalError::InvalidValue("parameter index out of range").into()),
             Expr::Local(id, _) => self
                 .locals
                 .get(id)
                 .cloned()
                 .map(Reference::root)
-                .ok_or(EvalError::UnboundLocal(*id)),
+                .ok_or_else(|| EvalError::UnboundLocal(*id).into()),
             Expr::Deref(expr, _) => match self.expr(expr)? {
                 Value::Ref(reference) => Ok(reference),
-                _ => Err(EvalError::InvalidValue("dereference requires a reference")),
+                _ => Err(EvalError::InvalidValue("dereference requires a reference").into()),
             },
             Expr::Field(base, field, _) => {
                 let mut place = self.place(base)?;
                 place.fields.push(field.clone());
                 Ok(place)
             }
-            _ => Err(EvalError::InvalidValue("expected an addressable place")),
+            _ => Err(EvalError::InvalidValue("expected an addressable place").into()),
         }
     }
 
-    fn expr(&mut self, expr: &Expr) -> Result<Value, EvalError> {
+    fn expr(&mut self, expr: &Expr) -> Result<Value, Flow> {
         match expr {
-            Expr::IntLit(value, IntWidth::I32, _) => Ok(Value::I32(*value as i32)),
-            Expr::IntLit(value, IntWidth::I64, _) => Ok(Value::I64(*value)),
+            Expr::IntLit(value, width, _) => Ok(Value::from_integer(*width, i128::from(*value))),
             Expr::BoolLit(value, _) => Ok(Value::Bool(*value)),
             Expr::Unit(_) => Ok(Value::Unit),
-            Expr::Param(..) | Expr::Local(..) | Expr::Deref(..) => self.place(expr)?.read(),
+            Expr::Param(..) | Expr::Local(..) | Expr::Deref(..) => Ok(self.place(expr)?.read()?),
             Expr::Borrow(place, mutable, _) => {
                 let mut reference = self.place(place)?;
                 if *mutable && !reference.mutable {
-                    return Err(EvalError::InvalidValue(
-                        "mutable borrow through shared reference",
-                    ));
+                    return Err(
+                        EvalError::InvalidValue("mutable borrow through shared reference").into(),
+                    );
                 }
                 reference.mutable = *mutable;
                 Ok(Value::Ref(reference))
@@ -466,32 +535,34 @@ impl EvalState<'_> {
             Expr::WrappingAdd(a, b, _)
             | Expr::WrappingSub(a, b, _)
             | Expr::WrappingMul(a, b, _) => {
+                let (width, lhs) = self.expr(a)?.integer()?;
+                let (other, rhs) = self.expr(b)?.integer()?;
+                if width != other {
+                    return Err(EvalError::InvalidValue(
+                        "arithmetic requires matching integer types",
+                    )
+                    .into());
+                }
+                let result = match expr {
+                    Expr::WrappingAdd(..) => lhs.wrapping_add(rhs),
+                    Expr::WrappingSub(..) => lhs.wrapping_sub(rhs),
+                    _ => lhs.wrapping_mul(rhs),
+                };
+                Ok(Value::from_integer(width, result))
+            }
+            Expr::IntBinary(op, a, b, _) => {
                 let lhs = self.expr(a)?;
                 let rhs = self.expr(b)?;
-                match (lhs, rhs) {
-                    (Value::I32(a), Value::I32(b)) => Ok(Value::I32(match expr {
-                        Expr::WrappingAdd(..) => a.wrapping_add(b),
-                        Expr::WrappingSub(..) => a.wrapping_sub(b),
-                        _ => a.wrapping_mul(b),
-                    })),
-                    (Value::I64(a), Value::I64(b)) => Ok(Value::I64(match expr {
-                        Expr::WrappingAdd(..) => a.wrapping_add(b),
-                        Expr::WrappingSub(..) => a.wrapping_sub(b),
-                        _ => a.wrapping_mul(b),
-                    })),
-                    _ => Err(EvalError::InvalidValue(
-                        "arithmetic requires matching integer widths",
-                    )),
-                }
+                Ok(eval_int_op(*op, &lhs, &rhs)?)
             }
-            Expr::NotEqZero(inner, _) => match self.expr(inner)? {
-                Value::I32(value) => Ok(Value::Bool(value != 0)),
-                Value::I64(value) => Ok(Value::Bool(value != 0)),
-                _ => Err(EvalError::InvalidValue("comparison requires an integer")),
-            },
+            Expr::Cast(value, width, _) => {
+                let (_, value) = self.expr(value)?.integer()?;
+                Ok(Value::from_integer(*width, value))
+            }
+            Expr::NotEqZero(inner, _) => Ok(Value::Bool(self.expr(inner)?.integer()?.1 != 0)),
             Expr::BoolNot(inner, _) => match self.expr(inner)? {
                 Value::Bool(value) => Ok(Value::Bool(!value)),
-                _ => Err(EvalError::InvalidValue("boolean negation requires a bool")),
+                _ => Err(EvalError::InvalidValue("boolean negation requires a bool").into()),
             },
             Expr::Struct(name, fields, _) => {
                 let mut values = BTreeMap::new();
@@ -507,12 +578,75 @@ impl EvalState<'_> {
                     .collect::<Result<_, _>>()?;
                 Ok(Value::Enum(name.clone(), *index, payload))
             }
+            Expr::PreludeVariant(ty, index, args, _) => {
+                let payload = args
+                    .iter()
+                    .map(|arg| self.expr(arg))
+                    .collect::<Result<_, _>>()?;
+                Ok(Value::Prelude(ty.clone(), *index, payload))
+            }
+            Expr::Tuple(fields, _) => fields
+                .iter()
+                .map(|field| self.expr(field))
+                .collect::<Result<_, _>>()
+                .map(Value::Tuple),
+            Expr::TupleField(base, index, _) => match self.expr(base)? {
+                Value::Tuple(fields) => fields
+                    .into_iter()
+                    .nth(*index)
+                    .ok_or_else(|| EvalError::InvalidValue("tuple index out of range").into()),
+                _ => {
+                    Err(EvalError::InvalidValue("positional field access requires a tuple").into())
+                }
+            },
+            Expr::Try(value, _) => {
+                let Value::Prelude(ty, index, values) = self.expr(value)? else {
+                    return Err(EvalError::InvalidValue("'?' requires a prelude enum").into());
+                };
+                if ty.try_success(self.return_type).is_none() {
+                    return Err(
+                        EvalError::InvalidValue("'?' has an incompatible return type").into(),
+                    );
+                }
+                if index == 0 {
+                    values
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| EvalError::InvalidValue("missing success payload").into())
+                } else {
+                    Err(Flow::Return(Value::Prelude(
+                        self.return_type.clone(),
+                        index,
+                        values,
+                    )))
+                }
+            }
+            Expr::Loop {
+                condition, body, ..
+            } => loop {
+                if let Some(condition) = condition {
+                    match self.expr(condition)? {
+                        Value::Bool(false) => break Ok(Value::Unit),
+                        Value::Bool(true) => {}
+                        _ => {
+                            break Err(
+                                EvalError::InvalidValue("while condition requires a bool").into()
+                            )
+                        }
+                    }
+                }
+                match self.stmt(body) {
+                    Ok(()) | Err(Flow::Continue) => {}
+                    Err(Flow::Break(value)) => break Ok(value),
+                    Err(flow) => break Err(flow),
+                }
+            },
             Expr::Match(value, arms, _) => self.match_expr(value, arms),
             Expr::Field(base, field, _) => match self.expr(base)? {
                 Value::Struct(_, mut fields) => fields
                     .remove(field)
-                    .ok_or(EvalError::InvalidValue("unknown field")),
-                _ => Err(EvalError::InvalidValue("field access requires a struct")),
+                    .ok_or_else(|| EvalError::InvalidValue("unknown field").into()),
+                _ => Err(EvalError::InvalidValue("field access requires a struct").into()),
             },
             Expr::Call(FnId(name), args, _) => {
                 let args = args
@@ -523,7 +657,7 @@ impl EvalState<'_> {
                     fn_name: name.clone(),
                     args: args.clone(),
                 });
-                eval_call(self.program, name, &args, self.effects)
+                Ok(eval_call(self.program, name, &args, self.effects)?)
             }
             Expr::Let {
                 local, value, body, ..
@@ -533,6 +667,43 @@ impl EvalState<'_> {
             }
         }
     }
+}
+
+fn eval_int_op(op: IntOp, left: &Value, right: &Value) -> Result<Value, EvalError> {
+    let (width, lhs) = left.integer()?;
+    let (other, rhs) = right.integer()?;
+    if op.shift() {
+        if !(0..i128::from(width.bits())).contains(&rhs) {
+            return Err(EvalError::InvalidValue("shift amount out of range"));
+        }
+    } else if width != other {
+        return Err(EvalError::InvalidValue(
+            "operator requires matching integer types",
+        ));
+    }
+    if matches!(op, IntOp::Div | IntOp::Rem)
+        && (rhs == 0 || (width.signed() && lhs == width.bounds().0 && rhs == -1))
+    {
+        return Err(EvalError::InvalidValue(
+            "integer division or remainder overflow",
+        ));
+    }
+    let result = match op {
+        IntOp::Div => lhs / rhs,
+        IntOp::Rem => lhs % rhs,
+        IntOp::And => lhs & rhs,
+        IntOp::Or => lhs | rhs,
+        IntOp::Xor => lhs ^ rhs,
+        IntOp::Shl => lhs << rhs,
+        IntOp::Shr => lhs >> rhs,
+        IntOp::Eq => return Ok(Value::Bool(lhs == rhs)),
+        IntOp::Ne => return Ok(Value::Bool(lhs != rhs)),
+        IntOp::Lt => return Ok(Value::Bool(lhs < rhs)),
+        IntOp::Le => return Ok(Value::Bool(lhs <= rhs)),
+        IntOp::Gt => return Ok(Value::Bool(lhs > rhs)),
+        IntOp::Ge => return Ok(Value::Bool(lhs >= rhs)),
+    };
+    Ok(Value::from_integer(width, result))
 }
 
 #[cfg(test)]

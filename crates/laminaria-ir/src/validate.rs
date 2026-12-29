@@ -188,6 +188,20 @@ fn check_layouts(
         visiting: &mut BTreeSet<ValueType>,
         complete: &mut BTreeSet<ValueType>,
     ) -> Result<(), ProgramValidationError> {
+        let children = ty.structural_children();
+        if matches!(ty, ValueType::Tuple(fields) if fields.len() < 2)
+            || children
+                .iter()
+                .any(|ty| matches!(ty, ValueType::Ref { .. }))
+        {
+            return Err(ProgramValidationError::InvalidType {
+                function: format!("{ty:?}"),
+                detail: "invalid tuple arity or reference stored in an aggregate".into(),
+            });
+        }
+        for child in children {
+            visit(child, layouts, visiting, complete)?;
+        }
         let Some(name) = ty.named() else {
             return Ok(());
         };
@@ -306,6 +320,7 @@ fn validate_fn(
         signatures: std::borrow::Cow::Borrowed(signatures),
         layouts: std::borrow::Cow::Borrowed(layouts),
         locals: BTreeMap::new(),
+        loops: Vec::new(),
     }
     .stmt(&fact.body, false)
 }
@@ -316,6 +331,7 @@ pub(crate) struct TypeContext<'a> {
     pub signatures: std::borrow::Cow<'a, BTreeMap<String, FnSignature>>,
     pub layouts: std::borrow::Cow<'a, TypeLayouts>,
     pub locals: BTreeMap<LocalId, ValueType>,
+    pub loops: Vec<ValueType>,
 }
 
 impl TypeContext<'_> {
@@ -406,13 +422,24 @@ impl TypeContext<'_> {
                 self.require(&self.signature.result, ty)
             }
             Stmt::ReturnUnit(_) => self.require(&self.signature.result, ValueType::Unit),
+            Stmt::Break(value, _) => {
+                let expected = self
+                    .loops
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| self.invalid("break outside a loop"))?;
+                let actual = self.expr(value)?;
+                self.require(&expected, actual)
+            }
+            Stmt::Continue(_) if !self.loops.is_empty() => Ok(()),
+            Stmt::Continue(_) => Err(self.invalid("continue outside a loop")),
         }
     }
 
     fn integer(&mut self, expr: &Expr) -> Result<ValueType, ProgramValidationError> {
         let ty = self.expr(expr)?;
         match ty {
-            ValueType::I32 | ValueType::I64 => Ok(ty),
+            ty if ty.is_integer() => Ok(ty),
             ValueType::Bool => Err(ProgramValidationError::ConditionUsedAsValue {
                 function: self.function.into(),
             }),
@@ -435,7 +462,8 @@ impl TypeContext<'_> {
     pub(crate) fn expr(&mut self, expr: &Expr) -> Result<ValueType, ProgramValidationError> {
         match expr {
             Expr::IntLit(value, width, _) => {
-                if *width == IntWidth::I32 && i32::try_from(*value).is_err() {
+                let (min, max) = width.bounds();
+                if width.bits() < 64 && !(min..=max).contains(&i128::from(*value)) {
                     return Err(ProgramValidationError::ValueOutOfRange {
                         function: self.function.into(),
                         value: *value,
@@ -473,6 +501,67 @@ impl TypeContext<'_> {
             Expr::NotEqZero(inner, _) => {
                 self.integer(inner)?;
                 Ok(ValueType::Bool)
+            }
+            Expr::IntBinary(op, a, b, _) => {
+                let lhs = self.integer(a)?;
+                let rhs = self.integer(b)?;
+                if !op.shift() {
+                    self.require(&lhs, rhs)?;
+                }
+                Ok(if op.comparison() {
+                    ValueType::Bool
+                } else {
+                    lhs
+                })
+            }
+            Expr::Cast(value, width, _) => {
+                self.integer(value)?;
+                Ok((*width).into())
+            }
+            Expr::Tuple(fields, _) => {
+                let types = fields
+                    .iter()
+                    .map(|field| self.expr(field))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if types.len() < 2 || types.iter().any(|ty| matches!(ty, ValueType::Ref { .. })) {
+                    return Err(self.invalid("invalid tuple arity or reference stored in a tuple"));
+                }
+                Ok(ValueType::Tuple(types))
+            }
+            Expr::TupleField(base, index, _) => match self.expr(base)? {
+                ValueType::Tuple(fields) => fields
+                    .into_iter()
+                    .nth(*index)
+                    .ok_or_else(|| self.invalid(format!("tuple index {index} out of range"))),
+                _ => Err(self.invalid("positional field access requires a tuple")),
+            },
+            Expr::Try(value, _) => {
+                let ty = self.expr(value)?;
+                ty.try_success(&self.signature.result)
+                    .cloned()
+                    .ok_or_else(|| {
+                        self.invalid(format!(
+                            "'?' cannot propagate {ty:?} from a function returning {:?}",
+                            self.signature.result
+                        ))
+                    })
+            }
+            Expr::Loop {
+                condition,
+                body,
+                result,
+                ..
+            } => {
+                if let Some(condition) = condition {
+                    let condition = self.expr(condition)?;
+                    self.require(&ValueType::Bool, condition)?;
+                    self.require(&ValueType::Unit, result.clone())?;
+                }
+                self.loops.push(result.clone());
+                let checked = self.stmt(body, true);
+                self.loops.pop();
+                checked?;
+                Ok(result.clone())
             }
             Expr::BoolNot(inner, _) => {
                 let ty = self.expr(inner)?;
@@ -549,26 +638,15 @@ impl TypeContext<'_> {
                 Ok(ValueType::Struct(name.clone()))
             }
             Expr::Variant(name, index, args, _) => {
-                let variant = self
-                    .layouts
-                    .enums
-                    .get(name)
-                    .and_then(|variants| variants.get(*index))
-                    .cloned()
-                    .ok_or_else(|| {
-                        self.invalid(format!("unknown variant {index} of enum {name}"))
-                    })?;
-                if args.len() != variant.payload.len() {
-                    return Err(
-                        self.invalid(format!("wrong payload arity for {name}::{}", variant.name))
-                    );
-                }
-                for (expected, arg) in variant.payload.iter().zip(args) {
-                    let actual = self.expr(arg)?;
-                    self.require(expected, actual)?;
-                }
-                Ok(ValueType::Enum(name.clone()))
+                self.variant(ValueType::Enum(name.clone()), *index, args)
             }
+            Expr::PreludeVariant(
+                ty @ (ValueType::Option(_) | ValueType::Result(..)),
+                index,
+                args,
+                _,
+            ) => self.variant(ty.clone(), *index, args),
+            Expr::PreludeVariant(..) => Err(self.invalid("constructor requires a prelude enum")),
             Expr::Match(value, arms, _) => self.match_expr(value, arms),
             Expr::Field(base, field, _) => {
                 let ValueType::Struct(name) = self.expr(base)? else {
@@ -591,20 +669,43 @@ impl TypeContext<'_> {
             }
         }
     }
+
+    fn variant(
+        &mut self,
+        ty: ValueType,
+        index: usize,
+        args: &[Expr],
+    ) -> Result<ValueType, ProgramValidationError> {
+        let variant = self
+            .layouts
+            .variants(&ty)
+            .and_then(|variants| variants.get(index).cloned())
+            .ok_or_else(|| self.invalid(format!("unknown variant {index} of enum {ty:?}")))?;
+        if args.len() != variant.payload.len() {
+            return Err(self.invalid(format!("wrong payload arity for {ty:?}::{}", variant.name)));
+        }
+        for (expected, arg) in variant.payload.iter().zip(args) {
+            if matches!(expected, ValueType::Ref { .. }) {
+                return Err(self.invalid("reference stored in an enum"));
+            }
+            let actual = self.expr(arg)?;
+            self.require(expected, actual)?;
+        }
+        Ok(ty)
+    }
+
     fn match_expr(
         &mut self,
         value: &Expr,
         arms: &[MatchArm],
     ) -> Result<ValueType, ProgramValidationError> {
-        let ValueType::Enum(name) = self.expr(value)? else {
-            return Err(self.invalid("match requires an enum"));
-        };
+        let ty = self.expr(value)?;
+        let name = ty.named().map_or_else(|| format!("{ty:?}"), str::to_owned);
         let variants = self
             .layouts
-            .enums
-            .get(&name)
-            .cloned()
-            .ok_or_else(|| self.invalid(format!("unknown enum {name}")))?;
+            .variants(&ty)
+            .ok_or_else(|| self.invalid("match requires an enum"))?
+            .into_owned();
         let mut seen = BTreeSet::new();
         let mut wildcard = false;
         let mut result = None;

@@ -163,7 +163,9 @@ impl FunctionCode {
             Stmt::IfThen { .. }
             | Stmt::Eval { .. }
             | Stmt::ReturnUnit(_)
-            | Stmt::Fallthrough(_) => {
+            | Stmt::Fallthrough(_)
+            | Stmt::Break(..)
+            | Stmt::Continue(_) => {
                 unreachable!("validated scalar codegen subset")
             }
         }
@@ -231,7 +233,14 @@ impl FunctionCode {
                 self.expr(body);
                 self.pop_local(*local);
             }
-            Expr::IntLit(_, IntWidth::I64, _)
+            Expr::IntLit(..)
+            | Expr::IntBinary(..)
+            | Expr::Cast(..)
+            | Expr::Tuple(..)
+            | Expr::TupleField(..)
+            | Expr::PreludeVariant(..)
+            | Expr::Try(..)
+            | Expr::Loop { .. }
             | Expr::BoolLit(..)
             | Expr::BoolNot(..)
             | Expr::Unit(_)
@@ -261,7 +270,14 @@ fn count_expr_slots(expr: &Expr) -> Option<usize> {
         Expr::Let { value, body, .. } => {
             Some(1 + count_expr_slots(value)? + count_expr_slots(body)?)
         }
-        Expr::IntLit(_, IntWidth::I64, _)
+        Expr::IntLit(..)
+        | Expr::IntBinary(..)
+        | Expr::Cast(..)
+        | Expr::Tuple(..)
+        | Expr::TupleField(..)
+        | Expr::PreludeVariant(..)
+        | Expr::Try(..)
+        | Expr::Loop { .. }
         | Expr::BoolLit(..)
         | Expr::BoolNot(..)
         | Expr::Unit(_)
@@ -284,9 +300,12 @@ fn count_stmt_slots(stmt: &Stmt) -> Option<usize> {
             cond, then, els, ..
         } => Some(count_expr_slots(cond)? + count_stmt_slots(then)? + count_stmt_slots(els)?),
         Stmt::Return(value, _) => count_expr_slots(value),
-        Stmt::IfThen { .. } | Stmt::Eval { .. } | Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) => {
-            None
-        }
+        Stmt::IfThen { .. }
+        | Stmt::Eval { .. }
+        | Stmt::ReturnUnit(_)
+        | Stmt::Fallthrough(_)
+        | Stmt::Break(..)
+        | Stmt::Continue(_) => None,
     }
 }
 

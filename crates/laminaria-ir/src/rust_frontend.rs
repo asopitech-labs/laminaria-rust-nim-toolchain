@@ -23,6 +23,7 @@ use crate::types::{
 mod generics;
 mod modules;
 mod traits;
+mod values;
 
 pub use generics::{
     lower_rust_crates, lower_rust_graph, LoweredRustGraph, RustCrateSource, RustGraphModule,
@@ -741,6 +742,7 @@ fn lower_fact(
             .collect(),
         mutable_locals: BTreeSet::new(),
         next_local: 0,
+        loops: Vec::new(),
         names,
         types: crate::validate::TypeContext {
             function: symbol,
@@ -748,6 +750,7 @@ fn lower_fact(
             signatures: Cow::Borrowed(signatures),
             layouts: Cow::Borrowed(layouts),
             locals: BTreeMap::new(),
+            loops: Vec::new(),
         },
     };
     let body = lower_block(
@@ -1355,21 +1358,36 @@ fn lower_enum(item: &syn::ItemEnum, names: &Names) -> Result<Vec<EnumVariant>, V
 fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>> {
     match ty {
         Type::Tuple(tuple) if tuple.elems.is_empty() => Ok(ValueType::Unit),
+        Type::Tuple(tuple) if tuple.elems.len() >= 2 => tuple
+            .elems
+            .iter()
+            .map(|ty| lower_type(ty, names))
+            .collect::<Result<_, _>>()
+            .map(ValueType::Tuple),
         Type::Reference(reference) if reference.lifetime.is_none() => Ok(ValueType::reference(
             lower_type(&reference.elem, names)?,
             reference.mutability.is_some(),
         )),
         Type::Path(path) if path.qself.is_none() => {
+            if let Some(ident) = path.path.get_ident() {
+                if let Some(width) = IntWidth::from_name(&ident.to_string()) {
+                    return Ok(width.into());
+                }
+                if ident == "bool" {
+                    return Ok(ValueType::Bool);
+                }
+            }
+            if let Some((kind, args)) = values::prelude_type(&path.path, names)? {
+                let args = args
+                    .into_iter()
+                    .map(|ty| lower_type(ty, names))
+                    .collect::<Result<_, _>>()?;
+                return Ok(kind.concrete(args));
+            }
             if let Some(ty) = generics::concrete_type_path(&path.path, names)? {
                 return Ok(ty);
             }
-            let name = path_name(&path.path)?;
-            match name.as_str() {
-                "i32" => Ok(ValueType::I32),
-                "i64" => Ok(ValueType::I64),
-                "bool" => Ok(ValueType::Bool),
-                _ => names.ty(&name, ty.span()),
-            }
+            names.ty(&path_name(&path.path)?, ty.span())
         }
         _ => Err(vec![unsupported(
             "type outside the owned value subset",
@@ -1481,6 +1499,12 @@ struct Ctx<'a> {
     mutable_locals: BTreeSet<LocalId>,
     names: &'a Names<'a>,
     types: crate::validate::TypeContext<'a>,
+    loops: Vec<LoopContext>,
+}
+
+struct LoopContext {
+    conditional: bool,
+    result: Option<ValueType>,
 }
 
 impl Ctx<'_> {
@@ -1489,6 +1513,9 @@ impl Ctx<'_> {
     }
 
     fn load_layout(&mut self, ty: &ValueType, span: Span) -> Result<(), Vec<LoweringError>> {
+        for child in ty.referent().structural_children() {
+            self.load_layout(child, span)?;
+        }
         if let (Some(graph), Some(id)) = (self.names.graph, ty.referent().named()) {
             if !self.types.layouts.structs.contains_key(id)
                 && !self.types.layouts.enums.contains_key(id)
@@ -1497,6 +1524,12 @@ impl Ctx<'_> {
             }
         }
         Ok(())
+    }
+
+    fn fresh_local(&mut self) -> LocalId {
+        let id = LocalId(self.next_local);
+        self.next_local += 1;
+        id
     }
 
     fn signature(&mut self, symbol: &str, span: Span) -> Result<FnSignature, Vec<LoweringError>> {
@@ -1612,14 +1645,150 @@ impl<'a> BlockEnd<'a> {
 
 enum Prefix {
     Let {
-        name: String,
-        previous: Option<LocalId>,
+        binding: Option<(String, Option<LocalId>)>,
         id: LocalId,
         value: Expr,
         provenance: Provenance,
     },
     Eval(Expr, Provenance),
     If(Branches),
+}
+
+fn lower_binding(
+    pat: &Pat,
+    value: Expr,
+    ty: ValueType,
+    origin: Option<String>,
+    prefixes: &mut Vec<Prefix>,
+    seen: &mut BTreeSet<String>,
+    ctx: &mut Ctx,
+) -> Result<(), Vec<LoweringError>> {
+    let provenance = ctx.prov(pat.span());
+    match pat {
+        Pat::Wild(_) => prefixes.push(Prefix::Eval(value, provenance)),
+        Pat::Tuple(pattern) => {
+            let ValueType::Tuple(fields) = ty else {
+                return Err(vec![unsupported_shape(
+                    "tuple pattern requires a tuple",
+                    pat.span(),
+                )]);
+            };
+            if pattern.elems.len() != fields.len() {
+                return Err(vec![unsupported_shape(
+                    "tuple pattern arity mismatch",
+                    pat.span(),
+                )]);
+            }
+            let id = ctx.fresh_local();
+            let base = Expr::Local(id, provenance.clone());
+            prefixes.push(Prefix::Let {
+                binding: None,
+                id,
+                value,
+                provenance,
+            });
+            for (index, (pat, ty)) in pattern.elems.iter().zip(fields).enumerate() {
+                let field = Expr::TupleField(Box::new(base.clone()), index, ctx.prov(pat.span()));
+                lower_binding(pat, field, ty, None, prefixes, seen, ctx)?;
+            }
+        }
+        _ => {
+            let name = binding_name(pat)?;
+            if !seen.insert(name.clone()) {
+                return Err(vec![unsupported_shape(
+                    format!("duplicate binding '{name}'"),
+                    pat.span(),
+                )]);
+            }
+            let id = ctx.fresh_local();
+            if let Some(origin) = origin {
+                ctx.local_origins.insert(id, origin);
+            }
+            let previous = ctx.locals.insert(name.clone(), id);
+            ctx.types.locals.insert(id, ty);
+            if mutable_binding(pat) {
+                ctx.mutable_locals.insert(id);
+            }
+            prefixes.push(Prefix::Let {
+                binding: Some((name, previous)),
+                id,
+                value,
+                provenance,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn lower_break(expr: &syn::ExprBreak, ctx: &mut Ctx) -> Result<Stmt, Vec<LoweringError>> {
+    let span = expr.span();
+    if expr.label.is_some() {
+        return Err(vec![unsupported("labeled break", span)]);
+    }
+    let frame = ctx
+        .loops
+        .last()
+        .ok_or_else(|| vec![unsupported_shape("break outside a loop", span)])?;
+    if frame.conditional && expr.expr.is_some() {
+        return Err(vec![unsupported_shape(
+            "while cannot break with a value",
+            span,
+        )]);
+    }
+    let expected = frame.result.clone();
+    let provenance = ctx.prov(span);
+    let value = match &expr.expr {
+        Some(value) => lower_expr(value, ctx, expected.as_ref())?,
+        None => Expr::Unit(provenance.clone()),
+    };
+    let actual = ctx.type_of(&value, span)?;
+    if expected.as_ref().is_some_and(|ty| *ty != actual) {
+        return Err(vec![unsupported_shape(
+            format!(
+                "loop break value has type {actual:?}, expected {:?}",
+                expected.unwrap()
+            ),
+            span,
+        )]);
+    }
+    ctx.loops.last_mut().unwrap().result = Some(actual);
+    Ok(Stmt::Break(value, provenance))
+}
+
+fn lower_loop(
+    condition: Option<&SynExpr>,
+    body: &Block,
+    label: Option<&syn::Label>,
+    ctx: &mut Ctx,
+    expected: Option<&ValueType>,
+    span: Span,
+) -> Result<Expr, Vec<LoweringError>> {
+    if label.is_some() {
+        return Err(vec![unsupported("labeled loop", span)]);
+    }
+    let condition = condition
+        .map(|expr| -> Result<_, Vec<LoweringError>> {
+            let flag = lower_expr(expr, ctx, Some(&ValueType::Bool))?;
+            ctx.require_type(&ValueType::Bool, &flag, expr.span())?;
+            Ok(Box::new(flag))
+        })
+        .transpose()?;
+    ctx.loops.push(LoopContext {
+        conditional: condition.is_some(),
+        result: if condition.is_some() {
+            Some(ValueType::Unit)
+        } else {
+            expected.cloned()
+        },
+    });
+    let body = lower_block(body, ctx, BlockEnd::Branch);
+    let result = ctx.loops.pop().unwrap().result.unwrap_or(ValueType::Unit);
+    Ok(Expr::Loop {
+        condition,
+        body: Box::new(body?),
+        result,
+        provenance: ctx.prov(span),
+    })
 }
 
 fn lower_block(
@@ -1643,7 +1812,6 @@ fn lower_block(
                 if let Some(ty) = &annotation {
                     ctx.load_layout(ty, local.span())?;
                 }
-                let name = binding_name(pat)?;
                 let init = local.init.as_ref().ok_or_else(|| {
                     vec![unsupported_shape(
                         "let binding with no initializer",
@@ -1662,27 +1830,44 @@ fn lower_block(
                             vec![unsupported_shape(error.to_string(), local.span())]
                         })?;
                 }
-                let id = LocalId(ctx.next_local);
-                ctx.next_local += 1;
                 let origin = match &local.pat {
                     Pat::Type(typed) => traits::type_parameter(&typed.ty, ctx.names),
                     _ => ctx.type_parameter(&value).map(str::to_owned),
                 };
-                if let Some(origin) = origin {
-                    ctx.local_origins.insert(id, origin);
-                }
-                let previous = ctx.locals.insert(name.clone(), id);
-                ctx.types.locals.insert(id, ty);
-                if mutable_binding(pat) {
-                    ctx.mutable_locals.insert(id);
-                }
-                prefixes.push(Prefix::Let {
-                    name,
-                    previous,
-                    id,
+                lower_binding(
+                    pat,
                     value,
-                    provenance: ctx.prov(local.span()),
-                });
+                    ty,
+                    origin,
+                    &mut prefixes,
+                    &mut BTreeSet::new(),
+                    ctx,
+                )?;
+            }
+            SynStmt::Expr(SynExpr::Break(expr), _) => {
+                let stmt = lower_break(expr, ctx)?;
+                if !last || matches!(end, BlockEnd::Value(_)) {
+                    return Err(vec![unsupported(
+                        "break followed by more code in the same block",
+                        expr.span(),
+                    )]);
+                }
+                tail = Some(stmt);
+            }
+            SynStmt::Expr(SynExpr::Continue(expr), _) => {
+                if ctx.loops.is_empty() {
+                    return Err(vec![unsupported_shape(
+                        "continue outside a loop",
+                        expr.span(),
+                    )]);
+                }
+                if expr.label.is_some() || !last || matches!(end, BlockEnd::Value(_)) {
+                    return Err(vec![unsupported(
+                        "labeled continue or continue followed by more code in the same block",
+                        expr.span(),
+                    )]);
+                }
+                tail = Some(Stmt::Continue(ctx.prov(expr.span())));
             }
             SynStmt::Expr(SynExpr::Return(ret), _) => {
                 if matches!(end, BlockEnd::Value(_)) {
@@ -1724,9 +1909,15 @@ fn lower_block(
                     }
                 });
             }
-            SynStmt::Expr(expr @ SynExpr::Match(_), None) => {
-                let value = lower_expr(expr, ctx, Some(&ValueType::Unit))?;
-                ctx.require_type(&ValueType::Unit, &value, expr.span())?;
+            SynStmt::Expr(
+                expr @ (SynExpr::Match(_) | SynExpr::Loop(_) | SynExpr::While(_)),
+                None,
+            ) => {
+                let expected = (!matches!(expr, SynExpr::Loop(_))).then_some(&ValueType::Unit);
+                let value = lower_expr(expr, ctx, expected)?;
+                if let Some(expected) = expected {
+                    ctx.require_type(expected, &value, expr.span())?;
+                }
                 prefixes.push(Prefix::Eval(value, ctx.prov(expr.span())));
             }
             SynStmt::Expr(expr, Some(_)) => {
@@ -1750,13 +1941,14 @@ fn lower_block(
     for prefix in prefixes.into_iter().rev() {
         body = match prefix {
             Prefix::Let {
-                name,
-                previous,
+                binding,
                 id,
                 value,
                 provenance,
             } => {
-                ctx.restore_local(name, id, previous);
+                if let Some((name, previous)) = binding {
+                    ctx.restore_local(name, id, previous);
+                }
                 Stmt::Let {
                     local: id,
                     value,
@@ -1839,33 +2031,36 @@ fn integer_literal(
     provenance: Provenance,
     span: Span,
 ) -> Result<Expr, Vec<LoweringError>> {
-    let width = match lit.suffix() {
-        "i64" => IntWidth::I64,
-        "i32" => IntWidth::I32,
-        "" if expected == Some(&ValueType::I64) => IntWidth::I64,
-        "" => IntWidth::I32,
-        _ => {
-            return Err(vec![unsupported(
-                "integer literal suffix outside i32/i64",
+    let width = if lit.suffix().is_empty() {
+        expected
+            .and_then(ValueType::integer)
+            .unwrap_or(IntWidth::I32)
+    } else {
+        IntWidth::from_name(lit.suffix()).ok_or_else(|| {
+            vec![unsupported(
+                "integer literal suffix outside the owned integer types",
                 span,
-            )])
-        }
+            )]
+        })?
     };
+    if negate && !width.signed() {
+        return Err(vec![unsupported_shape(
+            "negative unsigned integer literal",
+            span,
+        )]);
+    }
     let digits = lit
         .base10_parse::<i128>()
         .map_err(|error| vec![unsupported_shape(format!("integer literal: {error}"), span)])?;
     let value = if negate { -digits } else { digits };
-    let range_error = || {
-        vec![unsupported_shape(
+    let (min, max) = width.bounds();
+    if !(min..=max).contains(&value) {
+        return Err(vec![unsupported_shape(
             format!("integer literal {value} does not fit in {width:?}"),
             span,
-        )]
-    };
-    let value = i64::try_from(value).map_err(|_| range_error())?;
-    if width == IntWidth::I32 && i32::try_from(value).is_err() {
-        return Err(range_error());
+        )]);
     }
-    Ok(Expr::IntLit(value, width, provenance))
+    Ok(Expr::IntLit(value as i64, width, provenance))
 }
 
 fn lower_expr(
@@ -1887,6 +2082,19 @@ fn lower_expr(
             )]),
         },
         SynExpr::Tuple(tuple) if tuple.elems.is_empty() => Ok(Expr::Unit(provenance)),
+        SynExpr::Tuple(tuple) if tuple.elems.len() >= 2 => {
+            let types = match expected {
+                Some(ValueType::Tuple(fields)) => fields.as_slice(),
+                _ => &[],
+            };
+            let fields = tuple
+                .elems
+                .iter()
+                .enumerate()
+                .map(|(i, expr)| lower_expr(expr, ctx, types.get(i)))
+                .collect::<Result<_, _>>()?;
+            Ok(Expr::Tuple(fields, provenance))
+        }
         SynExpr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
             if let SynExpr::Lit(lit) = unary.expr.as_ref() {
                 if let Lit::Int(lit) = &lit.lit {
@@ -1923,47 +2131,40 @@ fn lower_expr(
             let value = lower_expr(&assign.right, ctx, Some(&ty))?;
             Ok(Expr::Assign(Box::new(place), Box::new(value), provenance))
         }
-        SynExpr::Binary(bin) if matches!(bin.op, BinOp::Eq(_) | BinOp::Ne(_)) => {
-            let zero = |expr: &SynExpr| match expr {
-                SynExpr::Lit(lit) => match &lit.lit {
-                    Lit::Int(int) if int.base10_digits() == "0" => Some(int.suffix().to_owned()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let (inner, suffix) = if let Some(suffix) = zero(&bin.right) {
-                (&bin.left, suffix)
-            } else if let Some(suffix) = zero(&bin.left) {
-                (&bin.right, suffix)
-            } else {
-                return Err(vec![unsupported_shape(
-                    "comparison must use a literal zero",
-                    span,
-                )]);
-            };
-            let ty = match suffix.as_str() {
-                "" => None,
-                "i32" => Some(ValueType::I32),
-                "i64" => Some(ValueType::I64),
-                _ => {
-                    return Err(vec![unsupported(
-                        "comparison against a non-i32/i64 literal",
-                        span,
-                    )])
-                }
-            };
-            let inner = lower_expr(inner, ctx, ty.as_ref())?;
-            if let Some(ty) = ty {
-                ctx.require_type(&ty, &inner, span)?;
-            }
-            let nonzero = Expr::NotEqZero(Box::new(inner), provenance.clone());
-            Ok(if matches!(bin.op, BinOp::Eq(_)) {
-                Expr::BoolNot(Box::new(nonzero), provenance)
-            } else {
-                nonzero
-            })
+        SynExpr::Binary(bin) => values::binary(bin, ctx, expected),
+        SynExpr::Cast(cast) => {
+            let ty = lower_type(&cast.ty, ctx.names)?;
+            let width = ty.integer().ok_or_else(|| {
+                vec![unsupported_shape(
+                    "as cast requires an integer destination",
+                    cast.ty.span(),
+                )]
+            })?;
+            let value = lower_expr(&cast.expr, ctx, None)?;
+            Ok(Expr::Cast(Box::new(value), width, provenance))
+        }
+        SynExpr::Loop(expr) => {
+            lower_loop(None, &expr.body, expr.label.as_ref(), ctx, expected, span)
+        }
+        SynExpr::While(expr) => lower_loop(
+            Some(&expr.cond),
+            &expr.body,
+            expr.label.as_ref(),
+            ctx,
+            expected,
+            span,
+        ),
+        SynExpr::Try(expr) => {
+            let value = lower_expr(&expr.expr, ctx, None)?;
+            let result = Expr::Try(Box::new(value), provenance);
+            ctx.type_of(&result, span)?;
+            Ok(result)
         }
         SynExpr::Path(path) if path.qself.is_none() => {
+            if let Some(value) = values::constructor(&path.path, None, ctx, expected, &provenance)?
+            {
+                return Ok(value);
+            }
             let name = path_name(&path.path)?;
             if let Some(local) = ctx.locals.get(&name) {
                 Ok(Expr::Local(*local, provenance))
@@ -2092,6 +2293,11 @@ fn lower_expr(
             if path.qself.is_some() {
                 return Err(vec![unsupported("call with a qualified self type", span)]);
             }
+            if let Some(value) =
+                values::constructor(&path.path, Some(&call.args), ctx, expected, &provenance)?
+            {
+                return Ok(value);
+            }
             if let Some(call) =
                 generics::call(&path.path, &call.args, ctx, expected, &provenance, span)?
             {
@@ -2161,15 +2367,19 @@ fn lower_expr(
             Ok(Expr::Struct(name, fields, provenance))
         }
         SynExpr::Field(field) => {
-            let syn::Member::Named(ident) = &field.member else {
-                return Err(vec![unsupported("unnamed field access", span)]);
-            };
-            let field_name = ident.to_string();
             let mut base = lower_expr(&field.base, ctx, None)?;
             let ty = ctx.type_of(&base, field.base.span())?;
             if matches!(ty, ValueType::Ref { .. }) {
                 base = Expr::Deref(Box::new(base), provenance.clone());
             }
+            let field_name = match &field.member {
+                syn::Member::Unnamed(index) => {
+                    let expr = Expr::TupleField(Box::new(base), index.index as usize, provenance);
+                    ctx.type_of(&expr, span)?;
+                    return Ok(expr);
+                }
+                syn::Member::Named(ident) => ident.to_string(),
+            };
             let ValueType::Struct(name) = ty.referent() else {
                 return Err(vec![unsupported_shape(
                     "field access requires a struct",
@@ -2325,7 +2535,13 @@ fn lower_match(
     expected: Option<&ValueType>,
 ) -> Result<Expr, Vec<LoweringError>> {
     let value = lower_expr(&expr.expr, ctx, None)?;
-    let ValueType::Enum(enum_name) = ctx.type_of(&value, expr.expr.span())? else {
+    let enum_type = ctx.type_of(&value, expr.expr.span())?;
+    let Some(variants) = ctx
+        .types
+        .layouts
+        .variants(&enum_type)
+        .map(|v| v.into_owned())
+    else {
         return Err(vec![unsupported_shape(
             "match requires an enum",
             expr.expr.span(),
@@ -2343,22 +2559,39 @@ fn lower_match(
             Pat::Wild(_) => MatchPattern::Wildcard,
             pat => {
                 let (path, subpatterns) = match pat {
-                    Pat::Path(path) if path.qself.is_none() => (&path.path, None),
-                    Pat::TupleStruct(pat) if pat.qself.is_none() => (&pat.path, Some(&pat.elems)),
+                    Pat::Path(path) if path.qself.is_none() => (path.path.clone(), None),
+                    Pat::TupleStruct(pat) if pat.qself.is_none() => {
+                        (pat.path.clone(), Some(&pat.elems))
+                    }
+                    Pat::Ident(pat)
+                        if pat.by_ref.is_none()
+                            && pat.mutability.is_none()
+                            && pat.subpat.is_none()
+                            && matches!(enum_type, ValueType::Option(_))
+                            && pat.ident == "None" =>
+                    {
+                        (syn::Path::from(pat.ident.clone()), None)
+                    }
                     _ => return Err(vec![unsupported("match arm pattern", span)]),
                 };
-                let (name, index, variant) = variant_path(&path_name(path)?, ctx, span)?;
-                if name != enum_name {
-                    return Err(vec![unsupported_shape(
-                        format!("expected a variant of '{enum_name}', got '{name}'"),
-                        span,
-                    )]);
-                }
+                let (index, variant) =
+                    if let Some(index) = values::pattern_variant(&path, &enum_type, ctx)? {
+                        (index, variants[index].clone())
+                    } else {
+                        let (name, index, variant) = variant_path(&path_name(&path)?, ctx, span)?;
+                        if enum_type != ValueType::Enum(name.clone()) {
+                            return Err(vec![unsupported_shape(
+                                format!("expected a variant of '{enum_type:?}', got '{name}'"),
+                                span,
+                            )]);
+                        }
+                        (index, variant)
+                    };
                 if variant.payload.is_empty() != subpatterns.is_none()
                     || variant.payload.len() != subpatterns.map_or(0, |pats| pats.len())
                 {
                     return Err(vec![unsupported_shape(
-                        format!("wrong pattern shape for '{name}::{}'", variant.name),
+                        format!("wrong pattern shape for '{enum_type:?}::{}'", variant.name),
                         span,
                     )]);
                 }
@@ -2518,10 +2751,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_while_loop_as_unsupported() {
+    fn rejects_a_non_boolean_while_condition() {
         let source = r#"
             fn f(a: i32) -> i32 {
-                while a > 0 {}
+                while a {}
                 a
             }
         "#;
@@ -2815,8 +3048,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_non_identifier_let_pattern() {
-        let source = "fn f() -> i32 { let (a, b) = (1, 2); a }";
+    fn rejects_a_tuple_pattern_with_mismatched_arity() {
+        let source = "fn f() -> i32 { let (a, b) = (1, 2, 3); a }";
         assert!(lower_rust_source(&path(), source, &["f"]).is_err());
     }
 

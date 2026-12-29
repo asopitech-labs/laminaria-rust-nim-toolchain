@@ -2092,6 +2092,77 @@ fn write_workspace_file(root: &Path, path: &str, source: &str) {
     fs::write(file, source).unwrap();
 }
 
+fn write_phase_2_3e_workspace(fixture: &Fixture, units: &[(&str, &[&str], &str)]) {
+    let mut workspace = String::from("[workspace]\nmembers = [");
+    for (index, (unit, dependencies, source)) in units.iter().enumerate() {
+        if index != 0 {
+            workspace.push_str(", ");
+        }
+        workspace.push_str(&format!("'{unit}'"));
+        let mut manifest = format!("[package]\nname = '{unit}'\n[dependencies]\n");
+        for dependency in *dependencies {
+            manifest.push_str(&format!("{dependency} = {{ path = '../{dependency}' }}\n"));
+        }
+        let root = if *unit == "app" { "main" } else { "lib" };
+        write_workspace_file(&fixture.root, &format!("{unit}/Cargo.toml"), &manifest);
+        write_workspace_file(&fixture.root, &format!("{unit}/src/{root}.rs"), source);
+    }
+    workspace.push_str("]\n");
+    write_workspace_file(&fixture.root, "Cargo.toml", &workspace);
+}
+
+fn interpret_phase_2_3e_workspace(fixture: &Fixture, units: &[(&str, &[&str], &str)]) -> i32 {
+    use laminaria_ir::interpreter::{eval_typed_function, Value};
+    use laminaria_ir::rust_frontend::{lower_rust_crates, RustCrateSource};
+    use laminaria_ir::types::Program;
+
+    let paths = units
+        .iter()
+        .map(|(name, _, _)| {
+            let file = if *name == "app" { "main" } else { "lib" };
+            fixture.root.join(format!("{name}/src/{file}.rs"))
+        })
+        .collect::<Vec<_>>();
+    let dependencies = units
+        .iter()
+        .map(|(_, deps, _)| deps.iter().map(|dep| (*dep, *dep)).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let sources = units
+        .iter()
+        .zip(paths.iter().zip(&dependencies))
+        .map(|((name, _, _), (root, dependencies))| RustCrateSource {
+            name,
+            root,
+            dependencies,
+            entry_point: *name == "app",
+        })
+        .collect::<Vec<_>>();
+    let graph = lower_rust_crates(&sources, &format!("{}-linux", std::env::consts::ARCH)).unwrap();
+    let mut program = Program::default();
+    for module in graph
+        .units
+        .into_iter()
+        .map(|(_, module)| module)
+        .chain(graph.instances.into_values())
+    {
+        program.functions.extend(module.program.functions);
+        program
+            .layouts
+            .structs
+            .extend(module.program.layouts.structs);
+        program.layouts.enums.extend(module.program.layouts.enums);
+        program
+            .layouts
+            .private
+            .extend(module.program.layouts.private);
+    }
+    let outcome = eval_typed_function(&program, "main", &[]).unwrap();
+    let Value::I32(value) = outcome.value else {
+        panic!("unexpected main result {:?}", outcome.value);
+    };
+    value
+}
+
 fn run_with_native_tools_only(test: &str) -> bool {
     const CHILD: &str = "LAMINARIA_LLVM_ONLY_TEST";
     if std::env::var(CHILD).as_deref() == Ok(test) {
@@ -2116,6 +2187,186 @@ fn run_with_native_tools_only(test: &str) -> bool {
         String::from_utf8_lossy(&output.stderr)
     );
     true
+}
+
+#[test]
+fn llvm_ir_backend_integer_casts_and_nested_loop_workspace() {
+    if run_with_native_tools_only("llvm_ir_backend_integer_casts_and_nested_loop_workspace") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        pub fn score(input: u64, divisor: u64) -> usize {
+            let quotient = input / divisor;
+            let remainder = input % divisor;
+            let byte = quotient as u8;
+            let bits = ((byte >> 1u8) as u32 | 2) ^ 2;
+            let signed = ((input as i64) >> 63u32) as isize;
+            let left = (1usize << 63) & input as usize;
+            let signed_div = -17isize / 4;
+            let signed_rem = -17isize % 4;
+            if input <= 0x7fff_ffff_ffff_ffff { return 240; }
+            if signed >= 0 { return 241; }
+            if signed_div != -4 { return 242; }
+            if signed_rem != -1 { return 243; }
+            if left != 0x8000_0000_0000_0000 { return 244; }
+            if input as i64 as u64 != input { return 245; }
+            if (-1i32 as i64) != -1 { return 246; }
+            if byte as u32 != 129 { return 247; }
+
+            let mut i = 0usize;
+            let mut total = 0usize;
+            while i < 5 {
+                i += 1;
+                if i == 2 { continue; }
+                let mut attempts = 0;
+                let delta = loop {
+                    attempts += 1;
+                    if attempts == 1 { continue; }
+                    break i;
+                };
+                total += delta;
+            }
+            total + bits as usize + remainder as usize + bias()
+        }
+        fn bias() -> usize { 1 }
+        pub fn early(flag: bool) -> i32 {
+            loop {
+                while flag { return 3; }
+                break 4;
+            }
+        }
+    "#;
+    let app = r#"
+        fn main() -> i32 {
+            core::score(0x8000_0000_0000_0103, 2) as i32 + core::early(true) + core::early(false)
+        }
+    "#;
+    let units: &[(&str, &[&str], &str)] = &[("core", &[], core), ("app", &["core"], app)];
+    write_phase_2_3e_workspace(&fixture, units);
+    let mut handoff = fixture.handoff();
+    let manifest = fixture.root.join("Cargo.toml");
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    // The loop sums 1 + 3 + 4 + 5. The truncated quotient contributes
+    // 129 >> 1, the remainder and bias contribute one each, and early adds 3 + 4.
+    assert_eq!(interpret_phase_2_3e_workspace(&fixture, units), 86);
+    assert_eq!(exit_code(&first.executable), 86);
+    fixture.assert_calls(2, 1);
+
+    let changed = core.replace("fn bias() -> usize { 1 }", "fn bias() -> usize { 3 }");
+    write_workspace_file(&fixture.root, "core/src/lib.rs", &changed);
+    let rebuild = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(rebuild.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(rebuild.llvm_invocations, 0);
+    assert!(rebuild.relinked);
+    assert_eq!(interpret_phase_2_3e_workspace(&fixture, units), 88);
+    assert_eq!(exit_code(&rebuild.executable), 88);
+    fixture.assert_calls(1, 1);
+
+    for (invalid, expected) in [
+        ("fn main() -> i32 { break 1; }", "break outside a loop"),
+        ("fn main() { continue; }", "continue outside a loop"),
+        (
+            "fn main() -> i32 { let x = loop { if true { break 3u8; } break 4i32; }; x as i32 }",
+            "loop break value",
+        ),
+        (
+            "fn main() { while true { break 1; } }",
+            "while cannot break with a value",
+        ),
+    ] {
+        write_workspace_file(&fixture.root, "app/src/main.rs", invalid);
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_prelude_tuples_try_and_single_owner_workspace() {
+    if run_with_native_tools_only("llvm_ir_backend_prelude_tuples_try_and_single_owner_workspace") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        pub fn pair(flag: bool) -> Result<(u64, u32), u8> {
+            if flag { Result::Ok((256, 7)) } else { Err(19) }
+        }
+        pub fn checked_map<T, E>(input: Result<T, E>) -> Result<T, E> {
+            let value = input?;
+            Ok(value)
+        }
+        pub fn pass(value: Option<(u64, u32)>) -> Option<(u64, u32)> { value }
+    "#;
+    let left = r#"
+        pub fn run(flag: bool) -> Result<(u64, u32), u8> {
+            loop {
+                let (a, b) = core::checked_map(core::pair(flag))?;
+                break Ok((a + 1, b + 2));
+            }
+        }
+        pub fn maybe(input: Option<(u64, u32)>) -> Option<u32> {
+            let pair = core::pass(input)?;
+            Option::Some(pair.1)
+        }
+    "#;
+    let right = r#"
+        pub fn run(flag: bool) -> Result<u32, u8> {
+            let pair = core::checked_map::<(u64, u32), u8>(core::pair(flag))?;
+            Ok(pair.1)
+        }
+    "#;
+    let app = r#"
+        fn main() -> i32 {
+            let left_ok = match left::run(true) { Ok(pair) => pair.0 as u8 as i32 + pair.1 as i32, Err(_) => 80 };
+            let left_err = match left::run(false) { Ok(_) => 80, Err(code) => code as i32 };
+            let right_ok = match right::run(true) { Ok(value) => value as i32, Err(_) => 80 };
+            let right_err = match right::run(false) { Ok(_) => 80, Err(code) => code as i32 };
+            let some = match left::maybe(Some((0, 11))) { Some(value) => value as i32, None => 80 };
+            let none = match left::maybe(None) { Some(_) => 80, Option::None => 3 };
+            left_ok + left_err + right_ok + right_err + some + none
+        }
+    "#;
+    let units: &[(&str, &[&str], &str)] = &[
+        ("core", &[], core),
+        ("left", &["core"], left),
+        ("right", &["core"], right),
+        ("app", &["left", "right"], app),
+    ];
+    write_phase_2_3e_workspace(&fixture, units);
+    let mut handoff = fixture.handoff();
+    let manifest = fixture.root.join("Cargo.toml");
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(first.llvm_invocations, 1);
+    assert_eq!(first.instantiations.len(), 1);
+    let key = first.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "core::checked_map");
+    assert_eq!(key.type_arguments, ["(u64,u32)", "u8"]);
+    assert_eq!(interpret_phase_2_3e_workspace(&fixture, units), 69);
+    assert_eq!(exit_code(&first.executable), 69);
+    fixture.assert_calls(5, 1);
+    let reused = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(reused.llvm_invocations, 0);
+    assert!(!reused.relinked);
+    fixture.assert_calls(0, 0);
+
+    for invalid in [
+        "pub fn invalid() -> Option<u64> { let p = pair(true)?; Some(p.0) }",
+        "pub fn invalid() -> Result<u64, u32> { let p = pair(true)?; Ok(p.0) }",
+        "pub fn invalid(p: Option<u64>) -> Result<u64, u8> { Ok(p?) }",
+    ] {
+        write_workspace_file(
+            &fixture.root,
+            "core/src/lib.rs",
+            &format!("{core}\n{invalid}"),
+        );
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(
+            error.to_string().contains("'?' cannot propagate"),
+            "{error}"
+        );
+        fixture.assert_calls(0, 0);
+    }
 }
 
 #[test]

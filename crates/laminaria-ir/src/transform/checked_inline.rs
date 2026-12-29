@@ -5,7 +5,7 @@
 //! `transform`'s own module doc comment for how this compares against
 //! [`super::anf_insert::anf_insert`].
 
-use crate::types::{expr_contains_call, Program};
+use crate::types::{Expr, IntOp, Program};
 
 use super::{
     alpha_rename_for_one_graft, as_simple_return_expr, count_param_occurrences, initial_next_local,
@@ -68,7 +68,22 @@ pub fn checked_inline(
         let mut evaluation_order = Vec::new();
         param_evaluation_order(&callee_body, &mut evaluation_order);
         let effectful_indices: Vec<usize> = (0..param_count)
-            .filter(|&i| expr_contains_call(&args[i]))
+            .filter(|&i| {
+                let mut effect = false;
+                args[i].walk(&mut |expr| {
+                    effect |= matches!(
+                        expr,
+                        Expr::Call(..)
+                            | Expr::Try(..)
+                            | Expr::Loop { .. }
+                            | Expr::IntBinary(
+                                IntOp::Div | IntOp::Rem | IntOp::Shl | IntOp::Shr,
+                                ..
+                            )
+                    );
+                });
+                effect
+            })
             .collect();
 
         for &i in &effectful_indices {

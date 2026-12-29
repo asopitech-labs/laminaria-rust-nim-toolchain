@@ -5,7 +5,8 @@ use std::fmt::Write;
 use std::io;
 
 use crate::types::{
-    Expr, FnId, FnSignature, LocalId, MatchArm, MatchPattern, Program, Stmt, TypeLayouts, ValueType,
+    Expr, FnId, FnSignature, IntOp, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt,
+    TypeLayouts, ValueType,
 };
 use crate::validate::validate_module;
 
@@ -80,6 +81,7 @@ impl LoweredModule {
             )
             .unwrap();
         }
+        let mut needs_trap = false;
         for (name, fact) in &self.program.functions {
             let exported = self.exports.contains(name);
             let is_entry = name == "main" && exported;
@@ -99,6 +101,7 @@ impl LoweredModule {
                 symbol(name, exported)
             )
             .unwrap();
+            let entry_start = output.len();
             let mut addressed_params = BTreeSet::new();
             let mut addressed_locals = BTreeSet::new();
             fact.body.walk_exprs(&mut |expr| {
@@ -129,6 +132,9 @@ impl LoweredModule {
                 layouts: &self.program.layouts,
                 external_main: entry,
                 is_entry,
+                allocations: String::new(),
+                loops: Vec::new(),
+                needs_trap: &mut needs_trap,
             };
             for index in addressed_params {
                 let arg = function.param(index);
@@ -136,10 +142,15 @@ impl LoweredModule {
                 function.param_slots.insert(index, slot);
             }
             function.stmt(&fact.body, None);
+            let allocations = std::mem::take(&mut function.allocations);
+            output.insert_str(entry_start, &allocations);
             output.push_str(
                 "}
 ",
             );
+        }
+        if needs_trap {
+            output.push_str("\ndeclare void @llvm.trap()\n");
         }
         Ok(output)
     }
@@ -178,14 +189,26 @@ fn symbol(name: &str, external: bool) -> String {
 }
 
 fn llvm_type(ty: &ValueType) -> String {
+    if let Some(width) = ty.integer() {
+        return format!("i{}", width.bits());
+    }
     match ty {
-        ValueType::I32 => "i32".into(),
-        ValueType::I64 => "i64".into(),
         ValueType::Bool => "i1".into(),
         ValueType::Unit => "{}".into(),
         ValueType::Struct(name) => struct_type(name),
         ValueType::Enum(name) => enum_type(name),
         ValueType::Ref { target, .. } => format!("{}*", llvm_type(target)),
+        ValueType::Tuple(fields) => format!(
+            "{{ {} }}",
+            fields.iter().map(llvm_type).collect::<Vec<_>>().join(", ")
+        ),
+        ValueType::Option(inner) => format!("{{ i32, {{ {} }}, {{}} }}", llvm_type(inner)),
+        ValueType::Result(ok, err) => format!(
+            "{{ i32, {{ {} }}, {{ {} }} }}",
+            llvm_type(ok),
+            llvm_type(err)
+        ),
+        _ => unreachable!("integer type"),
     }
 }
 
@@ -220,6 +243,12 @@ impl Operand {
     }
 }
 
+struct LoopTarget {
+    head: String,
+    exit: String,
+    slot: Option<Operand>,
+}
+
 struct Function<'a> {
     output: &'a mut String,
     next: usize,
@@ -231,6 +260,9 @@ struct Function<'a> {
     layouts: &'a TypeLayouts,
     external_main: bool,
     is_entry: bool,
+    allocations: String,
+    loops: Vec<LoopTarget>,
+    needs_trap: &'a mut bool,
 }
 
 impl Function<'_> {
@@ -278,12 +310,16 @@ impl Function<'_> {
     }
 
     fn slot(&mut self, value: Operand) -> Operand {
-        let slot = self.instruction(
-            ValueType::reference(value.ty.clone(), true),
-            format!("alloca {}", llvm_type(&value.ty)),
-        );
+        let slot = self.allocate(&value.ty);
         self.store(&slot, &value);
         slot
+    }
+
+    fn allocate(&mut self, ty: &ValueType) -> Operand {
+        // Locals initialized in loops reuse their stack slots on each iteration.
+        let name = format!("%v{}", self.fresh());
+        writeln!(self.allocations, "  {name} = alloca {}", llvm_type(ty)).unwrap();
+        Operand::new(ValueType::reference(ty.clone(), true), name)
     }
 
     fn load(&mut self, pointer: Operand) -> Operand {
@@ -380,6 +416,47 @@ impl Function<'_> {
                 let value = self.expr(value);
                 self.instruction(ValueType::Bool, format!("icmp ne {}, 0", value.typed()))
             }
+            Expr::IntBinary(op, lhs, rhs, _) => {
+                let lhs = self.expr(lhs);
+                let rhs = self.expr(rhs);
+                self.int_binary(*op, lhs, rhs)
+            }
+            Expr::Cast(value, width, _) => {
+                let value = self.expr(value);
+                self.cast(value, *width)
+            }
+            Expr::Tuple(fields, _) => {
+                let fields = fields
+                    .iter()
+                    .map(|field| self.expr(field))
+                    .collect::<Vec<_>>();
+                let ty = ValueType::Tuple(fields.iter().map(|field| field.ty.clone()).collect());
+                let mut tuple = Operand::new(ty, "zeroinitializer");
+                for (index, field) in fields.into_iter().enumerate() {
+                    tuple = self.instruction(
+                        tuple.ty.clone(),
+                        format!("insertvalue {}, {}, {index}", tuple.typed(), field.typed()),
+                    );
+                }
+                tuple
+            }
+            Expr::TupleField(base, index, _) => {
+                let base = self.expr(base);
+                let ValueType::Tuple(fields) = &base.ty else {
+                    unreachable!("validated tuple");
+                };
+                self.instruction(
+                    fields[*index].clone(),
+                    format!("extractvalue {}, {index}", base.typed()),
+                )
+            }
+            Expr::Try(value, _) => self.try_expr(value),
+            Expr::Loop {
+                condition,
+                body,
+                result,
+                ..
+            } => self.loop_expr(condition.as_deref(), body, result),
             Expr::BoolNot(value, _) => {
                 let value = self.expr(value);
                 self.instruction(ValueType::Bool, format!("xor {}, true", value.typed()))
@@ -402,27 +479,12 @@ impl Function<'_> {
                 aggregate
             }
             Expr::Variant(name, index, args, _) => {
-                let ty = ValueType::Enum(name.clone());
-                let mut value = self.instruction(
-                    ty.clone(),
-                    format!(
-                        "insertvalue {} zeroinitializer, i32 {index}, 0",
-                        llvm_type(&ty)
-                    ),
-                );
-                let slot = index + 1;
-                for (field, arg) in args.iter().enumerate() {
-                    let arg = self.expr(arg);
-                    value = self.instruction(
-                        ty.clone(),
-                        format!(
-                            "insertvalue {}, {}, {slot}, {field}",
-                            value.typed(),
-                            arg.typed()
-                        ),
-                    );
-                }
-                value
+                let args = args.iter().map(|arg| self.expr(arg)).collect::<Vec<_>>();
+                self.variant(ValueType::Enum(name.clone()), *index, &args)
+            }
+            Expr::PreludeVariant(ty, index, args, _) => {
+                let args = args.iter().map(|arg| self.expr(arg)).collect::<Vec<_>>();
+                self.variant(ty.clone(), *index, &args)
             }
             Expr::Match(value, arms, _) => self.match_expr(value, arms),
             Expr::Field(base, field, _) => {
@@ -470,11 +532,172 @@ impl Function<'_> {
         }
     }
 
+    fn cast(&mut self, value: Operand, target: IntWidth) -> Operand {
+        let source = value.ty.integer().unwrap();
+        let ty = target.into();
+        let op = match source.bits().cmp(&target.bits()) {
+            std::cmp::Ordering::Equal => return Operand::new(ty, value.value),
+            std::cmp::Ordering::Greater => "trunc",
+            std::cmp::Ordering::Less if source.signed() => "sext",
+            std::cmp::Ordering::Less => "zext",
+        };
+        self.instruction(ty, format!("{op} {} to i{}", value.typed(), target.bits()))
+    }
+
+    fn guard(&mut self, invalid: Operand) {
+        *self.needs_trap = true;
+        let label = self.fresh();
+        writeln!(self.output,
+            "  br i1 {}, label %trap{label}, label %valid{label}\ntrap{label}:\n  call void @llvm.trap()\n  unreachable\nvalid{label}:",
+            invalid.value,
+        ).unwrap();
+    }
+
+    fn int_binary(&mut self, op: IntOp, lhs: Operand, mut rhs: Operand) -> Operand {
+        let width = lhs.ty.integer().unwrap();
+        let signed = width.signed();
+        if op.shift() {
+            let invalid = self.instruction(
+                ValueType::Bool,
+                format!("icmp uge {}, {}", rhs.typed(), width.bits()),
+            );
+            self.guard(invalid);
+            rhs = self.cast(rhs, width);
+        }
+        if matches!(op, IntOp::Div | IntOp::Rem) {
+            let zero = self.instruction(ValueType::Bool, format!("icmp eq {}, 0", rhs.typed()));
+            let invalid = if signed {
+                let min = self.instruction(
+                    ValueType::Bool,
+                    format!("icmp eq {}, {}", lhs.typed(), width.bounds().0),
+                );
+                let minus_one =
+                    self.instruction(ValueType::Bool, format!("icmp eq {}, -1", rhs.typed()));
+                let overflow = self.instruction(
+                    ValueType::Bool,
+                    format!("and {}, {}", min.typed(), minus_one.value),
+                );
+                self.instruction(
+                    ValueType::Bool,
+                    format!("or {}, {}", zero.typed(), overflow.value),
+                )
+            } else {
+                zero
+            };
+            self.guard(invalid);
+        }
+        let opcode = match op {
+            IntOp::Div if signed => "sdiv",
+            IntOp::Div => "udiv",
+            IntOp::Rem if signed => "srem",
+            IntOp::Rem => "urem",
+            IntOp::And => "and",
+            IntOp::Or => "or",
+            IntOp::Xor => "xor",
+            IntOp::Shl => "shl",
+            IntOp::Shr if signed => "ashr",
+            IntOp::Shr => "lshr",
+            IntOp::Eq => "icmp eq",
+            IntOp::Ne => "icmp ne",
+            IntOp::Lt if signed => "icmp slt",
+            IntOp::Le if signed => "icmp sle",
+            IntOp::Gt if signed => "icmp sgt",
+            IntOp::Ge if signed => "icmp sge",
+            IntOp::Lt => "icmp ult",
+            IntOp::Le => "icmp ule",
+            IntOp::Gt => "icmp ugt",
+            IntOp::Ge => "icmp uge",
+        };
+        let ty = if op.comparison() {
+            ValueType::Bool
+        } else {
+            lhs.ty.clone()
+        };
+        self.instruction(ty, format!("{opcode} {}, {}", lhs.typed(), rhs.value))
+    }
+
+    fn variant(&mut self, ty: ValueType, index: usize, args: &[Operand]) -> Operand {
+        let mut value = self.instruction(
+            ty.clone(),
+            format!(
+                "insertvalue {} zeroinitializer, i32 {index}, 0",
+                llvm_type(&ty)
+            ),
+        );
+        let slot = index + 1;
+        for (field, arg) in args.iter().enumerate() {
+            value = self.instruction(
+                ty.clone(),
+                format!(
+                    "insertvalue {}, {}, {slot}, {field}",
+                    value.typed(),
+                    arg.typed()
+                ),
+            );
+        }
+        value
+    }
+
+    fn try_expr(&mut self, expr: &Expr) -> Operand {
+        let value = self.expr(expr);
+        let success = value
+            .ty
+            .try_success(&self.signature.result)
+            .unwrap()
+            .clone();
+        let tag = self.instruction(ValueType::I32, format!("extractvalue {}, 0", value.typed()));
+        let test = self.instruction(ValueType::Bool, format!("icmp eq {}, 0", tag.typed()));
+        let label = self.fresh();
+        writeln!(
+            self.output,
+            "  br i1 {}, label %success{label}, label %residual{label}\nresidual{label}:",
+            test.value
+        )
+        .unwrap();
+        let payload = match &value.ty {
+            ValueType::Result(_, err) => vec![self.instruction(
+                (**err).clone(),
+                format!("extractvalue {}, 2, 0", value.typed()),
+            )],
+            _ => Vec::new(),
+        };
+        let residual = self.variant(self.signature.result.clone(), 1, &payload);
+        writeln!(self.output, "  ret {}\nsuccess{label}:", residual.typed()).unwrap();
+        self.instruction(success, format!("extractvalue {}, 1, 0", value.typed()))
+    }
+
+    fn loop_expr(&mut self, condition: Option<&Expr>, body: &Stmt, result: &ValueType) -> Operand {
+        let label = self.fresh();
+        let head = format!("loop_head{label}");
+        let exit = format!("loop_exit{label}");
+        let slot = (result != &ValueType::Unit).then(|| self.allocate(result));
+        writeln!(self.output, "  br label %{head}\n{head}:").unwrap();
+        if let Some(condition) = condition {
+            let flag = self.expr(condition);
+            writeln!(
+                self.output,
+                "  br i1 {}, label %loop_body{label}, label %{exit}\nloop_body{label}:",
+                flag.value
+            )
+            .unwrap();
+        }
+        self.loops.push(LoopTarget {
+            head: head.clone(),
+            exit: exit.clone(),
+            slot: slot.clone(),
+        });
+        self.stmt(body, Some(&head));
+        self.loops.pop();
+        writeln!(self.output, "{exit}:").unwrap();
+        slot.map_or_else(Operand::unit, |slot| self.load(slot))
+    }
+
     fn match_expr(&mut self, value: &Expr, arms: &[MatchArm]) -> Operand {
         let value = self.expr(value);
-        let ValueType::Enum(name) = &value.ty else {
-            unreachable!("validated enum match");
-        };
+        let variants = self
+            .layouts
+            .variants(&value.ty)
+            .expect("validated enum match");
         let tag = self.instruction(ValueType::I32, format!("extractvalue {}, 0", value.typed()));
         let label = self.fresh();
         let wildcard = arms
@@ -499,7 +722,7 @@ impl Function<'_> {
             writeln!(self.output, "arm{label}_{i}:").unwrap();
             let mut bound = Vec::new();
             if let MatchPattern::Variant { index, bindings } = &arm.pattern {
-                let payload = &self.layouts.enums[name][*index].payload;
+                let payload = &variants[*index].payload;
                 let slot = index + 1;
                 for (field, (binding, ty)) in bindings.iter().zip(payload).enumerate() {
                     if let Some(id) = binding {
@@ -541,7 +764,7 @@ impl Function<'_> {
         }
     }
 
-    fn branches(&mut self, cond: &Expr, then: &Stmt, els: &Stmt, continuation: Option<usize>) {
+    fn branches(&mut self, cond: &Expr, then: &Stmt, els: &Stmt, continuation: Option<&str>) {
         let flag = self.expr(cond);
         let label = self.fresh();
         writeln!(
@@ -555,7 +778,7 @@ impl Function<'_> {
         self.stmt(els, continuation);
     }
 
-    fn stmt(&mut self, stmt: &Stmt, continuation: Option<usize>) {
+    fn stmt(&mut self, stmt: &Stmt, continuation: Option<&str>) {
         match stmt {
             Stmt::Return(value, _) => {
                 let value = self.expr(value);
@@ -568,7 +791,20 @@ impl Function<'_> {
             Stmt::ReturnUnit(_) => self.return_unit(),
             Stmt::Fallthrough(_) => {
                 let label = continuation.expect("validated branch continuation");
-                writeln!(self.output, "  br label %join{label}").unwrap();
+                writeln!(self.output, "  br label %{label}").unwrap();
+            }
+            Stmt::Break(value, _) => {
+                let value = self.expr(value);
+                let target = self.loops.last().expect("validated break");
+                let exit = target.exit.clone();
+                if let Some(slot) = target.slot.clone() {
+                    self.store(&slot, &value);
+                }
+                writeln!(self.output, "  br label %{exit}").unwrap();
+            }
+            Stmt::Continue(_) => {
+                let target = self.loops.last().expect("validated continue");
+                writeln!(self.output, "  br label %{}", target.head).unwrap();
             }
             Stmt::Eval { expr, body, .. } => {
                 self.expr(expr);
@@ -592,9 +828,9 @@ impl Function<'_> {
                 next,
                 ..
             } => {
-                let label = self.fresh();
-                self.branches(cond, then, els, Some(label));
-                writeln!(self.output, "join{label}:").unwrap();
+                let label = format!("join{}", self.fresh());
+                self.branches(cond, then, els, Some(&label));
+                writeln!(self.output, "{label}:").unwrap();
                 self.stmt(next, continuation);
             }
         }

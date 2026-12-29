@@ -263,6 +263,7 @@ fn project_module(
             }
             Expr::Struct(id, ..) => types.push(ValueType::Struct(id.clone())),
             Expr::Variant(id, ..) => types.push(ValueType::Enum(id.clone())),
+            Expr::PreludeVariant(ty, ..) | Expr::Loop { result: ty, .. } => types.push(ty.clone()),
             _ => {}
         });
     }
@@ -352,7 +353,7 @@ fn split_path(path: &syn::Path) -> LoweringResult<(String, Option<Vec<&Type>>)> 
     Ok((path_name(&base)?, args))
 }
 
-fn type_arguments(arguments: &syn::PathArguments) -> LoweringResult<Vec<&Type>> {
+pub(super) fn type_arguments(arguments: &syn::PathArguments) -> LoweringResult<Vec<&Type>> {
     let syn::PathArguments::AngleBracketed(args) = arguments else {
         return Err(vec![unsupported(
             "expected angle-bracketed type arguments",
@@ -373,6 +374,16 @@ pub(super) fn pattern(
     names: &Names,
     params: &BTreeMap<String, usize>,
 ) -> LoweringResult<TypePattern> {
+    if let Type::Tuple(tuple) = ty {
+        if tuple.elems.len() >= 2 {
+            return tuple
+                .elems
+                .iter()
+                .map(|ty| pattern(ty, names, params))
+                .collect::<Result<_, _>>()
+                .map(TypePattern::Tuple);
+        }
+    }
     if let Type::Reference(reference) = ty {
         if reference.lifetime.is_none() {
             return Ok(TypePattern::Ref(
@@ -386,6 +397,16 @@ pub(super) fn pattern(
             let (base, args) = split_path(&path.path)?;
             if let Some(index) = params.get(&base).filter(|_| args.is_none()) {
                 return Ok(TypePattern::Parameter(*index));
+            }
+            if let Some((kind, args)) = super::values::prelude_type(&path.path, names)? {
+                let args = args
+                    .into_iter()
+                    .map(|ty| pattern(ty, names, params))
+                    .collect::<Result<_, _>>()?;
+                return Ok(kind.pattern(args));
+            }
+            if args.is_none() && (IntWidth::from_name(&base).is_some() || base == "bool") {
+                return lower_type(ty, names).map(TypePattern::Concrete);
             }
             let base = names.scoped_path(&base, ty.span())?;
             if let Some(id) = names.resolve(&names.generic_types, &base, ty.span())? {
@@ -536,6 +557,18 @@ impl GenericGraph {
                 TypePattern::Ref(inner, _) => {
                     visit(inner, available, schemes, layouts, all_layouts, span)?
                 }
+                TypePattern::Option(inner) => {
+                    visit(inner, available, schemes, layouts, all_layouts, span)?
+                }
+                TypePattern::Result(ok, err) => {
+                    visit(ok, available, schemes, layouts, all_layouts, span)?;
+                    visit(err, available, schemes, layouts, all_layouts, span)?;
+                }
+                TypePattern::Tuple(fields) => {
+                    for field in fields {
+                        visit(field, available, schemes, layouts, all_layouts, span)?;
+                    }
+                }
                 TypePattern::Struct(id, args) => {
                     let scheme = &available[id];
                     check_arity(id, args.len(), scheme.parameters, span)?;
@@ -628,15 +661,28 @@ impl GenericGraph {
             TypePattern::Ref(inner, mutable) => Ok(self
                 .apply(inner, params, span, expanding)?
                 .map(|ty| ValueType::reference(ty, *mutable))),
-            TypePattern::Struct(id, args) => {
-                let mut concrete = Vec::new();
-                for arg in args {
-                    let Some(ty) = self.apply(arg, params, span, expanding)? else {
-                        return Ok(None);
-                    };
-                    concrete.push(ty);
+            TypePattern::Option(inner) => Ok(self
+                .apply(inner, params, span, expanding)?
+                .map(|ty| ValueType::Option(Box::new(ty)))),
+            TypePattern::Result(ok, err) => {
+                let ok = self.apply(ok, params, span, expanding)?;
+                let err = self.apply(err, params, span, expanding)?;
+                Ok(ok
+                    .zip(err)
+                    .map(|(ok, err)| ValueType::Result(Box::new(ok), Box::new(err))))
+            }
+            TypePattern::Struct(_, args) | TypePattern::Tuple(args) => {
+                let types = args
+                    .iter()
+                    .map(|arg| self.apply(arg, params, span, expanding))
+                    .collect::<Result<Option<Vec<_>>, _>>()?;
+                match (pattern, types) {
+                    (_, None) => Ok(None),
+                    (TypePattern::Struct(id, _), Some(types)) => {
+                        self.structure(id, &types, span, expanding).map(Some)
+                    }
+                    (_, Some(types)) => Ok(Some(ValueType::Tuple(types))),
                 }
-                self.structure(id, &concrete, span, expanding).map(Some)
             }
         }
     }
@@ -720,6 +766,20 @@ impl GenericGraph {
                     mutable: actual_mutable,
                 },
             ) if mutable == actual_mutable => self.infer(pattern, target, params, span)?,
+            (TypePattern::Option(inner), ValueType::Option(actual)) => {
+                self.infer(inner, actual, params, span)?
+            }
+            (TypePattern::Result(ok, err), ValueType::Result(actual_ok, actual_err)) => {
+                self.infer(ok, actual_ok, params, span)?;
+                self.infer(err, actual_err, params, span)?;
+            }
+            (TypePattern::Tuple(patterns), ValueType::Tuple(types))
+                if patterns.len() == types.len() =>
+            {
+                for (pattern, actual) in patterns.iter().zip(types) {
+                    self.infer(pattern, actual, params, span)?;
+                }
+            }
             (TypePattern::Struct(id, patterns), ValueType::Struct(name)) => {
                 let applications = self.applications.borrow();
                 let Some((owner, types)) = applications.get(name) else {
@@ -788,15 +848,23 @@ fn type_mismatch(pattern: &TypePattern, actual: &ValueType, span: Span) -> Vec<L
 }
 
 fn type_id(ty: &ValueType) -> String {
+    if let Some(width) = ty.integer() {
+        return width.name().into();
+    }
     match ty {
-        ValueType::I32 => "i32".into(),
-        ValueType::I64 => "i64".into(),
         ValueType::Unit => "()".into(),
         ValueType::Bool => "bool".into(),
         ValueType::Struct(id) | ValueType::Enum(id) => id.clone(),
         ValueType::Ref { target, mutable } => {
             format!("&{}{}", if *mutable { "mut " } else { "" }, type_id(target))
         }
+        ValueType::Tuple(fields) => format!(
+            "({})",
+            fields.iter().map(type_id).collect::<Vec<_>>().join(",")
+        ),
+        ValueType::Option(inner) => format!("Option<{}>", type_id(inner)),
+        ValueType::Result(ok, err) => format!("Result<{},{}>", type_id(ok), type_id(err)),
+        _ => unreachable!("integer type"),
     }
 }
 
@@ -876,7 +944,7 @@ fn finish_args(
     })
 }
 
-fn unsuffixed_integer(expr: &SynExpr) -> bool {
+pub(super) fn unsuffixed_integer(expr: &SynExpr) -> bool {
     match expr {
         SynExpr::Lit(expr) => matches!(&expr.lit, Lit::Int(value) if value.suffix().is_empty()),
         SynExpr::Paren(expr) => unsuffixed_integer(&expr.expr),

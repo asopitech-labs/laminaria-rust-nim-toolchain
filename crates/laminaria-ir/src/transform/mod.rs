@@ -92,11 +92,26 @@ pub enum TransformError {
 
 /// The callee shape both candidates currently support: a body that is
 /// exactly one `Return(expr)`. See [`TransformError::UnsupportedCalleeShape`].
+fn unsupported_inline_node(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::IntBinary(..)
+            | Expr::Cast(..)
+            | Expr::Tuple(..)
+            | Expr::TupleField(..)
+            | Expr::PreludeVariant(..)
+            | Expr::Try(..)
+            | Expr::Loop { .. }
+    )
+}
+
 fn as_simple_return_expr(fact: &FnFact) -> Option<&Expr> {
-    match &fact.body {
-        Stmt::Return(expr, _) if !fact.body.has_memory_ops() => Some(expr),
-        _ => None,
-    }
+    let Stmt::Return(expr, _) = &fact.body else {
+        return None;
+    };
+    let mut unsupported = fact.body.has_memory_ops();
+    expr.walk(&mut |expr| unsupported |= unsupported_inline_node(expr));
+    (!unsupported).then_some(expr)
 }
 
 /// Alpha-renames every `LocalId` bound by a `Let` inside `expr` (and every
@@ -128,8 +143,17 @@ fn alpha_rename_callee_body(
     next_local: &mut u32,
 ) -> Expr {
     match expr {
-        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
-            unreachable!("memory operations are excluded from inline callees")
+        Expr::Borrow(..)
+        | Expr::Deref(..)
+        | Expr::Assign(..)
+        | Expr::IntBinary(..)
+        | Expr::Cast(..)
+        | Expr::Tuple(..)
+        | Expr::TupleField(..)
+        | Expr::PreludeVariant(..)
+        | Expr::Try(..)
+        | Expr::Loop { .. } => {
+            unreachable!("unsupported inline callee")
         }
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Param(..) => expr.clone(),
         Expr::Local(id, p) => {
@@ -287,8 +311,17 @@ fn alpha_rename_for_one_graft(raw_callee_body: &Expr, next_local: &mut u32) -> E
 
 fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
     match expr {
-        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
-            unreachable!("memory operations are excluded from inline callees")
+        Expr::Borrow(..)
+        | Expr::Deref(..)
+        | Expr::Assign(..)
+        | Expr::IntBinary(..)
+        | Expr::Cast(..)
+        | Expr::Tuple(..)
+        | Expr::TupleField(..)
+        | Expr::PreludeVariant(..)
+        | Expr::Try(..)
+        | Expr::Loop { .. } => {
+            unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => usize::from(*i == target),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => 0,
@@ -326,8 +359,17 @@ fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
 /// straight through for `NotEqZero`) to this crate's richer `Expr`.
 fn param_evaluation_order(expr: &Expr, out: &mut Vec<usize>) {
     match expr {
-        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
-            unreachable!("memory operations are excluded from inline callees")
+        Expr::Borrow(..)
+        | Expr::Deref(..)
+        | Expr::Assign(..)
+        | Expr::IntBinary(..)
+        | Expr::Cast(..)
+        | Expr::Tuple(..)
+        | Expr::TupleField(..)
+        | Expr::PreludeVariant(..)
+        | Expr::Try(..)
+        | Expr::Loop { .. } => {
+            unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => out.push(*i),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {}
@@ -385,8 +427,17 @@ enum ObservedEvent {
 /// `mark(2) +% mark(1)`, evaluated in the opposite order).
 fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
     match expr {
-        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
-            unreachable!("memory operations are excluded from inline callees")
+        Expr::Borrow(..)
+        | Expr::Deref(..)
+        | Expr::Assign(..)
+        | Expr::IntBinary(..)
+        | Expr::Cast(..)
+        | Expr::Tuple(..)
+        | Expr::TupleField(..)
+        | Expr::PreludeVariant(..)
+        | Expr::Try(..)
+        | Expr::Loop { .. } => {
+            unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => out.push(ObservedEvent::Param(*i)),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {}
@@ -432,8 +483,17 @@ fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
 /// already verified this cannot duplicate/drop/reorder an effect.
 fn substitute_params_verbatim(callee_body: &Expr, args: &[Expr]) -> Expr {
     match callee_body {
-        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
-            unreachable!("memory operations are excluded from inline callees")
+        Expr::Borrow(..)
+        | Expr::Deref(..)
+        | Expr::Assign(..)
+        | Expr::IntBinary(..)
+        | Expr::Cast(..)
+        | Expr::Tuple(..)
+        | Expr::TupleField(..)
+        | Expr::PreludeVariant(..)
+        | Expr::Try(..)
+        | Expr::Loop { .. } => {
+            unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => args[*i].clone(),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {
@@ -525,8 +585,17 @@ fn substitute_params_with_locals(
     provenance: &Provenance,
 ) -> Expr {
     match callee_body {
-        Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) => {
-            unreachable!("memory operations are excluded from inline callees")
+        Expr::Borrow(..)
+        | Expr::Deref(..)
+        | Expr::Assign(..)
+        | Expr::IntBinary(..)
+        | Expr::Cast(..)
+        | Expr::Tuple(..)
+        | Expr::TupleField(..)
+        | Expr::PreludeVariant(..)
+        | Expr::Try(..)
+        | Expr::Loop { .. } => {
+            unreachable!("unsupported inline callee")
         }
         Expr::Param(i, _) => Expr::Local(locals[*i], provenance.clone()),
         Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {
@@ -669,7 +738,11 @@ fn rewrite_calls_in_stmt(
             body: Box::new(rewrite_calls_in_stmt(body, callee_name, replace)?),
             provenance: provenance.clone(),
         },
-        Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) => stmt.clone(),
+        Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) | Stmt::Continue(_) => stmt.clone(),
+        Stmt::Break(expr, provenance) => Stmt::Break(
+            rewrite_calls_in_expr(expr, callee_name, replace)?,
+            provenance.clone(),
+        ),
         Stmt::Return(expr, provenance) => Stmt::Return(
             rewrite_calls_in_expr(expr, callee_name, replace)?,
             provenance.clone(),
@@ -683,6 +756,55 @@ fn rewrite_calls_in_expr(
     replace: &mut impl FnMut(&[Expr], &Provenance) -> Result<Expr, TransformError>,
 ) -> Result<Expr, TransformError> {
     Ok(match expr {
+        Expr::IntBinary(op, lhs, rhs, p) => Expr::IntBinary(
+            *op,
+            Box::new(rewrite_calls_in_expr(lhs, callee_name, replace)?),
+            Box::new(rewrite_calls_in_expr(rhs, callee_name, replace)?),
+            p.clone(),
+        ),
+        Expr::Cast(value, width, p) => Expr::Cast(
+            Box::new(rewrite_calls_in_expr(value, callee_name, replace)?),
+            *width,
+            p.clone(),
+        ),
+        Expr::Tuple(fields, p) => Expr::Tuple(
+            fields
+                .iter()
+                .map(|field| rewrite_calls_in_expr(field, callee_name, replace))
+                .collect::<Result<_, _>>()?,
+            p.clone(),
+        ),
+        Expr::TupleField(value, index, p) => Expr::TupleField(
+            Box::new(rewrite_calls_in_expr(value, callee_name, replace)?),
+            *index,
+            p.clone(),
+        ),
+        Expr::PreludeVariant(ty, tag, args, p) => Expr::PreludeVariant(
+            ty.clone(),
+            *tag,
+            args.iter()
+                .map(|arg| rewrite_calls_in_expr(arg, callee_name, replace))
+                .collect::<Result<_, _>>()?,
+            p.clone(),
+        ),
+        Expr::Try(value, p) => Expr::Try(
+            Box::new(rewrite_calls_in_expr(value, callee_name, replace)?),
+            p.clone(),
+        ),
+        Expr::Loop {
+            condition,
+            body,
+            result,
+            provenance,
+        } => Expr::Loop {
+            condition: condition
+                .as_deref()
+                .map(|cond| rewrite_calls_in_expr(cond, callee_name, replace).map(Box::new))
+                .transpose()?,
+            body: Box::new(rewrite_calls_in_stmt(body, callee_name, replace)?),
+            result: result.clone(),
+            provenance: provenance.clone(),
+        },
         Expr::Borrow(place, mutable, p) => Expr::Borrow(
             Box::new(rewrite_calls_in_expr(place, callee_name, replace)?),
             *mutable,
