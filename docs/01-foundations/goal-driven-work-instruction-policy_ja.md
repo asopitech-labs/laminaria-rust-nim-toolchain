@@ -21,7 +21,7 @@ research、semantics、evidence、authorityの判断が必要になった場合�
 
 1. **Goal** — parent project outcomeにとって意味のある、外部から観測可能な到達状態。
 2. **Starting state** — 現在再利用できる能力と既知のgap。現在実装を仕様へ昇格させない。
-3. **Checkpoint A、B、...** — goalへ必然的につながる、短く順序付けた中間結果。
+3. **Checkpoint A、B、...** — goalへ必然的につながる、短く順序付けた中間結果。各checkpointの合格条件を、alopexDBビルド全体の時間と生成・保持ディスクが系として縮むこと、および共有グラフの決定へ結びつけて、検証フェーズごとに書く。
 4. **Verification gate** — completionを反証できる直接観測と独立relation。
 5. **Handoff** — 次のmilestoneがそのまま消費する出力と、close／方向変更の決定者。
 
@@ -52,11 +52,25 @@ cross-component contractである場合だけとする。それ以外はproject 
 
 | 項目 | 必須の意味 |
 | --- | --- |
-| Result | checkpoint完了時に存在する観測可能な状態 |
+| Result | checkpointが属する検証フェーズと、そのフェーズの合格条件を満たした観測可能な状態。実現または確認する共有グラフの決定と、alopexDBビルド全体の時間・生成・保持ディスクとのつながりを含める |
 | Consumes | 正本となる入力と、直前checkpointの出力 |
-| Must preserve | semantics、identity、side effect、ownershipの不変条件 |
-| Evidence | 結果を反証できる直接観測または独立relation |
+| Must preserve | semantics、identity、side effect、ownershipの不変条件。[エンティティモデル](../02-research-areas/compiler/laminaria-entity-model_ja.md)の依存クローズ全体での`InstantiationKey`の一意性、A12（リンク）への単一収束を含む |
+| Evidence | その検証フェーズの手段による、結果を反証できる直接観測または独立relation |
 | Enables | 状態を再構築・推測せずに開始できる次checkpoint |
+
+### 検証フェーズごとの合格条件
+
+系全体を目的にすることは、作業のたびに実プロジェクト全体をビルドして確かめることではない。少し直すたびにalopexDB全体を再ビルドするループは作らない。検証は次の三つのフェーズに分け、checkpointにはそのフェーズの合格条件だけを要求する。
+
+| フェーズ | 手段と合格条件 |
+| --- | --- |
+| 方式・論理の検証 | ビルドせずに、既存のビルドログ・過去の計測・依存グラフの解析・机上の見積もりを使う。さらに、TLA+・Alloyなどのモデル化言語によるモデル検査をはじめ、事前に検証できる手段を何でも使う。共有グラフの性質（所有の一意性、無効化範囲の健全さ、収束点の一意性など）を確かめ、その決定でalopexDB全体のどこからどれだけの時間と生成・保持ディスクが減るはずかを示せれば合格とする |
+| 実装の検証 | テストと、共有グラフの一つの決定を確かめる小さな反例で、正しさだけを確かめる。実現した決定と不変条件が設計どおりに動くことを示せれば合格とする。このフェーズでは速さやディスクを判定しない |
+| 効率・速さの検証 | 前の二つのフェーズが固まった節目にだけ、alopexDB全体のビルドを少数回行う。要求された成果物が生成され、cleanと増分のビルド全体の時間と、生成・保持される全ファイルのディスク容量が系として縮んでいれば合格とする |
+
+どのフェーズのcheckpointも、共有グラフの決定を通じて系全体の目的につながっていなければならない。ただし、方式・論理や実装のフェーズの合格に、全体ビルドの計測は求めない。正しさの欠陥や、ビルドが通らない不具合の修正は、実装の検証だけで合格としてよい。この場合は全体最適の成果と分けて扱う。
+
+2026-12-29の方針で改めた。以前のcheckpointは、そのcheckpointで観測できる状態と、次のcheckpointを開始できることを中心に定義していた。過去のcheckpointと判定はその当時の記録として残す。
 
 Checkpoint resultは、想定した悪い実装の列挙より確実に経路を束縛する。たとえば、
 「negative workloadがstructured rejectionを返し、process traceとfilesystem diffから
@@ -65,7 +79,7 @@ production actionが開始されていないと観測できる」はresultであ
 
 sequenceは因果的に完全でなければならない。最終acceptance claimは必ずいずれかのcheckpointが
 生成し、各checkpoint outputは後続checkpointまたはfinal handoffが消費する。次に判断・実行
-できることを変えない儀礼的checkpointは削除する。
+できることを変えない儀礼的checkpointは削除する。あわせて、並べた全体が共有グラフのどの決定の組み合わせを実現するかを確かめる。LLVMへ渡す単位、クレート横断の単相化インスタンスの所有、増分再利用と無効化、保持するディスクのように結びついた決定は、同じcheckpointで一緒に扱うか、先行するcheckpointが後続の選択肢を狭めないことを合格条件に含める。
 
 指示者はcompletion relationを次の形で説明できなければならない。
 
@@ -116,7 +130,9 @@ Verification gateのresult
 5. final handoffだけで次checkpointを開始でき、記録外で生成したstateへ依存しないことを確認する。
 6. checkpointの局所改善が、別checkpoint、component、lane、platform、後続milestoneへwork、resource
    cost、complexity、risk、maintenanceを移していないか確認し、parent goalのboundaryでtrade-offを
-   記録・評価する。
+   記録・評価する。同時に、checkpointの合格条件がそのフェーズに合った形で系全体の目的と共有グラフの
+   決定に結びついていること、先行するcheckpointの決定が結びついた後続の設計の選択肢を狭めないことを
+   確認する。
 7. evidence budgetとstop conditionを定める。追加metricは、生きている選択肢を識別するかgoalを
    反証できる間だけ要求する。
 8. contract維持に必要でないimplementation prescriptionを削除する。

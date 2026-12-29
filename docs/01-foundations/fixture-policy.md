@@ -34,11 +34,26 @@ consumer directly consumes it.
 
 ### 3.1 Minimal inputs
 
+Limit small inputs to implementation verification: counterexamples that check the
+correctness of one shared-graph decision, such as creating each `InstantiationKey`
+once across the dependency closure, the handoff to LLVM, invalidation and
+incremental reuse, retained artifacts, or single convergence at linking (A12).
+A fix for a correctness defect or a broken build may also use a small input that
+reproduces that defect. Results on small inputs are not evidence that the whole
+alopexDB build uses less time or disk; check efficiency with a few whole alopexDB
+builds at a milestone.
+
 - Source, manifests, or bytes supplied to a parser, resolver, frontend, compiler,
-  linker, or CLI.
-- A minimal project layout, symbol set, ABI shape, or filesystem layout that
-  triggers a boundary condition.
-- A reduced real user input or external-protocol input.
+  linker, or CLI that are needed for that decision or defect.
+- A project layout, symbol set, ABI shape, or filesystem layout that triggers a
+  counterexample or boundary condition for that decision.
+- A reduced real user input or external-protocol input that reproduces a defect.
+
+Revised under the 2026-12-29 policy. Previously, this section allowed source,
+manifests, or bytes for these components, minimal project layouts, symbols, ABI
+shapes, or filesystem layouts that trigger boundary conditions, and reduced real
+inputs, without limiting them to shared-graph decisions. Existing fixtures and
+the judgments obtained with them remain recorded.
 
 Freeze the input, not a hand-maintained copy of the production implementation's
 internal graph or intermediate result.

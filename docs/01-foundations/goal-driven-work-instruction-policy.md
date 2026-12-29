@@ -26,7 +26,10 @@ Every substantial work instruction is written in this order:
 2. **Starting state** — relevant capabilities and known gaps, without turning
    the current implementation into the specification.
 3. **Checkpoint A, B, ...** — a short, ordered chain of observable intermediate
-   results that necessarily leads to the goal.
+   results that necessarily leads to the goal. Write each checkpoint's
+   acceptance condition for its verification phase, connecting it to the shared
+   graph and to reducing the time and generated and retained disk of the whole
+   alopexDB build as one system.
 4. **Verification gate** — direct observations and independent relations that
    can falsify completion.
 5. **Handoff** — the exact output the next milestone consumes and who decides
@@ -62,11 +65,34 @@ Each checkpoint contains exactly five fields:
 
 | Field | Required meaning |
 | --- | --- |
-| Result | The observable state that exists when the checkpoint is complete |
+| Result | The verification phase and the observable state that meets its acceptance condition, including the shared-graph decision realized or checked and its connection to whole-build time and disk |
 | Consumes | Authoritative inputs and the previous checkpoint output |
-| Must preserve | Semantic, identity, side-effect, and ownership invariants |
-| Evidence | A direct observation or independent relation that can falsify the result |
+| Must preserve | Semantic, identity, side-effect, and ownership invariants, including uniqueness of each `InstantiationKey` across the dependency closure and single convergence at linking (A12) ([entity model](../02-research-areas/compiler/laminaria-entity-model.md)) |
+| Evidence | A direct observation or independent relation, using the means of that verification phase, that can falsify the result |
 | Enables | The next checkpoint that can now start without reconstructing or guessing state |
+
+### Acceptance by verification phase
+
+Making the whole system the objective does not mean building the whole real
+project for every change. Do not create a loop that rebuilds all of alopexDB
+after every small change. Separate verification into three phases, and require
+from each checkpoint only the acceptance condition of its phase.
+
+| Phase | Means and acceptance condition |
+| --- | --- |
+| Design and logic | Do not build. Use existing build logs, past measurements, dependency-graph analysis and estimates, and any means of verifying the design in advance, including model checking with modeling languages such as TLA+ or Alloy. Accept when shared-graph properties (unique ownership, sound invalidation, single convergence, and similar) hold and the estimate shows where and how much whole-build time and disk should shrink. |
+| Implementation | Use tests and small counterexamples for one shared-graph decision to check correctness only. Accept when the decision and its invariants are implemented as designed. Do not judge speed or disk in this phase. |
+| Efficiency | Only at a milestone after the first two phases, run a few whole alopexDB builds. Accept when the requested artifact is produced and clean and incremental whole-build time and the disk of all generated and retained files shrink as a system. |
+
+Every checkpoint remains connected to the whole-system objective through a
+shared-graph decision, but design/logic and implementation checkpoints do not
+require a whole-build measurement. A fix for a correctness defect or a broken
+build may be accepted on implementation verification alone, separately from
+whole-system optimization.
+
+Revised under the 2026-12-29 policy. Previously, checkpoints were defined mainly
+by the state observable at that checkpoint and whether the next checkpoint could
+start. Earlier checkpoints and judgments remain as historical records.
 
 Checkpoint results bind the path more reliably than a list of anticipated bad
 implementations. For example, “the negative workload returns a structured
@@ -77,7 +103,12 @@ spellings is not an equivalent contract.
 The sequence must be causally complete: every final acceptance claim is
 produced by one checkpoint, and every checkpoint output is consumed by a later
 checkpoint or the final handoff. Remove ceremonial checkpoints that do not
-change what can be decided or executed next.
+change what can be decided or executed next. Also check which combination of
+shared-graph decisions the whole sequence realizes. Treat coupled decisions—the
+units passed to LLVM, ownership of monomorphized instances across crates,
+incremental reuse and invalidation, and retained disk—in the same checkpoint, or
+make it an acceptance condition of the earlier checkpoint that it does not narrow
+the later decisions.
 
 The instruction author must be able to state the completion relation as:
 
@@ -136,7 +167,10 @@ preflight:
 6. Check whether a checkpoint improves its local subject by transferring work,
    resource cost, complexity, risk, or maintenance to another checkpoint,
    component, lane, platform, or later milestone. Record and evaluate that
-   trade-off at the parent-goal boundary.
+   trade-off at the parent-goal boundary. Also confirm that each checkpoint's
+   acceptance condition fits its phase and connects to the whole-system
+   objective and the shared graph, and that earlier decisions do not narrow
+   coupled later design choices.
 7. Set an evidence budget and stop condition. Additional metrics are required
    only while they can distinguish live choices or falsify the goal.
 8. Remove implementation prescriptions that are not necessary to preserve a

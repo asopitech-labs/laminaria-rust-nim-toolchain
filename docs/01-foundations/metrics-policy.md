@@ -48,13 +48,50 @@ Every optimization decision records:
 - regressions, uncertainty, and future options affected;
 - the comparison boundary and the reason the overall trade-off is accepted.
 
-For every Rust-build experiment, that comparison boundary includes the current
-Cargo-plus-rustc pipeline for the same revision, target, feature set and
-qualified environment. For an edit-driven claim, report both a clean build and
-the ordinary incremental build after the same edit. Treat these as reality
-baselines, not merely as an external oracle: the candidate's artifact behavior,
-wall/CPU time, peak and retained memory, disk/I/O, executed/recomputed work,
-and operational prerequisites must be compared with them.
+The comparison boundary is the whole build of a real project, alopexDB: from
+dependency resolution through build scripts, analysis, monomorphization, handoff
+to LLVM and LLVM itself, to linking, including every generated and retained file.
+The objective is to reduce, as one system, clean and incremental build time and
+the disk used by generated and retained files; consider both together.
+Measurements of individual components (Cargo, rustc, LLVM, Nim) are observations
+within that system, not acceptance criteria, and do not define a sequence of
+bottleneck fixes.
+
+Each work item or checkpoint names the shared-graph decision it realizes or
+checks: uniqueness of each `InstantiationKey` across the dependency closure,
+what is handed to LLVM and in which units, incremental reuse and invalidation,
+retained artifacts, or single convergence at linking (A12). Acceptance evidence
+depends on the verification phase
+([goal-driven work instruction policy](goal-driven-work-instruction-policy.md)):
+
+- **Design and logic:** no build. Use existing logs and measurements, graph
+  analysis, estimates, and any means of verifying the design in advance,
+  including model checking with modeling languages such as TLA+ or Alloy.
+- **Implementation:** tests and small counterexamples check correctness only.
+- **Efficiency:** at a milestone, run a few whole alopexDB builds. Confirm that
+  the requested artifact is produced, then evaluate whole-build time and
+  generated and retained disk together.
+
+Do not rebuild all of alopexDB after every small change. The existing
+Cargo-plus-rustc pipeline is reference data for understanding the whole build;
+start from existing alopexDB logs and measurements, such as those in
+[#59](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/59).
+Beating `cargo build` is not an acceptance criterion. If a milestone needs
+additional reference data, use the same revision, target, feature set and
+qualified environment.
+
+A fix for a correctness defect or a broken build may be accepted on correctness
+evidence alone, separately from whole-system optimization.
+
+Revised under the 2026-12-29 policy. Previously, `0049b62` (2026-10-02) required
+every Rust-build experiment to compare artifact behavior, wall/CPU time, peak
+and retained memory, disk/I/O, executed/recomputed work and operational
+prerequisites with the current Cargo-plus-rustc pipeline for the same revision,
+target, feature set and qualified environment. For an edit-driven claim, it
+required both a clean build and the ordinary incremental build after the same
+edit. That rule prevented comparisons among internal LAMINARIA candidates from
+being treated as evidence of an advantage; earlier judgments remain recorded
+under it.
 
 Prefer a Pareto comparison over an invented universal score. A scalar objective
 is valid only when its weights and tolerances are part of the experiment's

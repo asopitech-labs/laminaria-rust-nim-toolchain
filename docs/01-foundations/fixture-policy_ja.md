@@ -31,9 +31,13 @@ fixtureは、次のいずれかの独立した目的があり、production consu
 
 ### 3.1 最小入力
 
-- parser、resolver、frontend、compiler、linker、CLIへ渡すsource、manifest、byte列。
-- 境界条件を起こす最小project構造、symbol、ABI shape、filesystem layout。
-- 実際のuser inputまたは外部protocolを縮小した再現入力。
+小さな入力は、実装の検証で、共有グラフの一つの決定の正しさを確かめる反例に限る。たとえば、依存クローズ全体で同じ`InstantiationKey`が一度だけ作られること、LLVMへの受け渡し、無効化と増分再利用、保持する生成物、A12（リンク）への単一収束である。正しさの欠陥や、ビルドが通らない不具合の修正には、その欠陥を再現する小さな入力を使ってよい。小さな入力の結果は、alopexDBビルド全体の時間や生成・保持ディスクが縮んだ証拠にはしない。効率・速さは、節目にalopexDB全体のビルドを少数回行って確かめる。
+
+- 確かめる共有グラフの決定、または再現する正しさの欠陥に必要な、parser、resolver、frontend、compiler、linker、CLIへのsource、manifest、byte列。
+- その決定の反例や境界条件を起こすproject構造、symbol、ABI shape、filesystem layout。
+- 実際のuser inputまたは外部protocolの不具合を縮小した再現入力。
+
+2026-12-29の方針で改めた。以前のこの節は、parser等へ渡すsource・manifest・byte列、境界条件を起こす最小project構造・symbol・ABI shape・filesystem layout、実際のuser inputまたは外部protocolを縮小した再現入力を、共有グラフの決定に限定せず認めていた。既存のfixtureと、それで得た過去の判定は記録として残す。
 
 固定するのは**入力**であり、production implementationの内部graphや中間結果の手書きcopyではない。
 

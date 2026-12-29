@@ -32,9 +32,11 @@ ecosystem横断のpackage resolution自体には、*Package Managers à la Carte
 
 ## 当面のゴール
 
-> Cargo、Nimble、C、C++の各ecosystemから注入される外部依存を含む固定projectについて、LAMINARIAがpackage選択、source/semantic事実、language-to-intermediate IR lowering、artifact/toolchain/ABI/symbol/link関係を一つの型付き依存グラフ上で増分協調解決する。各依存義務をdischarge、externalize、または理由付きでrejectし、利用者が元のecosystem graphを再解決せず直接実行できるnative binaryを生成する。到達不能なworkの早期枝刈りを含む解法について、解決時間、ピークメモリ、output size、展開・枝刈り・再計算した状態数を測り、naiveな全候補・code展開より優れた方式を一つ判断する。
+> Cargo、Nimble、C、C++の各ecosystemから注入される外部依存を含む固定projectについて、LAMINARIAがpackage選択、source/semantic事実、language-to-intermediate IR lowering、artifact/toolchain/ABI/symbol/link関係を一つの型付き依存グラフ上で増分協調解決する。各依存義務をdischarge、externalize、または理由付きでrejectし、利用者が元のecosystem graphを再解決せず直接実行できるnative binaryを生成する。到達不能なworkの早期枝刈りを含む解法について、ビルド全体の時間と生成・保持されるファイルのディスク容量が系として縮む方式を、観測から判断する。2026-12-29以前のゴール文は、解決時間、ピークメモリ、output size、展開・枝刈り・再計算した状態数を測り、naiveな全候補・code展開より優れた方式を一つ判断する、としていた。この記録は当時の判定の前提として残す。
 
-これは全Cargo/Nimble semantics、全C/C++ build system、全platform、最速compiler、production package manager、WASM対応、分散build、またはself-hostingの完成を意味しない。成功条件は、固定した現実的なmixed dependency workloadについて、正しいclosure、実行可能native binary、negative case、資源測定、architecture判断を得ることである。
+これは全Cargo/Nimble semantics、全C/C++ build system、全platform、最速compiler、production package manager、WASM対応、分散build、またはself-hostingの完成を意味しない。成功条件は、LAMINARIAがalopexDB全体をビルドして正しいclosureと実行可能native binaryを生成し、ビルド全体の時間と生成・保持ディスクが系として縮むことである。そのために、[エンティティモデル](02-research-areas/compiler/laminaria-entity-model_ja.md)に従い、依存クローズ全体で`InstantiationKey`を一意にし、LLVMへ渡す内容と単位、増分再利用、保持する生成物を共有グラフ上で一緒に決め、A12（リンク）へ収束させる。コード生成と最適化にはLLVMを使い続ける。各作業・checkpointは[ゴール駆動の作業指示ポリシー](01-foundations/goal-driven-work-instruction-policy_ja.md)の三つの検証フェーズに沿って判定し、alopexDB全体のビルドによる効率の確認は節目に少数回だけ行う。
+
+2026-12-29の方針で改めた。以前の成功条件は、固定した現実的なmixed dependency workloadについて、正しいclosure、実行可能native binary、negative case、資源測定、architecture判断を得ることであった。その条件で得た過去の判定は記録として残す。
 
 ## 3レーンの研究プログラム
 
@@ -44,7 +46,7 @@ ecosystem横断のpackage resolution自体には、*Package Managers à la Carte
 
 #### A1 / G1 — cross-ecosystem dependency graph
 
-最小だが非自明なfixtureを固定する。少なくともCargo crate、Nimble package、C library、C++ libraryを各一つ含め、version/feature/target条件、生成またはadapter action、native link edgeを明示する。package層はPackage Calculusへ写すか、写せない正確なsemantic divergenceを記録する。その結果をsource/semanticとnative-artifact constraintへ接続し、各ecosystemのidentityを保持したまま要求artifactから必要closureだけを展開する。
+対象は依存クローズを含むalopexDB全体とし、既存のsource、manifest、lockfile、ビルドログをビルドせずに解析して、version/feature/target条件、生成またはadapter action、native link edgeを共有グラフ上で明示する。小さなfixtureは、共有グラフの一つの決定（同じ`InstantiationKey`が一度だけ作られることなど）を確かめる反例に限る。以前の「最小だが非自明なfixtureを固定する」（Cargo crate、Nimble package、C library、C++ libraryを各一つ以上含む）という開始方法は2026-12-29の方針で改めた。既存の固定fixtureとその結果は、cross-ecosystemの制約を確かめる反例と過去の記録として保持する。package層はPackage Calculusへ写すか、写せない正確なsemantic divergenceを記録する。その結果をsource/semanticとnative-artifact constraintへ接続し、各ecosystemのidentityを保持したまま要求artifactから必要closureだけを展開する。
 
 - 中心Issue: #8、#22、#44
 - 関連Issue: #3、#4、#5、#7、#18
@@ -103,11 +105,13 @@ semantic IR、target pipeline、measurement、identity、diagnostic、toolchain 
 
 1. 要求するnative artifact、保持すべきexport/dynamic root、対象host/targetを固定する。
 2. そのartifactのclosureへ関与するecosystemとconstraintを列挙する。
-3. 最大の未知を反証する最小のpositive/negative graphを固定する。
-4. correctnessと同時に、時間、peak memory、探索state、再計算量を直接測る。
+3. 依存で止まっていない限り番号の小さいopen Issueを選び、その中で、まだ実プロジェクトのビルドに実現されていない共有グラフの決定を一つ以上選ぶ。その決定からalopexDB全体のビルド時間と生成・保持ディスクへの効果を説明し、結合している決定（LLVMへの受け渡し、`InstantiationKey`の所有、増分再利用、保持する生成物）を一緒に扱う。
+4. 検証フェーズに応じて確かめる。方式・論理は、既存ログ・計測・グラフ解析・机上見積もりと、TLA+・Alloyなどモデル化言語によるモデル検査をはじめとする事前検証の手段を何でも使い、ビルドしない。実装はテストと小さな反例で正しさだけを確かめる。効率・速さは節目にalopexDB全体のビルドを少数回行い、時間と生成・保持ディスクを確かめる。
 5. 結果を得た時点で停止し、graph model、algorithm、次のgoalを更新する。
 
-したがって現在の次のタスクは、G1のcross-ecosystem dependency graph実験である。
+したがって現在の次のタスクは、依存で止まっていない番号最小のopen Issueにおいて、共有グラフの未実現の決定をalopexDBのビルドへ向けて進めることである。研究段階ではLinuxだけで進め、macOS・Windows対応をブロッカーにしない。
+
+2026-12-29の方針で改めた。以前のタスク選択規則3〜4は「最大の未知を反証する最小のpositive/negative graphを固定する」「correctnessと同時に、時間、peak memory、探索state、再計算量を直接測る」であり、当時の次のタスクはG1のcross-ecosystem dependency graph実験であった。
 
 ## 現在の判断に必要な文書
 

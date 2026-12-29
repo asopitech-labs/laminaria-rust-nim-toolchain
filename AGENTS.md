@@ -9,7 +9,13 @@ The canonical instruction-authoring rules are
   of checkpoint results that causally reaches it.
 - Define each checkpoint by `Result`, `Consumes`, `Must preserve`, `Evidence`,
   and `Enables`. Bind work by required outcomes and relations, not primarily by
-  enumerating anticipated anti-patterns.
+  enumerating anticipated anti-patterns. Write each checkpoint's acceptance
+  condition for its verification phase, and tie it to the whole-system objective
+  and the shared-graph decisions described below.
+- Select the lowest-numbered open issue that is not blocked by a dependency.
+  Within that issue, work on a shared-graph decision not yet realized in the
+  build of the real project. During research, implement and verify on Linux;
+  macOS and Windows support do not block progress.
 - The instruction author owns project, semantic, evidence, authority, and
   completion decisions. The implementer owns engineering choices between fixed
   checkpoints. If a new owner-level decision is required, stop and return it;
@@ -26,6 +32,33 @@ The canonical instruction-authoring rules are
   after its end-to-end effect, cross-lane costs, displaced work, regressions,
   and effect on later options are evaluated. Measurement depth has its own
   cost and stop condition; collecting more telemetry is not a project outcome.
+- The objective is to make LAMINARIA a toolchain that builds all of alopexDB
+  quickly with minimal generated and retained disk. LLVM remains the code
+  generator and optimizer; LAMINARIA decides how to hand work to LLVM on one
+  shared graph ([entity model](docs/02-research-areas/compiler/laminaria-entity-model.md)):
+  unique `InstantiationKey` ownership across the dependency closure, the units
+  passed to LLVM, incremental reuse, retained artifacts, and single convergence
+  at linking (A12). Every work item and checkpoint states which of these
+  decisions it realizes or checks and how that decision reduces the whole
+  build's time and disk. Correctness fixes, including fixes that make a broken
+  build pass, remain an exception and may be accepted on correctness alone;
+  record them separately from whole-system optimization.
+- Separate verification into three phases. Do not rebuild all of alopexDB after
+  every small change.
+  - **Design and logic:** do not build. Use existing logs, measurements, graph
+    analysis and estimates, and any means of verifying the design in advance,
+    including model checking with modeling languages such as TLA+ or Alloy.
+    Accept when the shared-graph properties hold and the estimate shows how the
+    whole build should shrink.
+  - **Implementation:** use tests and small counterexamples to check correctness
+    only. Accept when the decision is implemented correctly.
+  - **Efficiency:** at a milestone, run a few whole alopexDB builds. Accept when
+    the requested artifact is produced and whole-build time and generated and
+    retained disk shrink as a system.
+- The additions connecting issues and checkpoints to the whole-system objective,
+  issue-number priority, and verification phases were made under the 2026-12-29
+  policy. Earlier checkpoint and research records remain as records of the
+  conditions under which they were judged.
 
 ## Single-source executable verification
 
