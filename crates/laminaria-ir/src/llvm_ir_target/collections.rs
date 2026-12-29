@@ -3,6 +3,8 @@ use crate::types::ConstantValue;
 
 #[derive(Default)]
 pub(super) struct Runtime {
+    pub(super) vtables: super::objects::Vtables,
+    pub(super) fs: bool,
     literals: BTreeMap<Vec<u8>, usize>,
     statics: BTreeMap<String, ConstantValue>,
     malloc: bool,
@@ -14,6 +16,9 @@ pub(super) struct Runtime {
 
 impl Runtime {
     pub(super) fn declarations(self, out: &mut String) {
+        if self.fs {
+            out.push_str(super::filesystem::DECLARATIONS);
+        }
         for (bytes, index) in &self.literals {
             write!(
                 out,
@@ -159,6 +164,8 @@ impl Function<'_> {
             return;
         }
         match &value.ty {
+            ValueType::Dyn(..) => self.drop_dyn(value),
+            ValueType::File => self.close_file(value),
             ValueType::Shared(kind, _) => self.drop_shared(value.clone(), *kind),
             ValueType::Table(..) => self.drop_value(Operand::new(
                 ValueType::Vec(Box::new(value.ty.table_entry())),
@@ -192,7 +199,7 @@ impl Function<'_> {
                 }
                 self.free(ptr);
             }
-            ValueType::String => {
+            ValueType::String | ValueType::PathBuf => {
                 let (ptr, _) = self.storage(value);
                 self.free(ptr);
             }
@@ -363,7 +370,7 @@ impl Function<'_> {
         self.pointer_offset(&data, &index)
     }
 
-    fn bytes(&mut self, bytes: &[u8], array: bool) -> Operand {
+    pub(super) fn bytes(&mut self, bytes: &[u8], array: bool) -> Operand {
         let index = self.runtime.literal(bytes);
         let arr = ValueType::Array(Box::new(ValueType::U8), bytes.len());
         let ptr = Operand::new(ValueType::reference(arr, false), format!("@.bytes.{index}"));
@@ -542,7 +549,7 @@ impl Function<'_> {
         )
     }
 
-    fn push(&mut self, owner: Operand, value: Operand, string: bool) {
+    pub(super) fn push(&mut self, owner: Operand, value: Operand, string: bool) {
         let state = self.load(owner.clone());
         let element = if string {
             ValueType::U8
@@ -719,6 +726,10 @@ impl Function<'_> {
             return value;
         }
         match value.ty.clone() {
+            ValueType::Dyn(crate::types::DynKind::Arc, _) => {
+                self.retain_dyn(&value);
+                value
+            }
             ValueType::Shared(crate::types::SharedKind::Arc, _) => {
                 self.retain_shared(&value);
                 value
@@ -732,7 +743,7 @@ impl Function<'_> {
                 let cloned = self.clone_value(original);
                 self.box_new(cloned)
             }
-            ValueType::Vec(_) | ValueType::String => {
+            ValueType::Vec(_) | ValueType::String | ValueType::PathBuf => {
                 let ty = value.ty.clone();
                 let (source, len) = self.storage(value);
                 let empty = Operand::new(source.ty.clone(), "null");
@@ -843,7 +854,8 @@ impl Function<'_> {
             ty @ (ValueType::Enum(_)
             | ValueType::Option(_)
             | ValueType::Result(..)
-            | ValueType::Ordering) => {
+            | ValueType::Ordering
+            | ValueType::IoErrorKind) => {
                 let tag = self.extract(&left, 0, ValueType::I32);
                 let other_tag = self.extract(&right, 0, ValueType::I32);
                 let same_tag = self.cmp("eq", &tag, &other_tag);

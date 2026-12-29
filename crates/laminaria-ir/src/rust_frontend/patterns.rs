@@ -119,6 +119,7 @@ fn pattern(
                 let path = syn::Path::from(ident.ident.clone());
                 if *ty == ValueType::Ordering
                     && library::ordering_variant(&path, ctx.names).is_some()
+                    || *ty == ValueType::IoErrorKind && io::error_kind(&path, ctx.names).is_some()
                 {
                     return variant(&path, None, ty, ctx, bindings);
                 }
@@ -194,7 +195,12 @@ fn variant(
 ) -> Result<MatchPattern> {
     let span = path.span();
     let name = path_name(path)?;
-    let (index, types) = if let Some(index) = library::ordering_variant(path, ctx.names) {
+    let (index, types) = if let Some(index) = io::error_kind(path, ctx.names) {
+        ctx.types
+            .require(&ValueType::IoErrorKind, ty.clone())
+            .map_err(|error| vec![unsupported_shape(error.to_string(), span)])?;
+        (Some(index), Vec::new())
+    } else if let Some(index) = library::ordering_variant(path, ctx.names) {
         if *ty != ValueType::Ordering {
             return Err(vec![unsupported_shape(
                 "expected an Ordering pattern",

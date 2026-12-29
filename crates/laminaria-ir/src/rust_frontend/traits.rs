@@ -38,7 +38,7 @@ fn error(message: impl Into<String>, span: Span) -> Vec<LoweringError> {
     vec![unsupported_shape(message, span)]
 }
 
-fn trait_id(names: &Names, path: &syn::Path) -> Result<String> {
+pub(super) fn trait_id(names: &Names, path: &syn::Path) -> Result<String> {
     let mut base = path.clone();
     if let Some(last) = base.segments.last_mut() {
         last.arguments = syn::PathArguments::None;
@@ -174,6 +174,36 @@ impl Member {
     }
 }
 
+fn dyn_method_issue(sig: &syn::Signature) -> Option<&'static str> {
+    let Some(receiver) = sig.receiver() else {
+        return Some("associated function without a receiver");
+    };
+    if receiver.reference.is_none() || receiver.colon_token.is_some() {
+        return Some("receiver must be &self or &mut self");
+    }
+    if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
+        return Some("generic method");
+    }
+    #[derive(Default)]
+    struct SelfUse(bool);
+    impl<'ast> Visit<'ast> for SelfUse {
+        fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
+            self.0 |= path
+                .path
+                .segments
+                .first()
+                .is_some_and(|segment| segment.ident == "Self");
+            syn::visit::visit_type_path(self, path);
+        }
+    }
+    let mut uses_self = SelfUse::default();
+    uses_self.visit_return_type(&sig.output);
+    for arg in sig.inputs.iter().skip(1) {
+        uses_self.visit_fn_arg(arg);
+    }
+    uses_self.0.then_some("Self occurs outside the receiver")
+}
+
 impl Traits {
     pub fn header(&self, names: &Names, name: &str, item: &syn::ItemTrait) -> Result<()> {
         let mut errors = Vec::new();
@@ -230,10 +260,18 @@ impl Traits {
                 bound_id(names, bound)
             })
             .collect::<Result<_>>()?;
+        let dyn_incompatible = item.items.iter().find_map(|member| match member {
+            syn::TraitItem::Type(_) => Some("associated types require an object binding".into()),
+            syn::TraitItem::Const(_) => Some("associated constant".into()),
+            syn::TraitItem::Fn(method) => dyn_method_issue(&method.sig)
+                .map(|reason| format!("{}: {reason}", method.sig.ident)),
+            _ => None,
+        });
         self.declarations.borrow_mut().insert(
             names.traits[name].clone(),
             TraitSignature {
                 public: names.published(name, &item.vis),
+                dyn_incompatible,
                 methods: BTreeMap::new(),
                 supertraits,
                 associated_types,
@@ -307,7 +345,7 @@ impl Traits {
                 syn::TraitItem::Fn(method) => {
                     let Some(receiver) = method.sig.receiver() else {
                         return Err(vec![unsupported(
-                            "trait function without a receiver",
+                            "trait is not object-safe: associated function without a receiver",
                             method.span(),
                         )]);
                     };
@@ -316,7 +354,7 @@ impl Traits {
                         || method.sig.generics.where_clause.is_some()
                     {
                         return Err(vec![unsupported(
-                            "generic trait method or explicit receiver type",
+                            "trait is not object-safe: generic trait method or explicit receiver type",
                             method.span(),
                         )]);
                     }
@@ -633,6 +671,38 @@ impl Traits {
     }
 
     pub fn include_public_schemes(&self, interface: &mut PublicInterface) {
+        fn object_traits(ty: &ValueType, ids: &mut BTreeSet<String>) {
+            if let ValueType::Dyn(_, id) = ty.referent() {
+                ids.insert(id.clone());
+            }
+            for child in ty.referent().structural_children() {
+                object_traits(child, ids);
+            }
+        }
+        let mut object_contracts = BTreeSet::new();
+        for ty in interface
+            .functions
+            .values()
+            .flat_map(FnSignature::types)
+            .chain(
+                interface
+                    .layouts
+                    .structs
+                    .values()
+                    .flatten()
+                    .map(|field| &field.ty),
+            )
+            .chain(
+                interface
+                    .layouts
+                    .enums
+                    .values()
+                    .flatten()
+                    .flat_map(|variant| &variant.payload),
+            )
+        {
+            object_traits(ty, &mut object_contracts);
+        }
         let roots = interface
             .traits
             .keys()
@@ -644,6 +714,7 @@ impl Traits {
                     .flat_map(|scheme| scheme.bounds.iter().flatten().cloned()),
             )
             .chain(interface.trait_impls.keys().cloned())
+            .chain(object_contracts)
             .collect();
         let declarations = self.declarations.borrow();
         for id in self.expanded(roots) {
@@ -676,6 +747,38 @@ impl Traits {
                 .borrow()
                 .contains_key(&(id.into(), ty.into()))
         })
+    }
+
+    pub fn check_dyn(&self, id: &str, span: Span) -> Result<()> {
+        let ids = self.expanded(BTreeSet::from([id.into()]));
+        let declarations = self.declarations.borrow();
+        for owner in ids {
+            let reason = declarations
+                .get(&owner)
+                .map_or(Some("unsupported object supertrait"), |declaration| {
+                    declaration.dyn_incompatible.as_deref()
+                });
+            if let Some(reason) = reason {
+                return Err(error(
+                    format!("trait '{id}' is not object-safe: {owner}: {reason}"),
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn dyn_methods(&self, id: &str) -> Vec<(String, String, GenericFunctionSignature)> {
+        let ids = self.expanded(BTreeSet::from([id.into()]));
+        let declarations = self.declarations.borrow();
+        ids.iter()
+            .flat_map(|owner| {
+                declarations[owner]
+                    .methods
+                    .iter()
+                    .map(move |(method, scheme)| (owner.clone(), method.clone(), scheme.clone()))
+            })
+            .collect()
     }
 
     pub fn check_bounds(
@@ -817,7 +920,7 @@ fn apply(
         .map(Option::unwrap)
 }
 
-fn concrete_signature(
+pub(super) fn concrete_signature(
     graph: &GenericGraph,
     scheme: &GenericFunctionSignature,
     ty: &ValueType,

@@ -2388,10 +2388,19 @@ fn llvm_ir_backend_prelude_tuples_try_and_single_owner_workspace() {
     assert!(!reused.relinked);
     fixture.assert_calls(0, 0);
 
-    for invalid in [
-        "pub fn invalid() -> Option<u64> { let p = pair(true)?; Some(p.0) }",
-        "pub fn invalid() -> Result<u64, u32> { let p = pair(true)?; Ok(p.0) }",
-        "pub fn invalid(p: Option<u64>) -> Result<u64, u8> { Ok(p?) }",
+    for (invalid, diagnostic) in [
+        (
+            "pub fn invalid() -> Option<u64> { let p = pair(true)?; Some(p.0) }",
+            "'?' cannot propagate",
+        ),
+        (
+            "pub fn invalid() -> Result<u64, i8> { let p = pair(true)?; Ok(p.0) }",
+            "missing From<u8> implementation for i8",
+        ),
+        (
+            "pub fn invalid(p: Option<u64>) -> Result<u64, u8> { Ok(p?) }",
+            "'?' cannot propagate",
+        ),
     ] {
         write_workspace_file(
             &fixture.root,
@@ -2399,10 +2408,7 @@ fn llvm_ir_backend_prelude_tuples_try_and_single_owner_workspace() {
             &format!("{core}\n{invalid}"),
         );
         let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
-        assert!(
-            error.to_string().contains("'?' cannot propagate"),
-            "{error}"
-        );
+        assert!(error.to_string().contains(diagnostic), "{error}");
         fixture.assert_calls(0, 0);
     }
 }
@@ -4122,6 +4128,274 @@ fn llvm_ir_backend_step_24c_sync_owns_one_generic_instance() {
     assert_eq!(shared.len(), 1);
     assert_eq!(shared[0].type_arguments, ["u64", "String"]);
     fixture.assert_calls(5, 1);
+}
+
+#[test]
+fn llvm_ir_backend_step_24d_from_io_and_body_only_relink() {
+    if run_with_native_tools_only("llvm_ir_backend_step_24d_from_io_and_body_only_relink") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let flat = laminaria_ir::rust_frontend::lower_rust_graph(
+        &[laminaria_ir::rust_frontend::RustGraphUnit {
+            name: "flat",
+            source_file: &fixture.root.join("flat.rs"),
+            source: r#"
+                struct Converted(i32);
+                impl From<i32> for Converted {
+                    fn from(value: i32) -> Self { Converted(value) }
+                }
+                fn main() -> i32 {
+                    let value: Converted = 42.into();
+                    value.0
+                }
+            "#,
+            dependencies: &[],
+        }],
+        "x86_64-unknown-linux-gnu",
+    )
+    .unwrap();
+    let flat_main =
+        laminaria_ir::interpreter::eval_typed_function(&flat.units[0].1.program, "main", &[])
+            .unwrap();
+    assert_eq!(flat_main.value, laminaria_ir::interpreter::Value::I32(42));
+    let conversion = r#"
+        impl From<io::Error> for AppError {
+            fn from(error: io::Error) -> Self {
+                let code = error.raw_os_error().unwrap();
+                let kind = error.kind();
+                AppError { code, kind, marker: 17 }
+            }
+        }
+    "#;
+    let core = format!(
+        r#"
+        use std::fs::{{self, File}};
+        use std::io::{{self, Read, Write}};
+        use std::path::Path;
+        use std::convert::From;
+
+        pub struct AppError {{ pub code: i32, pub kind: io::ErrorKind, pub marker: i32 }}
+        {conversion}
+
+        pub fn round_trip(path: &Path, data: &str) -> io::Result<Vec<u8>> {{
+            fs::write(path, "replaced")?;
+            let mut output = File::create(path)?;
+            output.write_all(data.as_bytes())?;
+            drop(output);
+            let mut input = File::open(path)?;
+            let mut bytes: Vec<u8> = Vec::new();
+            bytes.push(33);
+            let count = Read::read_to_end(&mut input, &mut bytes)?;
+            if count != data.len() {{ return Err(io::Error::from_raw_os_error(5)); }}
+            if bytes[0] != 33 {{ return Err(io::Error::from_raw_os_error(5)); }}
+            let copy = fs::read(path)?;
+            fs::remove_file(path)?;
+            Ok(copy)
+        }}
+
+        pub fn missing(path: &Path) -> io::Result<()> {{
+            fs::remove_file(path)
+        }}
+        "#
+    );
+    let mid = format!(
+        r#"
+        use core::AppError;
+        use std::io::{{Error, ErrorKind}};
+        use std::path::{{Path as BorrowedPath, PathBuf}};
+
+        fn run_inner() -> Result<i32, AppError> {{
+            let root = PathBuf::from({root:?});
+            let path = root.join("roundtrip");
+            let text = String::from("α");
+            let rendered = format!("{{{{{{}}}}}}:{{}}:{{}}:{{}}:{{}}{{}}{{}}{{}}",
+                -12i128, text, true, 18446744073709551615u64, 'A', 'é', '雪', '𐀀');
+            let expected = "{{-12}}:α:true:18446744073709551615:Aé雪𐀀";
+            if rendered.as_str() != expected {{ return Ok(90); }}
+            if text.as_str() != "α" {{ return Ok(90); }}
+            let bytes = core::round_trip(path.as_path(), rendered.as_str())?;
+            if bytes.as_slice() != expected.as_bytes() {{ return Ok(91); }}
+            let path_text = path.as_path().to_str().unwrap();
+            let missing = BorrowedPath::new(path_text);
+            core::missing(missing)?;
+            Ok(92)
+        }}
+
+        pub fn run() -> i32 {{
+            let direct = AppError::from(Error::from_raw_os_error(13));
+            let automatic: AppError = Error::from_raw_os_error(2).into();
+            let reflexive: AppError = automatic.into();
+            if direct.code != 13 {{ return 93; }}
+            if direct.kind != ErrorKind::PermissionDenied {{ return 93; }}
+            if reflexive.code != 2 {{ return 93; }}
+            if reflexive.kind != ErrorKind::NotFound {{ return 93; }}
+            match run_inner() {{
+                Ok(code) => code,
+                Err(error) => {{
+                    if error.code != 2 {{ return 94; }}
+                    if error.kind != ErrorKind::NotFound {{ return 94; }}
+                    error.marker + 25
+                }}
+            }}
+        }}
+        "#,
+        root = fixture.root.to_str().unwrap()
+    );
+    let units = [
+        ("core", &[][..], core.as_str()),
+        ("mid", &["core"][..], mid.as_str()),
+        ("app", &["mid"][..], "fn main() -> i32 { mid::run() }"),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    let interpreted = interpret_rust_workspace_fixture(&fixture, &units);
+    assert_eq!(interpreted, 42);
+    assert_eq!(exit_code(&first.executable), interpreted);
+    assert!(!fixture.root.join("roundtrip").exists());
+    fixture.assert_calls(3, 1);
+
+    let changed = core.replace("marker: 17", "marker: 18");
+    write_workspace_file(&fixture.root, "core/src/lib.rs", &changed);
+    let rebuilt = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(rebuilt.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(rebuilt.llvm_invocations, 0);
+    assert!(rebuilt.relinked);
+    let interpreted = interpret_rust_workspace_fixture(&fixture, &units);
+    assert_eq!(interpreted, 43);
+    assert_eq!(exit_code(&rebuilt.executable), interpreted);
+    assert!(!fixture.root.join("roundtrip").exists());
+    fixture.assert_calls(1, 1);
+
+    let no_conversion = core.replace(conversion, "");
+    write_workspace_file(&fixture.root, "core/src/lib.rs", &no_conversion);
+    write_workspace_file(
+        &fixture.root,
+        "mid/src/lib.rs",
+        r#"
+        use std::path::Path;
+        fn must_convert(path: &Path) -> Result<(), core::AppError> {
+            core::missing(path)?;
+            Ok(())
+        }
+        pub fn run() -> i32 { 0 }
+        "#,
+    );
+    let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing From<std::io::Error> implementation for core::AppError"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_step_24d_dyn_dispatch_and_body_only_relink() {
+    if run_with_native_tools_only("llvm_ir_backend_step_24d_dyn_dispatch_and_body_only_relink") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        use std::sync::Arc;
+        pub trait Engine {
+            fn eval(&self, input: i32) -> i32;
+            fn bump(&mut self, by: i32);
+        }
+        pub fn borrowed(engine: &dyn Engine) -> i32 { engine.eval(1) }
+        pub fn bump(engine: &mut dyn Engine) { engine.bump(2); }
+        pub fn shared(engine: Arc<dyn Engine>) -> i32 { engine.eval(3) }
+    "#;
+    let left = r#"
+        use core::Engine;
+        pub struct Left { pub value: i32, text: String }
+        impl Engine for Left {
+            fn eval(&self, input: i32) -> i32 { self.value + self.text.len() as i32 + input }
+            fn bump(&mut self, by: i32) { self.value += by; }
+        }
+        pub fn concrete(value: i32) -> Left { Left { value, text: String::from("ab") } }
+        pub fn boxed() -> Box<dyn Engine> { Box::new(concrete(4)) }
+        pub fn erase(value: &Left) -> &dyn Engine { value }
+    "#;
+    let right = r#"
+        use core::Engine;
+        use std::sync::Arc;
+        struct Right(i128, i32);
+        impl Engine for Right {
+            fn eval(&self, input: i32) -> i32 { self.0 as i32 + self.1 + input }
+            fn bump(&mut self, by: i32) { self.1 += by; }
+        }
+        pub fn boxed() -> Box<dyn Engine> { Box::new(Right(2, 3)) }
+        pub fn arc() -> Arc<dyn Engine> { Arc::new(Right(5, 3)) }
+    "#;
+    let app = r#"
+        use core::Engine;
+        use std::sync::Arc;
+        fn main() -> i32 {
+            let mut engines: Vec<Box<dyn Engine>> = Vec::new();
+            engines.push(left::boxed());
+            engines.push(right::boxed());
+            let mut concrete = left::concrete(3);
+            core::bump(&mut concrete);
+            let borrowed = core::borrowed(left::erase(&concrete));
+            let mutable = &mut *engines[0];
+            core::bump(mutable);
+            let boxed = engines[0].eval(1) + engines[1].eval(2);
+            let arc = right::arc();
+            let copy = Arc::clone(&arc);
+            let shared = core::shared(copy);
+            let shared_ref = core::borrowed(&*arc);
+            drop(arc);
+            drop(engines);
+            borrowed + boxed + shared + shared_ref
+        }
+    "#;
+    let units = [
+        ("core", &[][..], core),
+        ("left", &["core"][..], left),
+        ("right", &["core"][..], right),
+        ("app", &["core", "left", "right"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    let interpreted = interpret_rust_workspace_fixture(&fixture, &units);
+    assert_eq!(interpreted, 44);
+    assert_eq!(exit_code(&first.executable), interpreted);
+    fixture.assert_calls(4, 1);
+
+    let changed = right.replace(
+        "self.0 as i32 + self.1 + input",
+        "self.0 as i32 + self.1 + input + 1",
+    );
+    write_workspace_file(&fixture.root, "right/src/lib.rs", &changed);
+    let rebuilt = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(rebuilt.rebuilt, [("right".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(rebuilt.llvm_invocations, 0);
+    assert!(rebuilt.relinked);
+    let interpreted = interpret_rust_workspace_fixture(&fixture, &units);
+    assert_eq!(interpreted, 47);
+    assert_eq!(exit_code(&rebuilt.executable), interpreted);
+    fixture.assert_calls(1, 1);
+
+    for method in [
+        "fn duplicate(&self) -> Self;",
+        "fn generic<T>(&self, x: T);",
+        "fn construct() -> Self;",
+    ] {
+        let invalid = core.replace(
+            "pub trait Engine {",
+            &format!("pub trait Engine {{ {method}"),
+        );
+        write_workspace_file(&fixture.root, "core/src/lib.rs", &invalid);
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(error.to_string().contains("not object-safe"), "{error}");
+        fixture.assert_calls(0, 0);
+    }
 }
 
 #[test]

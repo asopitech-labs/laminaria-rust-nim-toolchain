@@ -23,12 +23,15 @@ use crate::types::{
 
 mod collections;
 mod control;
+mod conversions;
 mod declarations;
 mod derives;
 mod generics;
+mod io;
 mod library;
 mod macros;
 mod modules;
+mod objects;
 mod patterns;
 mod preprocess;
 mod traits;
@@ -593,6 +596,16 @@ fn lower_file<'g>(
                     item.span(),
                 )]
             })?;
+            if let Some(symbol) = conversions::implementation(&names, &ty, path, item)? {
+                let syn::ImplItem::Fn(method) = &item.items[0] else {
+                    unreachable!("checked From method");
+                };
+                names.local_functions.insert(symbol.clone(), symbol.clone());
+                locations.insert(symbol.clone(), location);
+                receiver_types.insert(symbol.clone(), ty);
+                definitions.insert(symbol, traits::impl_function(method));
+                continue;
+            }
             let (declaration, methods) =
                 graph
                     .traits
@@ -832,7 +845,7 @@ fn lower_file<'g>(
             }
             _ => names.published(&name, &function.vis),
         };
-        if public {
+        if public || conversions::is_symbol(symbol) {
             interface
                 .functions
                 .insert(symbol.clone(), fact.function.signature());
@@ -1571,6 +1584,18 @@ fn lower_enum(item: &syn::ItemEnum, names: &Names) -> Result<Vec<EnumVariant>, V
 }
 
 fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>> {
+    if let Some(ty) = io::type_shape(
+        ty,
+        names,
+        |ty| lower_type(ty, names),
+        |ty| ty,
+        crate::types::IoOp::result,
+    )? {
+        return Ok(ty);
+    }
+    if let Some(ty) = objects::type_of(ty, names)? {
+        return Ok(ty);
+    }
     if let Some(ty) = collections::type_pattern(ty, names, |ty| lower_type(ty, names))? {
         return Ok(ty.concrete());
     }
@@ -2496,6 +2521,9 @@ fn lower_expr(
     if let Some(ValueType::Slice(element, mutable)) = expected {
         return collections::coerce_slice(value, Some(element), *mutable, ctx, expr.span());
     }
+    if let Some(ValueType::Dyn(kind, id)) = expected {
+        return objects::coerce(value, *kind, id, ctx, expr.span());
+    }
     Ok(value)
 }
 
@@ -2571,6 +2599,9 @@ fn lower_expr_inner(
         SynExpr::Repeat(repeat) => collections::repeat(repeat, ctx, expected),
         SynExpr::Index(index) => collections::index(index, ctx),
         SynExpr::Reference(reference) => {
+            if let Some(value) = objects::borrow(reference, ctx)? {
+                return Ok(value);
+            }
             if let Some(slice) = collections::range(reference, ctx)? {
                 return Ok(slice);
             }
@@ -2633,7 +2664,8 @@ fn lower_expr_inner(
         SynExpr::ForLoop(expr) => control::for_loop(expr, ctx),
         SynExpr::Try(expr) => {
             let value = lower_expr(&expr.expr, ctx, None)?;
-            let result = Expr::Try(Box::new(value), provenance);
+            let conversion = conversions::residual(&value, ctx, span)?;
+            let result = Expr::Try(Box::new(value), conversion, provenance);
             ctx.type_of(&result, span)?;
             Ok(result)
         }
@@ -2641,6 +2673,14 @@ fn lower_expr_inner(
             .map(|value| declarations::constant_expr(value, provenance))
             .ok_or_else(|| vec![unsupported("qualified value path", path.span())]),
         SynExpr::Path(path) if path.qself.is_none() => {
+            if let Some(index) = io::error_kind(&path.path, ctx.names) {
+                return Ok(Expr::PreludeVariant(
+                    ValueType::IoErrorKind,
+                    index,
+                    vec![],
+                    provenance,
+                ));
+            }
             if let Some(value) = library::ordering_variant(&path.path, ctx.names) {
                 return Ok(Expr::PreludeVariant(
                     ValueType::Ordering,
@@ -2702,6 +2742,8 @@ fn lower_expr_inner(
             if let Some(value) = control::combinator(call, &receiver, &ty, expected, ctx)? {
                 return Ok(value);
             }
+            let into = (method == "into" && call.args.is_empty() && call.turbofish.is_none())
+                .then(|| (receiver.clone(), ty.clone()));
             if method == "clone"
                 && call.args.is_empty()
                 && call.turbofish.is_none()
@@ -2721,6 +2763,15 @@ fn lower_expr_inner(
                 return derives::operation(CollectionOp::CloneValue, vec![receiver], ctx, span);
             }
             loop {
+                if let Some(op) = io::method(call, &receiver, &ty, ctx)? {
+                    return Ok(op);
+                }
+                if matches!(ty.referent(), ValueType::Dyn(..)) {
+                    if into.is_some() && !objects::has_method(&ty, &method, ctx.names) {
+                        break;
+                    }
+                    return objects::method(call, receiver, &ty, ctx);
+                }
                 if let Some(op) = library::method(call, &receiver, &ty, ctx)? {
                     return Ok(op);
                 }
@@ -2818,6 +2869,15 @@ fn lower_expr_inner(
                     });
                 }
             }
+            if let Some((receiver, ty)) = into {
+                let target = expected.ok_or_else(|| {
+                    vec![unsupported_shape(
+                        "cannot infer Into target; specify the result type",
+                        span,
+                    )]
+                })?;
+                return conversions::convert(receiver, &ty, target, ctx, span);
+            }
             if let Some(param) = type_parameter {
                 return Err(vec![unsupported_shape(
                     format!("no trait bound on '{param}' provides method '{method}'"),
@@ -2855,6 +2915,9 @@ fn lower_expr_inner(
             if path.qself.is_some() {
                 return Err(vec![unsupported("call with a qualified self type", span)]);
             }
+            if let Some(value) = io::call(&path.path, &call.args, ctx)? {
+                return Ok(value);
+            }
             if let Some(value) = library::call(&path.path, &call.args, ctx, expected)? {
                 return Ok(value);
             }
@@ -2889,6 +2952,11 @@ fn lower_expr_inner(
                 return lower_variant(&name, Some(&call.args), ctx, provenance, span);
             }
             let Some(symbol) = ctx.names.function(&name, span)? else {
+                if let Some(value) =
+                    conversions::associated_call(&name, &call.args, ctx, expected, span)?
+                {
+                    return Ok(value);
+                }
                 if name.contains("::") {
                     return lower_variant(&name, Some(&call.args), ctx, provenance, span);
                 }
@@ -2975,6 +3043,7 @@ fn lower_expr_inner(
             }
             Ok(Expr::Field(Box::new(base), field_name, provenance))
         }
+        SynExpr::Macro(mac) if mac.mac.path.is_ident("format") => io::format(&mac.mac, ctx),
         other => Err(vec![unsupported(describe_expr_kind(other), span)]),
     }
 }

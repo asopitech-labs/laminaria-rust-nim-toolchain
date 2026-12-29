@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    BuiltinTrait, CollectionOp, Expr, FnFact, FnId, FnSignature, IntWidth, LibraryOp, LocalId,
-    MatchArm, MatchPattern, Program, Stmt, TableKind, TableOp, TypeLayouts, ValueType,
+    BuiltinTrait, CollectionOp, DynKind, Expr, FnFact, FnId, FnSignature, IntWidth, IoOp,
+    LibraryOp, LocalId, MatchArm, MatchPattern, Program, Stmt, TableKind, TableOp, TypeLayouts,
+    ValueType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,12 +471,30 @@ impl TypeContext<'_> {
                 CollectionOp::View { .. }
                 | CollectionOp::AsStr
                 | CollectionOp::CloneValue
-                | CollectionOp::Library(LibraryOp::Table(TableOp::Get) | LibraryOp::Unwrap),
+                | CollectionOp::Library(
+                    LibraryOp::Table(TableOp::Get)
+                    | LibraryOp::Unwrap
+                    | LibraryOp::DynUpcast { .. }
+                    | LibraryOp::DynBorrow(_)
+                    | LibraryOp::Io(IoOp::PathView | IoOp::PathToStr),
+                ),
                 args,
                 _,
             ) => self.view_origin(&args[0]),
+            Expr::Collection(
+                CollectionOp::Library(LibraryOp::DynCall { signature, .. }),
+                args,
+                _,
+            ) => {
+                self.view_origin(&args[0])
+                    && signature
+                        .params
+                        .iter()
+                        .zip(&args[1..])
+                        .all(|(ty, arg)| !self.layouts.contains_borrow(ty) || self.view_origin(arg))
+            }
             Expr::Borrow(place, ..) => self.borrowed_place_origin(place),
-            Expr::Field(base, ..) | Expr::TupleField(base, ..) | Expr::Try(base, _) => {
+            Expr::Field(base, ..) | Expr::TupleField(base, ..) | Expr::Try(base, ..) => {
                 self.view_origin(base)
             }
             Expr::Deref(..) | Expr::Collection(CollectionOp::Index, ..) => {
@@ -725,16 +744,24 @@ impl TypeContext<'_> {
                     .ok_or_else(|| self.invalid(format!("tuple index {index} out of range"))),
                 _ => Err(self.invalid("positional field access requires a tuple")),
             },
-            Expr::Try(value, _) => {
+            Expr::Try(value, conversion, _) => {
                 let ty = self.consume(value)?;
-                if matches!(&ty, ValueType::Result(_, err) if self.layouts.contains_borrow(err))
+                if matches!(&self.signature.result, ValueType::Result(_, err) if self.layouts.contains_borrow(err))
                     && !self.view_origin(value)
                 {
                     return Err(
                         self.invalid("a propagated error must borrow an input or a static literal")
                     );
                 }
-                ty.try_success(&self.signature.result)
+                let conversion = conversion
+                    .as_ref()
+                    .map(|id| {
+                        self.signatures.get(&id.0).ok_or_else(|| {
+                            self.invalid(format!("unknown From implementation '{}'", id.0))
+                        })
+                    })
+                    .transpose()?;
+                ty.try_success(&self.signature.result, conversion)
                     .cloned()
                     .ok_or_else(|| {
                         self.invalid(format!(
@@ -838,7 +865,10 @@ impl TypeContext<'_> {
                 self.variant(ValueType::Enum(name.clone()), *index, args)
             }
             Expr::PreludeVariant(
-                ty @ (ValueType::Option(_) | ValueType::Result(..) | ValueType::Ordering),
+                ty @ (ValueType::Option(_)
+                | ValueType::Result(..)
+                | ValueType::Ordering
+                | ValueType::IoErrorKind),
                 index,
                 args,
                 _,
@@ -1097,8 +1127,110 @@ impl TypeContext<'_> {
                 Ok((**value).clone())
             }
             (IsSuccess(_), [ValueType::Option(_) | ValueType::Result(..)]) => Ok(ValueType::Bool),
+            (
+                DynUpcast {
+                    kind,
+                    trait_id,
+                    methods,
+                },
+                [value],
+            ) => {
+                let concrete = kind.concrete(value).ok_or_else(wrong)?;
+                if !kind.borrowed() && self.layouts.contains_borrow(concrete) {
+                    return Err(self.invalid(
+                        "an owned dyn object requires a concrete value without borrowed fields",
+                    ));
+                }
+                for FnId(method) in methods {
+                    if !self.signatures.get(method).is_some_and(|signature| {
+                        matches!(signature.params.first(), Some(ValueType::Ref { target, .. }) if target.as_ref() == concrete)
+                    }) {
+                        return Err(wrong());
+                    }
+                }
+                Ok(ValueType::Dyn(*kind, trait_id.clone()))
+            }
+            (DynBorrow(mutable), [value]) => match value.referent() {
+                ValueType::Dyn(kind, id) if !*mutable || kind.permits_mut(value) => {
+                    Ok(ValueType::Dyn(
+                        if *mutable { DynKind::Mut } else { DynKind::Ref },
+                        id.clone(),
+                    ))
+                }
+                _ => Err(wrong()),
+            },
+            (
+                DynCall {
+                    mutable, signature, ..
+                },
+                [receiver, args @ ..],
+            ) => match receiver.referent() {
+                ValueType::Dyn(kind, _)
+                    if (!*mutable || kind.permits_mut(receiver)) && args == signature.params =>
+                {
+                    Ok(signature.result.clone())
+                }
+                _ => Err(wrong()),
+            },
+            (Io(operation), args) => Self::io(*operation, args).ok_or_else(wrong),
+            (Format(fragments), args)
+                if fragments.len() == args.len() + 1
+                    && args.iter().all(|ty| {
+                        ty.referent().is_integer()
+                            || matches!(
+                                ty.referent(),
+                                ValueType::Bool
+                                    | ValueType::Char
+                                    | ValueType::Str
+                                    | ValueType::String
+                            )
+                    }) =>
+            {
+                Ok(ValueType::String)
+            }
             _ => Err(wrong()),
         }
+    }
+
+    fn io(op: IoOp, args: &[ValueType]) -> Option<ValueType> {
+        use IoOp::*;
+        let byte_vec = ValueType::Vec(Box::new(ValueType::U8));
+        let file = ValueType::reference(ValueType::File, true);
+        Some(match (op, args) {
+            (PathView, [path]) if IoOp::path(path) => ValueType::Path,
+            (PathOwned, [path]) if IoOp::path(path) => ValueType::PathBuf,
+            (PathJoin, [base, path])
+                if matches!(base.referent(), ValueType::Path | ValueType::PathBuf)
+                    && IoOp::path(path) =>
+            {
+                ValueType::PathBuf
+            }
+            (PathToStr, [path])
+                if matches!(path.referent(), ValueType::Path | ValueType::PathBuf) =>
+            {
+                ValueType::option(ValueType::Str)
+            }
+            (FileOpen { .. }, [path]) if IoOp::path(path) => IoOp::result(ValueType::File),
+            (Read, [path]) if IoOp::path(path) => IoOp::result(byte_vec),
+            (Remove, [path]) if IoOp::path(path) => IoOp::result(ValueType::Unit),
+            (Write, [path, bytes]) if IoOp::path(path) && IoOp::bytes(bytes) => {
+                IoOp::result(ValueType::Unit)
+            }
+            (FileRead, [receiver, out])
+                if receiver == &file && *out == ValueType::reference(byte_vec, true) =>
+            {
+                IoOp::result(ValueType::Usize)
+            }
+            (FileWrite, [receiver, bytes]) if receiver == &file && IoOp::bytes(bytes) => {
+                IoOp::result(ValueType::Unit)
+            }
+            (ErrorFromCode, [ValueType::I32]) => ValueType::IoError,
+            (ErrorCode, [ty]) if ty.referent() == &ValueType::IoError => {
+                ValueType::option(ValueType::I32)
+            }
+            (ErrorKind, [ty]) if ty.referent() == &ValueType::IoError => ValueType::IoErrorKind,
+            _ => return None,
+        })
     }
 
     fn variant(

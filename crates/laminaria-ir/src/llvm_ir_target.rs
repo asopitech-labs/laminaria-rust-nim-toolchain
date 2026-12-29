@@ -11,7 +11,9 @@ use crate::types::{
 use crate::validate::validate_module;
 
 mod collections;
+mod filesystem;
 mod library;
+mod objects;
 use collections::Runtime;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -174,6 +176,13 @@ impl LoweredModule {
 ",
             );
         }
+        objects::emit_vtables(
+            &mut output,
+            &mut runtime,
+            &signatures,
+            &self.program.layouts,
+            &mut needs_trap,
+        );
         if needs_trap {
             output.push_str("\ndeclare void @llvm.trap()\n");
         }
@@ -235,9 +244,13 @@ fn llvm_type(ty: &ValueType) -> String {
         }
         ValueType::Array(inner, len) => format!("[{len} x {}]", llvm_type(inner)),
         ValueType::Slice(inner, _) => format!("{{ {}*, i64 }}", llvm_type(inner)),
-        ValueType::Str => "{ i8*, i64 }".into(),
+        ValueType::Str | ValueType::Path => "{ i8*, i64 }".into(),
+        ValueType::Dyn(..) => "{ i8*, i8* }".into(),
         ValueType::Vec(inner) => format!("{{ {}*, i64, i64 }}", llvm_type(inner)),
-        ValueType::String => "{ i8*, i64, i64 }".into(),
+        ValueType::String | ValueType::PathBuf => "{ i8*, i64, i64 }".into(),
+        ValueType::File => "i32".into(),
+        ValueType::IoError => "i64".into(),
+        ValueType::IoErrorKind => "{ i32 }".into(),
         ValueType::Ordering => "{ i32, {}, {}, {} }".into(),
         ValueType::Table(..) => llvm_type(&ValueType::Vec(Box::new(ty.table_entry()))),
         ValueType::Shared(_, inner) => format!("{}*", llvm_type(&library::shared_header(inner))),
@@ -575,7 +588,7 @@ impl Function<'_> {
                 let ty = fields[*index].clone();
                 self.extract_temporary(base, *index, ty)
             }
-            Expr::Try(value, _) => self.try_expr(value),
+            Expr::Try(value, conversion, _) => self.try_expr(value, conversion.as_ref()),
             Expr::Loop {
                 condition,
                 body,
@@ -625,25 +638,8 @@ impl Function<'_> {
             Expr::Call(FnId(name), args, _) => {
                 // Unit arguments occupy no ABI slots, but their expressions run
                 // in argument order just like those with an LLVM operand.
-                let args = args
-                    .iter()
-                    .map(|arg| self.expr(arg))
-                    .filter(|arg| arg.ty != ValueType::Unit)
-                    .map(|arg| arg.typed())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let ty = self.signatures[name].result.clone();
-                let call = format!(
-                    "call {} {}({args}) nobuiltin",
-                    llvm_result(&ty, name == "main" && self.external_main),
-                    symbol(name, self.external_main)
-                );
-                if ty == ValueType::Unit {
-                    writeln!(self.output, "  {call}").unwrap();
-                    Operand::unit()
-                } else {
-                    self.instruction(ty, call)
-                }
+                let args = args.iter().map(|arg| self.expr(arg)).collect::<Vec<_>>();
+                self.call(name, &args)
             }
             Expr::Let {
                 local, value, body, ..
@@ -879,11 +875,35 @@ impl Function<'_> {
         value
     }
 
-    fn try_expr(&mut self, expr: &Expr) -> Operand {
+    fn call(&mut self, name: &str, args: &[Operand]) -> Operand {
+        let args = args
+            .iter()
+            .filter(|arg| arg.ty != ValueType::Unit)
+            .map(Operand::typed)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ty = self.signatures[name].result.clone();
+        let call = format!(
+            "call {} {}({args}) nobuiltin",
+            llvm_result(&ty, name == "main" && self.external_main),
+            symbol(name, self.external_main)
+        );
+        if ty == ValueType::Unit {
+            writeln!(self.output, "  {call}").unwrap();
+            Operand::unit()
+        } else {
+            self.instruction(ty, call)
+        }
+    }
+
+    fn try_expr(&mut self, expr: &Expr, conversion: Option<&FnId>) -> Operand {
         let value = self.expr(expr);
         let success = value
             .ty
-            .try_success(&self.signature.result)
+            .try_success(
+                &self.signature.result,
+                conversion.map(|id| &self.signatures[&id.0]),
+            )
             .unwrap()
             .clone();
         let tag = self.instruction(ValueType::I32, format!("extractvalue {}, 0", value.typed()));
@@ -896,10 +916,17 @@ impl Function<'_> {
         )
         .unwrap();
         let payload = match &value.ty {
-            ValueType::Result(_, err) => vec![self.instruction(
-                (**err).clone(),
-                format!("extractvalue {}, 2, 0", value.typed()),
-            )],
+            ValueType::Result(_, err) => {
+                let error = self.instruction(
+                    (**err).clone(),
+                    format!("extractvalue {}, 2, 0", value.typed()),
+                );
+                vec![if let Some(FnId(name)) = conversion {
+                    self.call(name, &[error])
+                } else {
+                    error
+                }]
+            }
             _ => Vec::new(),
         };
         let residual = self.variant(self.signature.result.clone(), 1, &payload);

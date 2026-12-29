@@ -317,6 +317,14 @@ impl<'a> Preprocessor<'a> {
                 SynStmt::Item(item) => {
                     result.extend(self.item(item).into_iter().map(SynStmt::Item))
                 }
+                SynStmt::Macro(mac) if self.builtin_format(&mac.mac) => {
+                    let mut expr = SynExpr::Macro(syn::ExprMacro {
+                        attrs: mac.attrs,
+                        mac: mac.mac,
+                    });
+                    self.visit_expr_mut(&mut expr);
+                    result.push(SynStmt::Expr(expr, mac.semi_token));
+                }
                 SynStmt::Macro(mac) => {
                     let statements = self.expand(&mac.mac, |tokens, this| {
                         let mut statements = Block::parse_within.parse2(tokens)?;
@@ -336,6 +344,10 @@ impl<'a> Preprocessor<'a> {
         }
         result
     }
+
+    fn builtin_format(&self, mac: &syn::Macro) -> bool {
+        mac.path.is_ident("format") && self.lookup(&[mac.path.segments[0].ident.clone()]).is_none()
+    }
 }
 
 impl VisitMut for Preprocessor<'_> {
@@ -354,6 +366,18 @@ impl VisitMut for Preprocessor<'_> {
             return;
         }
         if let SynExpr::Macro(mac) = expr {
+            if self.builtin_format(&mac.mac) {
+                match syn::punctuated::Punctuated::<SynExpr, syn::Token![,]>::parse_terminated
+                    .parse2(mac.mac.tokens.clone())
+                {
+                    Ok(mut args) => {
+                        self.expressions(&mut args);
+                        mac.mac.tokens = args.into_token_stream();
+                    }
+                    Err(error) => self.error(error),
+                }
+                return;
+            }
             if let Some(expanded) = self.expand(&mac.mac, |tokens, this| {
                 let mut inner = syn::parse2(tokens)?;
                 this.visit_expr_mut(&mut inner);

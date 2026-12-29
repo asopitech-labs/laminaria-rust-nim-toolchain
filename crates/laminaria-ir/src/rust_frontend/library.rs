@@ -187,8 +187,13 @@ pub(super) fn call(
     let explicit = if type_args.is_empty() {
         None
     } else {
-        let shape = type_shape(&receiver, ctx.names, |ty| lower_type(ty, ctx.names))?.unwrap();
-        let ty = shape.concrete();
+        let ty = lower_type(
+            &Type::Path(syn::TypePath {
+                qself: None,
+                path: receiver.clone(),
+            }),
+            ctx.names,
+        )?;
         ctx.load_layout(&ty, span)?;
         Some(ty)
     };
@@ -217,7 +222,7 @@ pub(super) fn call(
             let hint = explicit.map(|ty| ValueType::reference(ty, false));
             let value = lower_expr(&args[0], ctx, hint.as_ref())?;
             let ty = ctx.type_of(&value, span)?;
-            if !matches!(&ty, ValueType::Ref { target, .. } if matches!(target.as_ref(), ValueType::Shared(SharedKind::Arc, _))) {
+            if !matches!(&ty, ValueType::Ref { target, .. } if matches!(target.as_ref(), ValueType::Shared(SharedKind::Arc, _) | ValueType::Dyn(crate::types::DynKind::Arc, _))) {
                 return Err(error("Arc::clone requires a borrowed Arc", span));
             }
             if let Some(hint) = hint {

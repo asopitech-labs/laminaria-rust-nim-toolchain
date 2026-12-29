@@ -66,6 +66,10 @@ mod collections;
 mod library;
 pub use collections::{Sequence, SliceValue};
 pub use library::{SharedValue, TableValue};
+mod objects;
+pub use objects::DynValue;
+mod io;
+pub use io::OwnedFile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -98,6 +102,11 @@ pub enum Value {
     String(Sequence),
     Table(TableValue),
     Shared(crate::types::SharedKind, SharedValue),
+    Dyn(DynValue),
+    Path(SliceValue),
+    PathBuf(Sequence),
+    File(OwnedFile),
+    IoError(i64),
     Released,
 }
 
@@ -196,7 +205,8 @@ impl Reference {
 impl Value {
     fn has_borrow(&self) -> bool {
         match self {
-            Self::Ref(_) | Self::Slice(_) | Self::Str(_) => true,
+            Self::Ref(_) | Self::Slice(_) | Self::Str(_) | Self::Path(_) => true,
+            Self::Dyn(value) => !value.owns_heap(),
             Self::Array(values)
             | Self::Tuple(values)
             | Self::Enum(_, _, values)
@@ -208,9 +218,12 @@ impl Value {
 
     fn owns_heap(&self) -> bool {
         match self {
+            Self::Dyn(value) => value.owns_heap(),
             Self::Boxed(_)
             | Self::Vec(..)
             | Self::String(_)
+            | Self::PathBuf(_)
+            | Self::File(_)
             | Self::Table(_)
             | Self::Shared(..) => true,
             Self::Array(values)
@@ -341,6 +354,11 @@ impl Value {
             (Self::Str(slice), ValueType::Str) => slice.matches(&ValueType::U8, false, program),
             (Self::Vec(actual, _), ValueType::Vec(inner)) => actual == inner.as_ref(),
             (Self::String(_), ValueType::String) => true,
+            (Self::Path(_), ValueType::Path)
+            | (Self::PathBuf(_), ValueType::PathBuf)
+            | (Self::File(_), ValueType::File)
+            | (Self::IoError(_), ValueType::IoError) => true,
+            (Self::Dyn(value), ValueType::Dyn(..)) => &value.ty == ty,
             (Self::Table(table), ValueType::Table(..)) => &table.ty == ty,
             (Self::Shared(kind, shared), ValueType::Shared(expected, inner)) => {
                 kind == expected
@@ -360,7 +378,10 @@ impl Value {
             }
             (
                 Self::Prelude(actual, index, values),
-                ValueType::Option(_) | ValueType::Result(..) | ValueType::Ordering,
+                ValueType::Option(_)
+                | ValueType::Result(..)
+                | ValueType::Ordering
+                | ValueType::IoErrorKind,
             ) if actual == ty => Self::matches_variant(ty, *index, values, program),
             _ => false,
         }
@@ -769,9 +790,6 @@ impl EvalState<'_> {
                     reference.mutable = kind.deref_mutability().ok_or(EvalError::InvalidValue(
                         "shared value cannot be dereferenced",
                     ))?;
-                    if !Self::can_address(expr) {
-                        self.shared_temporaries.push(Value::Shared(kind, owner));
-                    }
                     Ok(reference)
                 }
                 _ => Err(EvalError::InvalidValue("dereference requires a reference").into()),
@@ -807,6 +825,14 @@ impl EvalState<'_> {
     }
 
     fn value(&mut self, expr: &Expr, consume: bool) -> Result<Value, Flow> {
+        let value = self.value_inner(expr, consume)?;
+        if !consume && !Self::can_address(expr) && value.owns_heap() {
+            self.shared_temporaries.push(value.clone());
+        }
+        Ok(value)
+    }
+
+    fn value_inner(&mut self, expr: &Expr, consume: bool) -> Result<Value, Flow> {
         match expr {
             Expr::Collection(op, args, _) => self.collection(op, args, consume),
             Expr::IntLit(value, width, _) => Ok(Value::from_integer(*width, i128::from(*value))),
@@ -944,21 +970,19 @@ impl EvalState<'_> {
                     Err(EvalError::InvalidValue("positional field access requires a tuple").into())
                 }
             },
-            Expr::Try(value, _) => {
-                let Value::Prelude(ty, index, values) = self.expr(value)? else {
+            Expr::Try(value, conversion, _) => {
+                let Value::Prelude(_, index, mut values) = self.expr(value)? else {
                     return Err(EvalError::InvalidValue("'?' requires a prelude enum").into());
                 };
-                if ty.try_success(self.return_type).is_none() {
-                    return Err(
-                        EvalError::InvalidValue("'?' has an incompatible return type").into(),
-                    );
-                }
                 if index == 0 {
                     values
                         .into_iter()
                         .next()
                         .ok_or_else(|| EvalError::InvalidValue("missing success payload").into())
                 } else {
+                    if let Some(FnId(name)) = conversion {
+                        values = vec![self.invoke(name, &values)?];
+                    }
                     Err(Flow::Return(Value::Prelude(
                         self.return_type.clone(),
                         index,
@@ -998,17 +1022,7 @@ impl EvalState<'_> {
                     .iter()
                     .map(|arg| self.expr(arg))
                     .collect::<Result<Vec<_>, _>>()?;
-                self.effects.push(TypedCallEvent {
-                    fn_name: name.clone(),
-                    args: args.clone(),
-                });
-                Ok(eval_call(
-                    self.program,
-                    name,
-                    &args,
-                    self.effects,
-                    self.statics,
-                )?)
+                self.invoke(name, &args)
             }
             Expr::Let {
                 local, value, body, ..
@@ -1020,6 +1034,20 @@ impl EvalState<'_> {
                 outcome
             }
         }
+    }
+
+    fn invoke(&mut self, name: &str, args: &[Value]) -> Result<Value, Flow> {
+        self.effects.push(TypedCallEvent {
+            fn_name: name.into(),
+            args: args.to_vec(),
+        });
+        Ok(eval_call(
+            self.program,
+            name,
+            args,
+            self.effects,
+            self.statics,
+        )?)
     }
 }
 

@@ -229,6 +229,75 @@ pub enum ValueType {
     Table(TableKind, Box<ValueType>, Box<ValueType>),
     Shared(SharedKind, Box<ValueType>),
     Ordering,
+    Dyn(DynKind, String),
+    Path,
+    PathBuf,
+    File,
+    IoError,
+    IoErrorKind,
+}
+
+// Linux errno values used by the libc backend. Unknown codes retain their
+// raw value and map to Other. The interpreter uses the same classification.
+pub(crate) const IO_ERROR_KINDS: &[(&str, &[i32])] = &[
+    ("Other", &[]),
+    ("NotFound", &[2]),
+    ("PermissionDenied", &[1, 13]),
+    ("AlreadyExists", &[17]),
+    ("WouldBlock", &[11]),
+    ("InvalidInput", &[22]),
+    ("Interrupted", &[4]),
+    ("BrokenPipe", &[32]),
+    ("UnexpectedEof", &[]),
+    ("WriteZero", &[]),
+    ("IsADirectory", &[21]),
+    ("NotADirectory", &[20]),
+    ("DirectoryNotEmpty", &[39]),
+    ("StorageFull", &[28]),
+    ("Unsupported", &[38, 95]),
+    ("InvalidData", &[]),
+];
+
+pub(crate) const IO_WRITE_ZERO: i64 = i64::MAX;
+pub(crate) const IO_INVALID_PATH: i64 = i64::MAX - 1;
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum DynKind {
+    Ref,
+    Mut,
+    Box,
+    Arc,
+}
+
+impl DynKind {
+    pub(crate) fn borrowed(self) -> bool {
+        matches!(self, Self::Ref | Self::Mut)
+    }
+
+    pub(crate) fn concrete(self, ty: &ValueType) -> Option<&ValueType> {
+        match (self, ty) {
+            (Self::Ref, ValueType::Ref { target, .. })
+            | (
+                Self::Mut,
+                ValueType::Ref {
+                    target,
+                    mutable: true,
+                },
+            )
+            | (Self::Box, ValueType::Boxed(target))
+            | (Self::Arc, ValueType::Shared(SharedKind::Arc, target)) => Some(target),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn permits_mut(self, ty: &ValueType) -> bool {
+        match ty {
+            ValueType::Ref { mutable, .. } => *mutable && matches!(self, Self::Mut | Self::Box),
+            _ => matches!(self, Self::Mut | Self::Box),
+        }
+    }
 }
 
 #[derive(
@@ -343,7 +412,14 @@ impl ValueType {
     }
 
     pub fn is_borrowed(&self) -> bool {
-        matches!(self, Self::Ref { .. } | Self::Slice(..) | Self::Str)
+        matches!(
+            self,
+            Self::Ref { .. }
+                | Self::Slice(..)
+                | Self::Str
+                | Self::Path
+                | Self::Dyn(DynKind::Ref | DynKind::Mut, _)
+        )
     }
 
     pub fn named(&self) -> Option<&str> {
@@ -390,11 +466,17 @@ impl ValueType {
     }
 
     /// The success payload of `?` when the enclosing return type accepts
-    /// this residual. Error conversions are outside the owned subset.
-    pub fn try_success(&self, result: &Self) -> Option<&Self> {
-        match (self, result) {
-            (Self::Option(inner), Self::Option(_)) => Some(inner),
-            (Self::Result(ok, err), Self::Result(_, returned)) if err == returned => Some(ok),
+    /// this residual, optionally through a resolved From implementation.
+    pub fn try_success(&self, result: &Self, conversion: Option<&FnSignature>) -> Option<&Self> {
+        match (self, result, conversion) {
+            (Self::Option(inner), Self::Option(_), None) => Some(inner),
+            (Self::Result(ok, err), Self::Result(_, returned), None) if err == returned => Some(ok),
+            (Self::Result(ok, err), Self::Result(_, returned), Some(signature))
+                if signature.params.as_slice() == std::slice::from_ref(err.as_ref())
+                    && signature.result == **returned =>
+            {
+                Some(ok)
+            }
             _ => None,
         }
     }
@@ -480,6 +562,12 @@ impl TypeLayouts {
                     .map(|name| variant(name, None))
                     .into(),
             ),
+            ValueType::IoErrorKind => Cow::Owned(
+                IO_ERROR_KINDS
+                    .iter()
+                    .map(|(name, _)| variant(name, None))
+                    .collect(),
+            ),
             _ => return None,
         })
     }
@@ -508,7 +596,13 @@ impl TypeLayouts {
             ValueType::String if capability == Copy => false,
             ValueType::Boxed(_) | ValueType::Vec(_) if capability == Copy => false,
             ValueType::Shared(kind, _) => *kind == SharedKind::Arc && capability == Clone,
+            ValueType::Dyn(DynKind::Ref, _) => matches!(capability, Copy | Clone),
+            ValueType::Dyn(DynKind::Arc, _) => capability == Clone,
+            ValueType::Dyn(..) => false,
             ValueType::Table(..) => false,
+            ValueType::Path => matches!(capability, Copy | Clone),
+            ValueType::PathBuf => capability == Clone,
+            ValueType::File | ValueType::IoError => false,
             ValueType::Struct(name) | ValueType::Enum(name) => {
                 if !self
                     .derives
@@ -581,6 +675,9 @@ impl TypeLayouts {
             ValueType::Boxed(_)
             | ValueType::Vec(_)
             | ValueType::String
+            | ValueType::Dyn(DynKind::Box | DynKind::Arc, _)
+            | ValueType::PathBuf
+            | ValueType::File
             | ValueType::Shared(..)
             | ValueType::Table(..) => true,
             ValueType::Struct(name) => self
@@ -861,6 +958,8 @@ pub struct GenericFunctionSignature {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TraitSignature {
     pub public: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dyn_incompatible: Option<String>,
     pub methods: BTreeMap<String, GenericFunctionSignature>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub supertraits: BTreeSet<String>,
@@ -1047,11 +1146,70 @@ pub enum LibraryOp {
     SharedNew(SharedKind),
     Lock(SharedKind, ValueType),
     Compare,
-    MinMax { max: bool },
+    MinMax {
+        max: bool,
+    },
     Swap,
     Replace,
     Unwrap,
     IsSuccess(bool),
+    DynUpcast {
+        kind: DynKind,
+        trait_id: String,
+        methods: Vec<FnId>,
+    },
+    DynBorrow(bool),
+    DynCall {
+        slot: usize,
+        mutable: bool,
+        signature: FnSignature,
+    },
+    Io(IoOp),
+    Format(Vec<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum IoOp {
+    PathView,
+    PathOwned,
+    PathJoin,
+    PathToStr,
+    FileOpen { create: bool },
+    FileRead,
+    FileWrite,
+    Read,
+    Write,
+    Remove,
+    ErrorCode,
+    ErrorKind,
+    ErrorFromCode,
+}
+
+impl IoOp {
+    pub(crate) fn result(ty: ValueType) -> ValueType {
+        ValueType::Result(Box::new(ty), Box::new(ValueType::IoError))
+    }
+
+    pub(crate) fn bytes(ty: &ValueType) -> bool {
+        matches!(
+            ty.referent(),
+            ValueType::Str
+                | ValueType::String
+                | ValueType::Slice(..)
+                | ValueType::Vec(_)
+                | ValueType::Array(..)
+        ) && ty
+            .referent()
+            .element()
+            .map_or(true, |element| *element == ValueType::U8)
+    }
+
+    pub(crate) fn path(ty: &ValueType) -> bool {
+        matches!(
+            ty.referent(),
+            ValueType::Path | ValueType::PathBuf | ValueType::Str | ValueType::String
+        )
+    }
 }
 
 impl CollectionOp {
@@ -1065,7 +1223,18 @@ impl CollectionOp {
         ) || (index == 0
             && matches!(
                 self,
-                Self::Len | Self::View { .. } | Self::AsStr | Self::Index
+                Self::Len
+                    | Self::View { .. }
+                    | Self::AsStr
+                    | Self::Index
+                    | Self::Library(LibraryOp::DynBorrow(_) | LibraryOp::DynCall { .. })
+                    | Self::Library(LibraryOp::Io(
+                        IoOp::PathView
+                            | IoOp::PathToStr
+                            | IoOp::PathJoin
+                            | IoOp::ErrorCode
+                            | IoOp::ErrorKind
+                    ))
             ))
     }
 }
@@ -1127,7 +1296,7 @@ pub enum Expr {
     Tuple(Vec<Expr>, #[serde(skip)] Provenance),
     TupleField(Box<Expr>, usize, #[serde(skip)] Provenance),
     PreludeVariant(ValueType, usize, Vec<Expr>, #[serde(skip)] Provenance),
-    Try(Box<Expr>, #[serde(skip)] Provenance),
+    Try(Box<Expr>, Option<FnId>, #[serde(skip)] Provenance),
     Collection(CollectionOp, Vec<Expr>, #[serde(skip)] Provenance),
     Loop {
         condition: Option<Box<Expr>>,
@@ -1154,7 +1323,7 @@ impl Expr {
             Self::Field(value, ..)
             | Self::TupleField(value, ..)
             | Self::Cast(value, ..)
-            | Self::Try(value, _)
+            | Self::Try(value, ..)
             | Self::Borrow(value, ..)
             | Self::Deref(value, _)
             | Self::NotEqZero(value, _)
@@ -1237,7 +1406,7 @@ impl Expr {
             | Expr::TupleField(_, _, p)
             | Expr::PreludeVariant(_, _, _, p)
             | Expr::Collection(_, _, p)
-            | Expr::Try(_, p)
+            | Expr::Try(_, _, p)
             | Expr::Loop { provenance: p, .. }
             | Expr::Let { provenance: p, .. } => p,
         }
@@ -1425,7 +1594,7 @@ pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
         | Expr::Field(inner, ..)
         | Expr::TupleField(inner, ..)
         | Expr::Cast(inner, ..)
-        | Expr::Try(inner, _)
+        | Expr::Try(inner, ..)
         | Expr::Borrow(inner, ..)
         | Expr::Deref(inner, _) => max_local_id_in_expr(inner),
         Expr::Assign(place, value, _) => {

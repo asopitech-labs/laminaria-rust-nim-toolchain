@@ -14,6 +14,17 @@ impl Function<'_> {
     pub(super) fn library(&mut self, op: &LibraryOp, values: Vec<Operand>) -> Operand {
         use LibraryOp::*;
         match op {
+            Io(operation) => self.filesystem(*operation, &values),
+            Format(fragments) => self.format_text(fragments, &values),
+            DynUpcast {
+                kind,
+                trait_id,
+                methods,
+            } => self.dyn_upcast(*kind, trait_id, methods, values[0].clone()),
+            DynBorrow(mutable) => self.dyn_borrow(*mutable, values[0].clone()),
+            DynCall {
+                slot, signature, ..
+            } => self.dyn_call(*slot, signature, &values),
             TableNew(ty) => Operand::new(ty.clone(), "zeroinitializer"),
             Table(op) => self.table(*op, &values),
             SharedNew(kind) => self.new_shared(*kind, values[0].clone()),
@@ -478,7 +489,8 @@ impl Function<'_> {
             ty @ (ValueType::Enum(_)
             | ValueType::Option(_)
             | ValueType::Result(..)
-            | ValueType::Ordering) => {
+            | ValueType::Ordering
+            | ValueType::IoErrorKind) => {
                 let tag = self.extract(&value, 0, ValueType::I32);
                 hash = self.hash_value(tag.clone(), hash);
                 let state = self.slot(hash.clone());
@@ -513,7 +525,7 @@ impl Function<'_> {
         }
     }
 
-    fn select(&mut self, condition: &Operand, yes: &Operand, no: &Operand) -> Operand {
+    pub(super) fn select(&mut self, condition: &Operand, yes: &Operand, no: &Operand) -> Operand {
         self.instruction(
             yes.ty.clone(),
             format!(
@@ -610,7 +622,7 @@ impl Function<'_> {
                     .collect::<Vec<_>>();
                 self.compare_fields(fields)
             }
-            ValueType::Ordering => {
+            ValueType::Ordering | ValueType::IoErrorKind => {
                 let left = self.extract(&a, 0, ValueType::I32);
                 let right = self.extract(&b, 0, ValueType::I32);
                 self.compare_scalars(&left, &right, false)

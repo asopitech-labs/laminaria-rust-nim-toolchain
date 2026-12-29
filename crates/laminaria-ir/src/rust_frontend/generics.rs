@@ -49,6 +49,7 @@ pub(super) struct Owner<'a> {
 #[derive(Default)]
 pub(super) struct GenericGraph {
     pub(super) traits: traits::Traits,
+    pub(super) conversions: conversions::Conversions,
     functions: RefCell<BTreeMap<String, GenericFunctionSignature>>,
     structs: RefCell<BTreeMap<String, GenericStructSignature>>,
     layouts: RefCell<TypeLayouts>,
@@ -322,12 +323,32 @@ fn project_module(
     for fact in program.functions.values() {
         types.extend(fact.signature().types().cloned());
         fact.body.walk_exprs(&mut |expr| match expr {
-            Expr::Call(FnId(id), _, _) if !program.functions.contains_key(id) => {
+            Expr::Call(FnId(id), _, _) | Expr::Try(_, Some(FnId(id)), _)
+                if !program.functions.contains_key(id) =>
+            {
                 imports.insert(id.clone(), signatures[id].clone());
             }
             Expr::Struct(id, ..) => types.push(ValueType::Struct(id.clone())),
             Expr::Variant(id, ..) => types.push(ValueType::Enum(id.clone())),
             Expr::PreludeVariant(ty, ..) | Expr::Loop { result: ty, .. } => types.push(ty.clone()),
+            Expr::Collection(
+                CollectionOp::Library(crate::types::LibraryOp::DynUpcast { methods, .. }),
+                _,
+                _,
+            ) => {
+                for FnId(id) in methods {
+                    if !program.functions.contains_key(id) {
+                        imports.insert(id.clone(), signatures[id].clone());
+                    }
+                }
+            }
+            Expr::Collection(
+                CollectionOp::Library(crate::types::LibraryOp::DynCall { signature, .. }),
+                _,
+                _,
+            ) => {
+                types.extend(signature.types().cloned());
+            }
             _ => {}
         });
     }
@@ -438,6 +459,23 @@ pub(super) fn pattern(
     names: &Names,
     params: &BTreeMap<String, usize>,
 ) -> LoweringResult<TypePattern> {
+    if let Some(ty) = io::type_shape(
+        ty,
+        names,
+        |ty| pattern(ty, names, params),
+        TypePattern::Concrete,
+        |ok| {
+            TypePattern::Result(
+                Box::new(ok),
+                Box::new(TypePattern::Concrete(ValueType::IoError)),
+            )
+        },
+    )? {
+        return Ok(ty);
+    }
+    if let Some(ty) = objects::type_of(ty, names)? {
+        return Ok(TypePattern::Concrete(ty));
+    }
     if let Some(shape) = collections::type_pattern(ty, names, |ty| pattern(ty, names, params))? {
         return Ok(shape.pattern());
     }
@@ -1043,7 +1081,7 @@ fn type_mismatch(pattern: &TypePattern, actual: &ValueType, span: Span) -> Vec<L
     )]
 }
 
-fn type_id(ty: &ValueType) -> String {
+pub(super) fn type_id(ty: &ValueType) -> String {
     if let Some(width) = ty.integer() {
         return width.name().into();
     }
@@ -1072,6 +1110,12 @@ fn type_id(ty: &ValueType) -> String {
         ValueType::Vec(inner) => format!("Vec<{}>", type_id(inner)),
         ValueType::String => "String".into(),
         ValueType::Ordering => "std::cmp::Ordering".into(),
+        ValueType::Dyn(kind, id) => format!("{kind:?}<dyn {id}>"),
+        ValueType::Path => "&std::path::Path".into(),
+        ValueType::PathBuf => "std::path::PathBuf".into(),
+        ValueType::File => "std::fs::File".into(),
+        ValueType::IoError => "std::io::Error".into(),
+        ValueType::IoErrorKind => "std::io::ErrorKind".into(),
         ValueType::Shared(kind, inner) => format!("std::sync::{kind:?}<{}>", type_id(inner)),
         ValueType::Table(crate::types::TableKind::HashSet, key, _) => {
             format!("std::collections::HashSet<{}>", type_id(key))

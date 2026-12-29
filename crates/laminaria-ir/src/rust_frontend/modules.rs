@@ -70,6 +70,10 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
         ],
     ),
     ("mem", &["swap", "replace"]),
+    ("convert", &["From", "Into"]),
+    ("path", &["Path", "PathBuf"]),
+    ("fs", &["File", "read", "write", "remove_file"]),
+    ("io", &["Error", "ErrorKind", "Result", "Read", "Write"]),
     ("hash", &["Hash"]),
     ("vec", &["Vec"]),
     ("string", &["String"]),
@@ -92,6 +96,14 @@ fn library_children(target: &str) -> Option<Vec<(&'static str, String)>> {
             ["Less", "Equal", "Greater"]
                 .into_iter()
                 .map(|name| (name, qualify(target, name)))
+                .collect(),
+        );
+    }
+    if module == "io::ErrorKind" {
+        return Some(
+            crate::types::IO_ERROR_KINDS
+                .iter()
+                .map(|(name, _)| (*name, qualify(target, name)))
                 .collect(),
         );
     }

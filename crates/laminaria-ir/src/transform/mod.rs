@@ -879,8 +879,9 @@ fn rewrite_calls_in_expr(
                 .collect::<Result<_, _>>()?,
             p.clone(),
         ),
-        Expr::Try(value, p) => Expr::Try(
+        Expr::Try(value, conversion, p) => Expr::Try(
             Box::new(rewrite_calls_in_expr(value, callee_name, replace)?),
+            conversion.clone(),
             p.clone(),
         ),
         Expr::Loop {

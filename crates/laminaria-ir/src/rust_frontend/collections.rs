@@ -510,6 +510,9 @@ pub(super) fn constructor(
         ("String", "new", 0) => op(CollectionOp::StringNew, vec![], ctx, span)?,
         ("String", "from", 1) => {
             let input = lower_expr(&args[0], ctx, Some(&ValueType::Str))?;
+            if ctx.type_of(&input, span)? == ValueType::String {
+                return Ok(Some(input));
+            }
             ctx.require_type(&ValueType::Str, &input, span)?;
             let local = ctx.fresh_local();
             let init = Expr::Collection(CollectionOp::StringNew, vec![], provenance.clone());

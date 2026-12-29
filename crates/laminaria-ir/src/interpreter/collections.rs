@@ -1,15 +1,15 @@
 use super::*;
-use crate::types::ConstantValue;
+use crate::types::{ConstantValue, LibraryOp};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sequence(pub(super) Reference);
 
 impl Sequence {
-    fn new(values: Vec<Value>) -> Self {
+    pub(super) fn new(values: Vec<Value>) -> Self {
         Self(Reference::root(slot(Value::Array(values))))
     }
 
-    fn edit<T>(&self, edit: impl FnOnce(&mut Vec<Value>) -> T) -> Result<T, EvalError> {
+    pub(super) fn edit<T>(&self, edit: impl FnOnce(&mut Vec<Value>) -> T) -> Result<T, EvalError> {
         self.0.with_mut(|value| match value {
             Value::Array(values) => Ok(edit(values)),
             _ => Err(EvalError::InvalidValue("invalid sequence")),
@@ -95,30 +95,32 @@ impl SliceValue {
     }
 }
 
-fn view(value: Value) -> Result<SliceValue, EvalError> {
+pub(super) fn view(value: Value) -> Result<SliceValue, EvalError> {
     match value {
-        Value::Slice(slice) | Value::Str(slice) => Ok(slice),
-        Value::Vec(_, Sequence(storage)) | Value::String(Sequence(storage)) => {
-            SliceValue::full(storage)
-        }
+        Value::Slice(slice) | Value::Str(slice) | Value::Path(slice) => Ok(slice),
+        Value::Vec(_, Sequence(storage))
+        | Value::String(Sequence(storage))
+        | Value::PathBuf(Sequence(storage)) => SliceValue::full(storage),
         Value::Array(values) => {
             let mut storage = Reference::root(slot(Value::Array(values)));
             storage.mutable = false;
             SliceValue::full(storage)
         }
         Value::Ref(reference) => {
-            let sequence = reference.with(|value| {
-                Ok(match value {
-                    Value::Vec(_, seq) | Value::String(seq) => Some(seq.clone()),
-                    _ => None,
-                })
+            let view = reference.with(|value| match value {
+                Value::Vec(_, Sequence(storage))
+                | Value::String(Sequence(storage))
+                | Value::PathBuf(Sequence(storage)) => {
+                    let mut storage = storage.clone();
+                    storage.mutable = reference.mutable;
+                    SliceValue::full(storage).map(Some)
+                }
+                Value::Slice(slice) | Value::Str(slice) | Value::Path(slice) => {
+                    Ok(Some(slice.clone()))
+                }
+                _ => Ok(None),
             })?;
-            if let Some(Sequence(mut storage)) = sequence {
-                storage.mutable = reference.mutable;
-                SliceValue::full(storage)
-            } else {
-                SliceValue::full(reference)
-            }
+            view.map_or_else(|| SliceValue::full(reference), Ok)
         }
         _ => Err(EvalError::InvalidValue("expected contiguous storage")),
     }
@@ -134,9 +136,14 @@ fn index(value: &Value) -> Result<usize, EvalError> {
 
 pub(super) fn release(value: &Value) -> Result<(), EvalError> {
     match value {
+        Value::File(file) => file.close(),
+        Value::Dyn(value) => value.release()?,
         Value::Shared(kind, shared) => shared.release(*kind)?,
         Value::Table(table) => table.release()?,
-        Value::Boxed(owner) | Value::Vec(_, Sequence(owner)) | Value::String(Sequence(owner)) => {
+        Value::Boxed(owner)
+        | Value::Vec(_, Sequence(owner))
+        | Value::String(Sequence(owner))
+        | Value::PathBuf(Sequence(owner)) => {
             let inner = owner.with_mut(|value| Ok(std::mem::replace(value, Value::Released)))?;
             release(&inner)?;
         }
@@ -181,6 +188,18 @@ impl EvalState<'_> {
             .map(|(index, expr)| self.value(expr, !op.reads_operand(index)))
             .collect::<Result<Vec<_>, _>>()?;
         let result = match (op, values.as_slice()) {
+            (Library(LibraryOp::Io(op)), _) => io::operation(*op, &values)?,
+            (Library(LibraryOp::Format(fragments)), _) => io::format(fragments, &values)?,
+            (
+                Library(
+                    library @ (LibraryOp::DynUpcast { .. }
+                    | LibraryOp::DynBorrow(_)
+                    | LibraryOp::DynCall { .. }),
+                ),
+                _,
+            ) => {
+                return self.dyn_operation(library, values);
+            }
             (Library(op), _) => return Ok(self.library(op, values)?),
             (CloneValue, [value]) => clone_value(value)?,
             (Equal, [a, b]) => Value::Bool(equal_value(a, b)?),
@@ -315,11 +334,15 @@ fn clone_value(value: &Value) -> Result<Value, EvalError> {
             owner.retain()?;
             Value::Shared(*kind, owner.clone())
         }
+        Value::Dyn(value) => Value::Dyn(value.clone_owner()?),
         Value::Vec(element, sequence) => Value::Vec(
             element.clone(),
             Sequence(Reference::root(slot(sequence.0.with(clone_value)?))),
         ),
         Value::String(sequence) => Value::String(Sequence(Reference::root(slot(
+            sequence.0.with(clone_value)?,
+        )))),
+        Value::PathBuf(sequence) => Value::PathBuf(Sequence(Reference::root(slot(
             sequence.0.with(clone_value)?,
         )))),
         Value::Released => return Err(EvalError::InvalidValue("clone of a released value")),
