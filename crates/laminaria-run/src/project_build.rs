@@ -741,6 +741,8 @@ pub fn run_project_generation(
             | ActionKind::GenerateNativeObject
             | ActionKind::RustNative
             | ActionKind::DiscoverSourceDependencies
+            | ActionKind::LlvmCompileUnit
+            | ActionKind::LlvmLink
             | ActionKind::PhysicalWork => {
                 unreachable!(
                     "project_planning_input never emits a compiler-work action -- issue #27 \

@@ -39,6 +39,10 @@ pub trait NativeBackend {
     fn compile(&mut self, unit: &RustUnit<'_>, interfaces: &[&[u8]]) -> io::Result<Vec<u8>>;
     fn link(&mut self, objects: &[PathBuf]) -> io::Result<Vec<u8>>;
 
+    fn persistent_cache(&self) -> bool {
+        true
+    }
+
     fn link_inputs_changed(&self) -> bool {
         false
     }
@@ -91,13 +95,13 @@ pub struct PreparedInstantiation<'a> {
     pub body: &'a [u8],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct InstantiationArtifacts {
     pub bitcode: PathBuf,
     pub object: PathBuf,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct UnitState {
     interface: Fingerprint,
     body: Fingerprint,
@@ -110,44 +114,118 @@ pub struct BuildResult {
     pub rebuilt: Vec<(String, DirtyReason)>,
     pub executable: PathBuf,
     pub relinked: bool,
+    /// A7 instance code generation count. Unit work is recorded in `rebuilt`.
     pub llvm_invocations: usize,
     pub instantiations: BTreeMap<InstantiationKey, InstantiationArtifacts>,
 }
 
-pub struct LlvmHandoff<B> {
-    backend: B,
-    cas: PathBuf,
+const STATE_FILE: &str = "handoff-state.v1.json";
+
+#[derive(Clone, Default)]
+struct GraphState {
     units: BTreeMap<String, UnitState>,
     linked: Option<(Vec<PathBuf>, PathBuf)>,
-    cas_entries: BTreeSet<PathBuf>,
+    cas_entries: BTreeMap<PathBuf, Fingerprint>,
     instantiations: BTreeMap<InstantiationVersion, InstantiationArtifacts>,
     live_instantiations: BTreeMap<InstantiationKey, InstantiationArtifacts>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DiskState {
+    version: u32,
+    backend: String,
+    units: BTreeMap<String, UnitState>,
+    linked: Option<(Vec<PathBuf>, PathBuf)>,
+    cas_entries: BTreeMap<PathBuf, Fingerprint>,
+    instantiations: Vec<(InstantiationVersion, InstantiationArtifacts)>,
+    live_instantiations: Vec<(InstantiationKey, InstantiationArtifacts)>,
+}
+
+#[derive(Clone)]
+pub struct LlvmHandoff<B> {
+    backend: B,
+    cas: PathBuf,
+    state: GraphState,
+}
+
 impl<B: NativeBackend> LlvmHandoff<B> {
+    /// Use one active graph owner per CAS directory, with a fixed toolchain
+    /// and compilation configuration across sessions.
     pub fn new(backend: B, cas: PathBuf) -> Self {
+        let state = if backend.persistent_cache() {
+            fs::read(cas.join(STATE_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<DiskState>(&bytes).ok())
+                .filter(|disk| {
+                    disk.version == 1
+                        && disk.backend == std::any::type_name::<B>()
+                        && disk.cas_entries.keys().all(|path| is_blob_path(&cas, path))
+                })
+                .map(|disk| GraphState {
+                    units: disk.units,
+                    linked: disk.linked,
+                    cas_entries: disk.cas_entries,
+                    instantiations: disk.instantiations.into_iter().collect(),
+                    live_instantiations: disk.live_instantiations.into_iter().collect(),
+                })
+                .unwrap_or_default()
+        } else {
+            GraphState::default()
+        };
         Self {
             backend,
             cas,
-            units: BTreeMap::new(),
-            linked: None,
-            cas_entries: BTreeSet::new(),
-            instantiations: BTreeMap::new(),
-            live_instantiations: BTreeMap::new(),
+            state,
         }
+    }
+
+    fn save(&self, state: &GraphState) -> io::Result<()> {
+        if !self.backend.persistent_cache() {
+            return Ok(());
+        }
+        let disk = DiskState {
+            version: 1,
+            backend: std::any::type_name::<B>().to_owned(),
+            units: state.units.clone(),
+            linked: state.linked.clone(),
+            cas_entries: state.cas_entries.clone(),
+            instantiations: state.instantiations.clone().into_iter().collect(),
+            live_instantiations: state.live_instantiations.clone().into_iter().collect(),
+        };
+        fs::create_dir_all(&self.cas)?;
+        atomic_write(
+            &self.cas,
+            &self.cas.join(STATE_FILE),
+            &serde_json::to_vec(&disk)?,
+            false,
+        )
+    }
+
+    fn valid_blob(&self, path: &Path) -> bool {
+        self.state
+            .cas_entries
+            .get(path)
+            .is_some_and(|expected| matches_digest(path, expected))
     }
 
     /// Entries referenced by the last successfully linked graph.
     pub fn live_cas_entries(&self) -> BTreeSet<PathBuf> {
-        self.units
+        self.state
+            .units
             .values()
             .map(|unit| unit.object.clone())
             .chain(
-                self.live_instantiations
+                self.state
+                    .live_instantiations
                     .values()
                     .flat_map(|artifacts| [artifacts.bitcode.clone(), artifacts.object.clone()]),
             )
-            .chain(self.linked.iter().map(|(_, executable)| executable.clone()))
+            .chain(
+                self.state
+                    .linked
+                    .iter()
+                    .map(|(_, executable)| executable.clone()),
+            )
             .collect()
     }
 
@@ -156,8 +234,10 @@ impl<B: NativeBackend> LlvmHandoff<B> {
     pub fn evict_stale_cas(&mut self) -> io::Result<Vec<PathBuf>> {
         let live = self.live_cas_entries();
         let stale = self
+            .state
             .cas_entries
-            .difference(&live)
+            .keys()
+            .filter(|path| !live.contains(*path))
             .cloned()
             .collect::<Vec<_>>();
         let mut removed = Vec::new();
@@ -167,16 +247,19 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error),
             }
-            self.cas_entries.remove(&path);
-            self.instantiations
+            self.state.cas_entries.remove(&path);
+            self.state
+                .instantiations
                 .retain(|_, artifacts| artifacts.bitcode != path && artifacts.object != path);
         }
+        self.save(&self.state)?;
         Ok(removed)
     }
 
     fn publish(&mut self, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
-        let path = publish(&self.cas, bytes, executable)?;
-        self.cas_entries.insert(path.clone());
+        let digest = Sha256::digest(bytes).into();
+        let path = publish(&self.cas, bytes, &digest, executable)?;
+        self.state.cas_entries.insert(path.clone(), digest);
         Ok(path)
     }
 
@@ -232,6 +315,7 @@ impl<B: NativeBackend> LlvmHandoff<B> {
             .collect();
         let abi = self.backend.abi_inputs(units, &active_sources)?;
         let mut llvm_invocations = 0;
+        let mut repaired_object = false;
         let mut live_instantiations = BTreeMap::new();
         while let Some(request) = worklist.pop_pending() {
             let body = sources[&request.key];
@@ -241,11 +325,19 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                 add_field(&mut digest, input);
             }
             let version = (request.key.clone(), digest.finalize().into());
-            let artifacts = match self.instantiations.get(&version) {
-                Some(artifacts) if artifacts.bitcode.is_file() && artifacts.object.is_file() => {
+            let artifacts = match self.state.instantiations.get(&version) {
+                Some(artifacts)
+                    if self.valid_blob(&artifacts.bitcode)
+                        && self.valid_blob(&artifacts.object) =>
+                {
                     artifacts.clone()
                 }
                 _ => {
+                    repaired_object |= self
+                        .state
+                        .instantiations
+                        .get(&version)
+                        .is_some_and(|artifacts| !self.valid_blob(&artifacts.object));
                     // Eviction drops the cached version. A later request for an
                     // evicted digest may generate it again.
                     let (bitcode, object) =
@@ -263,7 +355,7 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                         bitcode: self.publish(&bitcode, false)?,
                         object: self.publish(&object, false)?,
                     };
-                    self.instantiations.insert(version, artifacts.clone());
+                    self.state.instantiations.insert(version, artifacts.clone());
                     artifacts
                 }
             };
@@ -271,55 +363,49 @@ impl<B: NativeBackend> LlvmHandoff<B> {
             live_instantiations.insert(request.key, artifacts);
         }
 
-        // Commit the new graph state only after A12 succeeds.
-        let mut next: BTreeMap<String, UnitState> = BTreeMap::new();
+        let mut compiled = Vec::<CompiledUnit>::new();
+        for unit in units {
+            let dependencies = unit
+                .dependencies
+                .iter()
+                .map(|name| &compiled[positions[name]]);
+            compiled.push(compile_unit(
+                &mut self.backend,
+                &self.cas,
+                &self.state,
+                unit,
+                dependencies,
+                abi.units.get(unit.name).map(Vec::as_slice),
+            )?);
+        }
+        self.finish(
+            compiled,
+            live_instantiations,
+            llvm_invocations,
+            repaired_object,
+        )
+    }
+
+    fn finish(
+        &mut self,
+        compiled: Vec<CompiledUnit>,
+        live_instantiations: BTreeMap<InstantiationKey, InstantiationArtifacts>,
+        llvm_invocations: usize,
+        mut repaired_object: bool,
+    ) -> io::Result<BuildResult> {
+        let mut next = self.state.clone();
+        next.units.clear();
         let mut rebuilt = Vec::new();
         let mut objects = Vec::new();
-        for unit in units {
-            let mut body = Sha256::new();
-            add_field(&mut body, unit.body);
-            // Resolved instance imports affect only the unit that uses them.
-            if let Some(input) = abi.units.get(unit.name) {
-                add_field(&mut body, input);
-            }
-            let body = body.finalize().into();
-            let mut interface = Sha256::new();
-            add_field(&mut interface, unit.interface);
-            for name in unit.dependencies {
-                add_field(&mut interface, name.as_bytes());
-                add_field(&mut interface, &next[*name].interface);
-            }
-            let interface = interface.finalize().into();
-            let reason = match self.units.get(unit.name) {
-                None => Some(DirtyReason::NewUnit),
-                Some(previous) if previous.interface != interface => {
-                    Some(DirtyReason::InterfaceChanged)
-                }
-                Some(previous) if previous.body != body => Some(DirtyReason::BodyOnly),
-                Some(previous) if !previous.object.is_file() => Some(DirtyReason::ArtifactMissing),
-                Some(_) => None,
-            };
-            let object = if let Some(reason) = reason {
-                let dependencies = unit
-                    .dependencies
-                    .iter()
-                    .map(|name| units[positions[name]].interface)
-                    .collect::<Vec<_>>();
-                let bytes = self.backend.compile_dirty(unit, &dependencies, &reason)?;
-                rebuilt.push((unit.name.to_owned(), reason));
-                self.publish(&bytes, false)?
-            } else {
-                self.units[unit.name].object.clone()
-            };
+        for unit in compiled {
+            let object = &unit.state.object;
+            next.cas_entries.insert(object.clone(), unit.digest);
             objects.push(object.clone());
-            next.insert(
-                unit.name.to_owned(),
-                UnitState {
-                    interface,
-                    body,
-                    object,
-                },
-            );
+            if let Some(reason) = unit.reason {
+                repaired_object |= reason == DirtyReason::ArtifactMissing;
+                rebuilt.push((unit.name.clone(), reason));
+            }
+            next.units.insert(unit.name, unit.state);
         }
         objects.extend(
             live_instantiations
@@ -327,22 +413,27 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                 .map(|artifacts| artifacts.object.clone()),
         );
 
-        let (executable, relinked) = match &self.linked {
+        let (executable, relinked) = match &self.state.linked {
             Some((previous, output))
                 if *previous == objects
-                    && output.is_file()
+                    && self.valid_blob(output)
+                    && !repaired_object
                     && !self.backend.link_inputs_changed() =>
             {
                 (output.clone(), false)
             }
             _ => {
                 let bytes = self.backend.link(&objects)?;
-                (self.publish(&bytes, true)?, true)
+                let digest = Sha256::digest(&bytes).into();
+                let path = publish(&self.cas, &bytes, &digest, true)?;
+                next.cas_entries.insert(path.clone(), digest);
+                (path, true)
             }
         };
-        self.linked = Some((objects, executable.clone()));
-        self.units = next;
-        self.live_instantiations = live_instantiations.clone();
+        next.linked = Some((objects, executable.clone()));
+        next.live_instantiations = live_instantiations.clone();
+        self.save(&next)?;
+        self.state = next;
         Ok(BuildResult {
             rebuilt,
             executable,
@@ -353,6 +444,108 @@ impl<B: NativeBackend> LlvmHandoff<B> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct CompiledUnit {
+    name: String,
+    interface: Vec<u8>,
+    state: UnitState,
+    digest: Fingerprint,
+    reason: Option<DirtyReason>,
+}
+
+fn compile_unit<'a>(
+    backend: &mut impl NativeBackend,
+    cas: &Path,
+    state: &GraphState,
+    unit: &RustUnit<'_>,
+    dependencies: impl Iterator<Item = &'a CompiledUnit>,
+    abi: Option<&[u8]>,
+) -> io::Result<CompiledUnit> {
+    let mut body = Sha256::new();
+    add_field(&mut body, unit.body);
+    if let Some(input) = abi {
+        add_field(&mut body, input);
+    }
+    let body = body.finalize().into();
+    let mut interface = Sha256::new();
+    add_field(&mut interface, unit.interface);
+    let interfaces = dependencies
+        .map(|dependency| {
+            add_field(&mut interface, dependency.name.as_bytes());
+            add_field(&mut interface, &dependency.state.interface);
+            dependency.interface.as_slice()
+        })
+        .collect::<Vec<_>>();
+    let interface = interface.finalize().into();
+
+    let previous = state.units.get(unit.name);
+    let reason = match previous {
+        None => Some(DirtyReason::NewUnit),
+        Some(previous) if previous.interface != interface => Some(DirtyReason::InterfaceChanged),
+        Some(previous) if previous.body != body => Some(DirtyReason::BodyOnly),
+        Some(previous)
+            if !state
+                .cas_entries
+                .get(&previous.object)
+                .is_some_and(|expected| matches_digest(&previous.object, expected)) =>
+        {
+            Some(DirtyReason::ArtifactMissing)
+        }
+        Some(_) => None,
+    };
+    let (object, digest) = if let Some(reason) = &reason {
+        let bytes = backend.compile_dirty(unit, &interfaces, reason)?;
+        let digest = Sha256::digest(&bytes).into();
+        (publish(cas, &bytes, &digest, false)?, digest)
+    } else {
+        let path = &previous.expect("cache hit has a previous unit").object;
+        (path.clone(), state.cas_entries[path])
+    };
+    Ok(CompiledUnit {
+        name: unit.name.to_owned(),
+        interface: unit.interface.to_vec(),
+        state: UnitState {
+            interface,
+            body,
+            object,
+        },
+        digest,
+        reason,
+    })
+}
+
+#[cfg(target_os = "linux")]
+impl LlvmHandoff<LlvmIrBackend> {
+    pub(crate) fn compile_planned_unit(
+        &self,
+        unit: &RustUnit<'_>,
+        dependencies: &[CompiledUnit],
+    ) -> io::Result<CompiledUnit> {
+        compile_unit(
+            &mut self.backend.clone(),
+            &self.cas,
+            &self.state,
+            unit,
+            dependencies.iter(),
+            None,
+        )
+    }
+
+    pub(crate) fn link_planned_units(
+        &mut self,
+        units: Vec<CompiledUnit>,
+    ) -> io::Result<BuildResult> {
+        let mut exports = BTreeMap::new();
+        for unit in &units {
+            for (name, arity) in serde_json::from_slice::<BTreeMap<String, usize>>(&unit.interface)?
+            {
+                insert_llvm_export(&mut exports, name, arity)?;
+            }
+        }
+        self.finish(units, BTreeMap::new(), 0, false)
+    }
+}
+
 fn add_field(digest: &mut Sha256, bytes: &[u8]) {
     digest.update((bytes.len() as u64).to_le_bytes());
     digest.update(bytes);
@@ -360,13 +553,41 @@ fn add_field(digest: &mut Sha256, bytes: &[u8]) {
 
 /// Stage a complete blob and publish it atomically. A simultaneous publisher
 /// of the same digest wins the same path.
-fn publish(cas: &Path, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
-    static NONCE: AtomicUsize = AtomicUsize::new(0);
+fn is_blob_path(cas: &Path, path: &Path) -> bool {
+    path.parent() == Some(cas)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+}
+
+fn matches_digest(path: &Path, expected: &Fingerprint) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let mut digest = Sha256::new();
+    fs::File::open(path)
+        .and_then(|mut file| io::copy(&mut file, &mut digest))
+        .is_ok()
+        && Fingerprint::from(digest.finalize()) == *expected
+}
+
+fn publish(
+    cas: &Path,
+    bytes: &[u8],
+    digest: &Fingerprint,
+    executable: bool,
+) -> io::Result<PathBuf> {
     let mut identity = Sha256::new();
     identity.update([u8::from(executable)]);
     identity.update(bytes);
     let path = cas.join(format!("{:x}", identity.finalize()));
-    if path.is_file() {
+    if matches_digest(&path, digest) {
         return Ok(path);
     }
     fs::create_dir_all(cas)?;
@@ -376,6 +597,12 @@ fn publish(cas: &Path, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
         return Ok(path);
     }
 
+    atomic_write(cas, &path, bytes, executable)?;
+    Ok(path)
+}
+
+fn atomic_write(cas: &Path, path: &Path, bytes: &[u8], executable: bool) -> io::Result<()> {
+    static NONCE: AtomicUsize = AtomicUsize::new(0);
     let temporary = loop {
         let path = cas.join(format!(
             ".stage-{}-{}",
@@ -400,18 +627,14 @@ fn publish(cas: &Path, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o755))?;
         }
-        if executable {
-            file.sync_all()?;
-        }
+        file.sync_all()?;
         drop(file);
-        match fs::hard_link(&staged, &path) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_file() => Ok(()),
-            result => result,
-        }
+        fs::rename(&staged, path)
     })();
-    let cleanup = fs::remove_file(staged);
-    result.and(cleanup)?;
-    Ok(path)
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
 }
 
 /// Keep the writable executable descriptor in a dedicated child. Even a
@@ -469,6 +692,7 @@ pub enum LlvmSourceLanguage {
 /// A10 uses LLVM 14's native tools. A12 uses clang as the link driver for the
 /// host CRT and libc, with the selected ld.lld as its linker.
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 pub struct LlvmIrBackend {
     pub llvm_bin: PathBuf,
     pub scratch: PathBuf,
@@ -700,6 +924,10 @@ pub struct RustcNativeBackend {
 
 #[cfg(target_os = "linux")]
 impl NativeBackend for RustcNativeBackend {
+    fn persistent_cache(&self) -> bool {
+        false
+    }
+
     fn compile(&mut self, unit: &RustUnit<'_>, interfaces: &[&[u8]]) -> io::Result<Vec<u8>> {
         let scratch = Scratch::new(&self.scratch)?;
         fs::write(scratch.0.join("unit.rs"), unit.body)?;

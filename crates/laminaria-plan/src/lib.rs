@@ -27,3 +27,19 @@ pub use types::{
     RejectionReasonKind, PLAN_SCHEMA_VERSION, PRODUCED_BY,
 };
 pub use validate::{validate, ValidationError};
+
+/// Builds the planner input for one LLVM link closure. Each compile action's
+/// declared inputs name its direct dependencies. The executor interprets its
+/// command identity as a versioned unit declaration.
+pub fn llvm_link_planning_input(mut units: Vec<Action>, output: &str) -> PlanningInput {
+    let inputs = units.iter().flat_map(|unit| unit.outputs.clone()).collect();
+    units.push(Action {
+        id: format!("a12:{output}"),
+        kind: ActionKind::LlvmLink,
+        command_identity: "llvm-link-v1".into(),
+        inputs,
+        outputs: vec![ArtifactRef::declared(output)],
+        compiler_work: None,
+    });
+    PlanningInput::new(vec![output.into()], units)
+}

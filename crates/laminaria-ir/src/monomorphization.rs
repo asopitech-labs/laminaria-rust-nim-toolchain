@@ -60,7 +60,9 @@ pub type GenericDefinitionId = String;
 /// name the exact same `InstantiationKey` value this worklist's
 /// `usage_map` tracks -- not a structurally-equal-but-distinct type a
 /// caller would have to convert between.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct InstantiationKey {
     pub declaration_id: GenericDefinitionId,
     pub type_arguments: Vec<String>,

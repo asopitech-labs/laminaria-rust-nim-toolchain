@@ -35,7 +35,7 @@ impl Fixture {
         Self { root }
     }
 
-    fn handoff(&self) -> LlvmHandoff<LlvmIrBackend> {
+    fn install_tools(&self) {
         let bin = self.root.join("bin");
         fs::create_dir(&bin).unwrap();
         for tool in ["llvm-as", "opt", "llc", "clang", "ld.lld"] {
@@ -58,13 +58,24 @@ impl Fixture {
                 .unwrap()
                 .success());
         }
-        LlvmHandoff::new(
-            LlvmIrBackend {
-                llvm_bin: bin,
-                scratch: self.root.join("scratch"),
-            },
-            self.root.join("cas"),
-        )
+    }
+
+    fn backend(&self) -> LlvmIrBackend {
+        LlvmIrBackend {
+            llvm_bin: self.root.join("bin"),
+            scratch: self.root.join("scratch"),
+        }
+    }
+
+    fn cas(&self) -> PathBuf {
+        self.root.join("cas")
+    }
+
+    fn handoff(&self) -> LlvmHandoff<LlvmIrBackend> {
+        if !self.backend().llvm_bin.is_dir() {
+            self.install_tools();
+        }
+        LlvmHandoff::new(self.backend(), self.cas())
     }
 
     fn assert_calls(&self, compiles: usize, links: usize) {
@@ -197,6 +208,7 @@ fn llvm_ir_backend_incremental_native_chain_and_cas_eviction() {
     let before = fs::read_dir(fixture.root.join("cas"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap() != "handoff-state.v1.json")
         .collect::<std::collections::BTreeSet<_>>();
     let removed = handoff.evict_stale_cas().unwrap();
     assert_eq!(
@@ -592,4 +604,263 @@ fn llvm_ir_backend_publishes_same_executable_concurrently() {
     assert!(fs::read_dir(fixture.root.join("cas"))
         .unwrap()
         .all(|entry| entry.unwrap().file_type().unwrap().is_file()));
+}
+
+#[test]
+fn llvm_ir_backend_reuses_and_evicts_across_sessions() {
+    let fixture = Fixture::new();
+    let key = InstantiationKey {
+        declaration_id: "instance".into(),
+        type_arguments: vec!["i32".into()],
+        const_generic_values: vec![],
+        abi_target: "linux-native".into(),
+        enabled_features: vec![],
+    };
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>, offset, instance_offset| {
+        let core = rust(
+            &format!("fn base(x: i32) -> i32 {{ x.wrapping_add({offset}) }}"),
+            "base",
+        );
+        let mid = rust("fn middle(x: i32) -> i32 { base(x) }", "middle");
+        let app = source(
+            LlvmSourceLanguage::Rust,
+            "fn main() -> i32 { instance(middle(5)) }",
+            "main",
+            [("instance".into(), 1)].into(),
+        );
+        let instance = rust(
+            &format!("fn instance(x: i32) -> i32 {{ x.wrapping_add({instance_offset}) }}"),
+            "instance",
+        );
+        handoff
+            .build_with_instantiations(
+                &[
+                    unit("core", &[], br#"{"base":1}"#, &core),
+                    unit("mid", &["core"], br#"{"middle":1}"#, &mid),
+                    unit("app", &["mid"], br#"{"main":0}"#, &app),
+                ],
+                &[InstantiationRequest {
+                    key: key.clone(),
+                    requesting_declaration: "app".into(),
+                }],
+                &[PreparedInstantiation {
+                    key: &key,
+                    body: &instance,
+                }],
+            )
+            .unwrap()
+    };
+    let mut first = fixture.handoff();
+    // Leave an older A7 version in the ledger before the baseline graph.
+    let prior = build(&mut first, 3, 1);
+    let baseline = build(&mut first, 3, 2);
+    let baseline_live = first.live_cas_entries();
+    assert_eq!(exit_code(&baseline.executable), 10);
+    fixture.assert_calls(5, 2);
+    drop(first);
+
+    let mut second = fixture.handoff();
+    let stable = build(&mut second, 3, 2);
+    assert!(stable.rebuilt.is_empty());
+    assert_eq!(stable.llvm_invocations, 0);
+    assert!(!stable.relinked);
+    assert_eq!(exit_code(&stable.executable), 10);
+    fixture.assert_calls(0, 0);
+
+    let edited = build(&mut second, 4, 2);
+    assert_eq!(edited.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(edited.llvm_invocations, 0);
+    assert!(edited.relinked);
+    assert_eq!(exit_code(&edited.executable), 11);
+    fixture.assert_calls(1, 1);
+
+    let live = second.live_cas_entries();
+    let older = &prior.instantiations[&key];
+    let expected = baseline_live
+        .difference(&live)
+        .cloned()
+        .chain([
+            prior.executable,
+            older.bitcode.clone(),
+            older.object.clone(),
+        ])
+        .collect::<std::collections::BTreeSet<_>>();
+    let removed = second.evict_stale_cas().unwrap();
+    assert_eq!(removed, expected.into_iter().collect::<Vec<_>>());
+    assert!(removed.iter().all(|path| !path.exists()));
+    assert!(live.iter().all(|path| path.is_file()));
+    assert!(fixture.cas().join("handoff-state.v1.json").is_file());
+    drop(second);
+
+    let stable = build(&mut fixture.handoff(), 4, 2);
+    assert!(stable.rebuilt.is_empty());
+    assert_eq!(stable.llvm_invocations, 0);
+    assert!(!stable.relinked);
+    assert_eq!(exit_code(&stable.executable), 11);
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_repairs_corruption_across_sessions() {
+    let fixture = Fixture::new();
+    let app = source(
+        LlvmSourceLanguage::Rust,
+        "fn main() -> i32 { value() }",
+        "main",
+        [("value".into(), 0)].into(),
+    );
+    let body = rust("fn value() -> i32 { 27 }", "value");
+    let key = InstantiationKey {
+        declaration_id: "value".into(),
+        type_arguments: vec![],
+        const_generic_values: vec![],
+        abi_target: "linux-native".into(),
+        enabled_features: vec![],
+    };
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>| {
+        handoff
+            .build_with_instantiations(
+                &[unit("app", &[], br#"{"main":0}"#, &app)],
+                &[InstantiationRequest {
+                    key: key.clone(),
+                    requesting_declaration: "app".into(),
+                }],
+                &[PreparedInstantiation {
+                    key: &key,
+                    body: &body,
+                }],
+            )
+            .unwrap()
+    };
+    let mut handoff = fixture.handoff();
+    let initial = build(&mut handoff);
+    assert_eq!(exit_code(&initial.executable), 27);
+    let instance = &initial.instantiations[&key];
+    let object = handoff
+        .live_cas_entries()
+        .into_iter()
+        .find(|path| {
+            *path != initial.executable && *path != instance.bitcode && *path != instance.object
+        })
+        .unwrap();
+    drop(handoff);
+    fixture.assert_calls(2, 1);
+
+    for (path, bytes, units, instances, links) in [
+        (&object, b"".as_slice(), 1, 0, 1),
+        (&instance.object, b"invalid object", 0, 1, 1),
+        (&instance.bitcode, b"invalid bitcode", 0, 1, 0),
+        (&initial.executable, b"invalid executable", 0, 0, 1),
+    ] {
+        fs::write(path, bytes).unwrap();
+        let repaired = build(&mut fixture.handoff());
+        assert_eq!(repaired.rebuilt.len(), units);
+        if units != 0 {
+            assert_eq!(
+                repaired.rebuilt,
+                [("app".into(), DirtyReason::ArtifactMissing)]
+            );
+        }
+        assert_eq!(repaired.llvm_invocations, instances);
+        assert_eq!(repaired.relinked, links != 0);
+        assert_eq!(repaired.executable, initial.executable);
+        assert_ne!(fs::read(path).unwrap(), bytes);
+        assert_eq!(exit_code(&repaired.executable), 27);
+        fixture.assert_calls(units + instances, links);
+    }
+
+    let state = fixture.cas().join("handoff-state.v1.json");
+    let mut future: serde_json::Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    future["version"] = 2.into();
+    for bytes in [b"{".to_vec(), serde_json::to_vec(&future).unwrap()] {
+        fs::write(&state, bytes).unwrap();
+        let rebuilt = build(&mut fixture.handoff());
+        assert_eq!(rebuilt.rebuilt, [("app".into(), DirtyReason::NewUnit)]);
+        assert!(rebuilt.relinked);
+        assert_eq!(exit_code(&rebuilt.executable), 27);
+        fixture.assert_calls(2, 1);
+        let stable = build(&mut fixture.handoff());
+        assert!(stable.rebuilt.is_empty());
+        assert!(!stable.relinked);
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn compiler_work_plan_links_rust_and_nim_and_reuses_llvm_cas() {
+    use laminaria_plan::{llvm_link_planning_input, validate, ExecutionPlan};
+    use laminaria_run::compiler_work_executor::{
+        llvm_compile_unit_action, run_compiler_work_plan, ArtifactStore,
+    };
+
+    let fixture = Fixture::new();
+    fixture.install_tools();
+    let action = |name: &str, dependencies: &[&str], language, text: &str| {
+        llvm_compile_unit_action(
+            name,
+            dependencies,
+            &[(name.into(), 0)].into(),
+            &LlvmSource {
+                language,
+                source: text.into(),
+                definitions: vec![name.into()],
+                instantiation_imports: BTreeMap::new(),
+            },
+        )
+    };
+    let input = llvm_link_planning_input(
+        vec![
+            action(
+                "base",
+                &[],
+                LlvmSourceLanguage::Rust,
+                "fn base() -> i32 { 6 }",
+            ),
+            action(
+                "twice",
+                &[],
+                LlvmSourceLanguage::Nim,
+                "proc twice(): int32 =
+  8
+",
+            ),
+            action(
+                "main",
+                &["base", "twice"],
+                LlvmSourceLanguage::Rust,
+                "fn main() -> i32 { base().wrapping_mul(twice()) }",
+            ),
+        ],
+        "executable",
+    );
+    // Exercise the executor with a validated planner-shaped fixture, with no
+    // requirement to build a planner executable in this test.
+    let plan = ExecutionPlan {
+        schema_version: input.schema_version.clone(),
+        produced_by: laminaria_plan::types::PRODUCED_BY.into(),
+        producer_version: "test".into(),
+        plan_id: "llvm-cross-language".into(),
+        ordered_actions: input
+            .actions
+            .iter()
+            .map(|action| action.id.clone())
+            .collect(),
+        actions: input
+            .actions
+            .iter()
+            .map(|action| (action.id.clone(), action.clone()))
+            .collect(),
+        physical_work: BTreeMap::new(),
+    };
+    validate(&plan, &input).unwrap();
+
+    for (compiles, links) in [(3, 1), (0, 0)] {
+        let mut store = ArtifactStore::with_llvm(fixture.backend(), fixture.cas());
+        run_compiler_work_plan(&plan, &mut store, 2.try_into().unwrap()).unwrap();
+        let output = store.llvm_executable("executable").unwrap();
+        assert_eq!(output.rebuilt.len(), compiles);
+        assert_eq!(output.relinked, links != 0);
+        assert_eq!(exit_code(&output.executable), 48);
+        fixture.assert_calls(compiles, links);
+    }
 }

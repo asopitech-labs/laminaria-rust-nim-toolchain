@@ -84,6 +84,10 @@ pub enum ActionKind {
     GenerateNativeObject,
     /// Versioned owned Rust specialization and native artifact operations.
     RustNative,
+    /// A1 or N1 source unit compiled by the owned LLVM pipeline.
+    LlvmCompileUnit,
+    /// A12 convergence over the declared LLVM unit outputs.
+    LlvmLink,
     /// Issue #36 T0 §1.8: a shallow, `lower_rust_source`/`lower_nim_source`-
     /// independent call-graph scan (`laminaria_ir::rust_frontend::
     /// discover_called_functions`) that determines which functions a

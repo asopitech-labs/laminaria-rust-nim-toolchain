@@ -292,6 +292,21 @@ mod tests {
             }
             PlanOutcome::Rejected(r) => panic!("expected a plan, got a rejection: {r:?}"),
         }
+
+        let units = ["rust", "nim"].map(|name| Action {
+            id: name.into(),
+            kind: ActionKind::LlvmCompileUnit,
+            command_identity: format!("unit:{name}"),
+            inputs: vec![],
+            outputs: vec![ArtifactRef::declared(name)],
+            compiler_work: None,
+        });
+        let input = crate::llvm_link_planning_input(units.into(), "native");
+        let PlanOutcome::Planned(plan) = call_planner(&bin, &input).unwrap() else {
+            panic!("Nim planner rejected LLVM actions");
+        };
+        crate::validate(&plan, &input).unwrap();
+        assert_eq!(plan.ordered_actions, ["nim", "rust", "a12:native"]);
     }
 
     #[test]

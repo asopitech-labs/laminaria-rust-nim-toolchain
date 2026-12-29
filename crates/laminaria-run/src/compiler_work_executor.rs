@@ -27,11 +27,17 @@
 //! executorが黙って実行してはならない" is enforced here by an actual
 //! executor, not merely documented as an intention.
 
+#[cfg(target_os = "linux")]
+use crate::llvm_handoff::{
+    BuildResult, CompiledUnit, LlvmHandoff, LlvmIrBackend, LlvmSource, RustUnit,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
 
 use laminaria_ir::diagnostics::Diagnostic;
@@ -139,6 +145,10 @@ pub enum CompilerWorkExecutionError {
         action_id: String,
         contract: String,
     },
+    LlvmFailed {
+        action_id: String,
+        detail: String,
+    },
     RustNativeFailed {
         action_id: String,
         detail: String,
@@ -152,6 +162,9 @@ pub enum CompilerWorkExecutionError {
 impl std::fmt::Display for CompilerWorkExecutionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::LlvmFailed { action_id, detail } => {
+                write!(f, "LLVM action {action_id:?} failed: {detail}")
+            }
             Self::RustNativeFailed { action_id, detail } => {
                 write!(f, "native action {action_id}: {detail}")
             }
@@ -603,11 +616,32 @@ pub struct ArtifactStore {
     evidence: HashMap<String, Vec<EvalOutcome>>,
     native_objects: HashMap<String, Vec<u8>>,
     rust_native: HashMap<String, NativeArtifact>,
+    #[cfg(target_os = "linux")]
+    llvm: Option<Arc<LlvmHandoff<LlvmIrBackend>>>,
+    #[cfg(target_os = "linux")]
+    llvm_units: HashMap<String, CompiledUnit>,
+    #[cfg(target_os = "linux")]
+    llvm_executables: HashMap<String, BuildResult>,
 }
 
 impl ArtifactStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the LLVM toolchain and restores its persistent CAS.
+    #[cfg(target_os = "linux")]
+    pub fn with_llvm(backend: LlvmIrBackend, cas: std::path::PathBuf) -> Self {
+        Self {
+            llvm: Some(Arc::new(LlvmHandoff::new(backend, cas))),
+            ..Self::default()
+        }
+    }
+
+    /// Directly executable CAS path and incremental build evidence.
+    #[cfg(target_os = "linux")]
+    pub fn llvm_executable(&self, artifact_id: &str) -> Option<&BuildResult> {
+        self.llvm_executables.get(artifact_id)
     }
 
     pub fn candidate_program(&self, artifact_id: &str) -> Option<&Program> {
@@ -1022,6 +1056,25 @@ fn run_compiler_work_plan_inner(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        store.llvm_units.clear();
+        store.llvm_executables.clear();
+        let links = plan
+            .actions
+            .values()
+            .filter(|action| action.kind == ActionKind::LlvmLink);
+        if let Some(action) = links.into_iter().nth(1) {
+            return (
+                Err(CompilerWorkExecutionError::LlvmFailed {
+                    action_id: action.id.clone(),
+                    detail: "one LLVM link closure per execution is supported".into(),
+                }),
+                0,
+                BTreeSet::new(),
+            );
+        }
+    }
     let total = plan.actions.len();
     let (remaining_deps, dependents) = dependency_graph(plan);
 
@@ -1071,7 +1124,117 @@ fn run_compiler_work_plan_inner(
     (result, peak_compute_concurrency, successful)
 }
 
+/// Construct an A1/N1 action from the prepared owned source and its ABI.
+#[cfg(target_os = "linux")]
+pub fn llvm_compile_unit_action(
+    name: &str,
+    dependencies: &[&str],
+    exports: &BTreeMap<String, usize>,
+    source: &LlvmSource,
+) -> Action {
+    Action {
+        id: name.into(),
+        kind: ActionKind::LlvmCompileUnit,
+        command_identity: format!(
+            "llvm-unit-v1:{}",
+            serde_json::to_string(&(exports, source)).expect("LLVM unit declaration serializes")
+        ),
+        inputs: dependencies
+            .iter()
+            .map(|name| ArtifactRef::declared(*name))
+            .collect(),
+        outputs: vec![ArtifactRef::declared(name)],
+        compiler_work: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_llvm(action: &Action, shared: &SharedStore) -> Result<(), CompilerWorkExecutionError> {
+    let failure = |detail| CompilerWorkExecutionError::LlvmFailed {
+        action_id: action.id.clone(),
+        detail,
+    };
+    let [ArtifactRef::Declared { artifact_id }] = action.outputs.as_slice() else {
+        return Err(failure("expected one declared LLVM output".into()));
+    };
+    let (handoff, inputs) = {
+        let store = shared.store.lock().unwrap();
+        let handoff = store
+            .llvm
+            .clone()
+            .ok_or_else(|| failure("missing LLVM toolchain and CAS".into()))?;
+        let inputs = action
+            .inputs
+            .iter()
+            .map(|input| {
+                let ArtifactRef::Declared { artifact_id } = input else {
+                    return Err(failure("expected a declared LLVM input".into()));
+                };
+                store
+                    .llvm_units
+                    .get(artifact_id)
+                    .cloned()
+                    .ok_or_else(|| failure(format!("missing LLVM input {artifact_id}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (handoff, inputs)
+    };
+    match action.kind {
+        ActionKind::LlvmCompileUnit => {
+            let payload = action
+                .command_identity
+                .strip_prefix("llvm-unit-v1:")
+                .ok_or_else(|| failure("unknown LLVM unit declaration version".into()))?;
+            let (exports, source): (BTreeMap<String, usize>, LlvmSource) =
+                serde_json::from_str(payload).map_err(|error| failure(error.to_string()))?;
+            if !source.instantiation_imports.is_empty() {
+                return Err(failure(
+                    "planned units require direct unit dependencies for imports".into(),
+                ));
+            }
+            let unit = RustUnit {
+                name: artifact_id,
+                dependencies: &[],
+                interface: &serde_json::to_vec(&exports)
+                    .map_err(|error| failure(error.to_string()))?,
+                body: &serde_json::to_vec(&source).map_err(|error| failure(error.to_string()))?,
+            };
+            let _compute = shared.enter_compute();
+            let compiled = handoff
+                .compile_planned_unit(&unit, &inputs)
+                .map_err(|error| failure(error.to_string()))?;
+            shared
+                .store
+                .lock()
+                .unwrap()
+                .llvm_units
+                .insert(artifact_id.clone(), compiled);
+        }
+        ActionKind::LlvmLink => {
+            if action.command_identity != "llvm-link-v1" || inputs.is_empty() {
+                return Err(failure("invalid LLVM link declaration".into()));
+            }
+            let mut handoff = (*handoff).clone();
+            let result = handoff
+                .link_planned_units(inputs)
+                .map_err(|error| failure(error.to_string()))?;
+            let mut store = shared.store.lock().unwrap();
+            store.llvm = Some(Arc::new(handoff));
+            store.llvm_executables.insert(artifact_id.clone(), result);
+        }
+        _ => unreachable!("LLVM action kind checked by dispatch"),
+    }
+    Ok(())
+}
+
 fn dispatch_action(action: &Action, store: &SharedStore) -> Result<(), CompilerWorkExecutionError> {
+    #[cfg(target_os = "linux")]
+    if matches!(
+        action.kind,
+        ActionKind::LlvmCompileUnit | ActionKind::LlvmLink
+    ) {
+        return dispatch_llvm(action, store);
+    }
     if action.kind == ActionKind::RustNative {
         let failure = |detail| CompilerWorkExecutionError::RustNativeFailed {
             action_id: action.id.clone(),

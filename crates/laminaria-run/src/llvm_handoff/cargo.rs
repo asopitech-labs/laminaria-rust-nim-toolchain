@@ -147,7 +147,11 @@ impl CargoHandoff {
 
     /// Effective A6 interface digest, including direct dependency digests.
     pub fn interface_digest(&self, unit: &str) -> Option<[u8; 32]> {
-        self.graph.units.get(unit).map(|state| state.interface)
+        self.graph
+            .state
+            .units
+            .get(unit)
+            .map(|state| state.interface)
     }
 }
 
@@ -868,6 +872,11 @@ impl CargoBackend {
 }
 
 impl NativeBackend for CargoBackend {
+    // The linker recipe and compiler metadata are session-local.
+    fn persistent_cache(&self) -> bool {
+        false
+    }
+
     fn compile(&mut self, unit: &RustUnit<'_>, _: &[&[u8]]) -> io::Result<Vec<u8>> {
         self.compile_target(unit, false)
     }

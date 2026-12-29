@@ -296,6 +296,8 @@ pub fn run_generation(
             | ActionKind::GenerateNativeObject
             | ActionKind::RustNative
             | ActionKind::DiscoverSourceDependencies
+            | ActionKind::LlvmCompileUnit
+            | ActionKind::LlvmLink
             | ActionKind::PhysicalWork => Err(SelfBuildError::ActionFailed {
                 action_id: action.id.clone(),
                 detail: "compiler-work action kinds are not executable via this legacy \
