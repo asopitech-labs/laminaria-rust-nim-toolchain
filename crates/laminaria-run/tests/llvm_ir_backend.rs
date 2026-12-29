@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -771,7 +772,8 @@ fn llvm_ir_backend_repairs_corruption_across_sessions() {
 
     let state = fixture.cas().join("handoff-state.v1.json");
     let mut future: serde_json::Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
-    future["version"] = 2.into();
+    future["payload"]["version"] = 3.into();
+    refresh_state_checksum(&mut future);
     for bytes in [b"{".to_vec(), serde_json::to_vec(&future).unwrap()] {
         fs::write(&state, bytes).unwrap();
         let rebuilt = build(&mut fixture.handoff());
@@ -784,6 +786,162 @@ fn llvm_ir_backend_repairs_corruption_across_sessions() {
         assert!(!stable.relinked);
         fixture.assert_calls(0, 0);
     }
+}
+
+fn refresh_state_checksum(state: &mut serde_json::Value) {
+    use sha2::{Digest, Sha256};
+
+    let checksum: [u8; 32] = Sha256::digest(serde_json::to_vec(&state["payload"]).unwrap()).into();
+    state["checksum"] = serde_json::to_value(checksum).unwrap();
+}
+
+fn assert_no_orphan_blobs(fixture: &Fixture, handoff: &LlvmHandoff<LlvmIrBackend>) {
+    let blobs = fs::read_dir(fixture.cas())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap() != "handoff-state.v1.json")
+        .collect();
+    assert_eq!(handoff.live_cas_entries(), blobs);
+}
+
+#[test]
+fn llvm_ir_backend_evicts_failed_link_artifacts_across_sessions() {
+    let fixture = Fixture::new();
+    let app = rust("fn main() -> i32 { 1 }", "main");
+    let good = unit("app", &[], br#"{"main":0}"#, &app);
+    let mut first = fixture.handoff();
+    let prior = first.build(&[good]).unwrap();
+
+    let orphan = rust("fn orphan() -> i32 { 23 }", "orphan");
+    let instance = rust("fn instance() -> i32 { 33 }", "instance");
+    let key = InstantiationKey {
+        declaration_id: "instance".into(),
+        type_arguments: vec![],
+        const_generic_values: vec![],
+        abi_target: "linux-native".into(),
+        enabled_features: vec![],
+    };
+    let live = first.live_cas_entries();
+    let error = first
+        .build_with_instantiations(
+            &[unit("bad", &[], br#"{"orphan":0}"#, &orphan)],
+            &[InstantiationRequest {
+                key: key.clone(),
+                requesting_declaration: "bad".into(),
+            }],
+            &[PreparedInstantiation {
+                key: &key,
+                body: &instance,
+            }],
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("undefined symbol: main"),
+        "{error}"
+    );
+    assert_eq!(first.live_cas_entries(), live);
+    assert_eq!(exit_code(&prior.executable), 1);
+    fixture.assert_calls(3, 2);
+    drop(first);
+
+    let mut resumed = fixture.handoff();
+    let stable = resumed
+        .build(&[unit("app", &[], br#"{"main":0}"#, &app)])
+        .unwrap();
+    assert_eq!(stable.executable, prior.executable);
+    assert!(stable.rebuilt.is_empty());
+    assert!(!stable.relinked);
+    fixture.assert_calls(0, 0);
+    assert_eq!(resumed.evict_stale_cas().unwrap().len(), 3);
+    assert_no_orphan_blobs(&fixture, &resumed);
+    assert_eq!(exit_code(&prior.executable), 1);
+}
+
+#[test]
+fn llvm_ir_backend_rejects_inconsistent_persistent_link_records() {
+    let fixture = Fixture::new();
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>, code| {
+        let app = rust(&format!("fn main() -> i32 {{ {code} }}"), "main");
+        handoff
+            .build(&[unit("app", &[], br#"{"main":0}"#, &app)])
+            .unwrap()
+    };
+    let mut first = fixture.handoff();
+    let old = build(&mut first, 1);
+    let current = build(&mut first, 2);
+    drop(first);
+    assert_eq!(exit_code(&old.executable), 1);
+    assert_eq!(exit_code(&current.executable), 2);
+    fixture.assert_calls(2, 2);
+
+    let path = fixture.cas().join("handoff-state.v1.json");
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for refresh in [false, true] {
+        let mut wrong = original.clone();
+        wrong["payload"]["linked"][1] = serde_json::to_value(&old.executable).unwrap();
+        if refresh {
+            refresh_state_checksum(&mut wrong);
+        }
+        fs::write(&path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        let rebuilt = build(&mut fixture.handoff(), 2);
+        assert_eq!(rebuilt.rebuilt.len(), 1);
+        assert!(rebuilt.relinked);
+        assert_eq!(exit_code(&rebuilt.executable), 2);
+        fixture.assert_calls(1, 1);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_invalidates_changed_toolchain_fingerprint() {
+    let fixture = Fixture::new();
+    let app = rust("fn main() -> i32 { 17 }", "main");
+    let build = |mut handoff: LlvmHandoff<LlvmIrBackend>| {
+        handoff
+            .build(&[unit("app", &[], br#"{"main":0}"#, &app)])
+            .unwrap()
+    };
+    let first = build(fixture.handoff());
+    assert_eq!(exit_code(&first.executable), 17);
+    fixture.assert_calls(1, 1);
+
+    let mut backend = fixture.backend();
+    let original_bin = backend.llvm_bin.clone();
+    backend.llvm_bin = fixture.root.join("other-bin");
+    std::os::unix::fs::symlink(original_bin, &backend.llvm_bin).unwrap();
+    let rebuilt = build(LlvmHandoff::new(backend.clone(), fixture.cas()));
+    assert_eq!(rebuilt.rebuilt.len(), 1);
+    assert!(rebuilt.relinked);
+    assert_eq!(exit_code(&rebuilt.executable), 17);
+    fixture.assert_calls(1, 1);
+
+    let stable = build(LlvmHandoff::new(backend, fixture.cas()));
+    assert!(stable.rebuilt.is_empty());
+    assert_eq!(stable.llvm_invocations, 0);
+    assert!(!stable.relinked);
+    assert_eq!(exit_code(&stable.executable), 17);
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_repairs_executable_permissions() {
+    let fixture = Fixture::new();
+    let app = rust("fn main() -> i32 { 19 }", "main");
+    let build = || {
+        fixture
+            .handoff()
+            .build(&[unit("app", &[], br#"{"main":0}"#, &app)])
+            .unwrap()
+    };
+    let first = build();
+    fs::set_permissions(&first.executable, fs::Permissions::from_mode(0o644)).unwrap();
+    fixture.assert_calls(1, 1);
+
+    let repaired = build();
+    assert_eq!(repaired.executable, first.executable);
+    assert!(repaired.rebuilt.is_empty());
+    assert!(repaired.relinked);
+    assert_eq!(exit_code(&repaired.executable), 19);
+    fixture.assert_calls(0, 1);
 }
 
 #[test]
@@ -808,51 +966,53 @@ fn compiler_work_plan_links_rust_and_nim_and_reuses_llvm_cas() {
             },
         )
     };
-    let input = llvm_link_planning_input(
-        vec![
-            action(
-                "base",
-                &[],
-                LlvmSourceLanguage::Rust,
-                "fn base() -> i32 { 6 }",
-            ),
-            action(
-                "twice",
-                &[],
-                LlvmSourceLanguage::Nim,
-                "proc twice(): int32 =
+    let plan_for = |actions| {
+        let input = llvm_link_planning_input(actions, "executable");
+        // Exercise the executor with a validated planner-shaped fixture, with no
+        // requirement to build a planner executable in this test.
+        let plan = ExecutionPlan {
+            schema_version: input.schema_version.clone(),
+            produced_by: laminaria_plan::types::PRODUCED_BY.into(),
+            producer_version: "test".into(),
+            plan_id: "llvm-cross-language".into(),
+            ordered_actions: input
+                .actions
+                .iter()
+                .map(|action| action.id.clone())
+                .collect(),
+            actions: input
+                .actions
+                .iter()
+                .map(|action| (action.id.clone(), action.clone()))
+                .collect(),
+            physical_work: BTreeMap::new(),
+        };
+        validate(&plan, &input).unwrap();
+
+        plan
+    };
+    let plan = plan_for(vec![
+        action(
+            "base",
+            &[],
+            LlvmSourceLanguage::Rust,
+            "fn base() -> i32 { 6 }",
+        ),
+        action(
+            "twice",
+            &[],
+            LlvmSourceLanguage::Nim,
+            "proc twice(): int32 =
   8
 ",
-            ),
-            action(
-                "main",
-                &["base", "twice"],
-                LlvmSourceLanguage::Rust,
-                "fn main() -> i32 { base().wrapping_mul(twice()) }",
-            ),
-        ],
-        "executable",
-    );
-    // Exercise the executor with a validated planner-shaped fixture, with no
-    // requirement to build a planner executable in this test.
-    let plan = ExecutionPlan {
-        schema_version: input.schema_version.clone(),
-        produced_by: laminaria_plan::types::PRODUCED_BY.into(),
-        producer_version: "test".into(),
-        plan_id: "llvm-cross-language".into(),
-        ordered_actions: input
-            .actions
-            .iter()
-            .map(|action| action.id.clone())
-            .collect(),
-        actions: input
-            .actions
-            .iter()
-            .map(|action| (action.id.clone(), action.clone()))
-            .collect(),
-        physical_work: BTreeMap::new(),
-    };
-    validate(&plan, &input).unwrap();
+        ),
+        action(
+            "main",
+            &["base", "twice"],
+            LlvmSourceLanguage::Rust,
+            "fn main() -> i32 { base().wrapping_mul(twice()) }",
+        ),
+    ]);
 
     for (compiles, links) in [(3, 1), (0, 0)] {
         let mut store = ArtifactStore::with_llvm(fixture.backend(), fixture.cas());
@@ -863,4 +1023,27 @@ fn compiler_work_plan_links_rust_and_nim_and_reuses_llvm_cas() {
         assert_eq!(exit_code(&output.executable), 48);
         fixture.assert_calls(compiles, links);
     }
+
+    let failed = plan_for(vec![action(
+        "orphan",
+        &[],
+        LlvmSourceLanguage::Rust,
+        "fn orphan() -> i32 { 29 }",
+    )]);
+    let mut store = ArtifactStore::with_llvm(fixture.backend(), fixture.cas());
+    let error = run_compiler_work_plan(&failed, &mut store, 2.try_into().unwrap()).unwrap_err();
+    assert!(
+        error.to_string().contains("undefined symbol: main"),
+        "{error}"
+    );
+    fixture.assert_calls(1, 1);
+    let mut store = ArtifactStore::with_llvm(fixture.backend(), fixture.cas());
+    run_compiler_work_plan(&plan, &mut store, 2.try_into().unwrap()).unwrap();
+    let stable = store.llvm_executable("executable").unwrap();
+    assert_eq!(exit_code(&stable.executable), 48);
+    fixture.assert_calls(0, 0);
+    drop(store);
+    let mut resumed = fixture.handoff();
+    assert_eq!(resumed.evict_stale_cas().unwrap().len(), 1);
+    assert_no_orphan_blobs(&fixture, &resumed);
 }

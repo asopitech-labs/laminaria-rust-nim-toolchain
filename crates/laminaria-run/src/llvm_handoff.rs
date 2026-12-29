@@ -43,6 +43,10 @@ pub trait NativeBackend {
         true
     }
 
+    fn cache_fingerprint(&self) -> String {
+        std::any::type_name::<Self>().to_owned()
+    }
+
     fn link_inputs_changed(&self) -> bool {
         false
     }
@@ -120,6 +124,13 @@ pub struct BuildResult {
 }
 
 const STATE_FILE: &str = "handoff-state.v1.json";
+const STATE_VERSION: u32 = 2;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StateEnvelope {
+    checksum: Fingerprint,
+    payload: serde_json::Value,
+}
 
 #[derive(Clone, Default)]
 struct GraphState {
@@ -141,9 +152,77 @@ struct DiskState {
     live_instantiations: Vec<(InstantiationKey, InstantiationArtifacts)>,
 }
 
+impl DiskState {
+    fn restore(self, cas: &Path, backend: &str) -> GraphState {
+        if self.version != STATE_VERSION
+            || !self.cas_entries.keys().all(|path| is_blob_path(cas, path))
+        {
+            return GraphState::default();
+        }
+
+        let known = |path: &Path| self.cas_entries.contains_key(path);
+        let instances_known = self
+            .instantiations
+            .iter()
+            .all(|(_, artifacts)| known(&artifacts.bitcode) && known(&artifacts.object));
+        let instance_paths = self
+            .instantiations
+            .iter()
+            .map(|((key, _), artifacts)| (key, &artifacts.bitcode, &artifacts.object))
+            .collect::<BTreeSet<_>>();
+        let live_known = self
+            .live_instantiations
+            .iter()
+            .all(|(key, live)| instance_paths.contains(&(key, &live.bitcode, &live.object)));
+        let mut expected = self
+            .units
+            .values()
+            .map(|unit| &unit.object)
+            .chain(
+                self.live_instantiations
+                    .iter()
+                    .map(|(_, artifacts)| &artifacts.object),
+            )
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        let link_known = match &self.linked {
+            Some((objects, output)) => {
+                let mut actual = objects.iter().collect::<Vec<_>>();
+                actual.sort_unstable();
+                expected == actual
+                    && self
+                        .cas_entries
+                        .get(output)
+                        .is_some_and(|digest| *output == executable_path(cas, objects, digest))
+            }
+            None => self.units.is_empty() && self.live_instantiations.is_empty(),
+        };
+        if self.backend != backend
+            || !self.units.values().all(|unit| known(&unit.object))
+            || !instances_known
+            || !live_known
+            || !link_known
+        {
+            // The ledger still tracks published blobs for eviction.
+            return GraphState {
+                cas_entries: self.cas_entries,
+                ..GraphState::default()
+            };
+        }
+        GraphState {
+            units: self.units,
+            linked: self.linked,
+            cas_entries: self.cas_entries,
+            instantiations: self.instantiations.into_iter().collect(),
+            live_instantiations: self.live_instantiations.into_iter().collect(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LlvmHandoff<B> {
     backend: B,
+    fingerprint: Option<String>,
     cas: PathBuf,
     state: GraphState,
 }
@@ -152,51 +231,52 @@ impl<B: NativeBackend> LlvmHandoff<B> {
     /// Use one active graph owner per CAS directory, with a fixed toolchain
     /// and compilation configuration across sessions.
     pub fn new(backend: B, cas: PathBuf) -> Self {
-        let state = if backend.persistent_cache() {
-            fs::read(cas.join(STATE_FILE))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<DiskState>(&bytes).ok())
-                .filter(|disk| {
-                    disk.version == 1
-                        && disk.backend == std::any::type_name::<B>()
-                        && disk.cas_entries.keys().all(|path| is_blob_path(&cas, path))
-                })
-                .map(|disk| GraphState {
-                    units: disk.units,
-                    linked: disk.linked,
-                    cas_entries: disk.cas_entries,
-                    instantiations: disk.instantiations.into_iter().collect(),
-                    live_instantiations: disk.live_instantiations.into_iter().collect(),
-                })
-                .unwrap_or_default()
-        } else {
-            GraphState::default()
-        };
+        let fingerprint = backend
+            .persistent_cache()
+            .then(|| backend.cache_fingerprint());
+        let state = fingerprint
+            .as_ref()
+            .and_then(|fingerprint| {
+                let bytes = fs::read(cas.join(STATE_FILE)).ok()?;
+                let envelope: StateEnvelope = serde_json::from_slice(&bytes).ok()?;
+                let checksum = Sha256::digest(serde_json::to_vec(&envelope.payload).ok()?);
+                if Fingerprint::from(checksum) != envelope.checksum {
+                    return None;
+                }
+                let disk: DiskState = serde_json::from_value(envelope.payload).ok()?;
+                Some(disk.restore(&cas, fingerprint))
+            })
+            .unwrap_or_default();
         Self {
             backend,
+            fingerprint,
             cas,
             state,
         }
     }
 
     fn save(&self, state: &GraphState) -> io::Result<()> {
-        if !self.backend.persistent_cache() {
+        let Some(fingerprint) = &self.fingerprint else {
             return Ok(());
-        }
-        let disk = DiskState {
-            version: 1,
-            backend: std::any::type_name::<B>().to_owned(),
+        };
+        let payload = serde_json::to_value(DiskState {
+            version: STATE_VERSION,
+            backend: fingerprint.clone(),
             units: state.units.clone(),
             linked: state.linked.clone(),
             cas_entries: state.cas_entries.clone(),
             instantiations: state.instantiations.clone().into_iter().collect(),
             live_instantiations: state.live_instantiations.clone().into_iter().collect(),
+        })?;
+        let envelope = StateEnvelope {
+            checksum: Sha256::digest(serde_json::to_vec(&payload)?).into(),
+            payload,
         };
         fs::create_dir_all(&self.cas)?;
         atomic_write(
             &self.cas,
             &self.cas.join(STATE_FILE),
-            &serde_json::to_vec(&disk)?,
+            &serde_json::to_vec(&envelope)?,
             false,
         )
     }
@@ -256,11 +336,47 @@ impl<B: NativeBackend> LlvmHandoff<B> {
         Ok(removed)
     }
 
-    fn publish(&mut self, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
-        let digest = Sha256::digest(bytes).into();
-        let path = publish(&self.cas, bytes, &digest, executable)?;
+    fn publish(
+        &mut self,
+        path: PathBuf,
+        bytes: &[u8],
+        digest: Fingerprint,
+        executable: bool,
+    ) -> io::Result<PathBuf> {
+        publish(&self.cas, &path, bytes, &digest, executable)?;
         self.state.cas_entries.insert(path.clone(), digest);
         Ok(path)
+    }
+
+    fn publish_blob(&mut self, bytes: &[u8]) -> io::Result<PathBuf> {
+        self.publish(
+            blob_path(&self.cas, bytes),
+            bytes,
+            Sha256::digest(bytes).into(),
+            false,
+        )
+    }
+
+    fn publish_unit(&mut self, unit: &mut CompiledUnit) -> io::Result<()> {
+        if let Some(bytes) = unit.pending_object.take() {
+            self.publish(unit.state.object.clone(), &bytes, unit.digest, false)?;
+        }
+        Ok(())
+    }
+
+    fn preserve_failed_build(
+        &self,
+        result: io::Result<BuildResult>,
+        known_entries: usize,
+    ) -> io::Result<BuildResult> {
+        if known_entries != self.state.cas_entries.len() {
+            if let Err(error) = &result {
+                self.save(&self.state).map_err(|save_error| {
+                    io::Error::other(format!("{error}; could not save CAS ledger: {save_error}"))
+                })?;
+            }
+        }
+        result
     }
 
     /// Consumes the requested link closure in dependency order. All graph
@@ -270,6 +386,17 @@ impl<B: NativeBackend> LlvmHandoff<B> {
     }
 
     pub fn build_with_instantiations(
+        &mut self,
+        units: &[RustUnit<'_>],
+        requests: &[InstantiationRequest],
+        definitions: &[PreparedInstantiation<'_>],
+    ) -> io::Result<BuildResult> {
+        let known_entries = self.state.cas_entries.len();
+        let result = self.build_graph(units, requests, definitions);
+        self.preserve_failed_build(result, known_entries)
+    }
+
+    fn build_graph(
         &mut self,
         units: &[RustUnit<'_>],
         requests: &[InstantiationRequest],
@@ -352,8 +479,8 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                         ));
                     }
                     let artifacts = InstantiationArtifacts {
-                        bitcode: self.publish(&bitcode, false)?,
-                        object: self.publish(&object, false)?,
+                        bitcode: self.publish_blob(&bitcode)?,
+                        object: self.publish_blob(&object)?,
                     };
                     self.state.instantiations.insert(version, artifacts.clone());
                     artifacts
@@ -369,14 +496,16 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                 .dependencies
                 .iter()
                 .map(|name| &compiled[positions[name]]);
-            compiled.push(compile_unit(
+            let mut unit = compile_unit(
                 &mut self.backend,
                 &self.cas,
                 &self.state,
                 unit,
                 dependencies,
                 abi.units.get(unit.name).map(Vec::as_slice),
-            )?);
+            )?;
+            self.publish_unit(&mut unit)?;
+            compiled.push(unit);
         }
         self.finish(
             compiled,
@@ -397,10 +526,9 @@ impl<B: NativeBackend> LlvmHandoff<B> {
         next.units.clear();
         let mut rebuilt = Vec::new();
         let mut objects = Vec::new();
-        for unit in compiled {
-            let object = &unit.state.object;
-            next.cas_entries.insert(object.clone(), unit.digest);
-            objects.push(object.clone());
+        for mut unit in compiled {
+            self.publish_unit(&mut unit)?;
+            objects.push(unit.state.object.clone());
             if let Some(reason) = unit.reason {
                 repaired_object |= reason == DirtyReason::ArtifactMissing;
                 rebuilt.push((unit.name.clone(), reason));
@@ -416,6 +544,7 @@ impl<B: NativeBackend> LlvmHandoff<B> {
         let (executable, relinked) = match &self.state.linked {
             Some((previous, output))
                 if *previous == objects
+                    && is_executable(output)
                     && self.valid_blob(output)
                     && !repaired_object
                     && !self.backend.link_inputs_changed() =>
@@ -425,11 +554,12 @@ impl<B: NativeBackend> LlvmHandoff<B> {
             _ => {
                 let bytes = self.backend.link(&objects)?;
                 let digest = Sha256::digest(&bytes).into();
-                let path = publish(&self.cas, &bytes, &digest, true)?;
-                next.cas_entries.insert(path.clone(), digest);
+                let path = executable_path(&self.cas, &objects, &digest);
+                let path = self.publish(path, &bytes, digest, true)?;
                 (path, true)
             }
         };
+        next.cas_entries.clone_from(&self.state.cas_entries);
         next.linked = Some((objects, executable.clone()));
         next.live_instantiations = live_instantiations.clone();
         self.save(&next)?;
@@ -450,6 +580,9 @@ pub(crate) struct CompiledUnit {
     interface: Vec<u8>,
     state: UnitState,
     digest: Fingerprint,
+    // Planned units can be cloned by parallel dependents before the link
+    // action publishes their objects through the owning CAS ledger.
+    pending_object: Option<std::sync::Arc<[u8]>>,
     reason: Option<DirtyReason>,
 }
 
@@ -493,13 +626,13 @@ fn compile_unit<'a>(
         }
         Some(_) => None,
     };
-    let (object, digest) = if let Some(reason) = &reason {
+    let (object, digest, pending_object) = if let Some(reason) = &reason {
         let bytes = backend.compile_dirty(unit, &interfaces, reason)?;
         let digest = Sha256::digest(&bytes).into();
-        (publish(cas, &bytes, &digest, false)?, digest)
+        (blob_path(cas, &bytes), digest, Some(bytes.into()))
     } else {
         let path = &previous.expect("cache hit has a previous unit").object;
-        (path.clone(), state.cas_entries[path])
+        (path.clone(), state.cas_entries[path], None)
     };
     Ok(CompiledUnit {
         name: unit.name.to_owned(),
@@ -510,6 +643,7 @@ fn compile_unit<'a>(
             object,
         },
         digest,
+        pending_object,
         reason,
     })
 }
@@ -542,7 +676,9 @@ impl LlvmHandoff<LlvmIrBackend> {
                 insert_llvm_export(&mut exports, name, arity)?;
             }
         }
-        self.finish(units, BTreeMap::new(), 0, false)
+        let known_entries = self.state.cas_entries.len();
+        let result = self.finish(units, BTreeMap::new(), 0, false);
+        self.preserve_failed_build(result, known_entries)
     }
 }
 
@@ -551,8 +687,6 @@ fn add_field(digest: &mut Sha256, bytes: &[u8]) {
     digest.update(bytes);
 }
 
-/// Stage a complete blob and publish it atomically. A simultaneous publisher
-/// of the same digest wins the same path.
 fn is_blob_path(cas: &Path, path: &Path) -> bool {
     path.parent() == Some(cas)
         && path
@@ -577,28 +711,57 @@ fn matches_digest(path: &Path, expected: &Fingerprint) -> bool {
         && Fingerprint::from(digest.finalize()) == *expected
 }
 
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+fn blob_path(cas: &Path, bytes: &[u8]) -> PathBuf {
+    let mut identity = Sha256::new();
+    identity.update([0]);
+    identity.update(bytes);
+    cas.join(format!("{:x}", identity.finalize()))
+}
+
+// Include the ordered inputs in the output address so a valid older executable
+// cannot be substituted by editing the graph's link record.
+fn executable_path(cas: &Path, objects: &[PathBuf], digest: &Fingerprint) -> PathBuf {
+    let mut identity = Sha256::new();
+    identity.update([1]);
+    for object in objects {
+        add_field(&mut identity, object.as_os_str().as_encoded_bytes());
+    }
+    add_field(&mut identity, digest);
+    cas.join(format!("{:x}", identity.finalize()))
+}
+
+/// Stage a complete blob and publish it atomically. A simultaneous publisher
+/// of the same identity wins the same path.
 fn publish(
     cas: &Path,
+    path: &Path,
     bytes: &[u8],
     digest: &Fingerprint,
     executable: bool,
-) -> io::Result<PathBuf> {
-    let mut identity = Sha256::new();
-    identity.update([u8::from(executable)]);
-    identity.update(bytes);
-    let path = cas.join(format!("{:x}", identity.finalize()));
-    if matches_digest(&path, digest) {
-        return Ok(path);
+) -> io::Result<()> {
+    if (!executable || is_executable(path)) && matches_digest(path, digest) {
+        return Ok(());
     }
     fs::create_dir_all(cas)?;
     #[cfg(target_os = "linux")]
     if executable {
-        publish_linux_executable(cas, &path, bytes)?;
-        return Ok(path);
+        return publish_linux_executable(cas, path, bytes);
     }
 
-    atomic_write(cas, &path, bytes, executable)?;
-    Ok(path)
+    atomic_write(cas, path, bytes, executable)
 }
 
 fn atomic_write(cas: &Path, path: &Path, bytes: &[u8], executable: bool) -> io::Result<()> {
@@ -792,6 +955,30 @@ impl LlvmIrBackend {
 
 #[cfg(target_os = "linux")]
 impl NativeBackend for LlvmIrBackend {
+    fn cache_fingerprint(&self) -> String {
+        // Bump when frontend lowering, IR emission, or native tool arguments
+        // change the artifacts produced from the same handoff inputs.
+        const IR_OUTPUT_VERSION: &[u8] = b"1";
+        let mut identity = Sha256::new();
+        add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
+        add_field(&mut identity, IR_OUTPUT_VERSION);
+        add_field(&mut identity, self.llvm_bin.as_os_str().as_encoded_bytes());
+        for tool in ["llvm-as", "opt", "llc", "clang", "ld.lld"] {
+            let mut tool_digest = Sha256::new();
+            match fs::File::open(self.llvm_bin.join(tool)).and_then(|mut file| {
+                use std::os::unix::fs::PermissionsExt;
+                if file.metadata()?.permissions().mode() & 0o111 == 0 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                io::copy(&mut file, &mut tool_digest)
+            }) {
+                Ok(_) => add_field(&mut identity, &tool_digest.finalize()),
+                Err(error) => add_field(&mut identity, error.kind().to_string().as_bytes()),
+            }
+        }
+        format!("{:x}", identity.finalize())
+    }
+
     fn abi_inputs(
         &self,
         units: &[RustUnit<'_>],
