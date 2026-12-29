@@ -1,0 +1,4 @@
+# Ignore large TLC dumps, states, and trace exploration files
+states/
+*_TTrace_*
+*.dump

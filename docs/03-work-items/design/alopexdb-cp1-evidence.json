@@ -1,0 +1,274 @@
+{
+  "alopexdb_revision": "ff4148c2a906bfa221a1123a209549f22ee32088",
+  "laminaria_start_revision": "2afc8b529f858c8353c2ba47fc656c696fa96569",
+  "import_branch_revision": "434b7af",
+  "container_image_id": "sha256:c3f9ea9945dd289b261696cb466b76a766cae634f189d4bc7f3550324830073d",
+  "target": "x86_64-unknown-linux-gnu",
+  "rustc": "1.98.1 (48a229cea 2026-09-01)",
+  "rustc_llvm": "22.1.8",
+  "parser": {
+    "contract": "0.25.0",
+    "image": "nimlang/nim:2.2@sha256:62428daa4a39baeb6f5e429a9c2ca3cee27a80ef880fe6e1bf3e29cc2296ac1b",
+    "initial_cargo_exit_status": 101,
+    "initial_error": "native parser resolution failed: invalid parser vendor manifest: missing field `static_library` at line 1 column 1701",
+    "native_sidecar_sha256sums": [
+      "2e51d030578054705dba911f969a252fabda35d68b7183d1532247e9a98c9650  libalopex_sql_parser.so",
+      "e13f3e2cb44779ffdb33506bc3b3e7654b21d84389755b2d4a9ee621680254a6  libalopex_sql_parser.a"
+    ]
+  },
+  "edit": {
+    "path": "crates/alopex-core/src/row_key_range.rs",
+    "before": "if lower >= upper {",
+    "after": "if upper <= lower {"
+  },
+  "cargo_baseline": {
+    "command": "cargo build --locked -p alopex-core -p alopex-sql -p alopex-cli -vv",
+    "incremental_additional_option": "--offline",
+    "single_run_per_condition": true,
+    "clean_includes_registry_fetch": true,
+    "shared_host_with_local_ci": true,
+    "clean": {
+      "time_raw": "real\t4m17.326s\nuser\t12m53.319s\nsys\t2m7.260s",
+      "cargo_finished": [
+        "Finished `dev` profile [unoptimized + debuginfo] target(s) in 4m 16s"
+      ],
+      "rustc_invocations": {
+        "alopex_core": 1,
+        "alopex_sql": 1,
+        "alopex_cli": 1,
+        "alopex": 1
+      },
+      "disk": {
+        "other": {
+          "entries": 2141,
+          "logical_bytes": 432413930,
+          "allocated_bytes": 438939648
+        },
+        "final_binary": {
+          "entries": 1,
+          "logical_bytes": 520401512,
+          "allocated_bytes": 519290880
+        },
+        "build": {
+          "entries": 905,
+          "logical_bytes": 249345719,
+          "allocated_bytes": 251113472
+        },
+        "incremental": {
+          "entries": 1783,
+          "logical_bytes": 1099336326,
+          "allocated_bytes": 1102954496
+        },
+        "deps_except_rmeta": {
+          "entries": 684,
+          "logical_bytes": 1488888455,
+          "allocated_bytes": 1489752064
+        },
+        "rmeta": {
+          "entries": 310,
+          "logical_bytes": 233826786,
+          "allocated_bytes": 234467328
+        }
+      },
+      "total_allocated_bytes": 4036517888,
+      "dirty_lines": []
+    },
+    "incremental": {
+      "time_raw": "real\t0m43.725s\nuser\t0m25.341s\nsys\t0m12.174s",
+      "cargo_finished": [
+        "Finished `dev` profile [unoptimized + debuginfo] target(s) in 43.60s"
+      ],
+      "rustc_invocations": {
+        "alopex_core": 1,
+        "alopex_sql": 1,
+        "alopex_cli": 1,
+        "alopex": 1
+      },
+      "disk": {
+        "other": {
+          "entries": 2141,
+          "logical_bytes": 432413930,
+          "allocated_bytes": 438943744
+        },
+        "final_binary": {
+          "entries": 1,
+          "logical_bytes": 520401512,
+          "allocated_bytes": 519286784
+        },
+        "build": {
+          "entries": 905,
+          "logical_bytes": 249345719,
+          "allocated_bytes": 251113472
+        },
+        "incremental": {
+          "entries": 1830,
+          "logical_bytes": 1653031209,
+          "allocated_bytes": 1656705024
+        },
+        "deps_except_rmeta": {
+          "entries": 684,
+          "logical_bytes": 1488904839,
+          "allocated_bytes": 1489768448
+        },
+        "rmeta": {
+          "entries": 310,
+          "logical_bytes": 233826786,
+          "allocated_bytes": 234467328
+        }
+      },
+      "total_allocated_bytes": 4590284800,
+      "dirty_lines": [
+        "Dirty alopex-core v0.8.12 (/cp1/alopex/crates/alopex-core): the file `crates/alopex-core/src/row_key_range.rs` has changed (1798508016.922430780s, 3m 9s after last build at 1798507827.374080423s)",
+        "Dirty alopex-sql v0.8.12 (/cp1/alopex/crates/alopex-sql): the dependency `alopex-core` was rebuilt",
+        "Dirty alopex-cli v0.8.12 (/cp1/alopex/crates/alopex-cli): the dependency `alopex-sql` was rebuilt"
+      ]
+    },
+    "cli_version_stdout": "alopex 0.8.12",
+    "cli_query": "SELECT 1 AS cp1",
+    "cli_query_output": "Warning: no TTY detected, default TUI is disabled, falling back to batch output.\n┌─────┐\n│ cp1 │\n╞═════╡\n│ 1   │\n└─────┘"
+  },
+  "rustc_probes": {
+    "bitcode_receipt": [
+      {
+        "$message_type": "artifact",
+        "artifact": "/cp1/bitcode-probe/libalopex_core-a955b3952c8ae753.rmeta",
+        "emit": "metadata"
+      },
+      {
+        "$message_type": "artifact",
+        "artifact": "/cp1/bitcode-probe/alopex_core-a955b3952c8ae753.bc",
+        "emit": "llvm-bc"
+      }
+    ],
+    "emitted_file_counts": {
+      "llvm_bc": 1,
+      "rmeta": 1,
+      "rlib": 0
+    },
+    "metadata_only_crate_hash_readout": [
+      "before hash 7b779cb2da6f59a9f2902579924d10b3 stable_crate_id StableCrateId(4483580197615681692)",
+      "after hash 7466dd8f666cce78d06036936e2f93f7 stable_crate_id StableCrateId(4483580197615681692)"
+    ],
+    "mixed_metadata_exit_status": 1,
+    "mixed_metadata_diagnostics": [
+      {
+        "code": "E0463",
+        "message": "can't find crate for `alopex_embedded`"
+      },
+      {
+        "code": "E0463",
+        "message": "can't find crate for `alopex_sql`"
+      }
+    ]
+  },
+  "alopexdb_tests": {
+    "core_row_key_range": [
+      "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 360 filtered out; finished in 0.00s"
+    ],
+    "sql_nim_bridge": [
+      "test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s"
+    ]
+  },
+  "laminaria_local_ci": {
+    "first_attempt": {
+      "exit_status": 101,
+      "reason": "scenario-run --kind noop failed: stderr=laminaria scenario-run: failed: scenario \"true-noop\" is labeled TrueNoop, but its observation root /tmp/laminaria-run-reuse-fixture-test-9649/rust-heavy-workspace/target does not exist or is empty -- a true no-op requires a prior successful build to have already produced real output there (run a Cold scenario against the same workload first); otherwise this would run a real, full build and mislabel it TrueNoop"
+    },
+    "second_attempt": {
+      "exit_status": 101,
+      "reason": "CARGO_BIN_EXE_laminaria pointed to the previous container path, which was absent.",
+      "result": [
+        "test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.34s",
+        "error: test failed, to rerun pass `-p laminaria-cli --test project_build_cli`"
+      ]
+    },
+    "third_attempt_results": [
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.42s",
+      "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.97s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.99s",
+      "test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.46s",
+      "test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.95s",
+      "test result: ok. 210 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s",
+      "test result: ok. 109 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s",
+      "test result: ok. 207 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 262.82s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s",
+      "test result: ok. 3 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.31s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "local-ci.sh: fmt + clippy + full workspace tests clean."
+    ],
+    "third_attempt_exit_status": 0
+  },
+  "cp1": {
+    "status": "incomplete",
+    "clean": null,
+    "incremental": null,
+    "cas_bytes": null,
+    "downstream_a6_a10_skip_evidence": null,
+    "a12_only_relink_evidence": null
+  },
+  "cleanup": {
+    "temporary_root": "/tmp/laminaria-cp1.A0z8BXFS",
+    "temporary_root_entries": [
+      "alopex",
+      "baseline",
+      "baseline.log",
+      "bitcode-probe",
+      "cargo-registry",
+      "clean.json",
+      "cli-smoke.log",
+      "cli-version.log",
+      "core-tests.log",
+      "edited-core",
+      "hash-probe.log",
+      "hash-probe.py",
+      "hash-source",
+      "incremental.json",
+      "incremental.py",
+      "local-ci",
+      "local-ci-final.log",
+      "local-ci-retry.log",
+      "local-ci.log",
+      "metadata-after",
+      "metadata-before",
+      "metadata.log",
+      "mixed-probe",
+      "original-core",
+      "parser",
+      "parser.log",
+      "probe.log",
+      "probe.py",
+      "smoke-db",
+      "snapshot.py",
+      "sql-tests.log",
+      "standard",
+      "standard-clean.log",
+      "standard-clean.time",
+      "standard-incremental.log",
+      "standard-incremental.time",
+      "write-evidence.py"
+    ],
+    "alopexdb_checkout_before_porcelain_v1": [
+      "?? .github/copilot-instructions.md"
+    ],
+    "alopexdb_checkout_after_porcelain_v1": [
+      "?? .github/copilot-instructions.md"
+    ]
+  }
+}
