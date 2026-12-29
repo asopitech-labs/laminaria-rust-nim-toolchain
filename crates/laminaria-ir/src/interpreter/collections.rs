@@ -1,4 +1,5 @@
 use super::*;
+use crate::types::ConstantValue;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sequence(Reference);
@@ -193,6 +194,26 @@ impl EvalState<'_> {
             }
             (Bytes(bytes, true), []) => Value::Ref(SliceValue::bytes(bytes).storage),
             (Bytes(bytes, false), []) => Value::Str(SliceValue::bytes(bytes)),
+            (StaticRef(name, value), []) => Value::Ref(
+                self.statics
+                    .entry(name.clone())
+                    .or_insert_with(|| {
+                        let value = match value {
+                            ConstantValue::Integer(value, width) => {
+                                Value::from_integer(*width, i128::from(*value))
+                            }
+                            ConstantValue::Bool(value) => Value::Bool(*value),
+                            ConstantValue::Str(value) => {
+                                Value::Str(SliceValue::bytes(value.as_bytes()))
+                            }
+                            ConstantValue::Bytes(value) => Value::Slice(SliceValue::bytes(value)),
+                        };
+                        let mut reference = Reference::root(slot(value));
+                        reference.mutable = false;
+                        reference
+                    })
+                    .clone(),
+            ),
             (Len, [value]) => Value::Usize(view(value.clone())?.len as u64),
             (
                 View {

@@ -1,4 +1,7 @@
 //! Resolve the path-only manifest subset before the source graph is lowered.
+//! Deserialize only fields used by binary discovery, path edges, and feature
+//! selection. Package metadata (including workspace inheritance) and tables
+//! for non-build targets need no resolution to construct this graph.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

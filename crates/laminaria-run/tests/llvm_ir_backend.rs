@@ -3303,3 +3303,386 @@ fn llvm_ir_backend_step_23g_for_closure_combinators_share_one_a7_instance() {
         fixture.assert_calls(0, 0);
     }
 }
+
+#[test]
+fn llvm_ir_backend_leaf_workspace_exports_and_body_only_rebuild() {
+    if run_with_native_tools_only("llvm_ir_backend_leaf_workspace_exports_and_body_only_rebuild") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let manifest = fixture.root.join("Cargo.toml");
+    let core = r##"
+        #![deny(missing_docs)]
+        #![allow(dead_code)]
+        #![warn(unused_imports)]
+        #![expect(unused_imports)]
+        #![doc = "Column storage types."]
+        pub(crate) mod internal {
+            pub(crate) const HIDDEN: usize = 1;
+            pub(crate) struct Hidden(pub u32);
+            pub(crate) enum PrivateTag { One }
+            pub(crate) trait PrivateKernel { fn run(&self) -> i32; }
+            pub(crate) type PrivateAlias = i32;
+            pub(crate) static PRIVATE_STATIC: i32 = 1;
+            pub(crate) fn private_fn() -> i32 { nested::local() as i32 }
+            pub mod nested {
+                pub(super) const EXTRA: usize = 2;
+                pub(super) use self::EXTRA as OFFSET;
+                pub(self) const SAME_MODULE: usize = 1;
+                pub(super) fn local() -> usize { SAME_MODULE }
+            }
+            #[doc = "Default chunk length."]
+            pub const DEFAULT_CHUNK_SIZE: usize = HIDDEN + nested::OFFSET + 1;
+            pub const HEADER: &'static [u8] = &[3, 4, 5];
+            pub const LABEL: &'static str = "alopex";
+            pub const ACTIVE: bool = HIDDEN < DEFAULT_CHUNK_SIZE;
+            pub static FIXED: i32 = 7;
+            pub static FILE_TAG: &'static str = LABEL;
+            pub fn fixed_ref() -> &'static i32 { &FIXED }
+            #[non_exhaustive]
+            pub enum CoreError { Invalid }
+            pub type Result<T> = Result<T, CoreError>;
+            #[repr(transparent)]
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            pub struct ColumnId(pub u32);
+            impl ColumnId {
+                #[inline]
+                #[must_use]
+                pub fn raw(&self) -> u32 { self.0 }
+            }
+            pub struct ScalarKernel;
+            impl ScalarKernel {
+                #[inline(never)]
+                #[cold]
+                #[track_caller]
+                pub fn bias(&self) -> i32 { 2 }
+            }
+            pub struct Scratch(pub(super) i32);
+            pub(super) use self::PrivateAlias as InternalResult;
+            #[inline(always)]
+            #[must_use = "use the prefix"]
+            #[allow(dead_code)]
+            #[warn(unused_variables)]
+            #[deny(unused_must_use)]
+            #[expect(unused_variables)]
+            pub fn slice_prefix<'a, 'b: 'a>(buf: &'a [u8], n: usize) -> &'a [u8] where 'a: 'b {
+                &buf[..n]
+            }
+            pub fn add(id: ColumnId) -> Result<i32> { Ok(id.raw() as i32 + 5) }
+        }
+        pub use crate::internal::{
+            ColumnId, ScalarKernel, CoreError, Result, DEFAULT_CHUNK_SIZE,
+            HEADER, LABEL, ACTIVE, FIXED, FILE_TAG, fixed_ref, slice_prefix, add as score,
+        };
+        pub(crate) use crate::internal::PrivateAlias as HiddenAlias;
+        pub fn same_crate() -> i32 {
+            let scratch = internal::Scratch(internal::private_fn());
+            let n: HiddenAlias = scratch.0;
+            let another: internal::InternalResult = n;
+            another
+        }
+    "##;
+    let dataframe = r"
+        use alopex_core::{
+            self as storage, ACTIVE, ColumnId, DEFAULT_CHUNK_SIZE, FIXED, FILE_TAG,
+            HEADER, LABEL, Result, ScalarKernel, slice_prefix,
+        };
+        fn read_fixed(value: &i32) -> i32 { *value }
+        pub fn read() -> i32 {
+            let id = ColumnId(8);
+            let copied = id.clone();
+            let ColumnId(raw) = copied;
+            if id != copied { return 0; }
+            let ids: [u32; DEFAULT_CHUNK_SIZE] = [raw; DEFAULT_CHUNK_SIZE];
+            let result: Result<i32> = storage::score(ColumnId(ids[1]));
+            let prefix = slice_prefix(HEADER, 2);
+            let kernel = ScalarKernel;
+            if ACTIVE {
+                result.unwrap_or_else(|_| 0) + prefix[1] as i32 + LABEL.len() as i32
+                    + read_fixed(&FIXED) + *storage::fixed_ref() - FIXED + kernel.bias() + storage::same_crate()
+                    + FILE_TAG.len() as i32 - LABEL.len() as i32
+            } else { 0 }
+        }
+    ";
+    let app = "fn main() -> i32 { alopex_dataframe::read() }";
+    let units = [
+        ("alopex_core", &[][..], core),
+        ("alopex_dataframe", &["alopex_core"][..], dataframe),
+        ("app", &["alopex_dataframe"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let write = |path, content| write_workspace_file(&fixture.root, path, content);
+    write(
+        "Cargo.toml",
+        r#"
+        [workspace]
+        members = ["alopex_core", "alopex_dataframe", "app"]
+        [workspace.package]
+        version = "0.1.0"
+        edition = "2021"
+        license = "MIT"
+        repository = "https://example.invalid/alopex"
+        [workspace.dependencies]
+        alopex-core = { path = "alopex_core" }
+        [profile.release]
+        opt-level = 2
+        [patch.crates-io]
+        unused-patch = { path = "unused-patch" }
+    "#,
+    );
+    write(
+        "alopex_core/Cargo.toml",
+        r#"
+        [package]
+        name = "alopex-core"
+        version.workspace = true
+        edition.workspace = true
+        license.workspace = true
+        repository.workspace = true
+        [dev-dependencies]
+        unused-dev = "1"
+        [[bench]]
+        name = "columnar"
+        harness = false
+    "#,
+    );
+    write(
+        "alopex_dataframe/Cargo.toml",
+        r#"
+        [package]
+        name = "alopex-dataframe"
+        version.workspace = true
+        edition.workspace = true
+        license.workspace = true
+        repository.workspace = true
+        [dependencies]
+        alopex-core.workspace = true
+    "#,
+    );
+    write("app/Cargo.toml", "[package]\nname = 'app'\n[dependencies]\nalopex-dataframe = { path = '../alopex_dataframe' }");
+
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&first.executable), 33);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 33);
+    fixture.assert_calls(3, 1);
+
+    let changed = core.replace("as i32 + 5", "as i32 + 6");
+    write("alopex_core/src/lib.rs", &changed);
+    let rebuild = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&rebuild.executable), 34);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 34);
+    assert_eq!(
+        rebuild.rebuilt,
+        [("alopex_core".into(), DirtyReason::BodyOnly)]
+    );
+    assert_eq!(rebuild.llvm_invocations, 0);
+    fixture.assert_calls(1, 1);
+
+    for invalid in [
+        "pub fn read() -> i32 { alopex_core::internal::private_fn() }",
+        "use alopex_core::HiddenAlias; pub fn read() -> i32 { 0 }",
+        "pub fn read() -> i32 { alopex_core::internal::HIDDEN as i32 }",
+        "pub fn read() -> i32 { alopex_core::internal::PRIVATE_STATIC }",
+        "pub fn read() -> i32 { alopex_core::internal::add(alopex_core::ColumnId(1)).unwrap_or_else(|_| 0) }",
+    ] {
+        write("alopex_dataframe/src/lib.rs", invalid);
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(error.to_string().contains("private item"), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_glob_reexports_and_aliases_share_one_instantiation() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_glob_reexports_and_aliases_share_one_instantiation",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = r"
+        pub mod api {
+            pub struct SegmentId(pub u64);
+            pub struct ScalarKernel;
+            pub trait Score { fn score(&self) -> u64; }
+            impl Score for SegmentId { fn score(&self) -> u64 { self.0 } }
+            impl<'a> Score for ScalarKernel { fn score(&'a self) -> u64 { 5 } }
+            pub type Measured<T> = core::result::Result<T, i32>;
+            pub fn adjustment() -> u64 { 2 }
+            pub fn measure<'a, T: Score + 'a>(value: Measured<T>) -> u64 where T: 'a {
+                match value { Ok(value) => value.score() + ScalarKernel.score(), Err(_) => 0 }
+            }
+            pub mod sub {
+                pub struct View<'a, 'b: 'a> { pub bytes: &'a [u8], pub other: &'b [u8] }
+                pub enum Bytes<'a> { One(&'a [u8]) }
+                pub type Alias<'a> = &'a [u8];
+            }
+        }
+    ";
+    let facade = "mod bridge { pub use core::api::*; } pub use crate::bridge::*;";
+    let left = r"
+        use core::api::{self, SegmentId as Id, sub::{Alias, Bytes, View}};
+        pub fn run() -> u64 {
+            let data: Alias<'static> = &[97, 98, 99];
+            let view = View { bytes: data, other: data };
+            let bytes = Bytes::One(view.bytes);
+            let n = match bytes { Bytes::One(buf) => buf.len() };
+            let value: api::Measured<Id> = Ok(Id(11));
+            api::measure(value) + n as u64
+        }
+    ";
+    let right = r"
+        use facade::*;
+        pub fn run() -> u64 {
+            let data: sub::Alias<'static> = &[1, 2, 3];
+            let value: Measured<SegmentId> = Ok(SegmentId(13));
+            let id = match SegmentId(2) { SegmentId(value) => value };
+            measure::<SegmentId>(value) + id + ScalarKernel.score() - data.len() as u64 - adjustment()
+        }
+    ";
+    let app = "fn main() -> i32 { (left::run() + right::run()) as i32 }";
+    let units = [
+        ("core", &[][..], core),
+        ("facade", &["core"][..], facade),
+        ("left", &["core"][..], left),
+        ("right", &["facade"][..], right),
+        ("app", &["left", "right"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&first.executable), 39);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 39);
+    assert_eq!(first.llvm_invocations, 1);
+    assert_eq!(first.instantiations.len(), 1);
+    let key = first.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "core::api::measure");
+    assert_eq!(key.type_arguments, ["core::api::SegmentId"]);
+    fixture.assert_calls(6, 1);
+
+    for (invalid, expected) in [
+        ("use facade::*; mod local { pub struct SegmentId; } use local::*; pub fn run() -> u64 { 0 }", "ambiguous or duplicate import 'SegmentId'"),
+        ("use facade::sub::Missing; pub fn run() -> u64 { 0 }", "unknown or private item"),
+        ("pub fn run() -> u64 { core::api::measure::<facade::SegmentId>(Ok(facade::SegmentId(1))) }", "unknown name 'core"),
+    ] {
+        write_workspace_file(&fixture.root, "right/src/lib.rs", invalid);
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_leaf_workspace_rejects_privacy_and_const_counterexamples() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_leaf_workspace_rejects_privacy_and_const_counterexamples",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = r"
+        pub mod columns {
+            pub(crate) type Internal = i32;
+            pub(crate) struct Hidden;
+            pub(crate) enum HiddenTag { One }
+            pub(crate) trait HiddenKernel { fn run(&self) -> i32; }
+            pub(crate) static COUNT: i32 = 5;
+            pub(crate) const BASE: i32 = 3;
+            pub(crate) use self::COUNT as CRATE_COUNT;
+            pub struct ColumnId(pub(crate) i32, pub i32);
+            impl ColumnId {
+                pub(crate) fn internal(&self) -> i32 { self.0 }
+                pub fn visible(&self) -> i32 { self.internal() + self.1 }
+            }
+            pub fn make() -> ColumnId { ColumnId(CRATE_COUNT, BASE) }
+            pub fn value() -> i32 { make().visible() }
+        }
+    ";
+    let units = [
+        ("core", &[][..], core),
+        (
+            "app",
+            &["core"][..],
+            "fn main() -> i32 { core::columns::value() }",
+        ),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&first.executable), 8);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 8);
+    fixture.assert_calls(2, 1);
+
+    let core_file = "core/src/lib.rs";
+    let app_file = "app/src/main.rs";
+    let assert_diagnostic =
+        |handoff: &mut LlvmHandoff<LlvmIrBackend>, file, input: &str, expected| {
+            write_workspace_file(&fixture.root, file, input);
+            let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            fixture.assert_calls(0, 0);
+        };
+    for name in [
+        "Internal",
+        "Hidden",
+        "HiddenTag",
+        "HiddenKernel",
+        "COUNT",
+        "BASE",
+        "CRATE_COUNT",
+    ] {
+        let app = format!("use core::columns::{name}; fn main() -> i32 {{ 0 }}");
+        assert_diagnostic(&mut handoff, app_file, &app, "unknown or private item");
+    }
+    for (source, expected) in [
+        (
+            "fn main() -> i32 { core::columns::make().0 }",
+            "private field",
+        ),
+        (
+            "fn main() -> i32 { core::columns::ColumnId(1, 2).visible() }",
+            "private field",
+        ),
+        (
+            "fn main() -> i32 { core::columns::make().internal() }",
+            "method call 'internal'",
+        ),
+    ] {
+        assert_diagnostic(&mut handoff, app_file, source, expected);
+    }
+    write_workspace_file(&fixture.root, app_file, units[1].2);
+    for (extra, expected) in [
+        (
+            "pub use columns::Hidden as Leaked;",
+            "cannot re-export restricted item",
+        ),
+        (
+            "const A: usize = B; const B: usize = A;",
+            "cyclic declaration",
+        ),
+        ("const A: u8 = 255 + 1;", "constant arithmetic overflow"),
+        ("pub type Cycle<T> = Cycle<T>;", "cyclic declaration"),
+        (
+            "pub fn set_static() { columns::COUNT = 4; }",
+            "mutable place",
+        ),
+        (
+            "pub struct View<'a> { pub bytes: &'a [u8] }
+             pub fn leak<'a>() -> View<'a> {
+                 let data = [1u8, 2];
+                 View { bytes: &data[..] }
+             }",
+            "must borrow an input or a static literal",
+        ),
+    ] {
+        assert_diagnostic(
+            &mut handoff,
+            core_file,
+            &format!("{core}\n{extra}"),
+            expected,
+        );
+    }
+}

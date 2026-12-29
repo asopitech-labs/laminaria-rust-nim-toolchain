@@ -1,8 +1,10 @@
 use super::*;
+use crate::types::ConstantValue;
 
 #[derive(Default)]
 pub(super) struct Runtime {
     literals: BTreeMap<Vec<u8>, usize>,
+    statics: BTreeMap<String, ConstantValue>,
     malloc: bool,
     realloc: bool,
     free: bool,
@@ -11,7 +13,7 @@ pub(super) struct Runtime {
 
 impl Runtime {
     pub(super) fn declarations(self, out: &mut String) {
-        for (bytes, index) in self.literals {
+        for (bytes, index) in &self.literals {
             write!(
                 out,
                 "@.bytes.{index} = private unnamed_addr constant [{} x i8] c\"",
@@ -22,6 +24,21 @@ impl Runtime {
                 write!(out, "\\{byte:02X}").unwrap();
             }
             out.push_str("\"\n");
+        }
+        for (name, value) in &self.statics {
+            let initializer = match value {
+                ConstantValue::Integer(value, _) => value.to_string(),
+                ConstantValue::Bool(value) => u8::from(*value).to_string(),
+                ConstantValue::Str(value) => self.static_view(value.as_bytes()),
+                ConstantValue::Bytes(value) => self.static_view(value),
+            };
+            writeln!(
+                out,
+                "{} = linkonce_odr hidden constant {} {initializer}",
+                static_symbol(name),
+                llvm_type(&value.ty())
+            )
+            .unwrap();
         }
         for (used, declaration) in [
             (self.malloc, "declare noalias i8* @malloc(i64)"),
@@ -34,6 +51,23 @@ impl Runtime {
             }
         }
     }
+    fn literal(&mut self, bytes: &[u8]) -> usize {
+        let next = self.literals.len();
+        *self.literals.entry(bytes.to_vec()).or_insert(next)
+    }
+
+    fn static_view(&self, bytes: &[u8]) -> String {
+        let index = self.literals[bytes];
+        let len = bytes.len();
+        let array = format!("[{len} x i8]");
+        format!(
+            "{{ i8* getelementptr ({array}, {array}* @.bytes.{index}, i64 0, i64 0), i64 {len} }}"
+        )
+    }
+}
+
+fn static_symbol(name: &str) -> String {
+    quoted_name("@\"laminaria.static.", name)
 }
 
 fn usize_operand(value: usize) -> Operand {
@@ -313,8 +347,7 @@ impl Function<'_> {
     }
 
     fn bytes(&mut self, bytes: &[u8], array: bool) -> Operand {
-        let next = self.runtime.literals.len();
-        let index = self.runtime.literals.entry(bytes.to_vec()).or_insert(next);
+        let index = self.runtime.literal(bytes);
         let arr = ValueType::Array(Box::new(ValueType::U8), bytes.len());
         let ptr = Operand::new(ValueType::reference(arr, false), format!("@.bytes.{index}"));
         if array {
@@ -612,6 +645,20 @@ impl Function<'_> {
                 pointer
             }
             Bytes(value, array) => self.bytes(value, *array),
+            StaticRef(name, value) => {
+                match value {
+                    ConstantValue::Str(text) => {
+                        self.runtime.literal(text.as_bytes());
+                    }
+                    ConstantValue::Bytes(bytes) => {
+                        self.runtime.literal(bytes);
+                    }
+                    _ => {}
+                }
+                self.runtime.statics.insert(name.clone(), value.clone());
+                Operand::new(ValueType::reference(value.ty(), false), static_symbol(name))
+            }
+
             Len => match values[0].ty.referent() {
                 ValueType::Array(_, len) => usize_operand(*len),
                 _ => self.storage(values[0].clone()).1,

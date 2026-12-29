@@ -39,23 +39,6 @@ impl Shape<TypePattern> {
     }
 }
 
-fn count(expr: &SynExpr) -> Result<usize> {
-    if let SynExpr::Lit(syn::ExprLit {
-        lit: Lit::Int(n), ..
-    }) = expr
-    {
-        if matches!(n.suffix(), "" | "usize") {
-            if let Ok(n) = n.base10_parse() {
-                return Ok(n);
-            }
-        }
-    }
-    Err(vec![unsupported_shape(
-        "array length requires a usize literal",
-        expr.span(),
-    )])
-}
-
 fn builtin(path: &syn::Path, names: &Names) -> Option<String> {
     let mut base = path.clone();
     base.segments.last_mut()?.arguments = syn::PathArguments::None;
@@ -89,7 +72,10 @@ pub(super) fn type_pattern<T>(
     mut lower: impl FnMut(&Type) -> Result<T>,
 ) -> Result<Option<Shape<T>>> {
     Ok(Some(match ty {
-        Type::Array(array) => Shape::Array(lower(&array.elem)?, count(&array.len)?),
+        Type::Array(array) => Shape::Array(
+            lower(&array.elem)?,
+            declarations::array_length(&array.len, names)?,
+        ),
         Type::Reference(reference) if reference.lifetime.is_none() => match reference.elem.as_ref()
         {
             Type::Slice(slice) => Shape::Slice(lower(&slice.elem)?, reference.mutability.is_some()),
@@ -177,7 +163,7 @@ pub(super) fn repeat(
 ) -> Result<Expr> {
     let value = lower_expr(&repeat.expr, ctx, expected.and_then(ValueType::element))?;
     op(
-        CollectionOp::Repeat(count(&repeat.len)?),
+        CollectionOp::Repeat(declarations::array_length(&repeat.len, ctx.names)?),
         vec![value],
         ctx,
         repeat.span(),

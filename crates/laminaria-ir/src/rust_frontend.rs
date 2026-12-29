@@ -15,13 +15,14 @@ use syn::{
 
 use crate::diagnostics::{Diagnostic, LoweringError};
 use crate::types::{
-    CollectionOp, EnumVariant, Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, MatchArm,
-    MatchPattern, Program, Provenance, PublicInterface, SourceLanguage, SourcePosition, SourceSpan,
-    Stmt, StructField, ValueType,
+    CollectionOp, ConstantValue, EnumVariant, Expr, FnFact, FnId, FnSignature, IntWidth, LocalId,
+    MatchArm, MatchPattern, Program, Provenance, PublicInterface, SourceLanguage, SourcePosition,
+    SourceSpan, Stmt, StructConstructor, StructField, TypeAlias, ValueType,
 };
 
 mod collections;
 mod control;
+mod declarations;
 mod derives;
 mod generics;
 mod macros;
@@ -35,7 +36,7 @@ pub use generics::{
     RustCrateSource, RustGraphModule, RustGraphUnit,
 };
 use generics::{GenericGraph, Owner};
-use modules::{ModuleScopes, SourceTree};
+use modules::{ExternalNames, ModuleScopes, SourceTree};
 pub use preprocess::RustConfiguration;
 
 pub(crate) fn to_source_position(lc: LineColumn) -> SourcePosition {
@@ -82,7 +83,7 @@ fn unsupported_shape(detail: impl Into<String>, span: Span) -> LoweringError {
 /// Semantic attributes are consumed by their owning frontend phase.
 fn reject_unsupported_attrs(attrs: &[syn::Attribute], errors: &mut Vec<LoweringError>) {
     for attr in attrs {
-        if !attr.path().is_ident("doc") {
+        if !preprocess::accepted_metadata(attr) {
             errors.push(unsupported("attribute", attr.span()));
         }
     }
@@ -108,17 +109,19 @@ impl RustDependencyNames {
         self.types
             .extend(interface.layouts.types().filter_map(|ty| {
                 let id = ty.named().unwrap();
-                id.split_once("::")
-                    .map_or(true, |(owner, _)| owner == unit)
-                    .then(|| id.to_owned())
+                (interface.exports.values().any(|target| target == id)
+                    || id.split_once("::").map_or(true, |(owner, _)| owner == unit))
+                .then(|| id.to_owned())
             }));
         self.types.extend(
             interface
                 .generic_structs
                 .iter()
                 .filter_map(|(id, scheme)| {
-                    (scheme.public && id.split_once("::").is_some_and(|(owner, _)| owner == unit))
-                        .then_some(id)
+                    (scheme.public
+                        && (interface.exports.values().any(|target| target == id)
+                            || id.split_once("::").is_some_and(|(owner, _)| owner == unit)))
+                    .then_some(id)
                 })
                 .cloned(),
         );
@@ -264,8 +267,12 @@ fn lower_file<'g>(
     let mut generic_structs = BTreeMap::new();
     let mut impls = Vec::new();
     let mut receiver_types = BTreeMap::new();
+    let mut method_access = BTreeMap::new();
     let mut uses = Vec::new();
     let mut trait_items = BTreeMap::new();
+    let mut declarations = declarations::Declarations::new(imports);
+    let mut field_access = BTreeMap::new();
+    let mut constructors = imports.constructors.clone();
     let mut locations = BTreeMap::new();
     for module in &source.files {
         let mut errors = Vec::new();
@@ -304,6 +311,10 @@ fn lower_file<'g>(
                 }
                 Item::Struct(item) if graph.is_some() && !item.generics.params.is_empty() => {
                     let name = key(&item.ident);
+                    field_access.insert(
+                        owned_name(unit, &name),
+                        struct_field_access(item, &module.name)?,
+                    );
                     locations.insert(name.clone(), location.clone());
                     if generic_structs.insert(name.clone(), item).is_some() {
                         return Err(vec![unsupported_shape(
@@ -315,6 +326,15 @@ fn lower_file<'g>(
                 Item::Struct(item) => {
                     let name = key(&item.ident);
                     locations.insert(name.clone(), location.clone());
+                    let id = owned_name(unit, &name);
+                    if let Some(constructor) = match item.fields {
+                        syn::Fields::Unit => Some(StructConstructor::Unit),
+                        syn::Fields::Unnamed(_) => Some(StructConstructor::Tuple),
+                        syn::Fields::Named(_) => None,
+                    } {
+                        constructors.insert(id.clone(), constructor);
+                    }
+                    field_access.insert(id, struct_field_access(item, &module.name)?);
                     types.entry(name).or_default().push(TypeItem::Struct(item));
                 }
                 Item::Enum(item) => {
@@ -332,6 +352,10 @@ fn lower_file<'g>(
                         )]);
                     }
                 }
+                Item::Const(_) | Item::Static(_) if requested.is_none() => {
+                    declarations.constant(unit, &location, item)?;
+                }
+                Item::Type(item) if requested.is_none() => declarations.alias(&location, item)?,
                 Item::Use(item) => uses.push((module.name.as_str(), item)),
                 Item::Impl(item) if requested.is_none() => impls.push((location.clone(), item)),
                 other if requested.is_none() => {
@@ -361,6 +385,21 @@ fn lower_file<'g>(
         }
     }
 
+    let external = ExternalNames {
+        exports: imports.exports.clone(),
+        exported_modules: imports.exported_modules.clone(),
+    };
+    let mut interface = PublicInterface::default();
+    let mut exposed = BTreeSet::new();
+    let mut scopes = source.scopes.clone();
+    if let Some(scopes) = &mut scopes {
+        let scopes = std::sync::Arc::make_mut(scopes);
+        scopes.add_uses(unit, &external, std::mem::take(&mut uses))?;
+        let published = scopes.exported(unit, &external);
+        exposed.extend(published.exports.values().cloned());
+        interface.exports = published.exports;
+        interface.exported_modules = published.exported_modules;
+    }
     let mut names = Names {
         unit: unit.into(),
         local_types: types
@@ -390,8 +429,9 @@ fn lower_file<'g>(
             .types()
             .filter_map(|ty| {
                 let id = ty.named().unwrap().to_owned();
-                (!imports.layouts.private.contains(&id)
+                ((!imports.layouts.private.contains(&id)
                     && dependency_names.map_or(true, |scope| scope.types.contains(&id)))
+                    || imports.exports.values().any(|target| target == &id))
                 .then_some((id, ty))
             })
             .collect(),
@@ -417,16 +457,23 @@ fn lower_file<'g>(
         ),
         type_args: BTreeMap::new(),
         module: String::new(),
-        scopes: source.scopes.clone(),
-        module_uses: BTreeMap::new(),
+        scopes,
+        external: std::sync::Arc::new(external),
+        exposed: std::sync::Arc::new(exposed),
+        constructors: std::sync::Arc::new(constructors),
+        field_access: std::sync::Arc::new(field_access),
+        method_access: std::sync::Arc::new(BTreeMap::new()),
+        declarations: std::rc::Rc::new(declarations),
+        resolving_alias: None,
         traits: generics::visible_names(
             unit,
             trait_items.keys(),
             imports.traits.iter().filter_map(|(id, declaration)| {
-                (declaration.public
-                    && id.split_once("::").is_some_and(|(owner, _)| {
-                        dependency_names.is_some_and(|scope| scope.units.contains(owner))
-                    }))
+                (imports.exports.values().any(|target| target == id)
+                    || (declaration.public
+                        && id.split_once("::").is_some_and(|(owner, _)| {
+                            dependency_names.is_some_and(|scope| scope.units.contains(owner))
+                        })))
                 .then_some(id)
             }),
         ),
@@ -436,13 +483,52 @@ fn lower_file<'g>(
         names.module = module.into();
         names.add_use(item, requested.is_some())?;
     }
-    let mut interface = PublicInterface::default();
+    for id in names.exposed.iter() {
+        if let Some(signature) = imports.functions.get(id) {
+            interface.functions.insert(id.clone(), signature.clone());
+        }
+        if let Some(signature) = imports.generic_functions.get(id) {
+            interface
+                .generic_functions
+                .insert(id.clone(), signature.clone());
+        }
+        if let Some(signature) = imports.generic_structs.get(id) {
+            interface
+                .generic_structs
+                .insert(id.clone(), signature.clone());
+        }
+        if let Some(signature) = imports.traits.get(id) {
+            interface.traits.insert(id.clone(), signature.clone());
+        }
+        if let Some(ty) = names.imported_types.get(id) {
+            interface
+                .layouts
+                .include(ty, &imports.layouts)
+                .map_err(|error| vec![unsupported_shape(error, file_span)])?;
+            for (symbol, signature) in &imports.functions {
+                if symbol
+                    .rsplit_once("::")
+                    .is_some_and(|(receiver, _)| receiver == id)
+                {
+                    interface
+                        .functions
+                        .insert(symbol.clone(), signature.clone());
+                    if imports.methods.contains(symbol) {
+                        interface.methods.insert(symbol.clone());
+                    }
+                }
+            }
+        }
+    }
     if let Some(graph) = graph {
         for (name, item) in trait_items {
             names.module.clone_from(&locations[&name].module);
             graph.traits.declare(&names, &name, item, &mut interface)?;
         }
     }
+    names
+        .declarations
+        .publish(&names, &mut interface, file_span)?;
     if let Some(graph) = graph {
         graph.declare(
             &names,
@@ -512,6 +598,12 @@ fn lower_file<'g>(
                 format!("{id}::{}", method.sig.ident)
             };
             let function = traits::impl_function(method);
+            if trait_impl.is_none() {
+                method_access.insert(
+                    symbol.clone(),
+                    modules::access(&method.vis, &location.module)?,
+                );
+            }
             if definitions.insert(symbol.clone(), function).is_some() {
                 return Err(vec![unsupported_shape(
                     format!("duplicate declaration of '{symbol}'"),
@@ -526,6 +618,7 @@ fn lower_file<'g>(
             receiver_types.insert(symbol, ty.clone());
         }
     }
+    names.method_access = std::sync::Arc::new(method_access);
     let mut referenced = TypeReferences {
         unit,
         names: BTreeSet::new(),
@@ -583,7 +676,7 @@ fn lower_file<'g>(
         if !derived.is_empty() {
             layouts.derives.insert(id.to_owned(), derived);
         }
-        if names.published(item.visibility()) {
+        if names.published(&name, item.visibility()) {
             public_types.push(ty.clone());
         } else {
             layouts.private.insert(id.to_owned());
@@ -659,7 +752,13 @@ fn lower_file<'g>(
             signatures.insert(symbol, signature);
         }
         layouts = fact.layouts.unwrap_or(layouts);
-        if names.published(&function.vis) {
+        let public = match receiver_types.get(&name).and_then(ValueType::named) {
+            Some(id) if names.scopes.is_some() => {
+                is_public(&function.vis) && names.exposed.contains(id)
+            }
+            _ => names.published(&name, &function.vis),
+        };
+        if public {
             interface
                 .functions
                 .insert(symbol.clone(), fact.function.signature());
@@ -678,6 +777,16 @@ fn lower_file<'g>(
             span: to_provenance(&source.root, file_span).span,
         }]
     })?;
+    interface.constructors.extend(
+        names
+            .constructors
+            .iter()
+            .filter(|(id, _)| {
+                names.exposed.contains(*id) || public_types.iter().any(|ty| ty.named() == Some(*id))
+            })
+            .map(|(id, constructor)| (id.clone(), *constructor)),
+    );
+
     for ty in public_types
         .iter()
         .chain(interface.functions.values().flat_map(FnSignature::types))
@@ -873,16 +982,21 @@ struct Names<'a> {
     traits: BTreeMap<String, String>,
     module: String,
     scopes: Option<std::sync::Arc<ModuleScopes>>,
-    module_uses: BTreeMap<String, BTreeMap<String, String>>,
+    external: std::sync::Arc<ExternalNames>,
+    exposed: std::sync::Arc<BTreeSet<String>>,
+    constructors: std::sync::Arc<BTreeMap<String, StructConstructor>>,
+    field_access: std::sync::Arc<BTreeMap<String, BTreeMap<String, modules::Access>>>,
+    method_access: std::sync::Arc<BTreeMap<String, modules::Access>>,
+    declarations: std::rc::Rc<declarations::Declarations>,
+    resolving_alias: Option<String>,
 }
 
 impl Names<'_> {
-    fn published(&self, visibility: &syn::Visibility) -> bool {
+    fn published(&self, name: &str, visibility: &syn::Visibility) -> bool {
         is_public(visibility)
-            && self
-                .scopes
-                .as_ref()
-                .map_or(true, |scopes| scopes.public(&self.module))
+            && self.scopes.as_ref().map_or(true, |scopes| {
+                scopes.public(&self.module) || self.exposed.contains(&owned_name(&self.unit, name))
+            })
     }
 
     fn scoped_path<'p>(
@@ -896,15 +1010,8 @@ impl Names<'_> {
                     && !path.starts_with("Self::")
                     && !self.type_args.contains_key(path) =>
             {
-                let empty = BTreeMap::new();
                 scopes
-                    .path(
-                        &self.unit,
-                        &self.module,
-                        self.module_uses.get(&self.module).unwrap_or(&empty),
-                        path,
-                        span,
-                    )
+                    .path(&self.unit, &self.module, &self.external, path, span)
                     .map(Cow::Owned)
             }
             _ => Ok(Cow::Borrowed(path)),
@@ -941,10 +1048,9 @@ impl Names<'_> {
             })
             .map(|(_, id)| id);
         let imports = self
-            .module_uses
-            .get(&self.module)
-            .into_iter()
-            .flat_map(|uses| uses.values())
+            .scopes
+            .iter()
+            .flat_map(|scopes| scopes.aliases(&self.module))
             .filter(|id| self.traits.contains_key(*id));
         local.chain(imports).cloned().collect()
     }
@@ -972,51 +1078,6 @@ impl Names<'_> {
     }
 
     fn add_use(&mut self, item: &syn::ItemUse, selective: bool) -> Result<(), Vec<LoweringError>> {
-        if let Some(scopes) = &self.scopes {
-            let mut errors = Vec::new();
-            reject_unsupported_attrs(&item.attrs, &mut errors);
-            if !errors.is_empty() {
-                return Err(errors);
-            }
-            let (path, alias) = modules::simple_import(item)?;
-            let id = self.scoped_path(&path, item.span())?.into_owned();
-            if !scopes.importable(&self.unit, &id)
-                && !self.imported_types.contains_key(&id)
-                && self.external_function(&id).is_none()
-                && !self.generic_types.contains_key(&id)
-                && !self.generic_functions.contains_key(&id)
-                && !self.traits.contains_key(&id)
-                && !self
-                    .imported_types
-                    .keys()
-                    .chain(self.imported_functions.keys())
-                    .chain(self.generic_types.keys())
-                    .chain(self.generic_functions.keys())
-                    .chain(self.traits.keys())
-                    .any(|name| {
-                        name.strip_prefix(&id)
-                            .is_some_and(|suffix| suffix.starts_with("::"))
-                    })
-            {
-                return Err(vec![unsupported_shape(
-                    format!("unknown or private import '{path}'"),
-                    item.span(),
-                )]);
-            }
-            if self
-                .module_uses
-                .entry(self.module.clone())
-                .or_default()
-                .insert(alias.clone(), id)
-                .is_some()
-            {
-                return Err(vec![unsupported_shape(
-                    format!("duplicate import '{alias}'"),
-                    item.span(),
-                )]);
-            }
-            return Ok(());
-        }
         let import = match &item.tree {
             syn::UseTree::Path(path)
                 if item.leading_colon.is_none()
@@ -1164,6 +1225,14 @@ impl Names<'_> {
             .is_ok_and(|ty| matches!(ty, ValueType::Enum(id) if self.is_local_type(&id)))
     }
 
+    fn method_is_accessible(&self, symbol: &str) -> bool {
+        self.scopes.is_none()
+            || self
+                .method_access
+                .get(symbol)
+                .map_or(true, |access| access.allows(&self.module))
+    }
+
     fn function(&self, path: &str, span: Span) -> Result<Option<String>, Vec<LoweringError>> {
         if let Some((prefix, member)) = path.rsplit_once("::") {
             if let Ok(ty) = self.ty(prefix, span) {
@@ -1172,6 +1241,12 @@ impl Names<'_> {
                     if self.local_functions.contains_key(&symbol)
                         || self.imported_functions.contains_key(&symbol)
                     {
+                        if !self.method_is_accessible(&symbol) {
+                            return Err(vec![unsupported_shape(
+                                format!("private associated function '{symbol}'"),
+                                span,
+                            )]);
+                        }
                         return Ok(Some(symbol));
                     }
                 }
@@ -1286,6 +1361,29 @@ fn is_public(vis: &syn::Visibility) -> bool {
     matches!(vis, syn::Visibility::Public(_))
 }
 
+fn struct_field_access(
+    item: &syn::ItemStruct,
+    module: &str,
+) -> Result<BTreeMap<String, modules::Access>, Vec<LoweringError>> {
+    item.fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            Ok((
+                field_name(field, index),
+                modules::access(&field.vis, module)?,
+            ))
+        })
+        .collect()
+}
+
+fn field_name(field: &syn::Field, index: usize) -> String {
+    field
+        .ident
+        .as_ref()
+        .map_or_else(|| index.to_string(), ToString::to_string)
+}
+
 fn lower_struct(
     item: &syn::ItemStruct,
     names: &Names,
@@ -1293,23 +1391,17 @@ fn lower_struct(
     if !item.generics.params.is_empty() || item.generics.where_clause.is_some() {
         return Err(vec![unsupported("generic struct", item.span())]);
     }
-    let syn::Fields::Named(fields) = &item.fields else {
-        return Err(vec![unsupported(
-            "struct without named fields",
-            item.span(),
-        )]);
-    };
-    fields
-        .named
+    item.fields
         .iter()
-        .map(|field| {
+        .enumerate()
+        .map(|(index, field)| {
             let mut errors = Vec::new();
             reject_unsupported_attrs(&field.attrs, &mut errors);
             if !errors.is_empty() {
                 return Err(errors);
             }
             Ok(StructField {
-                name: field.ident.as_ref().unwrap().to_string(),
+                name: field_name(field, index),
                 ty: lower_type(&field.ty, names)?,
                 public: is_public(&field.vis),
             })
@@ -1389,6 +1481,9 @@ fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>>
                 if ident == "bool" {
                     return Ok(ValueType::Bool);
                 }
+            }
+            if let Some(ty) = declarations::concrete_alias(&path.path, names)? {
+                return Ok(ty);
             }
             if let Some((kind, args)) = values::prelude_type(&path.path, names)? {
                 let args = args
@@ -1598,6 +1693,15 @@ impl Ctx<'_> {
     }
 
     fn field_is_accessible(&self, name: &str, field: &StructField) -> bool {
+        if self.names.scopes.is_some() && self.names.is_local_type(name) {
+            let definition = name.split_once('<').map_or(name, |(base, _)| base);
+            return self
+                .names
+                .field_access
+                .get(definition)
+                .and_then(|fields| fields.get(&field.name))
+                .is_some_and(|access| access.allows(&self.names.module));
+        }
         self.names.is_local_type(name)
             || (field.public && !self.types.layouts.private.contains(name))
     }
@@ -1716,6 +1820,57 @@ fn lower_binding(
                 lower_binding(pat, field, ty, None, prefixes, seen, ctx)?;
             }
         }
+        Pat::TupleStruct(pattern) if pattern.qself.is_none() => {
+            let path = path_name(&pattern.path)?;
+            let fields =
+                struct_pattern_fields(&path, &ty, StructConstructor::Tuple, ctx, pat.span())?;
+            if pattern.elems.len() != fields.len() {
+                return Err(vec![unsupported_shape(
+                    "tuple struct pattern arity mismatch",
+                    pat.span(),
+                )]);
+            }
+            let id = ctx.fresh_local();
+            let base = Expr::Local(id, provenance.clone());
+            prefixes.push(Prefix::Let {
+                binding: None,
+                id,
+                value,
+                provenance,
+            });
+            for (pat, field) in pattern.elems.iter().zip(fields) {
+                let projected =
+                    Expr::Field(Box::new(base.clone()), field.name, ctx.prov(pat.span()));
+                lower_binding(pat, projected, field.ty, None, prefixes, seen, ctx)?;
+            }
+        }
+        Pat::Path(path) if path.qself.is_none() => {
+            let path = path_name(&path.path)?;
+            struct_pattern_fields(&path, &ty, StructConstructor::Unit, ctx, pat.span())?;
+            prefixes.push(Prefix::Eval(value, provenance));
+        }
+        Pat::Ident(ident)
+            if ident.by_ref.is_none()
+                && ident.mutability.is_none()
+                && ident.subpat.is_none()
+                && ctx
+                    .names
+                    .ty(&ident.ident.to_string(), pat.span())
+                    .is_ok_and(|ty| {
+                        ty.named().is_some_and(|id| {
+                            ctx.names.constructors.get(id) == Some(&StructConstructor::Unit)
+                        })
+                    }) =>
+        {
+            struct_pattern_fields(
+                &ident.ident.to_string(),
+                &ty,
+                StructConstructor::Unit,
+                ctx,
+                pat.span(),
+            )?;
+            prefixes.push(Prefix::Eval(value, provenance));
+        }
         _ => {
             let name = binding_name(pat)?;
             if !seen.insert(name.clone()) {
@@ -1742,6 +1897,39 @@ fn lower_binding(
         }
     }
     Ok(())
+}
+
+fn struct_pattern_fields(
+    path: &str,
+    ty: &ValueType,
+    constructor: StructConstructor,
+    ctx: &mut Ctx,
+    span: Span,
+) -> Result<Vec<StructField>, Vec<LoweringError>> {
+    let expected = ctx.names.ty(path, span)?;
+    if *ty != expected
+        || !ty
+            .named()
+            .is_some_and(|id| ctx.names.constructors.get(id) == Some(&constructor))
+    {
+        return Err(vec![unsupported_shape(
+            format!("struct pattern '{path}' does not match {ty:?}"),
+            span,
+        )]);
+    }
+    ctx.load_layout(ty, span)?;
+    let name = ty.named().unwrap();
+    let fields = &ctx.types.layouts.structs[name];
+    if fields
+        .iter()
+        .any(|field| !ctx.field_is_accessible(name, field))
+    {
+        return Err(vec![unsupported_shape(
+            format!("private field in pattern '{path}'"),
+            span,
+        )]);
+    }
+    Ok(fields.clone())
 }
 
 fn lower_break(expr: &syn::ExprBreak, ctx: &mut Ctx) -> Result<Stmt, Vec<LoweringError>> {
@@ -2261,6 +2449,10 @@ fn lower_expr_inner(
                 Ok(Expr::Local(*local, provenance))
             } else if let Some(index) = ctx.params.get(&name) {
                 Ok(Expr::Param(*index, provenance))
+            } else if let Some(value) = declarations::expression(&name, ctx, span)? {
+                Ok(value)
+            } else if let Some(value) = struct_constructor(&name, None, ctx, &provenance, span)? {
+                Ok(value)
             } else if name.contains("::") {
                 lower_variant(&name, None, ctx, provenance, span)
             } else {
@@ -2335,6 +2527,12 @@ fn lower_expr_inner(
             };
             if call.turbofish.is_none() {
                 let resolved = if let Some(symbol) = inherent {
+                    if !ctx.names.method_is_accessible(&symbol) {
+                        return Err(vec![unsupported_shape(
+                            format!("private method '{symbol}'"),
+                            span,
+                        )]);
+                    }
                     let signature = ctx.signature(&symbol, span)?;
                     Some((symbol, signature))
                 } else if let Some(graph) = ctx.names.graph {
@@ -2403,6 +2601,12 @@ fn lower_expr_inner(
                     span,
                 )]);
             }
+            if !matches!(
+                method.as_str(),
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+            ) {
+                return Err(vec![unsupported(format!("method call '{method}'"), span)]);
+            }
             if call.args.len() != 1 || call.turbofish.is_some() {
                 return Err(vec![unsupported_shape(
                     format!("'{method}' requires one argument and no type parameters"),
@@ -2415,7 +2619,7 @@ fn lower_expr_inner(
                 "wrapping_add" => Ok(Expr::WrappingAdd(receiver, arg, provenance)),
                 "wrapping_sub" => Ok(Expr::WrappingSub(receiver, arg, provenance)),
                 "wrapping_mul" => Ok(Expr::WrappingMul(receiver, arg, provenance)),
-                _ => Err(vec![unsupported(format!("method call '{method}'"), span)]),
+                _ => unreachable!(),
             }
         }
         SynExpr::Call(call) => {
@@ -2449,6 +2653,11 @@ fn lower_expr_inner(
                     format!("'{name}' is a local/parameter, not a callable value"),
                     span,
                 )]);
+            }
+            if let Some(value) =
+                struct_constructor(&name, Some(&call.args), ctx, &provenance, span)?
+            {
+                return Ok(value);
             }
             if ctx.names.local_enum_prefix(&name, span) {
                 return lower_variant(&name, Some(&call.args), ctx, provenance, span);
@@ -2488,10 +2697,10 @@ fn lower_expr_inner(
                 .ok_or_else(|| vec![unsupported_shape(format!("unknown struct '{name}'"), span)])?;
             let mut fields = Vec::new();
             for field in &literal.fields {
-                let syn::Member::Named(ident) = &field.member else {
-                    return Err(vec![unsupported("unnamed struct field", field.span())]);
+                let field_name = match &field.member {
+                    syn::Member::Named(ident) => ident.to_string(),
+                    syn::Member::Unnamed(index) => index.index.to_string(),
                 };
-                let field_name = ident.to_string();
                 let declared = layout
                     .iter()
                     .find(|field| field.name == field_name && ctx.field_is_accessible(&name, field))
@@ -2514,12 +2723,13 @@ fn lower_expr_inner(
                 ty = *target;
             }
             let field_name = match &field.member {
-                syn::Member::Unnamed(index) => {
+                syn::Member::Unnamed(index) if matches!(ty, ValueType::Tuple(_)) => {
                     let expr = Expr::TupleField(Box::new(base), index.index as usize, provenance);
                     ctx.type_of(&expr, span)?;
                     return Ok(expr);
                 }
                 syn::Member::Named(ident) => ident.to_string(),
+                syn::Member::Unnamed(index) => index.index.to_string(),
             };
             let ValueType::Struct(name) = &ty else {
                 return Err(vec![unsupported_shape(
@@ -2541,6 +2751,49 @@ fn lower_expr_inner(
         }
         other => Err(vec![unsupported(describe_expr_kind(other), span)]),
     }
+}
+
+fn struct_constructor(
+    path: &str,
+    args: Option<&syn::punctuated::Punctuated<SynExpr, syn::Token![,]>>,
+    ctx: &mut Ctx,
+    provenance: &Provenance,
+    span: Span,
+) -> Result<Option<Expr>, Vec<LoweringError>> {
+    let Ok(ty @ ValueType::Struct(_)) = ctx.names.ty(path, span) else {
+        return Ok(None);
+    };
+    let name = ty.named().unwrap();
+    let Some(constructor) = ctx.names.constructors.get(name) else {
+        return Ok(None);
+    };
+    if (*constructor == StructConstructor::Tuple) != args.is_some() {
+        return Err(vec![unsupported_shape(
+            format!("wrong constructor shape for '{path}'"),
+            span,
+        )]);
+    }
+    ctx.load_layout(&ty, span)?;
+    let layout = ctx.types.layouts.structs[name].clone();
+    if layout.len() != args.map_or(0, |args| args.len()) {
+        return Err(vec![unsupported_shape(
+            format!("wrong constructor arity for '{path}'"),
+            span,
+        )]);
+    }
+    let mut fields = Vec::new();
+    for (field, expr) in layout.into_iter().zip(args.into_iter().flatten()) {
+        if !ctx.field_is_accessible(name, &field) {
+            return Err(vec![unsupported_shape(
+                format!("private field '{path}.{}'", field.name),
+                span,
+            )]);
+        }
+        let value = lower_expr(expr, ctx, Some(&field.ty))?;
+        ctx.require_type(&field.ty, &value, expr.span())?;
+        fields.push((field.name, value));
+    }
+    Ok(Some(Expr::Struct(name.into(), fields, provenance.clone())))
 }
 
 fn lower_call_args(
@@ -2677,6 +2930,54 @@ fn lower_match(
 ) -> Result<Expr, Vec<LoweringError>> {
     let value = lower_expr(&expr.expr, ctx, None)?;
     let enum_type = ctx.type_of(&value, expr.expr.span())?;
+    if matches!(enum_type, ValueType::Struct(_)) {
+        let [arm] = expr.arms.as_slice() else {
+            return Err(vec![unsupported(
+                "struct match requires one irrefutable arm",
+                expr.span(),
+            )]);
+        };
+        if arm.guard.is_some() {
+            return Err(vec![unsupported("match guard", arm.span())]);
+        }
+        let mut bindings = Vec::new();
+        lower_binding(
+            &arm.pat,
+            value,
+            enum_type,
+            None,
+            &mut bindings,
+            &mut BTreeSet::new(),
+            ctx,
+        )?;
+        let body = lower_expr(&arm.body, ctx, expected)?;
+        // Every projection and the scrutinee is evaluated once, in order.
+        let mut body = body;
+        for binding in bindings.into_iter().rev() {
+            let (local, value, provenance) = match binding {
+                Prefix::Let {
+                    binding,
+                    id,
+                    value,
+                    provenance,
+                } => {
+                    if let Some((name, previous)) = binding {
+                        ctx.restore_local(name, id, previous);
+                    }
+                    (id, value, provenance)
+                }
+                Prefix::Eval(value, provenance) => (ctx.fresh_local(), value, provenance),
+                Prefix::If(_) => unreachable!(),
+            };
+            body = Expr::Let {
+                local,
+                value: Box::new(value),
+                body: Box::new(body),
+                provenance,
+            };
+        }
+        return Ok(body);
+    }
     let Some(variants) = ctx
         .types
         .layouts

@@ -398,6 +398,38 @@ impl TypeLayouts {
         }
     }
 
+    pub(crate) fn contains_borrow(&self, ty: &ValueType) -> bool {
+        fn visit(layouts: &TypeLayouts, ty: &ValueType, seen: &mut BTreeSet<String>) -> bool {
+            if ty.is_borrowed() {
+                return true;
+            }
+            if let Some(name) = ty.named() {
+                if !seen.insert(name.to_owned()) {
+                    return false;
+                }
+                return layouts
+                    .structs
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(|field| &field.ty)
+                    .chain(
+                        layouts
+                            .enums
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|variant| &variant.payload),
+                    )
+                    .any(|ty| visit(layouts, ty, seen));
+            }
+            ty.structural_children()
+                .into_iter()
+                .any(|ty| visit(layouts, ty, seen))
+        }
+        visit(self, ty, &mut BTreeSet::new())
+    }
+
     /// Whether a value owns heap storage directly or through an aggregate.
     /// Borrowed data never contributes to the enclosing value's destructor.
     pub fn needs_drop(&self, ty: &ValueType) -> bool {
@@ -499,6 +531,20 @@ impl FnSignature {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublicInterface {
     pub functions: BTreeMap<String, FnSignature>,
+    /// Qualified Rust spellings map to the original declaration, including
+    /// re-exports. These rows grant lookup access independently of ABI rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exports: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub exported_modules: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constructors: BTreeMap<String, StructConstructor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constants: BTreeMap<String, ConstantValue>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub statics: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, TypeAlias>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub methods: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -511,6 +557,37 @@ pub struct PublicInterface {
     pub trait_impls: BTreeMap<String, BTreeSet<String>>,
     #[serde(flatten)]
     pub layouts: TypeLayouts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StructConstructor {
+    Tuple,
+    Unit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ConstantValue {
+    Integer(i64, IntWidth),
+    Bool(bool),
+    Str(String),
+    Bytes(Vec<u8>),
+}
+
+impl ConstantValue {
+    pub(crate) fn ty(&self) -> ValueType {
+        match self {
+            Self::Integer(_, width) => (*width).into(),
+            Self::Bool(_) => ValueType::Bool,
+            Self::Str(_) => ValueType::Str,
+            Self::Bytes(_) => ValueType::Slice(Box::new(ValueType::U8), false),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TypeAlias {
+    pub parameters: usize,
+    pub target: TypePattern,
 }
 
 /// A6's type scheme. Parameter indices make alpha-renaming invisible to A6.
@@ -527,6 +604,32 @@ pub enum TypePattern {
     Slice(Box<TypePattern>, bool),
     Boxed(Box<TypePattern>),
     Vec(Box<TypePattern>),
+}
+
+impl TypePattern {
+    pub(crate) fn substitute(&self, args: &[Self]) -> Self {
+        match self {
+            Self::Parameter(index) => args[*index].clone(),
+            Self::Concrete(ty) => Self::Concrete(ty.clone()),
+            Self::Struct(id, fields) => Self::Struct(
+                id.clone(),
+                fields.iter().map(|ty| ty.substitute(args)).collect(),
+            ),
+            Self::Ref(inner, mutable) => Self::Ref(Box::new(inner.substitute(args)), *mutable),
+            Self::Tuple(fields) => {
+                Self::Tuple(fields.iter().map(|ty| ty.substitute(args)).collect())
+            }
+            Self::Option(inner) => Self::Option(Box::new(inner.substitute(args))),
+            Self::Result(ok, err) => Self::Result(
+                Box::new(ok.substitute(args)),
+                Box::new(err.substitute(args)),
+            ),
+            Self::Array(inner, n) => Self::Array(Box::new(inner.substitute(args)), *n),
+            Self::Slice(inner, mutable) => Self::Slice(Box::new(inner.substitute(args)), *mutable),
+            Self::Boxed(inner) => Self::Boxed(Box::new(inner.substitute(args))),
+            Self::Vec(inner) => Self::Vec(Box::new(inner.substitute(args))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -615,6 +718,7 @@ pub enum CollectionOp {
     Repeat(usize),
     ArrayRef(bool),
     Bytes(Vec<u8>, bool),
+    StaticRef(String, ConstantValue),
     Index,
     View {
         mutable: bool,

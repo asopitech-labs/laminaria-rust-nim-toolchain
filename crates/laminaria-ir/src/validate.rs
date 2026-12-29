@@ -189,6 +189,13 @@ fn check_layouts(
         complete: &mut BTreeSet<ValueType>,
     ) -> Result<(), ProgramValidationError> {
         let children = ty.structural_children();
+        if matches!(ty, ValueType::Ref { target, .. } if matches!(**target, ValueType::Ref { .. }))
+        {
+            return Err(ProgramValidationError::InvalidType {
+                function: format!("{ty:?}"),
+                detail: "nested references are outside the subset".into(),
+            });
+        }
         if matches!(ty, ValueType::Tuple(fields) if fields.len() < 2)
             || children.iter().any(|ty| ty.is_borrowed())
         {
@@ -224,9 +231,6 @@ fn check_layouts(
                     if !names.insert(&field.name) {
                         return Err(invalid("duplicate struct field"));
                     }
-                    if field.ty.is_borrowed() {
-                        return Err(invalid("reference stored in a struct"));
-                    }
                     visit(&field.ty, layouts, visiting, complete)?;
                 }
             }
@@ -243,9 +247,6 @@ fn check_layouts(
                         return Err(invalid("duplicate enum variant"));
                     }
                     for ty in &variant.payload {
-                        if ty.is_borrowed() {
-                            return Err(invalid("reference stored in an enum"));
-                        }
                         visit(ty, layouts, visiting, complete)?;
                     }
                 }
@@ -260,14 +261,12 @@ fn check_layouts(
     let mut complete = BTreeSet::new();
     let mut visiting = BTreeSet::new();
     for (function, signature) in signatures {
-        if matches!(signature.result, ValueType::Ref { .. })
-            || signature.params.iter().any(|ty| {
-                matches!(ty, ValueType::Ref { target, .. } if matches!(**target, ValueType::Ref { .. }))
-            })
-        {
+        if signature.types().any(|ty| {
+            matches!(ty, ValueType::Ref { target, .. } if matches!(**target, ValueType::Ref { .. }))
+        }) {
             return Err(ProgramValidationError::InvalidType {
                 function: function.clone(),
-                detail: "reference results and nested references are outside the subset".into(),
+                detail: "nested references are outside the subset".into(),
             });
         }
     }
@@ -405,7 +404,7 @@ impl TypeContext<'_> {
                 local, value, body, ..
             } => {
                 let ty = self.consume(value)?;
-                let persistent = ty.is_borrowed() && self.view_origin(value);
+                let persistent = self.layouts.contains_borrow(&ty) && self.view_origin(value);
                 self.with_local(*local, ty, persistent, |ctx| {
                     ctx.stmt(body, can_fall_through)
                 })
@@ -432,7 +431,7 @@ impl TypeContext<'_> {
             Stmt::Return(expr, _) => {
                 let ty = self.consume(expr)?;
                 self.require(&self.signature.result, ty)?;
-                if self.signature.result.is_borrowed() && !self.view_origin(expr) {
+                if self.layouts.contains_borrow(&self.signature.result) && !self.view_origin(expr) {
                     return Err(
                         self.invalid("a returned view must borrow an input or a static literal")
                     );
@@ -462,46 +461,74 @@ impl TypeContext<'_> {
                 .signature
                 .params
                 .get(*index)
-                .is_some_and(ValueType::is_borrowed),
+                .is_some_and(|ty| self.layouts.contains_borrow(ty)),
             Expr::Local(id, _) => self.returned_views.contains(id),
-            Expr::Collection(CollectionOp::Bytes(..), _, _) => true,
+            Expr::Collection(CollectionOp::Bytes(..) | CollectionOp::StaticRef(..), _, _) => true,
             Expr::Collection(
                 CollectionOp::View { .. } | CollectionOp::AsStr | CollectionOp::CloneValue,
                 args,
                 _,
             ) => self.view_origin(&args[0]),
             Expr::Borrow(place, ..) => self.borrowed_place_origin(place),
-            Expr::Deref(..) | Expr::Field(..) | Expr::Collection(CollectionOp::Index, ..) => {
+            Expr::Field(base, ..) | Expr::TupleField(base, ..) | Expr::Try(base, _) => {
+                self.view_origin(base)
+            }
+            Expr::Deref(..) | Expr::Collection(CollectionOp::Index, ..) => {
                 self.borrowed_place_origin(expr)
+            }
+            Expr::Struct(_, fields, _) => fields
+                .iter()
+                .all(|(_, value)| self.persistent_borrows(value)),
+            Expr::Tuple(args, _)
+            | Expr::Variant(_, _, args, _)
+            | Expr::PreludeVariant(_, _, args, _)
+            | Expr::Collection(CollectionOp::Array(_) | CollectionOp::Repeat(_), args, _) => {
+                args.iter().all(|value| self.persistent_borrows(value))
             }
             Expr::Call(id, args, _) => {
                 let borrowed = self.signatures[&id.0]
                     .params
                     .iter()
-                    .map(ValueType::is_borrowed)
+                    .map(|ty| self.layouts.contains_borrow(ty))
                     .collect::<Vec<_>>();
                 args.iter()
                     .zip(borrowed)
                     .all(|(arg, borrowed)| !borrowed || self.view_origin(arg))
             }
-            Expr::Match(_, arms, _) => arms.iter().all(|arm| self.view_origin(&arm.body)),
+            Expr::Match(value, arms, _) => {
+                let persistent = self.view_origin(value);
+                arms.iter().all(|arm| {
+                    let ids = arm.pattern.bindings().iter().flatten();
+                    let previous = self.returned_views.clone();
+                    for id in ids {
+                        if persistent {
+                            self.returned_views.insert(*id);
+                        } else {
+                            self.returned_views.remove(id);
+                        }
+                    }
+                    let result = self.view_origin(&arm.body);
+                    self.returned_views = previous;
+                    result
+                })
+            }
             Expr::Let {
                 local, value, body, ..
             } => {
-                let persistent = self.view_origin(value);
-                let previous = self.returned_views.remove(local);
-                if persistent {
-                    self.returned_views.insert(*local);
-                }
-                let result = self.view_origin(body);
-                self.returned_views.remove(local);
-                if previous {
-                    self.returned_views.insert(*local);
-                }
-                result
+                let Ok(ty) = self.expr(value) else {
+                    return false;
+                };
+                let persistent = self.layouts.contains_borrow(&ty) && self.view_origin(value);
+                self.with_local(*local, ty, persistent, |ctx| Ok(ctx.view_origin(body)))
+                    .unwrap_or(false)
             }
             _ => false,
         }
+    }
+
+    fn persistent_borrows(&mut self, expr: &Expr) -> bool {
+        self.expr(expr)
+            .is_ok_and(|ty| !self.layouts.contains_borrow(&ty) || self.view_origin(expr))
     }
 
     fn borrowed_place_origin(&mut self, expr: &Expr) -> bool {
@@ -649,6 +676,13 @@ impl TypeContext<'_> {
             },
             Expr::Try(value, _) => {
                 let ty = self.consume(value)?;
+                if matches!(&ty, ValueType::Result(_, err) if self.layouts.contains_borrow(err))
+                    && !self.view_origin(value)
+                {
+                    return Err(
+                        self.invalid("a propagated error must borrow an input or a static literal")
+                    );
+                }
                 ty.try_success(&self.signature.result)
                     .cloned()
                     .ok_or_else(|| {
@@ -695,7 +729,7 @@ impl TypeContext<'_> {
             Expr::Assign(place, value, _) => {
                 self.check_place(place, true)?;
                 let expected = self.expr(place)?;
-                if expected.is_borrowed() {
+                if self.layouts.contains_borrow(&expected) {
                     return Err(self.invalid("reference rebinding is outside the subset"));
                 }
                 let value = self.consume(value)?;
@@ -777,7 +811,7 @@ impl TypeContext<'_> {
                 local, value, body, ..
             } => {
                 let ty = self.consume(value)?;
-                let persistent = ty.is_borrowed() && self.view_origin(value);
+                let persistent = self.layouts.contains_borrow(&ty) && self.view_origin(value);
                 self.with_local(*local, ty, persistent, |ctx| ctx.consume(body))
             }
         }
@@ -823,6 +857,7 @@ impl TypeContext<'_> {
                 false,
             )),
             (Bytes(bytes, false), []) if std::str::from_utf8(bytes).is_ok() => Ok(ValueType::Str),
+            (StaticRef(_, value), []) => Ok(ValueType::reference(value.ty(), false)),
             (Index, [base, ValueType::Usize]) => base
                 .element()
                 .cloned()
@@ -921,9 +956,6 @@ impl TypeContext<'_> {
             return Err(self.invalid(format!("wrong payload arity for {ty:?}::{}", variant.name)));
         }
         for (expected, arg) in variant.payload.iter().zip(args) {
-            if expected.is_borrowed() {
-                return Err(self.invalid("reference stored in an enum"));
-            }
             let actual = self.consume(arg)?;
             self.require(expected, actual)?;
         }

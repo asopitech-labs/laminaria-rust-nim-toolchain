@@ -165,6 +165,14 @@ fn lower_graph<'a>(
             names.add_dependency(dependency, interface);
             imports.functions.extend(interface.functions.clone());
             imports.methods.extend(interface.methods.clone());
+            imports.exports.extend(interface.exports.clone());
+            imports
+                .exported_modules
+                .extend(interface.exported_modules.clone());
+            imports.constructors.extend(interface.constructors.clone());
+            imports.constants.extend(interface.constants.clone());
+            imports.statics.extend(interface.statics.clone());
+            imports.aliases.extend(interface.aliases.clone());
             imports.traits.extend(interface.traits.clone());
             imports
                 .generic_functions
@@ -384,7 +392,7 @@ pub(super) fn parameters(generics: &syn::Generics) -> LoweringResult<BTreeMap<St
 
 /// Inspect a path without discarding arguments on qualifiers. Only the final
 /// segment can carry arguments in the supported generic function/struct syntax.
-fn split_path(path: &syn::Path) -> LoweringResult<(String, Option<Vec<&Type>>)> {
+pub(super) fn split_path(path: &syn::Path) -> LoweringResult<(String, Option<Vec<&Type>>)> {
     let mut base = path.clone();
     let last = base.segments.last_mut().unwrap();
     let arguments = std::mem::take(&mut last.arguments);
@@ -442,6 +450,9 @@ pub(super) fn pattern(
             let (base, args) = split_path(&path.path)?;
             if let Some(index) = params.get(&base).filter(|_| args.is_none()) {
                 return Ok(TypePattern::Parameter(*index));
+            }
+            if let Some(alias) = declarations::alias_pattern(&path.path, names, params)? {
+                return Ok(alias);
             }
             if let Some((kind, args)) = super::values::prelude_type(&path.path, names)? {
                 let args = args
@@ -524,7 +535,7 @@ impl GenericGraph {
             let id = names.generic_types[name].clone();
             let signature = GenericStructSignature {
                 parameters: params.len(),
-                public: names.published(&item.vis),
+                public: names.published(name, &item.vis),
                 fields,
                 derives,
             };
@@ -568,7 +579,7 @@ impl GenericGraph {
                 result,
             };
             let id = names.generic_functions[name].clone();
-            if names.published(&item.vis) {
+            if names.published(name, &item.vis) {
                 interface
                     .generic_functions
                     .insert(id.clone(), signature.clone());
@@ -637,6 +648,7 @@ impl GenericGraph {
             .generic_functions
             .values()
             .flat_map(|scheme| scheme.inputs.iter().chain(std::iter::once(&scheme.result)))
+            .chain(interface.aliases.values().map(|alias| &alias.target))
             .chain(
                 interface
                     .traits
@@ -956,7 +968,12 @@ fn instance_symbol(key: &InstantiationKey) -> String {
     format!("{}::<{}>", key.declaration_id, key.type_arguments.join(","))
 }
 
-fn check_arity(name: &str, actual: usize, expected: usize, span: Span) -> LoweringResult<()> {
+pub(super) fn check_arity(
+    name: &str,
+    actual: usize,
+    expected: usize,
+    span: Span,
+) -> LoweringResult<()> {
     if actual == expected {
         return Ok(());
     }

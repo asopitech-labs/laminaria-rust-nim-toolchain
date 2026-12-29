@@ -340,6 +340,7 @@ struct EvalState<'a> {
     return_type: &'a ValueType,
     params: Vec<Slot>,
     locals: BTreeMap<LocalId, Slot>,
+    statics: &'a mut BTreeMap<String, Reference>,
     effects: &'a mut Vec<TypedCallEvent>,
 }
 
@@ -405,7 +406,13 @@ pub fn eval_typed_function(
     args: &[Value],
 ) -> Result<TypedEvalOutcome, EvalError> {
     let mut effects = Vec::new();
-    let value = eval_call(program, function_name, args, &mut effects)?;
+    let value = eval_call(
+        program,
+        function_name,
+        args,
+        &mut effects,
+        &mut BTreeMap::new(),
+    )?;
     Ok(TypedEvalOutcome { value, effects })
 }
 
@@ -414,6 +421,7 @@ fn eval_call(
     function_name: &str,
     args: &[Value],
     effects: &mut Vec<TypedCallEvent>,
+    statics: &mut BTreeMap<String, Reference>,
 ) -> Result<Value, EvalError> {
     let fact = program
         .functions
@@ -441,6 +449,7 @@ fn eval_call(
         return_type: &fact.return_type,
         params: args.iter().cloned().map(slot).collect(),
         locals: BTreeMap::new(),
+        statics,
         effects,
     };
     let value = match state.stmt(&fact.body) {
@@ -755,7 +764,13 @@ impl EvalState<'_> {
                     fn_name: name.clone(),
                     args: args.clone(),
                 });
-                Ok(eval_call(self.program, name, &args, self.effects)?)
+                Ok(eval_call(
+                    self.program,
+                    name,
+                    &args,
+                    self.effects,
+                    self.statics,
+                )?)
             }
             Expr::Let {
                 local, value, body, ..

@@ -425,10 +425,10 @@ impl VisitMut for Preprocessor<'_> {
                 if !self.configured(&mut variant.attrs) {
                     return None;
                 }
-                visit_mut::visit_variant_mut(self, &mut variant);
                 Some(variant)
             })
             .collect();
+        visit_mut::visit_item_enum_mut(self, item);
     }
 
     fn visit_item_impl_mut(&mut self, item: &mut syn::ItemImpl) {
@@ -440,12 +440,75 @@ impl VisitMut for Preprocessor<'_> {
                 syn::ImplItem::Macro(item) => &mut item.attrs,
                 _ => return true,
             };
-            if !self.configured(attrs) {
-                return false;
-            }
-            visit_mut::visit_impl_item_mut(self, member);
-            true
+            self.configured(attrs)
         });
+        visit_mut::visit_item_impl_mut(self, item);
+    }
+
+    // The owned reference representation carries mutability and referent
+    // type. Lifetime annotations do not contribute to its identity.
+    fn visit_generics_mut(&mut self, generics: &mut syn::Generics) {
+        generics.params = std::mem::take(&mut generics.params)
+            .into_iter()
+            .filter(|parameter| !matches!(parameter, syn::GenericParam::Lifetime(_)))
+            .collect();
+        for parameter in generics.type_params_mut() {
+            erase_lifetime_bounds(&mut parameter.bounds);
+        }
+        if let Some(clause) = &mut generics.where_clause {
+            clause.predicates = std::mem::take(&mut clause.predicates)
+                .into_iter()
+                .filter_map(|mut predicate| {
+                    if let syn::WherePredicate::Type(ty) = &mut predicate {
+                        erase_lifetime_bounds(&mut ty.bounds);
+                        if !ty.bounds.is_empty() {
+                            return Some(predicate);
+                        }
+                    }
+                    None
+                })
+                .collect();
+            if clause.predicates.is_empty() {
+                generics.where_clause = None;
+            }
+        }
+        visit_mut::visit_generics_mut(self, generics);
+    }
+
+    fn visit_item_trait_mut(&mut self, item: &mut syn::ItemTrait) {
+        erase_lifetime_bounds(&mut item.supertraits);
+        visit_mut::visit_item_trait_mut(self, item);
+    }
+
+    fn visit_angle_bracketed_generic_arguments_mut(
+        &mut self,
+        arguments: &mut syn::AngleBracketedGenericArguments,
+    ) {
+        arguments.args = std::mem::take(&mut arguments.args)
+            .into_iter()
+            .filter(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
+            .collect();
+        visit_mut::visit_angle_bracketed_generic_arguments_mut(self, arguments);
+    }
+
+    fn visit_path_segment_mut(&mut self, segment: &mut syn::PathSegment) {
+        visit_mut::visit_path_segment_mut(self, segment);
+        if matches!(&segment.arguments, syn::PathArguments::AngleBracketed(args) if args.args.is_empty())
+        {
+            segment.arguments = syn::PathArguments::None;
+        }
+    }
+
+    fn visit_type_reference_mut(&mut self, reference: &mut syn::TypeReference) {
+        reference.lifetime = None;
+        visit_mut::visit_type_reference_mut(self, reference);
+    }
+
+    fn visit_receiver_mut(&mut self, receiver: &mut syn::Receiver) {
+        if let Some((_, lifetime)) = &mut receiver.reference {
+            *lifetime = None;
+        }
+        visit_mut::visit_receiver_mut(self, receiver);
     }
 
     fn visit_type_mut(&mut self, ty: &mut Type) {
@@ -461,6 +524,15 @@ impl VisitMut for Preprocessor<'_> {
             visit_mut::visit_type_mut(self, ty);
         }
     }
+}
+
+fn erase_lifetime_bounds(
+    bounds: &mut syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+) {
+    *bounds = std::mem::take(bounds)
+        .into_iter()
+        .filter(|bound| !matches!(bound, syn::TypeParamBound::Lifetime(_)))
+        .collect();
 }
 
 impl Preprocessor<'_> {
@@ -544,5 +616,25 @@ fn expr_attrs(expr: &mut SynExpr) -> Option<&mut Vec<syn::Attribute>> {
         SynExpr::While(x) => &mut x.attrs,
         SynExpr::Yield(x) => &mut x.attrs,
         _ => return None,
+    })
+}
+
+// These annotations do not change lowering in the supported language subset.
+pub(super) fn accepted_metadata(attr: &syn::Attribute) -> bool {
+    attr.path().get_ident().is_some_and(|name| {
+        matches!(
+            name.to_string().as_str(),
+            "allow"
+                | "warn"
+                | "deny"
+                | "expect"
+                | "inline"
+                | "must_use"
+                | "non_exhaustive"
+                | "cold"
+                | "track_caller"
+                | "repr"
+                | "doc"
+        )
     })
 }

@@ -885,7 +885,7 @@ enum LlvmBody {
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         features: BTreeSet<String>,
     },
-    Source(LlvmSource),
+    Source(Box<LlvmSource>),
 }
 
 #[cfg(target_os = "linux")]
@@ -1138,11 +1138,34 @@ impl LlvmIrBackend {
         let source = match serde_json::from_slice(body)? {
             LlvmBody::Owned { owned_ir, .. } => {
                 if let Some(interface) = published {
-                    checked_llvm_imports(&interface, &module_exports(&owned_ir)?)?;
+                    let mut exports = module_exports(&owned_ir)?;
+                    if interface
+                        .functions
+                        .keys()
+                        .any(|name| !exports.functions.contains_key(name))
+                    {
+                        for (_, bytes) in interfaces {
+                            let dependency = decode_llvm_interface(bytes)?;
+                            for (name, signature) in dependency.functions {
+                                if interface.functions.contains_key(&name)
+                                    && !exports.functions.contains_key(&name)
+                                {
+                                    for ty in signature.types() {
+                                        exports
+                                            .layouts
+                                            .include(ty, &dependency.layouts)
+                                            .map_err(llvm_invalid)?;
+                                    }
+                                    exports.functions.insert(name, signature);
+                                }
+                            }
+                        }
+                    }
+                    checked_llvm_imports(&interface, &exports)?;
                 }
                 return Ok(owned_ir);
             }
-            LlvmBody::Source(source) => source,
+            LlvmBody::Source(source) => *source,
         };
         let mut imports = source.instantiation_imports;
         let mut names = RustDependencyNames::default();
@@ -1272,7 +1295,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"8";
+        const IR_OUTPUT_VERSION: &[u8] = b"9";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);
@@ -1309,12 +1332,13 @@ impl NativeBackend for LlvmIrBackend {
         let mut all_exports = instance_exports.clone();
         let mut inputs = AbiInputs::default();
         let mut graph_imports = BTreeMap::new();
+        let mut graph_interfaces = Vec::new();
         for unit in units {
             let interface = decode_llvm_interface(unit.interface)?;
             match serde_json::from_slice(unit.body)? {
                 LlvmBody::Owned { owned_ir, .. } => {
                     let exports = module_exports(&owned_ir)?;
-                    checked_llvm_imports(&interface, &exports)?;
+                    graph_interfaces.push(interface);
                     extend_llvm_interface(&mut all_exports, exports)?;
                     graph_imports.insert(unit.name, module_imports(&owned_ir));
                 }
@@ -1328,6 +1352,9 @@ impl NativeBackend for LlvmIrBackend {
                     }
                 }
             }
+        }
+        for interface in graph_interfaces {
+            checked_llvm_imports(&interface, &all_exports)?;
         }
         for (name, imports) in graph_imports {
             inputs
@@ -1424,6 +1451,12 @@ fn decode_llvm_interface(bytes: &[u8]) -> io::Result<PublicInterface> {
 #[cfg(target_os = "linux")]
 fn extend_llvm_interface(into: &mut PublicInterface, interface: PublicInterface) -> io::Result<()> {
     into.methods.extend(interface.methods);
+    into.exports.extend(interface.exports);
+    into.exported_modules.extend(interface.exported_modules);
+    into.aliases.extend(interface.aliases);
+    into.constants.extend(interface.constants);
+    into.statics.extend(interface.statics);
+    into.constructors.extend(interface.constructors);
     into.generic_functions.extend(interface.generic_functions);
     into.generic_structs.extend(interface.generic_structs);
     for (name, signature) in interface.functions {

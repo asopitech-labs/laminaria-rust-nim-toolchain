@@ -167,7 +167,7 @@ impl Traits {
             }
         }
         let declaration = TraitSignature {
-            public: names.published(&item.vis),
+            public: names.published(name, &item.vis),
             methods,
         };
         let id = names.traits[name].clone();
@@ -247,11 +247,17 @@ impl Traits {
                 item.span(),
             )]);
         }
-        interface
-            .trait_impls
-            .entry(id.clone())
-            .or_default()
-            .insert(type_id.into());
+        if names.scopes.is_none()
+            || (names.exposed.contains(type_id)
+                && (declaration.public
+                    || names.external.exports.values().any(|target| target == &id)))
+        {
+            interface
+                .trait_impls
+                .entry(id.clone())
+                .or_default()
+                .insert(type_id.into());
+        }
         Ok(id)
     }
 

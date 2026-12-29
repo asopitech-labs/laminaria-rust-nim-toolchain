@@ -65,7 +65,11 @@ fn prelude_kind(path: &syn::Path, names: &Names) -> Result<Option<Prelude>, Vec<
     let resolved_generic = names
         .scoped_path(&name, path.span())
         .is_ok_and(|resolved| names.generic_types.contains_key(resolved.as_ref()));
-    Ok((!resolved_type && !resolved_generic).then_some(kind))
+    let resolved_alias = names.scoped_path(&name, path.span()).is_ok_and(|resolved| {
+        names.resolving_alias.as_deref() != Some(resolved.as_ref())
+            && names.declarations.is_alias(resolved.as_ref(), names)
+    });
+    Ok((!resolved_type && !resolved_generic && !resolved_alias).then_some(kind))
 }
 
 fn arguments(args: &syn::PathArguments, kind: Prelude) -> Result<Vec<&Type>, Vec<LoweringError>> {
