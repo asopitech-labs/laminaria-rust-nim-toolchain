@@ -63,7 +63,9 @@ pub fn observed_calls(effects: &[CallEvent], observed_fn_name: &str) -> Vec<i64>
 }
 
 mod collections;
+mod library;
 pub use collections::{Sequence, SliceValue};
+pub use library::{SharedValue, TableValue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -94,6 +96,8 @@ pub enum Value {
     Boxed(Reference),
     Vec(ValueType, Sequence),
     String(Sequence),
+    Table(TableValue),
+    Shared(crate::types::SharedKind, SharedValue),
     Released,
 }
 
@@ -190,9 +194,25 @@ impl Reference {
 }
 
 impl Value {
+    fn has_borrow(&self) -> bool {
+        match self {
+            Self::Ref(_) | Self::Slice(_) | Self::Str(_) => true,
+            Self::Array(values)
+            | Self::Tuple(values)
+            | Self::Enum(_, _, values)
+            | Self::Prelude(_, _, values) => values.iter().any(Self::has_borrow),
+            Self::Struct(_, fields) => fields.values().any(Self::has_borrow),
+            _ => false,
+        }
+    }
+
     fn owns_heap(&self) -> bool {
         match self {
-            Self::Boxed(_) | Self::Vec(..) | Self::String(_) => true,
+            Self::Boxed(_)
+            | Self::Vec(..)
+            | Self::String(_)
+            | Self::Table(_)
+            | Self::Shared(..) => true,
             Self::Array(values)
             | Self::Tuple(values)
             | Self::Enum(_, _, values)
@@ -321,6 +341,14 @@ impl Value {
             (Self::Str(slice), ValueType::Str) => slice.matches(&ValueType::U8, false, program),
             (Self::Vec(actual, _), ValueType::Vec(inner)) => actual == inner.as_ref(),
             (Self::String(_), ValueType::String) => true,
+            (Self::Table(table), ValueType::Table(..)) => &table.ty == ty,
+            (Self::Shared(kind, shared), ValueType::Shared(expected, inner)) => {
+                kind == expected
+                    && shared
+                        .payload
+                        .with(|value| Ok(value.matches(inner, program)))
+                        .unwrap_or(false)
+            }
             (Self::Boxed(reference), ValueType::Boxed(inner)) => reference
                 .with(|value| Ok(value.matches(inner, program)))
                 .unwrap_or(false),
@@ -332,7 +360,7 @@ impl Value {
             }
             (
                 Self::Prelude(actual, index, values),
-                ValueType::Option(_) | ValueType::Result(..),
+                ValueType::Option(_) | ValueType::Result(..) | ValueType::Ordering,
             ) if actual == ty => Self::matches_variant(ty, *index, values, program),
             _ => false,
         }
@@ -397,6 +425,7 @@ struct EvalState<'a> {
     return_type: &'a ValueType,
     params: Vec<Slot>,
     locals: BTreeMap<LocalId, Slot>,
+    shared_temporaries: Vec<Value>,
     statics: &'a mut BTreeMap<String, Reference>,
     effects: &'a mut Vec<TypedCallEvent>,
 }
@@ -506,10 +535,13 @@ fn eval_call(
         return_type: &fact.return_type,
         params: args.iter().cloned().map(slot).collect(),
         locals: BTreeMap::new(),
+        shared_temporaries: Vec::new(),
         statics,
         effects,
     };
-    let value = match state.stmt(&fact.body) {
+    let outcome = state.stmt(&fact.body);
+    state.release_shared_temporaries(0)?;
+    let value = match outcome {
         Err(Flow::Return(value)) => value,
         Err(Flow::Error(error)) => return Err(error),
         Err(Flow::Break(_) | Flow::Continue) => {
@@ -529,6 +561,22 @@ fn eval_call(
 }
 
 impl EvalState<'_> {
+    fn release_shared_temporaries(&mut self, depth: usize) -> Result<(), EvalError> {
+        for value in self.shared_temporaries.drain(depth..).rev() {
+            collections::release(&value)?;
+        }
+        Ok(())
+    }
+
+    fn scoped_expr(&mut self, expr: &Expr) -> Result<Value, Flow> {
+        let depth = self.shared_temporaries.len();
+        let result = self.expr(expr);
+        if !result.as_ref().is_ok_and(Value::has_borrow) {
+            self.release_shared_temporaries(depth)?;
+        }
+        result
+    }
+
     fn with_local<T>(
         &mut self,
         local: LocalId,
@@ -546,7 +594,7 @@ impl EvalState<'_> {
     }
 
     fn branch(&mut self, cond: &Expr, then: &Stmt, els: &Stmt) -> Result<(), Flow> {
-        match self.expr(cond)? {
+        match self.scoped_expr(cond)? {
             Value::Bool(true) => self.stmt(then),
             Value::Bool(false) => self.stmt(els),
             _ => Err(EvalError::InvalidValue("condition requires a bool").into()),
@@ -558,8 +606,11 @@ impl EvalState<'_> {
             Stmt::Let {
                 local, value, body, ..
             } => {
-                let value = self.expr(value)?;
-                self.with_local(*local, value, |state| state.stmt(body))
+                let depth = self.shared_temporaries.len();
+                let value = self.scoped_expr(value)?;
+                let outcome = self.with_local(*local, value, |state| state.stmt(body));
+                self.release_shared_temporaries(depth)?;
+                outcome
             }
             Stmt::If {
                 cond, then, els, ..
@@ -575,7 +626,9 @@ impl EvalState<'_> {
                 self.stmt(next)
             }
             Stmt::Eval { expr, body, .. } => {
+                let depth = self.shared_temporaries.len();
                 collections::release(&self.expr(expr)?)?;
+                self.release_shared_temporaries(depth)?;
                 self.stmt(body)
             }
             Stmt::Fallthrough(_) => Ok(()),
@@ -600,7 +653,7 @@ impl EvalState<'_> {
                     active.push((*id, self.locals.insert(*id, slot((*value).clone()))));
                 }
                 let guard = match &arm.guard {
-                    Some(expr) => self.expr(expr).and_then(|value| match value {
+                    Some(expr) => self.scoped_expr(expr).and_then(|value| match value {
                         Value::Bool(flag) => Ok(flag),
                         _ => Err(EvalError::InvalidValue("guard requires a bool").into()),
                     }),
@@ -711,6 +764,16 @@ impl EvalState<'_> {
                 .ok_or_else(|| EvalError::UnboundLocal(*id).into()),
             Expr::Deref(expr, _) => match self.value(expr, false)? {
                 Value::Ref(reference) | Value::Boxed(reference) => Ok(reference),
+                Value::Shared(kind, owner) => {
+                    let mut reference = owner.payload.clone();
+                    reference.mutable = kind.deref_mutability().ok_or(EvalError::InvalidValue(
+                        "shared value cannot be dereferenced",
+                    ))?;
+                    if !Self::can_address(expr) {
+                        self.shared_temporaries.push(Value::Shared(kind, owner));
+                    }
+                    Ok(reference)
+                }
                 _ => Err(EvalError::InvalidValue("dereference requires a reference").into()),
             },
             Expr::Field(base, field, _) => {
@@ -907,7 +970,7 @@ impl EvalState<'_> {
                 condition, body, ..
             } => loop {
                 if let Some(condition) = condition {
-                    match self.expr(condition)? {
+                    match self.scoped_expr(condition)? {
                         Value::Bool(false) => break Ok(Value::Unit),
                         Value::Bool(true) => {}
                         _ => {
@@ -950,8 +1013,11 @@ impl EvalState<'_> {
             Expr::Let {
                 local, value, body, ..
             } => {
-                let value = self.expr(value)?;
-                self.with_local(*local, value, |state| state.expr(body))
+                let depth = self.shared_temporaries.len();
+                let value = self.scoped_expr(value)?;
+                let outcome = self.with_local(*local, value, |state| state.expr(body));
+                self.release_shared_temporaries(depth)?;
+                outcome
             }
         }
     }

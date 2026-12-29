@@ -226,9 +226,79 @@ pub enum ValueType {
     Boxed(Box<ValueType>),
     Vec(Box<ValueType>),
     String,
+    Table(TableKind, Box<ValueType>, Box<ValueType>),
+    Shared(SharedKind, Box<ValueType>),
+    Ordering,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum TableKind {
+    BTreeMap,
+    HashMap,
+    HashSet,
+}
+
+// Stable scalar mixing for the owned hash containers.
+pub(crate) const TABLE_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const TABLE_HASH_FACTOR: u64 = 0x0100_0000_01b3;
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum SharedKind {
+    Arc,
+    Mutex,
+    RwLock,
+    MutexGuard,
+    ReadGuard,
+    WriteGuard,
+}
+
+impl SharedKind {
+    pub(crate) fn deref_mutability(self) -> Option<bool> {
+        match self {
+            Self::Arc | Self::ReadGuard => Some(false),
+            Self::MutexGuard | Self::WriteGuard => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lock_owner(self) -> Option<Self> {
+        match self {
+            Self::MutexGuard => Some(Self::Mutex),
+            Self::ReadGuard | Self::WriteGuard => Some(Self::RwLock),
+            _ => None,
+        }
+    }
 }
 
 impl ValueType {
+    pub(crate) fn option(ty: Self) -> Self {
+        Self::Option(Box::new(ty))
+    }
+
+    pub(crate) fn table_entry(&self) -> Self {
+        let Self::Table(kind, key, value) = self else {
+            unreachable!("table type")
+        };
+        let mut fields = vec![(**key).clone(), (**value).clone()];
+        if *kind != TableKind::BTreeMap {
+            fields.push(Self::U64);
+        }
+        Self::Tuple(fields)
+    }
+
+    pub(crate) fn deref_target(&self) -> Option<(&Self, bool)> {
+        match self {
+            Self::Ref { target, mutable } => Some((target, *mutable)),
+            Self::Boxed(inner) => Some((inner, true)),
+            Self::Shared(kind, inner) => Some((inner, kind.deref_mutability()?)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn primitive(name: &str) -> Option<Self> {
         Some(match name {
             "f32" => Self::F32,
@@ -312,8 +382,9 @@ impl ValueType {
             | Self::Array(inner, _)
             | Self::Slice(inner, _)
             | Self::Boxed(inner)
-            | Self::Vec(inner) => vec![inner],
-            Self::Result(ok, err) => vec![ok, err],
+            | Self::Vec(inner)
+            | Self::Shared(_, inner) => vec![inner],
+            Self::Result(ok, err) | Self::Table(_, ok, err) => vec![ok, err],
             _ => Vec::new(),
         }
     }
@@ -370,6 +441,9 @@ pub enum BuiltinTrait {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
+    Hash,
 }
 
 /// Named layouts use the defining unit's identity. Field and variant order
@@ -401,6 +475,11 @@ impl TypeLayouts {
             ValueType::Result(ok, err) => {
                 Cow::Owned(vec![variant("Ok", Some(ok)), variant("Err", Some(err))])
             }
+            ValueType::Ordering => Cow::Owned(
+                ["Less", "Equal", "Greater"]
+                    .map(|name| variant(name, None))
+                    .into(),
+            ),
             _ => return None,
         })
     }
@@ -415,19 +494,21 @@ impl TypeLayouts {
         capability: BuiltinTrait,
         visiting: &mut BTreeSet<&'a str>,
     ) -> bool {
-        use BuiltinTrait::{Clone, Copy, Eq, PartialEq};
+        use BuiltinTrait::{Clone, Copy, Eq, Hash, Ord};
         match ty {
             ValueType::Ref { target, mutable } => match capability {
                 Clone | Copy => !mutable,
-                PartialEq | Eq => self.supports_inner(target, capability, visiting),
+                _ => self.supports_inner(target, capability, visiting),
             },
             ValueType::Slice(inner, mutable) => match capability {
                 Clone | Copy => !mutable,
-                PartialEq | Eq => self.supports_inner(inner, capability, visiting),
+                _ => self.supports_inner(inner, capability, visiting),
             },
-            ValueType::F32 | ValueType::F64 if capability == Eq => false,
+            ValueType::F32 | ValueType::F64 if matches!(capability, Eq | Ord | Hash) => false,
             ValueType::String if capability == Copy => false,
             ValueType::Boxed(_) | ValueType::Vec(_) if capability == Copy => false,
+            ValueType::Shared(kind, _) => *kind == SharedKind::Arc && capability == Clone,
+            ValueType::Table(..) => false,
             ValueType::Struct(name) | ValueType::Enum(name) => {
                 if !self
                     .derives
@@ -497,7 +578,11 @@ impl TypeLayouts {
     /// Borrowed data never contributes to the enclosing value's destructor.
     pub fn needs_drop(&self, ty: &ValueType) -> bool {
         match ty {
-            ValueType::Boxed(_) | ValueType::Vec(_) | ValueType::String => true,
+            ValueType::Boxed(_)
+            | ValueType::Vec(_)
+            | ValueType::String
+            | ValueType::Shared(..)
+            | ValueType::Table(..) => true,
             ValueType::Struct(name) => self
                 .structs
                 .get(name)
@@ -716,6 +801,8 @@ pub enum TypePattern {
     Slice(Box<TypePattern>, bool),
     Boxed(Box<TypePattern>),
     Vec(Box<TypePattern>),
+    Table(TableKind, Box<TypePattern>, Box<TypePattern>),
+    Shared(SharedKind, Box<TypePattern>),
 }
 
 impl TypePattern {
@@ -749,6 +836,12 @@ impl TypePattern {
             Self::Slice(inner, mutable) => Self::Slice(Box::new(inner.substitute(args)), *mutable),
             Self::Boxed(inner) => Self::Boxed(Box::new(inner.substitute(args))),
             Self::Vec(inner) => Self::Vec(Box::new(inner.substitute(args))),
+            Self::Shared(kind, inner) => Self::Shared(*kind, Box::new(inner.substitute(args))),
+            Self::Table(kind, key, value) => Self::Table(
+                *kind,
+                Box::new(key.substitute(args)),
+                Box::new(value.substitute(args)),
+            ),
         }
     }
 }
@@ -936,17 +1029,44 @@ pub enum CollectionOp {
     Drop,
     CloneValue,
     Equal,
+    Library(LibraryOp),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TableOp {
+    Insert,
+    Get,
+    Contains,
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LibraryOp {
+    TableNew(ValueType),
+    Table(TableOp),
+    SharedNew(SharedKind),
+    Lock(SharedKind, ValueType),
+    Compare,
+    MinMax { max: bool },
+    Swap,
+    Replace,
+    Unwrap,
+    IsSuccess(bool),
 }
 
 impl CollectionOp {
     /// Which operands are read without transferring ownership.
     pub(crate) fn reads_operand(&self, index: usize) -> bool {
-        matches!(self, Self::CloneValue | Self::Equal)
-            || (index == 0
-                && matches!(
-                    self,
-                    Self::Len | Self::View { .. } | Self::AsStr | Self::Index
-                ))
+        matches!(
+            self,
+            Self::CloneValue
+                | Self::Equal
+                | Self::Library(LibraryOp::Compare | LibraryOp::IsSuccess(_))
+        ) || (index == 0
+            && matches!(
+                self,
+                Self::Len | Self::View { .. } | Self::AsStr | Self::Index
+            ))
     }
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::BuiltinTrait::{self, Clone, Copy, Eq, PartialEq};
+use crate::types::BuiltinTrait::{self, Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd};
 
 pub(super) fn declarations(
     attrs: &[syn::Attribute],
@@ -22,6 +22,9 @@ pub(super) fn declarations(
                 "Copy" => Copy,
                 "PartialEq" => PartialEq,
                 "Eq" => Eq,
+                "PartialOrd" => PartialOrd,
+                "Ord" => Ord,
+                "Hash" => Hash,
                 "Debug" => continue,
                 _ => return Err(vec![unsupported(format!("derive({name})"), name.span())]),
             };
@@ -33,7 +36,13 @@ pub(super) fn declarations(
             }
         }
     }
-    for (capability, prerequisite) in [(Copy, Clone), (Eq, PartialEq)] {
+    for (capability, prerequisite) in [
+        (Copy, Clone),
+        (Eq, PartialEq),
+        (PartialOrd, PartialEq),
+        (Ord, Eq),
+        (Ord, PartialOrd),
+    ] {
         if traits.contains(&capability) && !traits.contains(&prerequisite) {
             errors.push(unsupported_shape(
                 format!("derive({capability:?}) requires {prerequisite:?}"),

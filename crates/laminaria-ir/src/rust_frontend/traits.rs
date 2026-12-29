@@ -67,6 +67,7 @@ fn bound_id(names: &Names, bound: &syn::TypeParamBound) -> Result<String> {
         )]);
     }
     trait_id(names, &bound.path)
+        .or_else(|error| library::bound_path(&bound.path, names).ok_or(error))
 }
 
 pub(super) fn bounds(
@@ -599,6 +600,9 @@ impl Traits {
         let mut next = ids.iter().cloned().collect::<Vec<_>>();
         let declarations = self.declarations.borrow();
         while let Some(id) = next.pop() {
+            if library::bound(&id).is_some() {
+                continue;
+            }
             for parent in &declarations[&id].supertraits {
                 if ids.insert(parent.clone()) {
                     next.push(parent.clone());
@@ -619,6 +623,7 @@ impl Traits {
         let declarations = self.declarations.borrow();
         let mut candidates = ids
             .into_iter()
+            .filter(|id| library::bound(id).is_none())
             .filter(|id| member.exists(&declarations[id], item));
         let first = candidates.next();
         if candidates.next().is_some() {
@@ -642,6 +647,9 @@ impl Traits {
             .collect();
         let declarations = self.declarations.borrow();
         for id in self.expanded(roots) {
+            if library::bound(&id).is_some() {
+                continue;
+            }
             interface
                 .traits
                 .entry(id.clone())

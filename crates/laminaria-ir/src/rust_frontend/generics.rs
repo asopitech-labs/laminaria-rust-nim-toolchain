@@ -635,10 +635,11 @@ impl GenericGraph {
                 | TypePattern::Slice(inner, _)
                 | TypePattern::Boxed(inner)
                 | TypePattern::Vec(inner)
+                | TypePattern::Shared(_, inner)
                 | TypePattern::Option(inner) => {
                     visit(inner, available, schemes, layouts, all_layouts, span)?
                 }
-                TypePattern::Result(ok, err) => {
+                TypePattern::Result(ok, err) | TypePattern::Table(_, ok, err) => {
                     visit(ok, available, schemes, layouts, all_layouts, span)?;
                     visit(err, available, schemes, layouts, all_layouts, span)?;
                 }
@@ -776,6 +777,7 @@ impl GenericGraph {
             TypePattern::Array(inner, _)
             | TypePattern::Slice(inner, _)
             | TypePattern::Boxed(inner)
+            | TypePattern::Shared(_, inner)
             | TypePattern::Vec(inner) => {
                 Ok(self.apply(inner, params, span, expanding)?.map(|ty| {
                     let ty = Box::new(ty);
@@ -783,6 +785,7 @@ impl GenericGraph {
                         TypePattern::Array(_, n) => ValueType::Array(ty, *n),
                         TypePattern::Slice(_, mutable) => ValueType::Slice(ty, *mutable),
                         TypePattern::Boxed(_) => ValueType::Boxed(ty),
+                        TypePattern::Shared(kind, _) => ValueType::Shared(*kind, ty),
                         _ => ValueType::Vec(ty),
                     }
                 }))
@@ -790,12 +793,15 @@ impl GenericGraph {
             TypePattern::Option(inner) => Ok(self
                 .apply(inner, params, span, expanding)?
                 .map(|ty| ValueType::Option(Box::new(ty)))),
-            TypePattern::Result(ok, err) => {
+            TypePattern::Result(ok, err) | TypePattern::Table(_, ok, err) => {
                 let ok = self.apply(ok, params, span, expanding)?;
                 let err = self.apply(err, params, span, expanding)?;
-                Ok(ok
-                    .zip(err)
-                    .map(|(ok, err)| ValueType::Result(Box::new(ok), Box::new(err))))
+                Ok(ok.zip(err).map(|(ok, err)| match pattern {
+                    TypePattern::Table(kind, ..) => {
+                        ValueType::Table(*kind, Box::new(ok), Box::new(err))
+                    }
+                    _ => ValueType::Result(Box::new(ok), Box::new(err)),
+                }))
             }
             TypePattern::Struct(_, args) | TypePattern::Tuple(args) => {
                 let types = args
@@ -918,6 +924,18 @@ impl GenericGraph {
             (TypePattern::Option(inner), ValueType::Option(actual)) => {
                 self.infer(inner, actual, params, span)?
             }
+            (TypePattern::Shared(kind, inner), ValueType::Shared(actual_kind, actual))
+                if kind == actual_kind =>
+            {
+                self.infer(inner, actual, params, span)?
+            }
+            (
+                TypePattern::Table(kind, key, value),
+                ValueType::Table(actual_kind, actual_key, actual_value),
+            ) if kind == actual_kind => {
+                self.infer(key, actual_key, params, span)?;
+                self.infer(value, actual_value, params, span)?;
+            }
             (TypePattern::Result(ok, err), ValueType::Result(actual_ok, actual_err)) => {
                 self.infer(ok, actual_ok, params, span)?;
                 self.infer(err, actual_err, params, span)?;
@@ -956,7 +974,20 @@ impl GenericGraph {
         let schemes = self.functions.borrow();
         let signature = &schemes[id];
         for (ty, bounds) in types.iter().zip(&signature.bounds) {
-            self.traits.check_bounds(ty, bounds, span)?;
+            let mut user_bounds = BTreeSet::new();
+            for bound in bounds {
+                if let Some(capability) = library::bound(bound) {
+                    if !self.layouts.borrow().supports(ty, capability) {
+                        return Err(vec![unsupported_shape(
+                            format!("type {ty:?} does not implement {capability:?}"),
+                            span,
+                        )]);
+                    }
+                } else {
+                    user_bounds.insert(bound.clone());
+                }
+            }
+            self.traits.check_bounds(ty, &user_bounds, span)?;
         }
         for bound in &signature.associated_bounds {
             let actual =
@@ -1040,6 +1071,18 @@ fn type_id(ty: &ValueType) -> String {
         ValueType::Boxed(inner) => format!("Box<{}>", type_id(inner)),
         ValueType::Vec(inner) => format!("Vec<{}>", type_id(inner)),
         ValueType::String => "String".into(),
+        ValueType::Ordering => "std::cmp::Ordering".into(),
+        ValueType::Shared(kind, inner) => format!("std::sync::{kind:?}<{}>", type_id(inner)),
+        ValueType::Table(crate::types::TableKind::HashSet, key, _) => {
+            format!("std::collections::HashSet<{}>", type_id(key))
+        }
+        ValueType::Table(kind, key, value) => {
+            format!(
+                "std::collections::{kind:?}<{},{}>",
+                type_id(key),
+                type_id(value)
+            )
+        }
         ValueType::Option(inner) => format!("Option<{}>", type_id(inner)),
         ValueType::Result(ok, err) => format!("Result<{},{}>", type_id(ok), type_id(err)),
         _ => unreachable!("integer type"),

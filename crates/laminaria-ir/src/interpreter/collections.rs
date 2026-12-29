@@ -2,7 +2,7 @@ use super::*;
 use crate::types::ConstantValue;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sequence(Reference);
+pub struct Sequence(pub(super) Reference);
 
 impl Sequence {
     fn new(values: Vec<Value>) -> Self {
@@ -84,7 +84,7 @@ impl SliceValue {
                 .unwrap_or(false)
     }
 
-    fn copy(&self) -> Result<Vec<Value>, EvalError> {
+    pub(super) fn copy(&self) -> Result<Vec<Value>, EvalError> {
         self.storage.with(|value| match value {
             Value::Array(values) => values
                 .get(self.start..self.start + self.len)
@@ -134,6 +134,8 @@ fn index(value: &Value) -> Result<usize, EvalError> {
 
 pub(super) fn release(value: &Value) -> Result<(), EvalError> {
     match value {
+        Value::Shared(kind, shared) => shared.release(*kind)?,
+        Value::Table(table) => table.release()?,
         Value::Boxed(owner) | Value::Vec(_, Sequence(owner)) | Value::String(Sequence(owner)) => {
             let inner = owner.with_mut(|value| Ok(std::mem::replace(value, Value::Released)))?;
             release(&inner)?;
@@ -179,6 +181,7 @@ impl EvalState<'_> {
             .map(|(index, expr)| self.value(expr, !op.reads_operand(index)))
             .collect::<Result<Vec<_>, _>>()?;
         let result = match (op, values.as_slice()) {
+            (Library(op), _) => return Ok(self.library(op, values)?),
             (CloneValue, [value]) => clone_value(value)?,
             (Equal, [a, b]) => Value::Bool(equal_value(a, b)?),
             (Array(_), _) => Value::Array(values),
@@ -219,7 +222,14 @@ impl EvalState<'_> {
                     })
                     .clone(),
             ),
-            (Len, [value]) => Value::Usize(view(value.clone())?.len as u64),
+            (Len, [value]) => match value {
+                Value::Table(table) => Value::Usize(table.len() as u64),
+                Value::Ref(reference) => match reference.read()? {
+                    Value::Table(table) => Value::Usize(table.len() as u64),
+                    _ => Value::Usize(view(value.clone())?.len as u64),
+                },
+                _ => Value::Usize(view(value.clone())?.len as u64),
+            },
             (
                 View {
                     mutable,
@@ -301,6 +311,10 @@ fn clone_value(value: &Value) -> Result<Value, EvalError> {
         Value::Array(values) => Value::Array(children(values)?),
         Value::Tuple(values) => Value::Tuple(children(values)?),
         Value::Boxed(owner) => Value::Boxed(Reference::root(slot(owner.with(clone_value)?))),
+        Value::Shared(kind, owner) => {
+            owner.retain()?;
+            Value::Shared(*kind, owner.clone())
+        }
         Value::Vec(element, sequence) => Value::Vec(
             element.clone(),
             Sequence(Reference::root(slot(sequence.0.with(clone_value)?))),
@@ -325,7 +339,7 @@ fn equal_values(a: &[Value], b: &[Value]) -> Result<bool, EvalError> {
     Ok(true)
 }
 
-fn equal_value(a: &Value, b: &Value) -> Result<bool, EvalError> {
+pub(super) fn equal_value(a: &Value, b: &Value) -> Result<bool, EvalError> {
     match (a, b) {
         (Value::Float(a), Value::Float(b)) => Ok(a.as_f64() == b.as_f64()),
         (Value::Struct(_, a), Value::Struct(_, b)) => {

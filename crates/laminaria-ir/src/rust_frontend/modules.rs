@@ -44,6 +44,127 @@ struct Binding {
     access: Access,
 }
 
+const LIBRARY_MODULES: &[(&str, &[&str])] = &[
+    ("collections", &["BTreeMap", "HashMap", "HashSet"]),
+    (
+        "sync",
+        &[
+            "Arc",
+            "Mutex",
+            "RwLock",
+            "MutexGuard",
+            "RwLockReadGuard",
+            "RwLockWriteGuard",
+        ],
+    ),
+    (
+        "cmp",
+        &[
+            "Ordering",
+            "min",
+            "max",
+            "Ord",
+            "PartialOrd",
+            "Eq",
+            "PartialEq",
+        ],
+    ),
+    ("mem", &["swap", "replace"]),
+    ("hash", &["Hash"]),
+    ("vec", &["Vec"]),
+    ("string", &["String"]),
+    ("boxed", &["Box"]),
+];
+const LIBRARY: &str = "$lib";
+
+fn library_children(target: &str) -> Option<Vec<(&'static str, String)>> {
+    if target == LIBRARY {
+        return Some(
+            LIBRARY_MODULES
+                .iter()
+                .map(|(name, _)| (*name, qualify(LIBRARY, name)))
+                .collect(),
+        );
+    }
+    let module = target.strip_prefix("$lib::")?;
+    if module == "cmp::Ordering" {
+        return Some(
+            ["Less", "Equal", "Greater"]
+                .into_iter()
+                .map(|name| (name, qualify(target, name)))
+                .collect(),
+        );
+    }
+    LIBRARY_MODULES
+        .iter()
+        .find(|(name, _)| *name == module)
+        .map(|(_, items)| {
+            items
+                .iter()
+                .map(|name| (*name, qualify(target, name)))
+                .collect()
+        })
+}
+
+fn library_path(target: &str, tail: &str) -> Option<String> {
+    let mut target = target.to_owned();
+    for name in tail.split("::").filter(|part| !part.is_empty()) {
+        target = library_children(&target)?
+            .into_iter()
+            .find(|(child, _)| *child == name)?
+            .1;
+    }
+    Some(target)
+}
+
+fn library_root(name: &str) -> bool {
+    matches!(name, "std" | "core" | "alloc")
+}
+
+pub(super) fn flat_library_path(uses: &BTreeMap<String, String>, path: &str) -> Option<String> {
+    let (head, tail) = split(path);
+    let root = uses
+        .get(head)
+        .map(String::as_str)
+        .or_else(|| library_root(head).then_some(LIBRARY))?;
+    library_path(root, tail)
+}
+
+pub(super) fn flat_library_uses(items: &[(&str, &syn::ItemUse)]) -> BTreeMap<String, String> {
+    let mut uses = BTreeMap::new();
+    let mut leaves = Vec::new();
+    for (_, item) in items {
+        flatten(&item.tree, "", &mut leaves);
+    }
+    loop {
+        let mut changed = false;
+        leaves.retain(|(path, alias)| {
+            let Some(target) = flat_library_path(&uses, path) else {
+                return true;
+            };
+            if let Some(alias) = alias {
+                uses.insert(alias.clone(), target);
+            } else if let Some(children) = library_children(&target) {
+                uses.extend(children.into_iter().map(|(name, path)| (name.into(), path)));
+            }
+            changed = true;
+            false
+        });
+        if !changed {
+            return uses;
+        }
+    }
+}
+
+pub(super) fn only_library_import(item: &syn::ItemUse, uses: &BTreeMap<String, String>) -> bool {
+    let mut leaves = Vec::new();
+    flatten(&item.tree, "", &mut leaves);
+    !leaves.is_empty()
+        && leaves
+            .iter()
+            .all(|(path, _)| flat_library_path(uses, path).is_some())
+}
+
 pub(super) fn qualify(module: &str, item: &str) -> String {
     if item.is_empty() {
         module.into()
@@ -399,6 +520,11 @@ impl ModuleScopes {
             }
             _ => match self.dependencies.get(head) {
                 Some(dep) => (dep.clone(), tail),
+                None if library_root(head)
+                    && (tail.is_empty() || library_path(LIBRARY, split(tail).0).is_some()) =>
+                {
+                    (LIBRARY.into(), tail)
+                }
                 None => {
                     return Err(vec![unsupported_shape(
                         format!("unknown name '{path}' in module '{module}'"),
@@ -415,7 +541,12 @@ impl ModuleScopes {
             .unwrap_or(Access::Public);
         for segment in rest.split("::").filter(|segment| !segment.is_empty()) {
             let next = qualify(&target, segment);
-            if let Some(local) = self.local(unit, &target) {
+            if target == LIBRARY || target.starts_with("$lib::") {
+                if let Some(resolved) = library_path(&target, segment) {
+                    target = resolved;
+                    continue;
+                }
+            } else if let Some(local) = self.local(unit, &target) {
                 if !self.modules.contains(local) && !local.is_empty() {
                     target = next;
                     continue;
@@ -458,7 +589,13 @@ impl ModuleScopes {
     }
 
     pub fn is_module(&self, unit: &str, imports: &ExternalNames, target: &str) -> bool {
-        if let Some(local) = self.local(unit, target) {
+        if target == LIBRARY
+            || LIBRARY_MODULES
+                .iter()
+                .any(|(name, _)| qualify(LIBRARY, name) == target)
+        {
+            true
+        } else if let Some(local) = self.local(unit, target) {
             local.is_empty() || self.modules.contains(local)
         } else {
             self.dependencies.values().any(|dep| dep == target)
@@ -476,7 +613,12 @@ impl ModuleScopes {
     ) -> Vec<(String, String)> {
         let permits =
             |access: &Access| access.allows(module) && access.permits_reexport(visibility);
-        if let Some(local) = self.local(unit, target) {
+        if let Some(children) = library_children(target) {
+            children
+                .into_iter()
+                .map(|(name, id)| (name.into(), id))
+                .collect()
+        } else if let Some(local) = self.local(unit, target) {
             self.access
                 .iter()
                 .filter(|(path, access)| parent(path) == local && permits(access))
@@ -546,6 +688,7 @@ impl ModuleScopes {
                 let module = self.is_module(unit, imports, target);
                 if let Some(alias) = &import.alias {
                     let exists = module
+                        || target.starts_with("$lib::")
                         || self.local(unit, target).map_or_else(
                             || imports.exports.values().any(|id| id == target),
                             |id| self.access.contains_key(id),
@@ -564,7 +707,7 @@ impl ModuleScopes {
                     }
                     changed |= self.bind(alias, binding.target, &import, false)?;
                 } else {
-                    if !module {
+                    if !module && target != "$lib::cmp::Ordering" {
                         return Err(vec![unsupported_shape(
                             "glob requires a module",
                             import.span,

@@ -11,6 +11,7 @@ use crate::types::{
 use crate::validate::validate_module;
 
 mod collections;
+mod library;
 use collections::Runtime;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -237,6 +238,9 @@ fn llvm_type(ty: &ValueType) -> String {
         ValueType::Str => "{ i8*, i64 }".into(),
         ValueType::Vec(inner) => format!("{{ {}*, i64, i64 }}", llvm_type(inner)),
         ValueType::String => "{ i8*, i64, i64 }".into(),
+        ValueType::Ordering => "{ i32, {}, {}, {} }".into(),
+        ValueType::Table(..) => llvm_type(&ValueType::Vec(Box::new(ty.table_entry()))),
+        ValueType::Shared(_, inner) => format!("{}*", llvm_type(&library::shared_header(inner))),
         ValueType::Tuple(fields) => format!(
             "{{ {} }}",
             fields.iter().map(llvm_type).collect::<Vec<_>>().join(", ")
@@ -645,7 +649,7 @@ impl Function<'_> {
                 local, value, body, ..
             } => {
                 let depth = self.cleanups.len();
-                let value = self.expr(value);
+                let value = self.initializer(value, depth);
                 let previous = self.bind(*local, value);
                 let result = self.expr(body);
                 self.cleanup_to(depth);
@@ -1085,6 +1089,15 @@ impl Function<'_> {
         flag
     }
 
+    fn initializer(&mut self, expr: &Expr, depth: usize) -> Operand {
+        let value = self.expr(expr);
+        if !self.layouts.contains_borrow(&value.ty) {
+            self.cleanup_to(depth);
+            self.cleanups.truncate(depth);
+        }
+        value
+    }
+
     fn branches(
         &mut self,
         cond: &Expr,
@@ -1154,7 +1167,7 @@ impl Function<'_> {
                 local, value, body, ..
             } => {
                 let depth = self.cleanups.len();
-                let value = self.expr(value);
+                let value = self.initializer(value, depth);
                 let previous = self.bind(*local, value);
                 self.stmt(body, continuation);
                 self.cleanups.truncate(depth);

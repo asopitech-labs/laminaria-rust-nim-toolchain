@@ -3917,3 +3917,246 @@ fn llvm_ir_backend_step_24b_associated_items_share_one_workspace_instantiation()
     );
     fixture.assert_calls(0, 0);
 }
+
+#[test]
+fn llvm_ir_backend_step_24c_collections_and_body_only_relink() {
+    if run_with_native_tools_only("llvm_ir_backend_step_24c_collections_and_body_only_relink") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        use std::collections::{BTreeMap, HashMap, HashSet};
+        use core::{cmp::{min, max as upper, Ordering}, mem::{swap, replace as take}};
+        use alloc::vec::Vec;
+        use alloc::string::String;
+        pub use alloc::collections::BTreeMap as Tree;
+
+        #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct Key { pub group: i64, pub name: String }
+
+        pub fn get(map: &BTreeMap<Key, u32>, key: &Key) -> Option<&u32> {
+            map.get(key)
+        }
+
+        pub fn singleton() -> Tree<Key, u32> {
+            let mut map = Tree::new();
+            map.insert(Key { group: 3, name: String::from("mid") }, 2u32);
+            map
+        }
+
+        pub fn run() -> i32 {
+            let mut tree = std::collections::BTreeMap::<Key, u32>::new();
+            if !tree.is_empty() { return 101; }
+            let mut i = 8i64;
+            while i > 0 {
+                if tree.insert(Key { group: i, name: String::from("α") }, i as u32).is_some() {
+                    return 102;
+                }
+                i -= 1;
+            }
+            if !tree.contains_key(&Key { group: 1, name: String::from("α") }) { return 103; }
+            let key = Key { group: 5, name: String::from("α") };
+            if *get(&tree, &key).unwrap() != 5 { return 104; }
+            if tree.get(&Key { group: 5, name: String::from("β") }).is_some() { return 105; }
+            let old = tree.insert(Key { group: 5, name: String::from("α") }, 17).unwrap();
+            let removed = tree.remove(&key).unwrap();
+            if tree.remove(&key).is_some() { return 106; }
+            if tree.len() != 7 { return 106; }
+
+            let mut hash: HashMap<String, String> = HashMap::new();
+            if hash.insert(String::from("one"), String::from("old")).is_some() { return 107; }
+            hash.insert(String::from("two"), String::from("after"));
+            let text = hash.insert(String::from("one"), String::from("newer")).unwrap();
+            if !hash.contains_key(&String::from("one")) { return 108; }
+            if hash.get(&String::from("two")).unwrap().len() != 5 { return 109; }
+            let newer = hash.remove(&String::from("one")).unwrap();
+            if hash.len() != 1 { return 110; }
+            if hash.contains_key(&String::from("one")) { return 110; }
+
+            let mut bytes = Vec::new();
+            bytes.push(97u8);
+            bytes.push(98u8);
+            let mut set = HashSet::new();
+            let inserted = set.insert(bytes);
+            if !inserted { return 111; }
+            let mut a = Vec::<u8>::new();
+            a.push(97);
+            a.push(98);
+            if !set.contains(&a) { return 112; }
+            if set.is_empty() { return 112; }
+            if set.len() != 1 { return 112; }
+            let mut b = Vec::<u8>::new();
+            b.push(97);
+            b.push(98);
+            if set.insert(b) { return 113; }
+            if !set.remove(&a) { return 113; }
+            if set.remove(&a) { return 113; }
+            if !set.is_empty() { return 113; }
+
+            let mut x = min(-4, 12i32);
+            let mut y = upper(8, 3);
+            swap(&mut x, &mut y);
+            let saved = take(&mut y, std::cmp::max(1, 2));
+            let ord = match x.cmp(&y) {
+                Ordering::Less => 40,
+                Ordering::Equal => 50,
+                Ordering::Greater => 3,
+            };
+            (old + removed) as i32 + text.len() as i32 + newer.len() as i32 + x + y + saved + ord
+        }
+        pub fn bonus() -> i32 { 1 }
+    "#;
+    let mid = r#"
+        use core::{Tree, Key};
+        pub fn run() -> i32 {
+            let map: Tree<Key, u32> = core::singleton();
+            let key = Key { group: 3, name: String::from("mid") };
+            let borrowed = core::get(&map, &key).unwrap();
+            core::run() + core::bonus() + (*borrowed as i32)
+        }
+    "#;
+    let app = "fn main() -> i32 { mid::run() }";
+    let units = [
+        ("core", &[][..], core),
+        ("mid", &["core"][..], mid),
+        ("app", &["mid"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 42);
+    assert_eq!(exit_code(&first.executable), 42);
+    fixture.assert_calls(3, 1);
+
+    let changed = core.replace("bonus() -> i32 { 1 }", "bonus() -> i32 { 2 }");
+    write_workspace_file(&fixture.root, "core/src/lib.rs", &changed);
+    let rebuilt = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(rebuilt.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(rebuilt.llvm_invocations, 0);
+    assert!(rebuilt.relinked);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 43);
+    assert_eq!(exit_code(&rebuilt.executable), 43);
+    fixture.assert_calls(1, 1);
+}
+
+#[test]
+fn llvm_ir_backend_step_24c_sync_owns_one_generic_instance() {
+    if run_with_native_tools_only("llvm_ir_backend_step_24c_sync_owns_one_generic_instance") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        use std::{collections::BTreeMap, sync::{Arc, Mutex, RwLock}};
+        pub fn update<K: Ord, T>(
+            shared: Arc<Mutex<BTreeMap<K, u64>>>, counter: &RwLock<u64>, key: K, delta: u64,
+            state: &RwLock<T>, value: T,
+        ) -> (u64, T) {
+            let mut guard = shared.lock().unwrap();
+            let previous = match guard.get(&key) { Some(value) => *value, None => 0 };
+            guard.insert(key, previous + delta);
+            drop(guard);
+            {
+                let mut writer = counter.write().unwrap();
+                *writer += delta;
+            }
+            let reader = counter.read().unwrap();
+            let concurrent_reader = counter.read().unwrap();
+            let mut writer = state.write().unwrap();
+            let old = std::mem::replace(&mut *writer, value);
+            (previous + *reader + *concurrent_reader, old)
+        }
+    "#;
+    let left = r#"
+        use alloc::sync::Arc as Shared;
+        use std::{collections::BTreeMap as Tree, sync::{Mutex, RwLock}};
+        pub fn run() -> u64 {
+            let map = Shared::new(Mutex::new(Tree::<u64, u64>::new()));
+            let counter = RwLock::new(1u64);
+            let state = RwLock::new(String::new());
+            let (first, _) = core::update(Shared::clone(&map), &counter, 9u64, 2, &state, String::from("a"));
+            let (second, _) = core::update(map.clone(), &counter, 9u64, 3, &state, String::from("b"));
+            let final_map = map.lock().unwrap();
+            first + second + *final_map.get(&9).unwrap()
+        }
+    "#;
+    let right = r#"
+        use std::sync::{Arc, Mutex};
+        use alloc::{collections::BTreeMap, sync::RwLock};
+        pub fn run() -> u64 {
+            let map = Arc::new(Mutex::new(BTreeMap::<u64, u64>::new()));
+            let counter = std::sync::RwLock::new(4u64);
+            let unrelated: RwLock<String> = RwLock::new(String::from("old"));
+            let (first, text) = core::update::<u64, String>(map, &counter, 7, 1, &unrelated, String::from("newer"));
+            let reader = unrelated.read().unwrap();
+            let arc = Arc::new(6u64);
+            let copy = arc.clone();
+            drop(arc);
+            let scratch = RwLock::new(1u64);
+            let before = *scratch.read().unwrap();
+            *scratch.write().unwrap() = before + 1;
+            if *scratch.read().unwrap() != 2 { return 100; }
+            first + text.len() as u64 + reader.len() as u64 + *copy
+        }
+    "#;
+    let app = "fn main() -> i32 { (left::run() + right::run()) as i32 }";
+    let units = [
+        ("core", &[][..], core),
+        ("left", &["core"][..], left),
+        ("right", &["core"][..], right),
+        ("app", &["left", "right"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let result = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 49);
+    assert_eq!(exit_code(&result.executable), 49);
+    assert_eq!(result.llvm_invocations, 1);
+    assert_eq!(result.instantiations.len(), 1);
+    let shared = result
+        .instantiations
+        .keys()
+        .filter(|key| key.declaration_id == "core::update")
+        .collect::<Vec<_>>();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].type_arguments, ["u64", "String"]);
+    fixture.assert_calls(5, 1);
+}
+
+#[test]
+fn llvm_ir_backend_step_24c_rejects_wrong_key_and_read_guard_write_before_codegen() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_24c_rejects_wrong_key_and_read_guard_write_before_codegen",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let manifest = fixture.root.join("Cargo.toml");
+    for (broken, diagnostic) in [
+        (
+            "let mut map = std::collections::HashMap::<u64, u32>::new(); map.insert(1i64, 0);",
+            "expected U64, got I64",
+        ),
+        (
+            "let mut guard = std::sync::RwLock::new(1u64).read().unwrap(); *guard = 2;",
+            "expected a mutable place",
+        ),
+    ] {
+        let core = format!("pub fn run() -> i32 {{ {broken} 0 }}");
+        write_rust_workspace_fixture(
+            &fixture,
+            &[
+                ("core", &[], &core),
+                ("app", &["core"], "fn main() -> i32 { core::run() }"),
+            ],
+        );
+        let error = handoff
+            .build_rust_workspace(&manifest, "app")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(diagnostic), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}

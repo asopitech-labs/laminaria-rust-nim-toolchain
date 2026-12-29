@@ -1,0 +1,650 @@
+use super::collections::{byte_pointer, usize_operand};
+use super::*;
+use crate::types::{LibraryOp, SharedKind, TableKind, TableOp, TABLE_HASH_FACTOR, TABLE_HASH_SEED};
+
+pub(super) fn shared_header(inner: &ValueType) -> ValueType {
+    ValueType::Tuple(vec![ValueType::Usize, ValueType::Isize, inner.clone()])
+}
+
+fn i32_operand(value: i32) -> Operand {
+    Operand::new(ValueType::I32, value.to_string())
+}
+
+impl Function<'_> {
+    pub(super) fn library(&mut self, op: &LibraryOp, values: Vec<Operand>) -> Operand {
+        use LibraryOp::*;
+        match op {
+            TableNew(ty) => Operand::new(ty.clone(), "zeroinitializer"),
+            Table(op) => self.table(*op, &values),
+            SharedNew(kind) => self.new_shared(*kind, values[0].clone()),
+            Lock(guard, inner) => self.lock_shared(*guard, inner, values[0].clone()),
+            Compare => {
+                let order = self.compare(values[0].clone(), values[1].clone());
+                let tag = self.instruction(ValueType::I32, format!("add {}, 1", order.typed()));
+                self.instruction(
+                    ValueType::Ordering,
+                    format!(
+                        "insertvalue {} zeroinitializer, {}, 0",
+                        llvm_type(&ValueType::Ordering),
+                        tag.typed()
+                    ),
+                )
+            }
+            MinMax { max } => self.min_max(*max, values[0].clone(), values[1].clone()),
+            Swap => {
+                let first = self.load(values[0].clone());
+                let second = self.load(values[1].clone());
+                self.store(&values[0], &second);
+                self.store(&values[1], &first);
+                Operand::unit()
+            }
+            Replace => {
+                let old = self.load(values[0].clone());
+                self.store(&values[0], &values[1]);
+                old
+            }
+            Unwrap => {
+                let value = &values[0];
+                let tag = self.extract(value, 0, ValueType::I32);
+                let invalid = self.cmp("ne", &tag, &i32_operand(0));
+                self.guard(invalid);
+                let ty = self.layouts.variants(&value.ty).unwrap()[0].payload[0].clone();
+                self.variant_field(value, 0, 0, ty)
+            }
+            IsSuccess(success) => {
+                let tag = self.extract(&values[0], 0, ValueType::I32);
+                self.cmp(if *success { "eq" } else { "ne" }, &tag, &i32_operand(0))
+            }
+        }
+    }
+
+    pub(super) fn table_storage(&mut self, value: Operand) -> (Operand, Operand) {
+        let value = if matches!(value.ty, ValueType::Ref { .. }) {
+            self.load(value)
+        } else {
+            value
+        };
+        self.storage(Operand::new(
+            ValueType::Vec(Box::new(value.ty.table_entry())),
+            value.value,
+        ))
+    }
+
+    /// Lower bound over the ordered keys or fingerprints, followed by
+    /// an equality scan within a single fingerprint's collision range.
+    fn table_lookup(
+        &mut self,
+        data: &Operand,
+        len: &Operand,
+        key: &Operand,
+        hash: Option<&Operand>,
+    ) -> (Operand, Operand) {
+        let low = self.slot(usize_operand(0));
+        let high = self.slot(len.clone());
+        let id = self.fresh();
+        let head = format!("table_bound{id}");
+        let check = format!("table_check{id}");
+        let scan = format!("table_scan{id}");
+        let probe = format!("table_probe{id}");
+        let candidate = format!("table_candidate{id}");
+        let advance = format!("table_next{id}");
+        let done = format!("table_end{id}");
+        self.jump(&head);
+        self.label(&head);
+        let lo = self.load(low.clone());
+        let hi = self.load(high.clone());
+        let more = self.cmp("ult", &lo, &hi);
+        self.branch_if(&more, &check, &scan);
+        self.label(&check);
+        let width = self.sub(&hi, &lo);
+        let half = self.instruction(ValueType::Usize, format!("lshr {}, 1", width.typed()));
+        let mid = self.instruction(
+            ValueType::Usize,
+            format!("add {}, {}", lo.typed(), half.value),
+        );
+        let entry = self.pointer_offset(data, &mid);
+        let less = if let Some(hash) = hash {
+            let stored = self.tuple_pointer(entry, 2);
+            let stored = self.load(stored);
+            self.cmp("ult", &stored, hash)
+        } else {
+            let stored = self.tuple_pointer(entry, 0);
+            let stored = self.load(stored);
+            let order = self.compare(stored, key.clone());
+            self.cmp("slt", &order, &i32_operand(0))
+        };
+        let next = self.instruction(ValueType::Usize, format!("add {}, 1", mid.typed()));
+        let lo = self.select(&less, &next, &lo);
+        let hi = self.select(&less, &hi, &mid);
+        self.store(&low, &lo);
+        self.store(&high, &hi);
+        self.jump(&head);
+
+        self.label(&scan);
+        let at = self.load(low.clone());
+        let within = self.cmp("ult", &at, len);
+        self.branch_if(&within, &probe, &done);
+        self.label(&probe);
+        let entry = self.pointer_offset(data, &at);
+        if let Some(hash) = hash {
+            let stored_hash = self.tuple_pointer(entry.clone(), 2);
+            let stored_hash = self.load(stored_hash);
+            let same_hash = self.cmp("eq", &stored_hash, hash);
+            self.branch_if(&same_hash, &candidate, &done);
+            self.label(&candidate);
+        }
+        let stored = self.tuple_pointer(entry, 0);
+        let stored = self.load(stored);
+        let equal = self.equal_value(stored, key.clone());
+        let found = format!("table_match{id}");
+        if hash.is_some() {
+            self.branch_if(&equal, &found, &advance);
+            self.label(&advance);
+            let next = self.instruction(ValueType::Usize, format!("add {}, 1", at.typed()));
+            self.store(&low, &next);
+            self.jump(&scan);
+        } else {
+            self.branch_if(&equal, &found, &done);
+        }
+        let join = format!("table_lookup_join{id}");
+        self.label(&found);
+        self.jump(&join);
+        self.label(&done);
+        self.jump(&join);
+        self.label(&join);
+        let hit = self.instruction(
+            ValueType::Bool,
+            format!("phi i1 [true, %{found}], [false, %{done}]"),
+        );
+        (self.load(low), hit)
+    }
+
+    fn move_entries(
+        &mut self,
+        data: &Operand,
+        later: &Operand,
+        earlier: &Operand,
+        count: &Operand,
+        right: bool,
+    ) {
+        let target = self.pointer_offset(data, if right { later } else { earlier });
+        let source = self.pointer_offset(data, if right { earlier } else { later });
+        let target = self.pointer_cast(target, byte_pointer());
+        let source = self.pointer_cast(source, byte_pointer());
+        let end = self.pointer_offset(&Operand::new(data.ty.clone(), "null"), count);
+        let size = self.instruction(ValueType::Usize, format!("ptrtoint {} to i64", end.typed()));
+        self.runtime.memmove = true;
+        writeln!(
+            self.output,
+            "  call i8* @memmove({}, {}, {})",
+            target.typed(),
+            source.typed(),
+            size.typed()
+        )
+        .unwrap();
+    }
+
+    fn table(&mut self, op: TableOp, args: &[Operand]) -> Operand {
+        let owner = &args[0];
+        let state = self.load(owner.clone());
+        let ValueType::Table(kind, key_ty, item_ty) = state.ty.clone() else {
+            unreachable!()
+        };
+        let set = matches!(kind, TableKind::HashSet);
+        let entry_ty = state.ty.table_entry();
+        let data = self.extract(&state, 0, ValueType::reference(entry_ty.clone(), true));
+        let len = self.extract(&state, 1, ValueType::Usize);
+        let key = if op == TableOp::Insert {
+            args[1].clone()
+        } else {
+            self.load(args[1].clone())
+        };
+        debug_assert_eq!(key.ty, *key_ty);
+        let hash = (kind != TableKind::BTreeMap).then(|| {
+            self.hash_value(
+                key.clone(),
+                Operand::new(ValueType::U64, TABLE_HASH_SEED.to_string()),
+            )
+        });
+        let (index, found) = self.table_lookup(&data, &len, &key, hash.as_ref());
+        if op == TableOp::Contains {
+            return found;
+        }
+        let item = args.get(2).cloned().unwrap_or_else(Operand::unit);
+        let payload = if op == TableOp::Get {
+            ValueType::reference((*item_ty).clone(), false)
+        } else {
+            (*item_ty).clone()
+        };
+        let result = if set {
+            ValueType::Bool
+        } else {
+            ValueType::option(payload.clone())
+        };
+        let slot = self.allocate(&result);
+        let id = self.fresh();
+        let present = format!("table_present{id}");
+        let absent = format!("table_absent{id}");
+        let done = format!("table_done{id}");
+        self.branch_if(&found, &present, &absent);
+        self.label(&present);
+        let entry = self.pointer_offset(&data, &index);
+        let value_place = self.tuple_pointer(entry.clone(), 1);
+        let previous = match op {
+            TableOp::Get => Operand::new(payload, value_place.value),
+            TableOp::Insert => {
+                let previous = self.load(value_place.clone());
+                self.store(&value_place, &item);
+                self.drop_value(key.clone());
+                previous
+            }
+            TableOp::Remove => {
+                let previous = self.load(value_place);
+                let dropped_key = self.tuple_pointer(entry, 0);
+                let dropped_key = self.load(dropped_key);
+                self.drop_value(dropped_key);
+                let next = self.instruction(ValueType::Usize, format!("add {}, 1", index.typed()));
+                let remaining = self.sub(&len, &next);
+                self.move_entries(&data, &next, &index, &remaining, false);
+                let new_len = self.sub(&len, &usize_operand(1));
+                let updated = self.instruction(
+                    state.ty.clone(),
+                    format!("insertvalue {}, {}, 1", state.typed(), new_len.typed()),
+                );
+                self.store(owner, &updated);
+                previous
+            }
+            TableOp::Contains => unreachable!(),
+        };
+        let hit = if set {
+            Operand::new(
+                ValueType::Bool,
+                if op == TableOp::Insert {
+                    "false"
+                } else {
+                    "true"
+                },
+            )
+        } else {
+            self.variant(result.clone(), 0, &[previous])
+        };
+        self.store(&slot, &hit);
+        self.jump(&done);
+        self.label(&absent);
+        if op == TableOp::Insert {
+            let needed = self.instruction(ValueType::Usize, format!("add {}, 1", len.typed()));
+            let overflow = self.cmp("ult", &needed, &len);
+            self.guard(overflow);
+            let cap = self.extract(&state, 2, ValueType::Usize);
+            let (data, cap) = self.reserve(&data, &cap, &needed);
+            let next = self.instruction(ValueType::Usize, format!("add {}, 1", index.typed()));
+            let remaining = self.sub(&len, &index);
+            self.move_entries(&data, &next, &index, &remaining, true);
+            let place = self.pointer_offset(&data, &index);
+            let mut fields = vec![key, item];
+            fields.extend(hash);
+            let entry = self.aggregate(entry_ty, &fields);
+            self.store(&place, &entry);
+            let updated = self.aggregate(state.ty, &[data, needed, cap]);
+            self.store(owner, &updated);
+        }
+        let miss = if set {
+            Operand::new(
+                ValueType::Bool,
+                if op == TableOp::Insert {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+        } else {
+            self.variant(result, 1, &[])
+        };
+        self.store(&slot, &miss);
+        self.jump(&done);
+        self.label(&done);
+        self.load(slot)
+    }
+
+    fn new_shared(&mut self, kind: SharedKind, value: Operand) -> Operand {
+        let inner = value.ty.clone();
+        let header = self.aggregate(
+            shared_header(&inner),
+            &[usize_operand(1), Operand::new(ValueType::Isize, "0"), value],
+        );
+        let owner = self.box_new(header);
+        Operand::new(ValueType::Shared(kind, Box::new(inner)), owner.value)
+    }
+
+    fn shared_pointer(owner: &Operand) -> Operand {
+        let ValueType::Shared(_, inner) = &owner.ty else {
+            unreachable!()
+        };
+        Operand::new(
+            ValueType::reference(shared_header(inner), true),
+            &owner.value,
+        )
+    }
+
+    pub(super) fn retain_shared(&mut self, owner: &Operand) {
+        self.nonnull(owner);
+        let count = self.tuple_pointer(Self::shared_pointer(owner), 0);
+        let previous = self.instruction(
+            ValueType::Usize,
+            format!("atomicrmw add {}, i64 1 monotonic", count.typed()),
+        );
+        let overflow = self.cmp("uge", &previous, &usize_operand(isize::MAX as usize));
+        self.guard(overflow);
+    }
+
+    fn lock_shared(&mut self, guard: SharedKind, inner: &ValueType, receiver: Operand) -> Operand {
+        let owner = self.load(receiver);
+        self.nonnull(&owner);
+        let lock = self.tuple_pointer(Self::shared_pointer(&owner), 1);
+        let id = self.fresh();
+        let retry = format!("lock_retry{id}");
+        let attempt = format!("lock_try{id}");
+        let acquired = format!("lock_held{id}");
+        self.jump(&retry);
+        self.label(&retry);
+        let state = self.instruction(
+            ValueType::Isize,
+            format!("load atomic i64, {} monotonic, align 8", lock.typed()),
+        );
+        let read = guard == SharedKind::ReadGuard;
+        let ready = if read {
+            self.cmp(
+                "ult",
+                &state,
+                &Operand::new(ValueType::Isize, isize::MAX.to_string()),
+            )
+        } else {
+            self.cmp("eq", &state, &Operand::new(ValueType::Isize, "0"))
+        };
+        self.branch_if(&ready, &attempt, &retry);
+        self.label(&attempt);
+        let next = if read {
+            self.instruction(ValueType::Isize, format!("add {}, 1", state.typed()))
+        } else {
+            Operand::new(ValueType::Isize, "-1")
+        };
+        let exchange = self.instruction(
+            ValueType::Tuple(vec![ValueType::Isize, ValueType::Bool]),
+            format!(
+                "cmpxchg {}, {}, {} acquire monotonic",
+                lock.typed(),
+                state.typed(),
+                next.typed()
+            ),
+        );
+        let success = self.extract(&exchange, 1, ValueType::Bool);
+        self.branch_if(&success, &acquired, &retry);
+        self.label(&acquired);
+        self.retain_shared(&owner);
+        let ty = ValueType::Shared(guard, Box::new(inner.clone()));
+        let result = ValueType::Result(Box::new(ty.clone()), Box::new(ValueType::Unit));
+        self.variant(result, 0, &[Operand::new(ty, owner.value)])
+    }
+
+    pub(super) fn drop_shared(&mut self, owner: Operand, kind: SharedKind) {
+        let id = self.fresh();
+        let active = format!("shared_active{id}");
+        let destroy = format!("shared_destroy{id}");
+        let done = format!("shared_done{id}");
+        let live = self.instruction(ValueType::Bool, format!("icmp ne {}, null", owner.typed()));
+        self.branch_if(&live, &active, &done);
+        self.label(&active);
+        let header = Self::shared_pointer(&owner);
+        if kind.lock_owner().is_some() {
+            let lock = self.tuple_pointer(header.clone(), 1);
+            if kind == SharedKind::ReadGuard {
+                self.instruction(
+                    ValueType::Isize,
+                    format!("atomicrmw sub {}, i64 1 release", lock.typed()),
+                );
+            } else {
+                writeln!(
+                    self.output,
+                    "  store atomic i64 0, {} release, align 8",
+                    lock.typed()
+                )
+                .unwrap();
+            }
+        }
+        let count = self.tuple_pointer(header.clone(), 0);
+        let previous = self.instruction(
+            ValueType::Usize,
+            format!("atomicrmw sub {}, i64 1 acq_rel", count.typed()),
+        );
+        let last = self.cmp("eq", &previous, &usize_operand(1));
+        self.branch_if(&last, &destroy, &done);
+        self.label(&destroy);
+        let payload = self.tuple_pointer(header.clone(), 2);
+        if self.layouts.needs_drop(payload.ty.referent()) {
+            let value = self.load(payload);
+            self.drop_value(value);
+        }
+        self.free(header);
+        self.jump(&done);
+        self.label(&done);
+    }
+
+    fn hash_mix(&mut self, hash: Operand, bits: &Operand) -> Operand {
+        let combined = self.instruction(
+            ValueType::U64,
+            format!("xor {}, {}", hash.typed(), bits.value),
+        );
+        self.instruction(
+            ValueType::U64,
+            format!("mul {}, {TABLE_HASH_FACTOR}", combined.typed()),
+        )
+    }
+
+    fn hash_value(&mut self, value: Operand, mut hash: Operand) -> Operand {
+        match value.ty.clone() {
+            ValueType::Unit => hash,
+            ValueType::Ref { .. } | ValueType::Boxed(_) => {
+                let ptr = Operand::new(
+                    ValueType::reference(value.ty.deref_target().unwrap().0.clone(), false),
+                    value.value,
+                );
+                let value = self.load(ptr);
+                self.hash_value(value, hash)
+            }
+            ValueType::Array(..)
+            | ValueType::Vec(_)
+            | ValueType::String
+            | ValueType::Slice(..)
+            | ValueType::Str => {
+                let (data, len) = self.storage(value);
+                let hash = self.hash_mix(hash, &len);
+                let state = self.slot(hash);
+                self.each(&len, |this, index| {
+                    let ptr = this.pointer_offset(&data, &index);
+                    let item = this.load(ptr);
+                    let hash = this.load(state.clone());
+                    let hash = this.hash_value(item, hash);
+                    this.store(&state, &hash);
+                });
+                self.load(state)
+            }
+            ty @ (ValueType::Struct(_) | ValueType::Tuple(_)) => {
+                for (index, ty) in self.aggregate_fields(&ty).into_iter().enumerate() {
+                    let field = self.extract(&value, index, ty);
+                    hash = self.hash_value(field, hash);
+                }
+                hash
+            }
+            ty @ (ValueType::Enum(_)
+            | ValueType::Option(_)
+            | ValueType::Result(..)
+            | ValueType::Ordering) => {
+                let tag = self.extract(&value, 0, ValueType::I32);
+                hash = self.hash_value(tag.clone(), hash);
+                let state = self.slot(hash.clone());
+                self.each_variant(&ty, &tag, |this, index, fields| {
+                    let mut hash = hash.clone();
+                    for (field, ty) in fields.iter().enumerate() {
+                        let value = this.variant_field(&value, index, field, ty.clone());
+                        hash = this.hash_value(value, hash);
+                    }
+                    this.store(&state, &hash);
+                });
+                self.load(state)
+            }
+            ValueType::I128 | ValueType::U128 => {
+                let low =
+                    self.instruction(ValueType::U64, format!("trunc {} to i64", value.typed()));
+                hash = self.hash_mix(hash, &low);
+                let high =
+                    self.instruction(value.ty.clone(), format!("lshr {}, 64", value.typed()));
+                let high =
+                    self.instruction(ValueType::U64, format!("trunc {} to i64", high.typed()));
+                self.hash_mix(hash, &high)
+            }
+            _ => {
+                let bits = if llvm_type(&value.ty) == "i64" {
+                    value
+                } else {
+                    self.instruction(ValueType::U64, format!("zext {} to i64", value.typed()))
+                };
+                self.hash_mix(hash, &bits)
+            }
+        }
+    }
+
+    fn select(&mut self, condition: &Operand, yes: &Operand, no: &Operand) -> Operand {
+        self.instruction(
+            yes.ty.clone(),
+            format!(
+                "select {}, {}, {}",
+                condition.typed(),
+                yes.typed(),
+                no.typed()
+            ),
+        )
+    }
+
+    fn min_max(&mut self, max: bool, a: Operand, b: Operand) -> Operand {
+        let comparison = self.compare(a.clone(), b.clone());
+        let take_a = self.cmp(
+            if max { "sgt" } else { "sle" },
+            &comparison,
+            &i32_operand(0),
+        );
+        if self.layouts.needs_drop(&a.ty) {
+            let discarded = self.select(&take_a, &b, &a);
+            self.drop_value(discarded);
+        }
+        self.select(&take_a, &a, &b)
+    }
+
+    fn compare_scalars(&mut self, a: &Operand, b: &Operand, signed: bool) -> Operand {
+        let less = self.cmp(if signed { "slt" } else { "ult" }, a, b);
+        let greater = self.cmp(if signed { "sgt" } else { "ugt" }, a, b);
+        let nonnegative = self.select(&greater, &i32_operand(1), &i32_operand(0));
+        self.select(&less, &i32_operand(-1), &nonnegative)
+    }
+
+    fn compare_fields(&mut self, fields: impl IntoIterator<Item = (Operand, Operand)>) -> Operand {
+        let mut order = i32_operand(0);
+        for (a, b) in fields {
+            let next = self.compare(a, b);
+            let tied = self.cmp("eq", &order, &i32_operand(0));
+            order = self.select(&tied, &next, &order);
+        }
+        order
+    }
+
+    fn compare(&mut self, a: Operand, b: Operand) -> Operand {
+        match a.ty.clone() {
+            ValueType::Unit => i32_operand(0),
+            ValueType::Ref { .. } | ValueType::Boxed(_) => {
+                let a = self.load(Operand::new(
+                    ValueType::reference(a.ty.deref_target().unwrap().0.clone(), false),
+                    a.value,
+                ));
+                let b = self.load(Operand::new(
+                    ValueType::reference(b.ty.deref_target().unwrap().0.clone(), false),
+                    b.value,
+                ));
+                self.compare(a, b)
+            }
+            ValueType::Array(..)
+            | ValueType::Vec(_)
+            | ValueType::String
+            | ValueType::Slice(..)
+            | ValueType::Str => {
+                let (a, a_len) = self.storage(a);
+                let (b, b_len) = self.storage(b);
+                let shorter = self.cmp("ult", &a_len, &b_len);
+                let common = self.select(&shorter, &a_len, &b_len);
+                let order = self.slot(i32_operand(0));
+                self.each(&common, |this, index| {
+                    let left = this.pointer_offset(&a, &index);
+                    let right = this.pointer_offset(&b, &index);
+                    let left = this.load(left);
+                    let right = this.load(right);
+                    let next = this.compare(left, right);
+                    let previous = this.load(order.clone());
+                    let tied = this.cmp("eq", &previous, &i32_operand(0));
+                    let result = this.select(&tied, &next, &previous);
+                    this.store(&order, &result);
+                });
+                let order = self.load(order);
+                let tied = self.cmp("eq", &order, &i32_operand(0));
+                let by_length = self.compare_scalars(&a_len, &b_len, false);
+                self.select(&tied, &by_length, &order)
+            }
+            ty @ (ValueType::Struct(_) | ValueType::Tuple(_)) => {
+                let fields = self
+                    .aggregate_fields(&ty)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, ty)| {
+                        (
+                            self.extract(&a, index, ty.clone()),
+                            self.extract(&b, index, ty),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                self.compare_fields(fields)
+            }
+            ValueType::Ordering => {
+                let left = self.extract(&a, 0, ValueType::I32);
+                let right = self.extract(&b, 0, ValueType::I32);
+                self.compare_scalars(&left, &right, false)
+            }
+            ty @ (ValueType::Enum(_) | ValueType::Option(_) | ValueType::Result(..)) => {
+                let left = self.extract(&a, 0, ValueType::I32);
+                let right = self.extract(&b, 0, ValueType::I32);
+                let by_tag = self.compare_scalars(&left, &right, false);
+                let order = self.slot(by_tag);
+                let tied = self.cmp("eq", &left, &right);
+                let id = self.fresh();
+                let work = format!("compare_variant{id}");
+                let done = format!("compare_done{id}");
+                self.branch_if(&tied, &work, &done);
+                self.label(&work);
+                self.each_variant(&ty, &left, |this, index, fields| {
+                    let fields = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(field, ty)| {
+                            (
+                                this.variant_field(&a, index, field, ty.clone()),
+                                this.variant_field(&b, index, field, ty.clone()),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let compared = this.compare_fields(fields);
+                    this.store(&order, &compared);
+                });
+                self.jump(&done);
+                self.label(&done);
+                self.load(order)
+            }
+            _ => self.compare_scalars(&a, &b, a.ty.integer().is_some_and(|width| width.signed())),
+        }
+    }
+}

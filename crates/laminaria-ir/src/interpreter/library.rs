@@ -1,0 +1,423 @@
+use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use super::collections::{equal_value, release};
+use super::*;
+use crate::types::{
+    LibraryOp, SharedKind, TableKind, TableOp, TypeLayouts, TABLE_HASH_FACTOR, TABLE_HASH_SEED,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableValue {
+    pub(super) ty: ValueType,
+    entries: Rc<RefCell<Vec<Entry>>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+    hash: u64,
+    key: Value,
+    value: Reference,
+}
+
+impl TableValue {
+    pub(super) fn len(&self) -> usize {
+        self.entries.borrow().len()
+    }
+
+    pub(super) fn release(&self) -> Result<(), EvalError> {
+        for entry in self.entries.take() {
+            release(&entry.key)?;
+            release(&take(&entry.value)?)?;
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &self,
+        operation: TableOp,
+        args: &[Value],
+        layouts: &TypeLayouts,
+    ) -> Result<Value, EvalError> {
+        let ValueType::Table(kind, _, item) = &self.ty else {
+            unreachable!()
+        };
+        let set = *kind == TableKind::HashSet;
+        let key = match &args[0] {
+            Value::Ref(reference) => reference.read()?,
+            owned => owned.clone(),
+        };
+        let mut entries = self.entries.borrow_mut();
+        let ordered = *kind == TableKind::BTreeMap;
+        let hash = if ordered {
+            0
+        } else {
+            hash_value(&key, TABLE_HASH_SEED, layouts)?
+        };
+        let (mut index, mut end) = (0, entries.len());
+        while index < end {
+            let mid = index + (end - index) / 2;
+            let entry = &entries[mid];
+            let order = if ordered {
+                compare(&entry.key, &key, layouts)?
+            } else {
+                entry.hash.cmp(&hash)
+            };
+            if order == Ordering::Less {
+                index = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        let mut found = false;
+        while let Some(entry) = entries.get(index) {
+            if entry.hash != hash {
+                break;
+            }
+            found = equal_value(&entry.key, &key)?;
+            if found || ordered {
+                break;
+            }
+            index += 1;
+        }
+        let option = ValueType::Option(item.clone());
+        let absent = || Value::Prelude(option.clone(), 1, vec![]);
+        let present = |value| Value::Prelude(option.clone(), 0, vec![value]);
+        Ok(match operation {
+            TableOp::Contains => Value::Bool(found),
+            TableOp::Get => {
+                let ty = ValueType::option(ValueType::reference((**item).clone(), false));
+                let mut payload = Vec::new();
+                if found {
+                    let mut value = entries[index].value.clone();
+                    value.mutable = false;
+                    payload.push(Value::Ref(value));
+                }
+                Value::Prelude(ty, usize::from(!found), payload)
+            }
+            TableOp::Insert if found => {
+                release(&key)?;
+                if set {
+                    Value::Bool(false)
+                } else {
+                    present(replace(&entries[index].value, args[1].clone())?)
+                }
+            }
+            TableOp::Insert => {
+                entries.insert(
+                    index,
+                    Entry {
+                        hash,
+                        key,
+                        value: Reference::root(slot(args.get(1).cloned().unwrap_or(Value::Unit))),
+                    },
+                );
+                if set {
+                    Value::Bool(true)
+                } else {
+                    absent()
+                }
+            }
+            TableOp::Remove if found => {
+                let entry = entries.remove(index);
+                release(&entry.key)?;
+                let value = take(&entry.value)?;
+                if set {
+                    Value::Bool(true)
+                } else {
+                    present(value)
+                }
+            }
+            TableOp::Remove => {
+                if set {
+                    Value::Bool(false)
+                } else {
+                    absent()
+                }
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedValue {
+    pub(super) payload: Reference,
+    state: Rc<SharedState>,
+}
+
+#[derive(Debug)]
+struct SharedState {
+    owners: Cell<usize>,
+    lock: Cell<isize>,
+}
+
+impl PartialEq for SharedValue {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl Eq for SharedValue {}
+
+impl SharedValue {
+    fn new(value: Value) -> Self {
+        Self {
+            payload: Reference::root(slot(value)),
+            state: Rc::new(SharedState {
+                owners: Cell::new(1),
+                lock: Cell::new(0),
+            }),
+        }
+    }
+
+    pub(super) fn retain(&self) -> Result<(), EvalError> {
+        let owners = self
+            .state
+            .owners
+            .get()
+            .checked_add(1)
+            .ok_or(EvalError::InvalidValue("shared owner count overflow"))?;
+        self.state.owners.set(owners);
+        Ok(())
+    }
+
+    fn lock(&self, guard: SharedKind) -> Result<(), EvalError> {
+        let state = self.state.lock.get();
+        let next = if guard == SharedKind::ReadGuard && state >= 0 {
+            state.checked_add(1)
+        } else if state == 0 {
+            Some(-1)
+        } else {
+            None
+        }
+        .ok_or(EvalError::InvalidValue(
+            "lock would block the single-threaded interpreter",
+        ))?;
+        self.retain()?;
+        self.state.lock.set(next);
+        Ok(())
+    }
+
+    pub(super) fn release(&self, kind: SharedKind) -> Result<(), EvalError> {
+        if kind.lock_owner().is_some() {
+            if kind == SharedKind::ReadGuard {
+                self.state.lock.set(self.state.lock.get() - 1);
+            } else {
+                self.state.lock.set(0);
+            }
+        }
+        let owners = self
+            .state
+            .owners
+            .get()
+            .checked_sub(1)
+            .ok_or(EvalError::InvalidValue("shared value was released"))?;
+        self.state.owners.set(owners);
+        if owners == 0 {
+            release(&take(&self.payload)?)?;
+        }
+        Ok(())
+    }
+}
+
+fn replace(reference: &Reference, value: Value) -> Result<Value, EvalError> {
+    reference.with_mut(|old| Ok(std::mem::replace(old, value)))
+}
+
+fn take(reference: &Reference) -> Result<Value, EvalError> {
+    replace(reference, Value::Released)
+}
+
+fn compare_sequence(
+    a: &[Value],
+    b: &[Value],
+    layouts: &TypeLayouts,
+) -> Result<Ordering, EvalError> {
+    for (a, b) in a.iter().zip(b) {
+        let order = compare(a, b, layouts)?;
+        if order != Ordering::Equal {
+            return Ok(order);
+        }
+    }
+    Ok(a.len().cmp(&b.len()))
+}
+
+fn compare(a: &Value, b: &Value, layouts: &TypeLayouts) -> Result<Ordering, EvalError> {
+    Ok(match (a, b) {
+        (Value::Unit, Value::Unit) => Ordering::Equal,
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Char(a), Value::Char(b)) => a.cmp(b),
+        (Value::Struct(name, a), Value::Struct(_, b)) => {
+            let mut order = Ordering::Equal;
+            for field in &layouts.structs[name] {
+                order = compare(&a[&field.name], &b[&field.name], layouts)?;
+                if order != Ordering::Equal {
+                    break;
+                }
+            }
+            order
+        }
+        (Value::Enum(_, tag, a), Value::Enum(_, other_tag, b))
+        | (Value::Prelude(_, tag, a), Value::Prelude(_, other_tag, b)) => {
+            if tag == other_tag {
+                compare_sequence(a, b, layouts)?
+            } else {
+                tag.cmp(other_tag)
+            }
+        }
+        (Value::Ref(a), Value::Ref(b)) | (Value::Boxed(a), Value::Boxed(b)) => {
+            a.with(|a| b.with(|b| compare(a, b, layouts)))?
+        }
+        (Value::Vec(_, a), Value::Vec(_, b)) | (Value::String(a), Value::String(b)) => {
+            let a = a.0.read()?;
+            let b = b.0.read()?;
+            compare(&a, &b, layouts)?
+        }
+        (Value::Slice(a), Value::Slice(b)) | (Value::Str(a), Value::Str(b)) => {
+            compare_sequence(&a.copy()?, &b.copy()?, layouts)?
+        }
+        (Value::Array(a), Value::Array(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
+            compare_sequence(a, b, layouts)?
+        }
+        _ => {
+            let (width, a) = a.integer()?;
+            let (_, b) = b.integer()?;
+            if width.signed() {
+                a.cmp(&b)
+            } else {
+                (a as u128).cmp(&(b as u128))
+            }
+        }
+    })
+}
+
+fn hash_mix(hash: u64, bits: u64) -> u64 {
+    (hash ^ bits).wrapping_mul(TABLE_HASH_FACTOR)
+}
+
+fn hash_fields<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+    hash: u64,
+    layouts: &TypeLayouts,
+) -> Result<u64, EvalError> {
+    values
+        .into_iter()
+        .try_fold(hash, |hash, value| hash_value(value, hash, layouts))
+}
+
+fn hash_value(value: &Value, hash: u64, layouts: &TypeLayouts) -> Result<u64, EvalError> {
+    Ok(match value {
+        Value::Unit => hash,
+        Value::Bool(value) => hash_mix(hash, u64::from(*value)),
+        Value::Char(value) => hash_mix(hash, u64::from(u32::from(*value))),
+        Value::Ref(reference) | Value::Boxed(reference) => {
+            reference.with(|value| hash_value(value, hash, layouts))?
+        }
+        Value::Vec(_, sequence) | Value::String(sequence) => {
+            sequence.0.with(|value| hash_value(value, hash, layouts))?
+        }
+        Value::Array(values) => hash_fields(values, hash_mix(hash, values.len() as u64), layouts)?,
+        Value::Slice(slice) | Value::Str(slice) => {
+            let values = slice.copy()?;
+            hash_fields(&values, hash_mix(hash, values.len() as u64), layouts)?
+        }
+        Value::Struct(name, fields) => hash_fields(
+            layouts.structs[name]
+                .iter()
+                .map(|field| &fields[&field.name]),
+            hash,
+            layouts,
+        )?,
+        Value::Enum(_, tag, values) | Value::Prelude(_, tag, values) => {
+            hash_fields(values, hash_mix(hash, *tag as u64), layouts)?
+        }
+        Value::Tuple(values) => hash_fields(values, hash, layouts)?,
+        _ => {
+            let (width, value) = value.integer()?;
+            let bits = value as u128 & (u128::MAX >> (128 - width.bits()));
+            let hash = hash_mix(hash, bits as u64);
+            if width.bits() == 128 {
+                hash_mix(hash, (bits >> 64) as u64)
+            } else {
+                hash
+            }
+        }
+    })
+}
+
+impl EvalState<'_> {
+    pub(super) fn library(
+        &self,
+        operation: &LibraryOp,
+        args: Vec<Value>,
+    ) -> Result<Value, EvalError> {
+        use LibraryOp::*;
+        let layouts = &self.program.layouts;
+        Ok(match (operation, args.as_slice()) {
+            (TableNew(ty), []) => Value::Table(TableValue {
+                ty: ty.clone(),
+                entries: Rc::default(),
+            }),
+            (Table(op), [Value::Ref(owner), args @ ..]) => {
+                let Value::Table(table) = owner.read()? else {
+                    return Err(EvalError::InvalidValue("expected table"));
+                };
+                table.apply(*op, args, layouts)?
+            }
+            (SharedNew(kind), [value]) => Value::Shared(*kind, SharedValue::new(value.clone())),
+            (Lock(guard, inner), [Value::Ref(reference)]) => {
+                let Value::Shared(_, owner) = reference.read()? else {
+                    return Err(EvalError::InvalidValue("expected lock owner"));
+                };
+                owner.lock(*guard)?;
+                let ty = ValueType::Result(
+                    Box::new(ValueType::Shared(*guard, Box::new(inner.clone()))),
+                    Box::new(ValueType::Unit),
+                );
+                Value::Prelude(ty, 0, vec![Value::Shared(*guard, owner)])
+            }
+            (Compare, [a, b]) => {
+                let index = match compare(a, b, layouts)? {
+                    Ordering::Less => 0,
+                    Ordering::Equal => 1,
+                    Ordering::Greater => 2,
+                };
+                Value::Prelude(ValueType::Ordering, index, vec![])
+            }
+            (MinMax { max }, [a, b]) => {
+                let order = compare(a, b, layouts)?;
+                let choose_first = if *max {
+                    order == Ordering::Greater
+                } else {
+                    order != Ordering::Greater
+                };
+                let (winner, loser) = if choose_first { (a, b) } else { (b, a) };
+                release(loser)?;
+                winner.clone()
+            }
+            (Swap, [Value::Ref(a), Value::Ref(b)]) => {
+                let av = a.read()?;
+                let bv = b.read()?;
+                replace(a, bv)?;
+                replace(b, av)?;
+                Value::Unit
+            }
+            (Replace, [Value::Ref(place), value]) => replace(place, value.clone())?,
+            (Unwrap, [Value::Prelude(_, 0, values)]) => values[0].clone(),
+            (Unwrap, [_]) => {
+                return Err(EvalError::InvalidValue(
+                    "unwrap of an absent or error value",
+                ))
+            }
+            (IsSuccess(success), [Value::Prelude(_, tag, _)]) => {
+                Value::Bool((*tag == 0) == *success)
+            }
+            _ => {
+                return Err(EvalError::InvalidValue(
+                    "invalid standard library operation",
+                ))
+            }
+        })
+    }
+}

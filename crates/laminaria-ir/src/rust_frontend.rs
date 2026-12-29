@@ -26,6 +26,7 @@ mod control;
 mod declarations;
 mod derives;
 mod generics;
+mod library;
 mod macros;
 mod modules;
 mod patterns;
@@ -454,6 +455,7 @@ fn lower_file<'g>(
         dependency_names: dependency_names.cloned(),
         type_uses: BTreeMap::new(),
         function_uses: BTreeMap::new(),
+        library_uses: modules::flat_library_uses(&uses),
         self_type: None,
         methods: imports.methods.clone(),
         graph,
@@ -1047,6 +1049,7 @@ struct Names<'a> {
     dependency_names: Option<RustDependencyNames>,
     type_uses: BTreeMap<String, ValueType>,
     function_uses: BTreeMap<String, String>,
+    library_uses: BTreeMap<String, String>,
     self_type: Option<ValueType>,
     methods: BTreeSet<String>,
     graph: Option<&'a GenericGraph>,
@@ -1113,6 +1116,8 @@ impl Names<'_> {
                     .path(&self.unit, &self.module, &self.external, path, span)
                     .map(Cow::Owned)
             }
+            None => Ok(modules::flat_library_path(&self.library_uses, path)
+                .map_or_else(|| Cow::Borrowed(path), Cow::Owned)),
             _ => Ok(Cow::Borrowed(path)),
         }
     }
@@ -1177,6 +1182,15 @@ impl Names<'_> {
     }
 
     fn add_use(&mut self, item: &syn::ItemUse, selective: bool) -> Result<(), Vec<LoweringError>> {
+        if modules::only_library_import(item, &self.library_uses) {
+            let mut errors = Vec::new();
+            reject_unsupported_attrs(&item.attrs, &mut errors);
+            return if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors)
+            };
+        }
         let import = match &item.tree {
             syn::UseTree::Path(path)
                 if item.leading_colon.is_none()
@@ -1827,6 +1841,16 @@ impl Ctx<'_, '_> {
                     mutable: writable, ..
                 } => !mutable || writable,
                 ValueType::Boxed(_) => return self.place(reference, mutable, span),
+                ValueType::Shared(kind, _) => {
+                    if mutable && kind.deref_mutability() == Some(true) {
+                        return if self.place(reference, false, span).is_ok() {
+                            self.place(reference, true, span)
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    !mutable && kind.deref_mutability().is_some()
+                }
                 _ => false,
             },
             _ => false,
@@ -2151,15 +2175,12 @@ fn lower_block(
                 if init.diverge.is_some() {
                     return Err(vec![unsupported("let-else", local.span())]);
                 }
-                let annotation = annotation.or_else(|| {
-                    collections::infer_vec_binding(
-                        pat,
-                        &init.expr,
-                        &block.stmts[index + 1..],
-                        expected,
-                        ctx,
-                    )
-                });
+                let rest = &block.stmts[index + 1..];
+                let annotation = annotation
+                    .or_else(|| {
+                        collections::infer_vec_binding(pat, &init.expr, rest, expected, ctx)
+                    })
+                    .or_else(|| library::infer_binding(pat, &init.expr, rest, expected, ctx));
                 let value = lower_expr(&init.expr, ctx, annotation.as_ref())?;
                 let ty = ctx.type_of(&value, init.expr.span())?;
                 if let Some(annotation) = annotation {
@@ -2273,7 +2294,8 @@ fn lower_block(
                 expr @ (SynExpr::Match(_)
                 | SynExpr::Loop(_)
                 | SynExpr::While(_)
-                | SynExpr::ForLoop(_)),
+                | SynExpr::ForLoop(_)
+                | SynExpr::Block(_)),
                 None,
             ) => {
                 let expected = (!matches!(expr, SynExpr::Loop(_))).then_some(&ValueType::Unit);
@@ -2619,6 +2641,14 @@ fn lower_expr_inner(
             .map(|value| declarations::constant_expr(value, provenance))
             .ok_or_else(|| vec![unsupported("qualified value path", path.span())]),
         SynExpr::Path(path) if path.qself.is_none() => {
+            if let Some(value) = library::ordering_variant(&path.path, ctx.names) {
+                return Ok(Expr::PreludeVariant(
+                    ValueType::Ordering,
+                    value,
+                    vec![],
+                    provenance,
+                ));
+            }
             if let Some(value) = values::constructor(&path.path, None, ctx, expected, &provenance)?
             {
                 return Ok(value);
@@ -2691,13 +2721,17 @@ fn lower_expr_inner(
                 return derives::operation(CollectionOp::CloneValue, vec![receiver], ctx, span);
             }
             loop {
+                if let Some(op) = library::method(call, &receiver, &ty, ctx)? {
+                    return Ok(op);
+                }
                 if let Some(op) = collections::method(call, &receiver, &ty, ctx)? {
                     return Ok(op);
                 }
                 ty = match ty {
                     ValueType::Boxed(inner) => *inner,
+                    ValueType::Shared(kind, inner) if kind.deref_mutability().is_some() => *inner,
                     ValueType::Ref { ref target, .. }
-                        if matches!(**target, ValueType::Boxed(_)) =>
+                        if matches!(**target, ValueType::Boxed(_) | ValueType::Shared(..)) =>
                     {
                         target.as_ref().clone()
                     }
@@ -2821,6 +2855,9 @@ fn lower_expr_inner(
             if path.qself.is_some() {
                 return Err(vec![unsupported("call with a qualified self type", span)]);
             }
+            if let Some(value) = library::call(&path.path, &call.args, ctx, expected)? {
+                return Ok(value);
+            }
             if let Some(value) =
                 collections::constructor(&path.path, &call.args, ctx, expected, &provenance)?
             {
@@ -2907,9 +2944,9 @@ fn lower_expr_inner(
         SynExpr::Field(field) => {
             let mut base = lower_expr(&field.base, ctx, None)?;
             let mut ty = ctx.type_of(&base, field.base.span())?;
-            while let ValueType::Ref { target, .. } | ValueType::Boxed(target) = ty {
+            while let Some((target, _)) = ty.deref_target() {
                 base = Expr::Deref(Box::new(base), provenance.clone());
-                ty = *target;
+                ty = target.clone();
             }
             let field_name = match &field.member {
                 syn::Member::Unnamed(index) if matches!(ty, ValueType::Tuple(_)) => {

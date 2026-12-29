@@ -117,6 +117,11 @@ fn pattern(
             let name = binding_name(pat)?;
             if ident.mutability.is_none() {
                 let path = syn::Path::from(ident.ident.clone());
+                if *ty == ValueType::Ordering
+                    && library::ordering_variant(&path, ctx.names).is_some()
+                {
+                    return variant(&path, None, ty, ctx, bindings);
+                }
                 if ctx.names.ty(&name, span).is_ok_and(|ty| {
                     ty.named().is_some_and(|id| {
                         ctx.names.constructors.get(id) == Some(&StructConstructor::Unit)
@@ -189,7 +194,15 @@ fn variant(
 ) -> Result<MatchPattern> {
     let span = path.span();
     let name = path_name(path)?;
-    let (index, types) = if let Some(index) = values::pattern_variant(path, ty, ctx)? {
+    let (index, types) = if let Some(index) = library::ordering_variant(path, ctx.names) {
+        if *ty != ValueType::Ordering {
+            return Err(vec![unsupported_shape(
+                "expected an Ordering pattern",
+                span,
+            )]);
+        }
+        (Some(index), Vec::new())
+    } else if let Some(index) = values::pattern_variant(path, ty, ctx)? {
         (
             Some(index),
             ctx.types.layouts.variants(ty).unwrap()[index]

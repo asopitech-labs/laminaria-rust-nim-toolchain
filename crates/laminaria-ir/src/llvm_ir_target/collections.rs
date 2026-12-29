@@ -9,6 +9,7 @@ pub(super) struct Runtime {
     realloc: bool,
     free: bool,
     memcpy: bool,
+    pub(super) memmove: bool,
 }
 
 impl Runtime {
@@ -48,6 +49,7 @@ impl Runtime {
             (self.realloc, "declare noalias i8* @realloc(i8*, i64)"),
             (self.free, "declare void @free(i8*)"),
             (self.memcpy, "declare i8* @memcpy(i8*, i8*, i64)"),
+            (self.memmove, "declare i8* @memmove(i8*, i8*, i64)"),
         ] {
             if used {
                 writeln!(out, "{declaration}").unwrap();
@@ -73,11 +75,11 @@ fn static_symbol(name: &str) -> String {
     quoted_name("@\"laminaria.static.", name)
 }
 
-fn usize_operand(value: usize) -> Operand {
+pub(super) fn usize_operand(value: usize) -> Operand {
     Operand::new(ValueType::Usize, value.to_string())
 }
 
-fn byte_pointer() -> ValueType {
+pub(super) fn byte_pointer() -> ValueType {
     ValueType::reference(ValueType::U8, true)
 }
 
@@ -86,7 +88,7 @@ impl Function<'_> {
         self.instruction(ty, format!("extractvalue {}, {index}", value.typed()))
     }
 
-    fn aggregate(&mut self, ty: ValueType, fields: &[Operand]) -> Operand {
+    pub(super) fn aggregate(&mut self, ty: ValueType, fields: &[Operand]) -> Operand {
         let mut agg = Operand::new(ty, "zeroinitializer");
         for (i, value) in fields.iter().enumerate() {
             agg = self.instruction(
@@ -157,6 +159,11 @@ impl Function<'_> {
             return;
         }
         match &value.ty {
+            ValueType::Shared(kind, _) => self.drop_shared(value.clone(), *kind),
+            ValueType::Table(..) => self.drop_value(Operand::new(
+                ValueType::Vec(Box::new(value.ty.table_entry())),
+                value.value,
+            )),
             ValueType::Boxed(elem) => {
                 let ptr = Operand::new(ValueType::reference((**elem).clone(), true), &value.value);
                 if self.layouts.needs_drop(elem) {
@@ -235,13 +242,13 @@ impl Function<'_> {
         }
     }
 
-    fn free(&mut self, ptr: Operand) {
+    pub(super) fn free(&mut self, ptr: Operand) {
         self.runtime.free = true;
         let raw = self.pointer_cast(ptr, byte_pointer());
         writeln!(self.output, "  call void @free({})", raw.typed()).unwrap();
     }
 
-    fn pointer_cast(&mut self, ptr: Operand, ty: ValueType) -> Operand {
+    pub(super) fn pointer_cast(&mut self, ptr: Operand, ty: ValueType) -> Operand {
         if llvm_type(&ptr.ty) == llvm_type(&ty) {
             Operand::new(ty, ptr.value)
         } else {
@@ -252,7 +259,7 @@ impl Function<'_> {
         }
     }
 
-    fn pointer_offset(&mut self, ptr: &Operand, offset: &Operand) -> Operand {
+    pub(super) fn pointer_offset(&mut self, ptr: &Operand, offset: &Operand) -> Operand {
         self.instruction(
             ptr.ty.clone(),
             format!(
@@ -269,28 +276,35 @@ impl Function<'_> {
         if let ValueType::Boxed(inner) = &value.ty {
             self.nonnull(&value);
             Operand::new(ValueType::reference((**inner).clone(), true), value.value)
+        } else if let ValueType::Shared(_, inner) = &value.ty {
+            self.nonnull(&value);
+            let header = Operand::new(
+                ValueType::reference(super::library::shared_header(inner), true),
+                value.value,
+            );
+            self.tuple_pointer(header, 2)
         } else {
             value
         }
     }
 
-    fn nonnull(&mut self, ptr: &Operand) {
+    pub(super) fn nonnull(&mut self, ptr: &Operand) {
         let missing = self.instruction(ValueType::Bool, format!("icmp eq {}, null", ptr.typed()));
         self.guard(missing);
     }
 
-    fn sub(&mut self, a: &Operand, b: &Operand) -> Operand {
+    pub(super) fn sub(&mut self, a: &Operand, b: &Operand) -> Operand {
         self.instruction(ValueType::Usize, format!("sub {}, {}", a.typed(), b.value))
     }
 
-    fn cmp(&mut self, pred: &str, a: &Operand, b: &Operand) -> Operand {
+    pub(super) fn cmp(&mut self, pred: &str, a: &Operand, b: &Operand) -> Operand {
         self.instruction(
             ValueType::Bool,
             format!("icmp {pred} {}, {}", a.typed(), b.value),
         )
     }
 
-    fn branch_if(&mut self, condition: &Operand, yes: &str, no: &str) {
+    pub(super) fn branch_if(&mut self, condition: &Operand, yes: &str, no: &str) {
         writeln!(
             self.output,
             "  br {}, label %{yes}, label %{no}",
@@ -299,11 +313,11 @@ impl Function<'_> {
         .unwrap();
     }
 
-    fn jump(&mut self, to: &str) {
+    pub(super) fn jump(&mut self, to: &str) {
         writeln!(self.output, "  br label %{to}",).unwrap();
     }
 
-    fn label(&mut self, name: &str) {
+    pub(super) fn label(&mut self, name: &str) {
         writeln!(self.output, "{name}:").unwrap();
     }
 
@@ -319,7 +333,7 @@ impl Function<'_> {
         )
     }
 
-    fn storage(&mut self, value: Operand) -> (Operand, Operand) {
+    pub(super) fn storage(&mut self, value: Operand) -> (Operand, Operand) {
         if let ValueType::Array(elem, len) = value.ty.referent() {
             let (elem, len) = ((**elem).clone(), *len);
             let ptr = if matches!(value.ty, ValueType::Ref { .. }) {
@@ -375,7 +389,7 @@ impl Function<'_> {
         self.load(slot)
     }
 
-    fn each(&mut self, len: &Operand, mut body: impl FnMut(&mut Self, Operand)) {
+    pub(super) fn each(&mut self, len: &Operand, mut body: impl FnMut(&mut Self, Operand)) {
         let id = self.fresh();
         let start = format!("each_start{id}");
         let head = format!("each_head{id}");
@@ -428,7 +442,7 @@ impl Function<'_> {
         self.aggregate(ValueType::Slice(Box::new(elem), mutable), &[data, len])
     }
 
-    fn allocation_size(&mut self, ty: &ValueType) -> Operand {
+    pub(super) fn allocation_size(&mut self, ty: &ValueType) -> Operand {
         let size = self.instruction(
             ValueType::Usize,
             format!(
@@ -443,7 +457,7 @@ impl Function<'_> {
         )
     }
 
-    fn box_new(&mut self, value: Operand) -> Operand {
+    pub(super) fn box_new(&mut self, value: Operand) -> Operand {
         self.runtime.malloc = true;
         let size = self.allocation_size(&value.ty);
         let raw = self.instruction(
@@ -456,7 +470,7 @@ impl Function<'_> {
         Operand::new(ValueType::Boxed(Box::new(value.ty)), ptr.value)
     }
 
-    fn reserve(
+    pub(super) fn reserve(
         &mut self,
         ptr: &Operand,
         capacity: &Operand,
@@ -664,6 +678,7 @@ impl Function<'_> {
 
             Len => match values[0].ty.referent() {
                 ValueType::Array(_, len) => usize_operand(*len),
+                ValueType::Table(..) => self.table_storage(values[0].clone()).1,
                 _ => self.storage(values[0].clone()).1,
             },
             View {
@@ -692,6 +707,7 @@ impl Function<'_> {
                 self.drop_value(values[0].clone());
                 Operand::unit()
             }
+            Library(op) => self.library(op, values),
             Index => unreachable!("index handled as a place"),
         }
     }
@@ -703,6 +719,10 @@ impl Function<'_> {
             return value;
         }
         match value.ty.clone() {
+            ValueType::Shared(crate::types::SharedKind::Arc, _) => {
+                self.retain_shared(&value);
+                value
+            }
             ValueType::Boxed(element) => {
                 self.nonnull(&value);
                 let original = self.load(Operand::new(
@@ -770,7 +790,7 @@ impl Function<'_> {
         });
     }
 
-    fn equal_value(&mut self, left: Operand, right: Operand) -> Operand {
+    pub(super) fn equal_value(&mut self, left: Operand, right: Operand) -> Operand {
         match left.ty.clone() {
             ValueType::Unit => Operand::new(ValueType::Bool, "true"),
             ValueType::F32 | ValueType::F64 => {
@@ -820,7 +840,10 @@ impl Function<'_> {
                 }
                 equal
             }
-            ty @ (ValueType::Enum(_) | ValueType::Option(_) | ValueType::Result(..)) => {
+            ty @ (ValueType::Enum(_)
+            | ValueType::Option(_)
+            | ValueType::Result(..)
+            | ValueType::Ordering) => {
                 let tag = self.extract(&left, 0, ValueType::I32);
                 let other_tag = self.extract(&right, 0, ValueType::I32);
                 let same_tag = self.cmp("eq", &tag, &other_tag);
@@ -841,7 +864,7 @@ impl Function<'_> {
         }
     }
 
-    fn aggregate_fields(&self, ty: &ValueType) -> Vec<ValueType> {
+    pub(super) fn aggregate_fields(&self, ty: &ValueType) -> Vec<ValueType> {
         match ty {
             ValueType::Struct(name) => self.layouts.structs[name]
                 .iter()
@@ -873,7 +896,7 @@ impl Function<'_> {
         self.load(slot)
     }
 
-    fn variant_field(
+    pub(super) fn variant_field(
         &mut self,
         value: &Operand,
         index: usize,
@@ -886,7 +909,7 @@ impl Function<'_> {
         )
     }
 
-    fn each_variant(
+    pub(super) fn each_variant(
         &mut self,
         ty: &ValueType,
         tag: &Operand,

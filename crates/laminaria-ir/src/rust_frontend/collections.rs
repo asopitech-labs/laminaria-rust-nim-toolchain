@@ -11,6 +11,9 @@ pub(super) enum Shape<T> {
     Boxed(T),
     Vec(T),
     String,
+    Table(crate::types::TableKind, T, Option<T>),
+    Shared(crate::types::SharedKind, T),
+    Ordering,
 }
 
 impl Shape<ValueType> {
@@ -22,6 +25,13 @@ impl Shape<ValueType> {
             Self::Boxed(ty) => ValueType::Boxed(Box::new(ty)),
             Self::Vec(ty) => ValueType::Vec(Box::new(ty)),
             Self::String => ValueType::String,
+            Self::Table(kind, key, value) => ValueType::Table(
+                kind,
+                Box::new(key),
+                Box::new(value.unwrap_or(ValueType::Unit)),
+            ),
+            Self::Shared(kind, inner) => ValueType::Shared(kind, Box::new(inner)),
+            Self::Ordering => ValueType::Ordering,
         }
     }
 }
@@ -35,6 +45,13 @@ impl Shape<TypePattern> {
             Self::Vec(ty) => TypePattern::Vec(Box::new(ty)),
             Self::String => TypePattern::Concrete(ValueType::String),
             Self::Str => TypePattern::Concrete(ValueType::Str),
+            Self::Table(kind, key, value) => TypePattern::Table(
+                kind,
+                Box::new(key),
+                Box::new(value.unwrap_or(TypePattern::Concrete(ValueType::Unit))),
+            ),
+            Self::Shared(kind, inner) => TypePattern::Shared(kind, Box::new(inner)),
+            Self::Ordering => TypePattern::Concrete(ValueType::Ordering),
         }
     }
 }
@@ -52,13 +69,26 @@ fn builtin(path: &syn::Path, names: &Names) -> Option<String> {
     {
         return None;
     }
+    if let Some(kind) =
+        names
+            .scoped_path(&name, path.span())
+            .ok()
+            .and_then(|path| match path.as_ref() {
+                "$lib::boxed::Box" => Some("Box"),
+                "$lib::vec::Vec" => Some("Vec"),
+                "$lib::string::String" => Some("String"),
+                _ => None,
+            })
+    {
+        return Some(kind.into());
+    }
     match name.as_str() {
         "Box" | "Vec" | "String" => Some(name),
         _ => None,
     }
 }
 
-fn type_arguments(args: &syn::PathArguments) -> Result<Vec<&Type>> {
+pub(super) fn type_arguments(args: &syn::PathArguments) -> Result<Vec<&Type>> {
     if args.is_empty() {
         Ok(Vec::new())
     } else {
@@ -90,7 +120,7 @@ pub(super) fn type_pattern<T>(
         },
         Type::Path(path) if path.qself.is_none() => {
             let Some(kind) = builtin(&path.path, names) else {
-                return Ok(None);
+                return library::type_shape(&path.path, names, lower);
             };
             let args = type_arguments(&path.path.segments.last().unwrap().arguments)?;
             match (kind.as_str(), args.as_slice()) {
@@ -109,7 +139,12 @@ pub(super) fn type_pattern<T>(
     }))
 }
 
-fn op(operation: CollectionOp, args: Vec<Expr>, ctx: &mut Ctx, span: Span) -> Result<Expr> {
+pub(super) fn op(
+    operation: CollectionOp,
+    args: Vec<Expr>,
+    ctx: &mut Ctx,
+    span: Span,
+) -> Result<Expr> {
     let expr = Expr::Collection(operation, args, ctx.prov(span));
     ctx.type_of(&expr, span)?;
     Ok(expr)
@@ -184,7 +219,7 @@ pub(super) fn index(index: &syn::ExprIndex, ctx: &mut Ctx) -> Result<Expr> {
     op(CollectionOp::Index, vec![base, at], ctx, index.span())
 }
 
-fn borrow(expr: Expr, mutable: bool, ctx: &mut Ctx, span: Span) -> Result<Expr> {
+pub(super) fn borrow(expr: Expr, mutable: bool, ctx: &mut Ctx, span: Span) -> Result<Expr> {
     let ty = ctx.type_of(&expr, span)?;
     if let ValueType::Ref {
         mutable: writable, ..
@@ -416,7 +451,7 @@ pub(super) fn constructor(
         let value = lower_expr(&args[0], ctx, None)?;
         return op(CollectionOp::Drop, vec![value], ctx, span).map(Some);
     }
-    if path.segments.len() != 2 || path.leading_colon.is_some() {
+    if path.segments.len() < 2 || path.leading_colon.is_some() {
         return Ok(None);
     }
     let mut owner = path.clone();
@@ -425,7 +460,7 @@ pub(super) fn constructor(
     let Some(kind) = builtin(&owner, ctx.names) else {
         return Ok(None);
     };
-    let ty_args = type_arguments(&owner.segments[0].arguments)?;
+    let ty_args = type_arguments(&owner.segments.last().unwrap().arguments)?;
     let explicit = match ty_args.as_slice() {
         [] => None,
         [ty] if kind != "String" => {

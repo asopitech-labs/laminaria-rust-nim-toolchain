@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    CollectionOp, Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, MatchArm, MatchPattern,
-    Program, Stmt, TypeLayouts, ValueType,
+    BuiltinTrait, CollectionOp, Expr, FnFact, FnId, FnSignature, IntWidth, LibraryOp, LocalId,
+    MatchArm, MatchPattern, Program, Stmt, TableKind, TableOp, TypeLayouts, ValueType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,7 +197,9 @@ fn check_layouts(
             });
         }
         if matches!(ty, ValueType::Tuple(fields) if fields.len() < 2)
-            || children.iter().any(|ty| ty.is_borrowed())
+            || (children.iter().any(|ty| ty.is_borrowed())
+                && !matches!(ty, ValueType::Option(inner) if matches!(inner.as_ref(), ValueType::Ref { mutable: false, .. })))
+            || matches!(ty, ValueType::Table(TableKind::HashSet, _, value) if **value != ValueType::Unit)
         {
             return Err(ProgramValidationError::InvalidType {
                 function: format!("{ty:?}"),
@@ -465,7 +467,10 @@ impl TypeContext<'_> {
             Expr::Local(id, _) => self.returned_views.contains(id),
             Expr::Collection(CollectionOp::Bytes(..) | CollectionOp::StaticRef(..), _, _) => true,
             Expr::Collection(
-                CollectionOp::View { .. } | CollectionOp::AsStr | CollectionOp::CloneValue,
+                CollectionOp::View { .. }
+                | CollectionOp::AsStr
+                | CollectionOp::CloneValue
+                | CollectionOp::Library(LibraryOp::Table(TableOp::Get) | LibraryOp::Unwrap),
                 args,
                 _,
             ) => self.view_origin(&args[0]),
@@ -591,6 +596,13 @@ impl TypeContext<'_> {
             Expr::Deref(reference, _) => match self.expr(reference)? {
                 ValueType::Ref { mutable, .. } if !write || mutable => Ok(()),
                 ValueType::Boxed(_) => self.check_place(reference, write),
+                ValueType::Shared(kind, _)
+                    if kind
+                        .deref_mutability()
+                        .is_some_and(|mutable| !write || mutable) =>
+                {
+                    Ok(())
+                }
                 _ => Err(self.invalid("place requires a compatible reference")),
             },
             _ => Err(self.invalid("expected an addressable place")),
@@ -762,7 +774,7 @@ impl TypeContext<'_> {
                 Ok(ValueType::reference(target, *mutable))
             }
             Expr::Deref(reference, _) => match self.expr(reference)? {
-                ValueType::Ref { target, .. } | ValueType::Boxed(target) => Ok(*target),
+                ty if ty.deref_target().is_some() => Ok(ty.deref_target().unwrap().0.clone()),
                 _ => Err(self.invalid("dereference requires a reference")),
             },
             Expr::Assign(place, value, _) => {
@@ -826,7 +838,7 @@ impl TypeContext<'_> {
                 self.variant(ValueType::Enum(name.clone()), *index, args)
             }
             Expr::PreludeVariant(
-                ty @ (ValueType::Option(_) | ValueType::Result(..)),
+                ty @ (ValueType::Option(_) | ValueType::Result(..) | ValueType::Ordering),
                 index,
                 args,
                 _,
@@ -933,7 +945,10 @@ impl TypeContext<'_> {
             }
             (Len, [ty])
                 if ty.element().is_some()
-                    || matches!(ty.referent(), ValueType::Str | ValueType::String) =>
+                    || matches!(
+                        ty.referent(),
+                        ValueType::Str | ValueType::String | ValueType::Table(..)
+                    ) =>
             {
                 Ok(usize_type)
             }
@@ -976,7 +991,113 @@ impl TypeContext<'_> {
                 self.require(left, right.clone())?;
                 Ok(ValueType::Bool)
             }
+            (Library(op), types) => self.library(op, types),
             _ => Err(self.invalid(format!("invalid collection operation {op:?} for {types:?}"))),
+        }
+    }
+
+    fn library(
+        &self,
+        op: &LibraryOp,
+        types: &[ValueType],
+    ) -> Result<ValueType, ProgramValidationError> {
+        use LibraryOp::*;
+        let storable = |ty: &ValueType| !self.layouts.contains_borrow(ty);
+        let is_key = |ty: &ValueType| self.layouts.supports(ty, BuiltinTrait::Eq);
+        let wrong = || {
+            self.invalid(format!(
+                "invalid standard library operation {op:?} for {types:?}"
+            ))
+        };
+        match (op, types) {
+            (TableNew(ty @ ValueType::Table(kind, key, value)), [])
+                if storable(key)
+                    && storable(value)
+                    && is_key(key)
+                    && (*kind != TableKind::HashSet || **value == ValueType::Unit) =>
+            {
+                Ok(ty.clone())
+            }
+            (Table(operation), [ValueType::Ref { target, mutable }, rest @ ..]) => {
+                let ValueType::Table(kind, key, value) = target.as_ref() else {
+                    return Err(wrong());
+                };
+                if !is_key(key) {
+                    return Err(self.invalid(format!("table key {key:?} requires structural Eq")));
+                }
+                let set = *kind == TableKind::HashSet;
+                let owned_result = if set {
+                    ValueType::Bool
+                } else {
+                    ValueType::Option(value.clone())
+                };
+                match (operation, rest) {
+                    (TableOp::Insert, [input]) if set && *mutable => {
+                        self.require(key, input.clone())?;
+                        Ok(owned_result)
+                    }
+                    (TableOp::Insert, [input, item]) if !set && *mutable => {
+                        self.require(key, input.clone())?;
+                        self.require(value, item.clone())?;
+                        Ok(owned_result)
+                    }
+                    (TableOp::Contains | TableOp::Get | TableOp::Remove, [input])
+                        if (*operation != TableOp::Remove || *mutable)
+                            && (*operation != TableOp::Get || !set) =>
+                    {
+                        self.require(&ValueType::reference((**key).clone(), false), input.clone())?;
+                        Ok(match operation {
+                            TableOp::Contains => ValueType::Bool,
+                            TableOp::Get => {
+                                ValueType::option(ValueType::reference((**value).clone(), false))
+                            }
+                            _ => owned_result,
+                        })
+                    }
+                    _ => Err(wrong()),
+                }
+            }
+            (SharedNew(kind), [inner]) if kind.lock_owner().is_none() && storable(inner) => {
+                Ok(ValueType::Shared(*kind, Box::new(inner.clone())))
+            }
+            (Lock(guard, ty), [ValueType::Ref { target, .. }]) => match target.as_ref() {
+                ValueType::Shared(owner, inner)
+                    if guard.lock_owner() == Some(*owner) && inner.as_ref() == ty =>
+                {
+                    Ok(ValueType::Result(
+                        Box::new(ValueType::Shared(*guard, inner.clone())),
+                        Box::new(ValueType::Unit),
+                    ))
+                }
+                _ => Err(wrong()),
+            },
+            (Compare, [left @ ValueType::Ref { target, .. }, right]) if is_key(target) => {
+                self.require(left, right.clone())?;
+                Ok(ValueType::Ordering)
+            }
+            (MinMax { .. }, [left, right]) if is_key(left) => {
+                self.require(left, right.clone())?;
+                Ok(left.clone())
+            }
+            (Swap, [left @ ValueType::Ref { mutable: true, .. }, right]) => {
+                self.require(left, right.clone())?;
+                Ok(ValueType::Unit)
+            }
+            (
+                Replace,
+                [ValueType::Ref {
+                    mutable: true,
+                    target,
+                }, value],
+            ) => {
+                self.require(target, value.clone())?;
+                Ok((**target).clone())
+            }
+            (Unwrap, [ValueType::Option(value) | ValueType::Result(value, _)]) => {
+                Ok((**value).clone())
+            }
+            (IsSuccess(_), [ValueType::Option(_) | ValueType::Result(..)]) => Ok(ValueType::Bool),
+            _ => Err(wrong()),
         }
     }
 
