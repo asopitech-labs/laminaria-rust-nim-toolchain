@@ -24,6 +24,8 @@ pub(super) struct ProjectedInputs {
     pub files: BTreeSet<PathBuf>,
     pub may_read_source_as_data: bool,
     pub has_invocation: bool,
+    pub may_export_reader: bool,
+    pub literal_data: BTreeSet<PathBuf>,
 }
 
 pub(super) fn project(
@@ -50,6 +52,8 @@ pub(super) fn project(
         files: input.files,
         may_read_source_as_data: input.macros.may_read_source_as_data,
         has_invocation: input.macros.has_invocation,
+        may_export_reader: input.macros.may_export_reader,
+        literal_data: input.macros.literal_data,
     })
 }
 
@@ -80,6 +84,8 @@ impl Projection<'_> {
         self.modules(&file.items, module_dir, path.parent().unwrap())?;
         let mut macros = ActiveMacros {
             cfg: self.cfg,
+            source_dir: path.parent().unwrap(),
+            inside_block: false,
             inputs: &mut self.macros,
         };
         macros.visit_file(&file);
@@ -113,14 +119,14 @@ impl Projection<'_> {
         for item in items {
             let Item::Mod(module) = item else { continue };
             let attrs = active_attrs(&module.attrs, self.cfg)?;
-            if attrs.iter().any(|attr| attr.path().is_ident("cfg")) {
+            if attrs.iter().any(|attr| path_is(attr.path(), "cfg")) {
                 continue;
             }
             let name = module.ident.to_string();
             let name = name.strip_prefix("r#").unwrap_or(&name);
             let explicit = attrs
                 .iter()
-                .find(|attr| attr.path().is_ident("path"))
+                .find(|attr| path_is(attr.path(), "path"))
                 .map(|attr| literal_value(attr).ok_or_else(|| invalid("invalid #[path] attribute")))
                 .transpose()?;
             add_field(&mut self.interface, name.as_bytes());
@@ -162,19 +168,34 @@ fn arguments(list: &syn::MetaList) -> io::Result<Punctuated<Meta, Token![,]>> {
         .map_err(|error| invalid(error.to_string()))
 }
 
+fn path_is(path: &syn::Path, name: &str) -> bool {
+    path.get_ident().is_some_and(|ident| ident.unraw() == name)
+}
+
+fn cfg_name(path: &syn::Path) -> io::Result<String> {
+    path.get_ident()
+        .map(|ident| ident.unraw().to_string())
+        .ok_or_else(|| invalid("unsupported cfg name"))
+}
+
 fn matches_cfg(meta: &Meta, cfg: &BTreeSet<String>) -> io::Result<bool> {
     match meta {
-        Meta::Path(_) | Meta::NameValue(_) => Ok(cfg.contains(&meta.to_token_stream().to_string())),
+        Meta::Path(path) => Ok(cfg.contains(&cfg_name(path)?)),
+        Meta::NameValue(_) => {
+            let name = cfg_name(meta.path())?;
+            let value = literal_value(meta).ok_or_else(|| invalid("invalid cfg value"))?;
+            Ok(cfg.contains(&format!("{name} = {value:?}")))
+        }
         Meta::List(list) => {
             let values = arguments(list)?
                 .iter()
                 .map(|meta| matches_cfg(meta, cfg))
                 .collect::<io::Result<Vec<_>>>()?;
-            if list.path.is_ident("all") {
+            if path_is(&list.path, "all") {
                 Ok(values.into_iter().all(|value| value))
-            } else if list.path.is_ident("any") {
+            } else if path_is(&list.path, "any") {
                 Ok(values.into_iter().any(|value| value))
-            } else if list.path.is_ident("not") && values.len() == 1 {
+            } else if path_is(&list.path, "not") && values.len() == 1 {
                 Ok(!values[0])
             } else {
                 Err(invalid(format!(
@@ -189,7 +210,7 @@ fn matches_cfg(meta: &Meta, cfg: &BTreeSet<String>) -> io::Result<bool> {
 fn active_attrs(attrs: &[Attribute], cfg: &BTreeSet<String>) -> io::Result<Vec<Meta>> {
     fn expand(meta: &Meta, cfg: &BTreeSet<String>, output: &mut Vec<Meta>) -> io::Result<()> {
         if let Meta::List(list) = meta {
-            if list.path.is_ident("cfg_attr") {
+            if path_is(&list.path, "cfg_attr") {
                 let values = arguments(list)?;
                 let mut values = values.iter();
                 let predicate = values.next().ok_or_else(|| invalid("empty cfg_attr"))?;
@@ -200,7 +221,7 @@ fn active_attrs(attrs: &[Attribute], cfg: &BTreeSet<String>) -> io::Result<Vec<M
                 }
                 return Ok(());
             }
-            if list.path.is_ident("cfg") {
+            if path_is(&list.path, "cfg") {
                 let predicate = list
                     .parse_args()
                     .map_err(|error: syn::Error| invalid(error.to_string()))?;
@@ -261,6 +282,8 @@ struct InputMacros {
     includes: Vec<TokenStream>,
     may_read_source_as_data: bool,
     has_invocation: bool,
+    may_export_reader: bool,
+    literal_data: BTreeSet<PathBuf>,
 }
 
 fn is_include(name: &proc_macro2::Ident) -> bool {
@@ -272,7 +295,7 @@ fn is_include(name: &proc_macro2::Ident) -> bool {
 
 fn enabled(attrs: &[Attribute], cfg: &BTreeSet<String>) -> bool {
     active_attrs(attrs, cfg).map_or(true, |attrs| {
-        !attrs.iter().any(|attr| attr.path().is_ident("cfg"))
+        !attrs.iter().any(|attr| path_is(attr.path(), "cfg"))
     })
 }
 
@@ -289,10 +312,31 @@ fn active(node: &impl ToTokens, cfg: &BTreeSet<String>) -> bool {
 
 struct ActiveMacros<'a> {
     cfg: &'a BTreeSet<String>,
+    source_dir: &'a Path,
+    inside_block: bool,
     inputs: &'a mut InputMacros,
 }
 
 impl<'ast> Visit<'ast> for ActiveMacros<'_> {
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        match active_attrs(std::slice::from_ref(attr), self.cfg) {
+            Ok(attrs) => {
+                for meta in &attrs {
+                    self.visit_meta(meta);
+                }
+            }
+            Err(_) => self.inputs.may_read_source_as_data = true,
+        }
+    }
+
+    fn visit_meta_list(&mut self, list: &'ast syn::MetaList) {
+        let mut inputs = InputMacros::default();
+        inputs.scan_arguments(list.tokens.clone(), false);
+        self.inputs.may_read_source_as_data |= inputs.may_read_source_as_data;
+        self.inputs.may_export_reader |= inputs.may_export_reader;
+        self.inputs.includes.extend(inputs.includes);
+    }
+
     fn visit_file(&mut self, file: &'ast syn::File) {
         if enabled(&file.attrs, self.cfg) {
             syn::visit::visit_file(self, file);
@@ -326,16 +370,44 @@ impl<'ast> Visit<'ast> for ActiveMacros<'_> {
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         // An alias can call an include builtin without naming it at the
         // invocation site, even in a downstream crate.
-        self.inputs
-            .scan_arguments(item.tree.to_token_stream(), false);
+        let mut aliases = InputMacros::default();
+        aliases.scan_arguments(item.tree.to_token_stream(), false);
+        self.inputs.may_read_source_as_data |= aliases.may_read_source_as_data;
+        self.inputs.may_export_reader |= aliases.may_read_source_as_data;
+    }
+
+    fn visit_block(&mut self, block: &'ast Block) {
+        let previous = self.inside_block;
+        self.inside_block = true;
+        syn::visit::visit_block(self, block);
+        self.inside_block = previous;
+    }
+
+    fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+        // The module walker follows item lists. A block module can read
+        // projected source or define macros that read source in callers.
+        if self.inside_block && module.content.is_none() {
+            self.inputs.may_read_source_as_data = true;
+            self.inputs.may_export_reader = true;
+        }
+        syn::visit::visit_item_mod(self, module);
     }
 
     fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
-        let name = &invocation.path.segments.last().unwrap().ident;
+        let name = invocation.path.segments.last().unwrap().ident.unraw();
         self.inputs.has_invocation |= name != "macro_rules";
-        if is_include(name) {
-            self.inputs.may_read_source_as_data = true;
+        if is_include(&name) {
             self.inputs.includes.push(invocation.to_token_stream());
+            let data = (name != "include")
+                .then(|| invocation.parse_body::<syn::LitStr>().ok())
+                .flatten()
+                .and_then(|path| self.source_dir.join(path.value()).canonicalize().ok());
+            if let Some(data) = data {
+                self.inputs.literal_data.insert(data);
+            } else {
+                self.inputs.may_read_source_as_data = true;
+                self.inputs.may_export_reader |= name == "include";
+            }
         }
         let segments = &invocation.path.segments;
         let standard = (segments.len() == 1
@@ -369,10 +441,15 @@ impl<'ast> Visit<'ast> for ActiveMacros<'_> {
                     | "concat"
                     | "stringify"
             );
-        self.inputs.scan_arguments(
+        let mut arguments = InputMacros::default();
+        arguments.scan_arguments(
             invocation.tokens.clone(),
-            !standard && name != "macro_rules",
+            !standard && name != "macro_rules" && !is_include(&name),
         );
+        self.inputs.may_read_source_as_data |= arguments.may_read_source_as_data;
+        self.inputs.may_export_reader |= arguments.may_export_reader
+            || (name == "macro_rules" && arguments.may_read_source_as_data);
+        self.inputs.includes.extend(arguments.includes);
     }
 }
 
@@ -396,6 +473,11 @@ impl InputMacros {
                             );
                         }
                     }
+                }
+                TokenTree::Ident(name) if name.unraw() == "mod" => {
+                    // A macro can declare modules rustc will discover later.
+                    self.may_read_source_as_data = true;
+                    self.may_export_reader = true;
                 }
                 TokenTree::Group(group) => self.scan_arguments(group.stream(), check_paths),
                 TokenTree::Literal(literal) if check_paths => {
@@ -427,6 +509,21 @@ impl<'ast> Visit<'ast> for NestedDefinitions {
         self.found = true;
     }
 
+    // Keep expressions that introduce compiler-numbered scopes. Inserting
+    // one can make retained metadata refer to a different nested definition
+    // with the same symbol, even when native linkage succeeds.
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {
+        self.found |= !self.binary;
+    }
+
+    fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {
+        self.found |= !self.binary;
+    }
+
+    fn visit_expr_const(&mut self, _: &'ast syn::ExprConst) {
+        self.found |= !self.binary;
+    }
+
     fn visit_macro(&mut self, _: &'ast syn::Macro) {
         // A library macro invocation can expand to an item.
         self.found |= !self.binary;
@@ -440,13 +537,17 @@ impl StripBodies<'_> {
             || sig.constness.is_some()
             || sig.asyncness.is_some()
             || active_attrs(attrs, self.cfg)
-                .map(|attrs| attrs.iter().any(|attr| attr.path().is_ident("inline")))
+                .map(|attrs| attrs.iter().any(|attr| path_is(attr.path(), "inline")))
                 .unwrap_or(true)
             || {
                 #[derive(Default)]
                 struct Opaque(bool);
                 impl<'ast> Visit<'ast> for Opaque {
                     fn visit_type_impl_trait(&mut self, _: &'ast syn::TypeImplTrait) {
+                        self.0 = true;
+                    }
+
+                    fn visit_type_macro(&mut self, _: &'ast syn::TypeMacro) {
                         self.0 = true;
                     }
                 }

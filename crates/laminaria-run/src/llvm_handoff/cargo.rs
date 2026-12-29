@@ -179,7 +179,8 @@ struct TargetInput {
     input_revision: Fingerprint,
     expected_inputs: Option<Fingerprint>,
     cfg: BTreeSet<String>,
-    may_read_source_as_data: bool,
+    may_export_reader: bool,
+    literal_data: BTreeSet<PathBuf>,
     binary: bool,
 }
 
@@ -346,12 +347,17 @@ impl<'a> Resolver<'a> {
         add_field(&mut identity, target.name.as_bytes());
         add_field(&mut identity, if binary { b"bin" } else { b"lib" });
         let identity = format!("{:x}", identity.finalize());
+        let manifest = fs::read(&package.manifest_path)?;
         let mut env = package_env(package, target, binary);
+        env.insert(
+            "CARGO_PKG_RUST_VERSION".into(),
+            rust_version(package, &manifest)?,
+        );
         env.insert("RUSTC_BOOTSTRAP".into(), crate_name(target));
         let mut interface = Sha256::new();
         add_field(&mut interface, &projection.interface);
         add_field(&mut interface, identity.as_bytes());
-        add_field(&mut interface, &fs::read(&package.manifest_path)?);
+        add_field(&mut interface, &manifest);
         let workspace_manifest = self.metadata.workspace_root.join("Cargo.toml");
         if workspace_manifest != package.manifest_path {
             add_field(&mut interface, &self.workspace_manifest);
@@ -373,9 +379,9 @@ impl<'a> Resolver<'a> {
         let imported_reader = dependencies.iter().any(|(_, dependency)| {
             self.ordered
                 .iter()
-                .any(|unit| &unit.name == dependency && unit.may_read_source_as_data)
+                .any(|unit| &unit.name == dependency && unit.may_export_reader)
         });
-        let may_read_source_as_data = projection.may_read_source_as_data || imported_reader;
+        let may_export_reader = projection.may_export_reader || imported_reader;
         let projected_files = if projection.may_read_source_as_data
             || (projection.has_invocation && imported_reader)
         {
@@ -394,12 +400,66 @@ impl<'a> Resolver<'a> {
             body: projection.body,
             projected_files,
             cfg,
-            may_read_source_as_data,
+            may_export_reader,
+            literal_data: projection.literal_data,
             expected_inputs: None,
             input_revision: [0; 32],
             binary,
         })
     }
+}
+
+fn rust_version(package: &Package, manifest: &[u8]) -> io::Result<String> {
+    fn parse(bytes: &[u8]) -> io::Result<toml::Value> {
+        toml::from_str(std::str::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?)
+            .map_err(|error| invalid(error.to_string()))
+    }
+
+    // cargo metadata returns a SemVer with a zero-filled patch component.
+    // Cargo passes the manifest's partial version to rustc.
+    if package.rust_version.is_none() {
+        return Ok(String::new());
+    }
+    let manifest = parse(manifest)?;
+    let version = manifest
+        .get("package")
+        .and_then(|package| package.get("rust-version"));
+    if let Some(version) = version.and_then(toml::Value::as_str) {
+        return Ok(version.to_owned());
+    }
+    if version
+        .and_then(|version| version.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+    {
+        let output = Command::new("cargo")
+            .args(["locate-project", "--workspace", "--manifest-path"])
+            .arg(&package.manifest_path)
+            .current_dir(package.manifest_path.parent().unwrap())
+            .output()?;
+        if !output.status.success() {
+            return Err(invalid(String::from_utf8_lossy(&output.stderr)));
+        }
+        #[derive(serde::Deserialize)]
+        struct WorkspaceManifest {
+            root: PathBuf,
+        }
+        let location: WorkspaceManifest =
+            serde_json::from_slice(&output.stdout).map_err(|error| invalid(error.to_string()))?;
+        let workspace = parse(&fs::read(location.root)?)?;
+        if let Some(version) = workspace
+            .get("workspace")
+            .and_then(|workspace| workspace.get("package"))
+            .and_then(|package| package.get("rust-version"))
+            .and_then(toml::Value::as_str)
+        {
+            return Ok(version.to_owned());
+        }
+    }
+    Err(invalid(format!(
+        "could not resolve rust-version for {}",
+        package.id
+    )))
 }
 
 fn package_env(package: &Package, target: &Target, binary: bool) -> BTreeMap<String, String> {
@@ -444,14 +504,6 @@ fn package_env(package: &Package, target: &Target, binary: bool) -> BTreeMap<Str
             "CARGO_PKG_README",
             package
                 .readme
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-        ),
-        (
-            "CARGO_PKG_RUST_VERSION",
-            package
-                .rust_version
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_default(),
@@ -541,12 +593,25 @@ impl CompilerInputs {
 
     fn digest(&self, target: &TargetInput, include_projected: bool) -> Fingerprint {
         let mut digest = Sha256::new();
-        for path in &self.files {
-            let canonical = path.canonicalize().ok();
+        let files = self
+            .files
+            .iter()
+            .map(|path| (path, path.canonicalize().ok()))
+            .collect::<Vec<_>>();
+        // dep-info deduplicates paths and does not distinguish source files
+        // from data. An unaccounted input can be an expanded module whose
+        // contents, in turn, read a projected file as data.
+        let include_projected = include_projected
+            || files.iter().any(|(_, canonical)| {
+                !canonical.as_ref().is_some_and(|path| {
+                    target.projected_files.contains(path) || target.literal_data.contains(path)
+                })
+            });
+        for (path, canonical) in files {
             if !include_projected
-                && canonical
-                    .as_ref()
-                    .is_some_and(|path| target.projected_files.contains(path))
+                && canonical.as_ref().is_some_and(|path| {
+                    target.projected_files.contains(path) && !target.literal_data.contains(path)
+                })
             {
                 continue;
             }
@@ -687,8 +752,6 @@ impl CargoBackend {
             let mut command = Command::new("rustc");
             // Keep implicit cross-crate sharing and non-annotated cross-crate
             // inlining out of the native ABI. Explicit A7 handoffs are independent.
-            // A remaining limitation is that a body edit can change rustc's
-            // closure numbering and break linkage against retained metadata.
             command
                 .current_dir(&scratch.0)
                 .envs(&target.env)
@@ -699,6 +762,7 @@ impl CargoBackend {
                     "--crate-type=rlib"
                 })
                 .args([
+                    "-Zunstable-options",
                     "-Zshare-generics=no",
                     "-Zcross-crate-inline-threshold=0",
                     "-Copt-level=0",
@@ -723,7 +787,10 @@ impl CargoBackend {
             }
             for (alias, dependency) in &target.dependencies {
                 command.arg("--extern").arg(format!(
-                    "{alias}={}",
+                    // rustc must record even currently unused edges so the
+                    // captured link recipe covers dependencies first used
+                    // after a BodyOnly edit.
+                    "force:{alias}={}",
                     self.libraries[dependency].metadata.display()
                 ));
             }

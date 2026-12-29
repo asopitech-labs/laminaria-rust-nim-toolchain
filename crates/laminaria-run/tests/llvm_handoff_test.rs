@@ -1033,3 +1033,335 @@ pub const TEXT: &str = load!(concat!(stringify!(lib), ".", stringify!(rs)));"#,
         fixture.edit_source(&source(2));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_source_reads_in_expanded_modules() {
+    for (case, declaration) in [
+        ("macro-mod", "macro_rules! d { () => { pub mod foo; }; } d!();"),
+        (
+            "macro-cfg-mod",
+            "macro_rules! d { ($i:item) => { $i }; } d! { #[cfg(unix)] pub mod foo; }",
+        ),
+        (
+            "macro-private-mod",
+            "macro_rules! items { ($($i:item)*) => { $($i)* }; } items! { mod foo; } pub use foo::TEXT;",
+        ),
+    ] {
+        let source = |value| format!("{declaration} pub fn ordinary() -> u32 {{ {value} }}");
+        let read = if case == "macro-private-mod" {
+            "upstream::TEXT"
+        } else {
+            "upstream::foo::TEXT"
+        };
+        let fixture = CargoOracle::new(
+            case,
+            &source(1),
+            &format!("pub fn run() -> &'static str {{ {read} }}"),
+        );
+        fixture.write("upstream/src/foo.rs", r#"pub const TEXT: &str = include_str!("lib.rs");"#);
+        fixture.edit_source(&source(2));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_imported_reader_from_expanded_module() {
+    let source = |value| {
+        format!(
+            r#"pub const TEXT: &str = reader::rs!("lib"); pub fn ordinary() -> u32 {{ {value} }}"#
+        )
+    };
+    let fixture = CargoOracle::new(
+        "expanded-reader",
+        &source(1),
+        "pub fn run() -> &'static str { upstream::TEXT }",
+    );
+    fixture.write(
+        "reader/Cargo.toml",
+        "[package]\nname = \"reader\"\nversion = \"0.1.0\"\nedition = \"2021\"",
+    );
+    fixture.write(
+        "upstream/Cargo.toml",
+        "[package]\nname = \"upstream\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreader = { path = \"../reader\" }",
+    );
+    fixture.write(
+        "reader/src/lib.rs",
+        "macro_rules! items { ($i:item) => { $i }; } items! { mod imp; }",
+    );
+    fixture.write(
+        "reader/src/imp.rs",
+        r#"#[macro_export] macro_rules! rs { ($stem:literal) => { include_str!(concat!($stem, ".rs")) }; }"#,
+    );
+    fixture.edit_source(&source(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_retains_bodies_with_type_macros() {
+    for (case, signature, call) in [
+        (
+            "type-macro-return",
+            "pub fn value() -> o!()",
+            "upstream::value()",
+        ),
+        (
+            "type-macro-parameter",
+            "pub fn value(_x: o!()) -> u32",
+            "upstream::value(())",
+        ),
+    ] {
+        let source = |value| {
+            format!(
+                "macro_rules! o {{ () => {{ impl std::fmt::Debug }}; }} {signature} {{ {value} }}"
+            )
+        };
+        let fixture = CargoOracle::new(
+            case,
+            &source(if case == "type-macro-return" {
+                "44u8"
+            } else {
+                "44"
+            }),
+            &format!("pub fn run() -> impl std::fmt::Debug {{ {call} }}"),
+        );
+        fixture.compare(
+            || fixture.write("upstream/src/lib.rs", &source("300u32")),
+            |before, after| assert_eq!((before, after), ("44\n", "300\n")),
+            DirtyReason::InterfaceChanged,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_matches_raw_cfg_predicates() {
+    for (case, predicate) in [
+        ("raw-target-include", r##"target_os = r"linux""##),
+        ("raw-feature-include", r##"feature = r"f""##),
+    ] {
+        let source = |value| {
+            format!(
+                r##"#[cfg({predicate})] pub const TEXT: &str = include_str!("lib.rs");
+pub fn ordinary() -> u32 {{ {value} }}"##
+            )
+        };
+        let fixture = CargoOracle::new(
+            case,
+            &source(1),
+            "pub fn run() -> &'static str { upstream::TEXT }",
+        );
+        fixture.write(
+            "upstream/Cargo.toml",
+            "[package]\nname = \"upstream\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\ndefault = [\"f\"]\nf = []",
+        );
+        fixture.edit_source(&source(2));
+    }
+
+    for (case, predicate) in [
+        ("raw-target-constant", r##"target_os = r"linux""##),
+        ("raw-unix-constant", "r#unix"),
+    ] {
+        let source = |value| {
+            format!(
+                "pub struct T; pub fn define() {{ #[cfg({predicate})] impl T {{ pub const VALUE: u32 = {value}; }} }}"
+            )
+        };
+        let fixture = CargoOracle::new(
+            case,
+            &source(1),
+            "pub fn run() -> u32 { upstream::T::VALUE }",
+        );
+        fixture.edit_source(&source(2));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_relinks_newly_used_transitive_archive() {
+    for (case, statement) in [
+        ("unused-leaf", ""),
+        ("unused-leaf-with-macro", r#"println!("ordinary");"#),
+    ] {
+        let source = |value| format!("pub fn value() -> u32 {{ {statement} {value} }}");
+        let fixture = CargoOracle::new(
+            case,
+            &source("1"),
+            "pub fn run() -> u32 { upstream::value() }",
+        );
+        fixture.write(
+            "upstream/Cargo.toml",
+            "[package]\nname = \"upstream\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleaf = { path = \"../leaf\" }",
+        );
+        fixture.write(
+            "leaf/Cargo.toml",
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"",
+        );
+        fixture.write("leaf/src/lib.rs", "pub fn v() -> u32 { 42 }");
+        fixture.compare(
+            || fixture.write("upstream/src/lib.rs", &source("leaf::v()")),
+            |before, after| {
+                assert_eq!(
+                    (
+                        before.strip_prefix("ordinary\n").unwrap_or(before),
+                        after.strip_prefix("ordinary\n").unwrap_or(after)
+                    ),
+                    ("1\n", "42\n")
+                )
+            },
+            DirtyReason::BodyOnly,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_invalidates_renumbered_closure_definitions() {
+    let source = |insert| {
+        format!(
+            r#"
+pub trait Get {{ const VALUE: &'static dyn std::fmt::Debug; }}
+pub struct First;
+pub struct Second;
+pub fn define() {{
+    {insert}
+    let _ = || {{
+        struct X;
+        impl std::fmt::Debug for X {{
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{ f.write_str("first") }}
+        }}
+        impl Get for First {{ const VALUE: &'static dyn std::fmt::Debug = &X; }}
+    }};
+    let _ = || {{
+        struct X;
+        impl std::fmt::Debug for X {{
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{ f.write_str("second") }}
+        }}
+        impl Get for Second {{ const VALUE: &'static dyn std::fmt::Debug = &X; }}
+    }};
+}}
+"#
+        )
+    };
+    let fixture = CargoOracle::new(
+        "closure-definitions",
+        &source(""),
+        "pub fn run() -> &'static dyn std::fmt::Debug { <upstream::Second as upstream::Get>::VALUE }",
+    );
+    fixture.compare(
+        || fixture.write("upstream/src/lib.rs", &source("let _ = || ();")),
+        |before, after| assert_eq!((before, after), ("second\n", "second\n")),
+        DirtyReason::InterfaceChanged,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_tracks_source_read_in_block_module() {
+    let source = |value| {
+        format!(
+            r#"
+pub struct T;
+pub fn define() {{ #[path = "inner.rs"] mod inner; }}
+pub fn ordinary() -> u32 {{ {value} }}
+"#
+        )
+    };
+    let fixture = CargoOracle::new(
+        "block-module",
+        &source(1),
+        "pub fn run() -> &'static str { upstream::T::TEXT }",
+    );
+    fixture.write(
+        "upstream/src/inner.rs",
+        r#"impl crate::T { pub const TEXT: &str = include_str!("lib.rs"); }"#,
+    );
+    fixture.edit_source(&source(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_retains_raw_and_conditional_inline_bodies() {
+    for (case, attr) in [
+        ("raw-inline", "#[r#inline]"),
+        (
+            "raw-cfg-inline",
+            r##"#[cfg_attr(target_os = r"linux", inline)]"##,
+        ),
+    ] {
+        let source = |value| format!("{attr} pub fn value() -> u32 {{ {value} }}");
+        let fixture = CargoOracle::new(
+            case,
+            &source(1),
+            "pub fn run() -> u32 { upstream::value() }",
+        );
+        fixture.edit_source(&source(2));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_preserves_inherited_rust_version_spelling() {
+    let fixture = CargoOracle::new(
+        "rust-version",
+        r#"pub const VERSION: &str = env!("CARGO_PKG_RUST_VERSION");"#,
+        "pub fn run() -> &'static str { upstream::VERSION }",
+    );
+    fixture.write(
+        "upstream/Cargo.toml",
+        "[package]\nname = \"upstream\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version.workspace = true",
+    );
+    let workspace = |version| {
+        format!(
+        "[workspace]\nresolver = \"2\"\nmembers = [\"upstream\", \"mid\", \"app\"]\n[workspace.package]\nrust-version = \"{version}\""
+    )
+    };
+    fixture.write("Cargo.toml", &workspace("1.70"));
+    fixture.compare(
+        || fixture.write("Cargo.toml", &workspace("1.71.0")),
+        |before, after| assert_eq!((before, after), ("\"1.70\"\n", "\"1.71.0\"\n")),
+        DirtyReason::InterfaceChanged,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn llvm_handoff_relinks_with_literal_data_in_dependency_and_crate() {
+    let source = |value| {
+        format!(
+            r#"
+pub const DATA: &str = include_str!("data/input.txt");
+pub fn value() -> u32 {{ println!("{{}}", DATA); {value} }}
+"#
+        )
+    };
+    let fixture = CargoOracle::new(
+        "literal-data",
+        &source(1),
+        "pub fn run() -> u32 { upstream::value() }",
+    );
+    fixture.write(
+        "upstream/Cargo.toml",
+        "[package]\nname = \"upstream\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreader = { path = \"../reader\" }",
+    );
+    fixture.write("upstream/src/data/input.txt", "data");
+    fixture.write(
+        "reader/Cargo.toml",
+        "[package]\nname = \"reader\"\nversion = \"0.1.0\"\nedition = \"2021\"",
+    );
+    fixture.write(
+        "reader/src/lib.rs",
+        r#"#![doc = include_str!("../README.md")]"#,
+    );
+    fixture.write("reader/README.md", "documentation");
+    fixture.compare(
+        || fixture.write("upstream/src/lib.rs", &source(2)),
+        |before, after| assert_eq!((before, after), ("data\n1\n", "data\n2\n")),
+        DirtyReason::BodyOnly,
+    );
+    fixture.compare(
+        || fixture.write("upstream/src/data/input.txt", "changed"),
+        |before, after| assert_eq!((before, after), ("data\n2\n", "changed\n2\n")),
+        DirtyReason::InterfaceChanged,
+    );
+}
