@@ -79,7 +79,8 @@ impl CargoHandoff {
         for target in &mut targets {
             if let Some(previous) = self.graph.backend.inputs.get(&target.name) {
                 target.input_revision = previous.revision;
-                let current = previous.digest(target)?;
+                let current = previous.digest(target, false);
+                target.expected_inputs = Some(current);
                 if current != previous.compiled {
                     let mut revision = Sha256::new();
                     add_field(&mut revision, &previous.revision);
@@ -176,6 +177,9 @@ struct TargetInput {
     body: Fingerprint,
     projected_files: BTreeSet<PathBuf>,
     input_revision: Fingerprint,
+    expected_inputs: Option<Fingerprint>,
+    cfg: BTreeSet<String>,
+    may_read_source_as_data: bool,
     binary: bool,
 }
 
@@ -186,6 +190,7 @@ struct Resolver<'a> {
     ordered: Vec<TargetInput>,
     visited: BTreeMap<&'a PackageId, String>,
     active: BTreeSet<&'a PackageId>,
+    workspace_manifest: Vec<u8>,
 }
 
 fn resolved_targets(
@@ -211,6 +216,7 @@ fn resolved_targets(
         ordered: Vec::new(),
         visited: BTreeMap::new(),
         active: BTreeSet::new(),
+        workspace_manifest: fs::read(metadata.workspace_root.join("Cargo.toml"))?,
     };
     let mut dependencies = resolver.dependencies(&root.id)?;
     let library = root.targets.iter().find(|target| is_library(target));
@@ -346,6 +352,15 @@ impl<'a> Resolver<'a> {
         add_field(&mut interface, &projection.interface);
         add_field(&mut interface, identity.as_bytes());
         add_field(&mut interface, &fs::read(&package.manifest_path)?);
+        let workspace_manifest = self.metadata.workspace_root.join("Cargo.toml");
+        if workspace_manifest != package.manifest_path {
+            add_field(&mut interface, &self.workspace_manifest);
+        }
+        add_field(&mut interface, target.edition.to_string().as_bytes());
+        for (key, value) in &env {
+            add_field(&mut interface, key.as_bytes());
+            add_field(&mut interface, value.as_bytes());
+        }
         for feature in &features {
             add_field(&mut interface, feature.as_bytes());
         }
@@ -353,6 +368,21 @@ impl<'a> Resolver<'a> {
             add_field(&mut interface, alias.as_bytes());
             add_field(&mut interface, dependency.as_bytes());
         }
+        // rustc lists a path only once, even when it is both a module and
+        // input to include_str!. Imported macros can read the caller's files.
+        let imported_reader = dependencies.iter().any(|(_, dependency)| {
+            self.ordered
+                .iter()
+                .any(|unit| &unit.name == dependency && unit.may_read_source_as_data)
+        });
+        let may_read_source_as_data = projection.may_read_source_as_data || imported_reader;
+        let projected_files = if projection.may_read_source_as_data
+            || (projection.has_invocation && imported_reader)
+        {
+            BTreeSet::new()
+        } else {
+            projection.files
+        };
         Ok(TargetInput {
             name,
             target: target.clone(),
@@ -362,7 +392,10 @@ impl<'a> Resolver<'a> {
             dependencies,
             interface: interface.finalize().into(),
             body: projection.body,
-            projected_files: projection.files,
+            projected_files,
+            cfg,
+            may_read_source_as_data,
+            expected_inputs: None,
             input_revision: [0; 32],
             binary,
         })
@@ -434,8 +467,8 @@ fn package_env(package: &Package, target: &Target, binary: bool) -> BTreeMap<Str
     vars
 }
 
-// The primary dep-info rule lists rustc's inputs, including those discovered
-// during expansion. Paths are relative to rustc's working directory.
+// Dep-info lists rustc's inputs, including those discovered during expansion.
+// Paths are relative to rustc's working directory.
 #[derive(Clone)]
 struct CompilerInputs {
     files: BTreeSet<PathBuf>,
@@ -449,31 +482,45 @@ impl CompilerInputs {
         let bytes = fs::read(dep_info)?;
         let mut lines = bytes.split(|byte| *byte == b'\n');
         let rule = lines.next().unwrap_or_default();
-        let prerequisites = rule
-            .strip_prefix(b"inputs.d: ")
-            .ok_or_else(|| invalid("missing primary rustc dep-info rule"))?;
+        if !rule.starts_with(b"inputs.d: ") {
+            return Err(invalid("missing primary rustc dep-info rule"));
+        }
+        // rustc also emits one phony rule per input. Those rules give each
+        // path its own delimiter, even when a filename ends in a backslash.
         let mut files = BTreeSet::new();
-        let mut path = Vec::new();
-        let mut bytes = prerequisites.iter().copied().peekable();
-        while let Some(byte) = bytes.next() {
-            match byte {
-                b'\\' if bytes.peek() == Some(&b' ') => path.push(bytes.next().unwrap()),
-                b' ' if !path.is_empty() => {
-                    files.insert(cwd.join(OsStr::from_bytes(&path)));
-                    path.clear();
-                }
-                b' ' => (),
-                byte => path.push(byte),
+        let rules = lines.clone().collect::<Vec<_>>();
+        let inputs = rules
+            .split(|line| line.is_empty())
+            .rev()
+            .find(|block| {
+                block
+                    .first()
+                    .is_some_and(|line| !line.starts_with(b"# env-dep:") && line.ends_with(b":"))
+            })
+            .ok_or_else(|| invalid("missing rustc dep-info input rules"))?;
+        for line in inputs {
+            let path = line
+                .strip_suffix(b":")
+                .ok_or_else(|| invalid("invalid rustc dep-info input rule"))?;
+            let mut decoded = Vec::new();
+            let mut bytes = path.iter().copied().peekable();
+            while let Some(byte) = bytes.next() {
+                decoded.push(if byte == b'\\' && bytes.peek() == Some(&b' ') {
+                    bytes.next().unwrap()
+                } else {
+                    byte
+                });
             }
-        }
-        if !path.is_empty() {
-            files.insert(cwd.join(OsStr::from_bytes(&path)));
-        }
-
-        for path in &files {
-            // Reject an input path we could not round-trip from rustc's
-            // dep-info instead of recording a permanently missing file.
-            fs::metadata(path)?;
+            let path = cwd.join(OsStr::from_bytes(&decoded));
+            // Validate newly reported paths. Only historical paths may be
+            // unreadable when computing an invalidation digest.
+            if !fs::metadata(&path)?.is_file() {
+                return Err(invalid(format!(
+                    "rustc input is not a file: {}",
+                    path.display()
+                )));
+            }
+            files.insert(path);
         }
 
         let env = lines
@@ -483,39 +530,48 @@ impl CompilerInputs {
                 dep_env_name(name)
             })
             .collect::<io::Result<_>>()?;
-        let mut inputs = Self {
+        fs::remove_file(dep_info)?;
+        Ok(Self {
             files,
             env,
             compiled: [0; 32],
             revision: target.input_revision,
-        };
-        inputs.compiled = inputs.digest(target)?;
-        fs::remove_file(dep_info)?;
-        Ok(inputs)
+        })
     }
 
-    fn digest(&self, target: &TargetInput) -> io::Result<Fingerprint> {
+    fn digest(&self, target: &TargetInput, include_projected: bool) -> Fingerprint {
         let mut digest = Sha256::new();
         for path in &self.files {
-            // Preserve BodyOnly for sources already covered by A6. Resolve
-            // again so a symlink redirected to another file is observed.
-            if path
-                .canonicalize()
-                .is_ok_and(|path| target.projected_files.contains(&path))
+            let canonical = path.canonicalize().ok();
+            if !include_projected
+                && canonical
+                    .as_ref()
+                    .is_some_and(|path| target.projected_files.contains(path))
             {
                 continue;
             }
             add_field(&mut digest, b"file");
             add_field(&mut digest, path.as_os_str().as_bytes());
-            match fs::read(path) {
+            if let Some(canonical) = canonical {
+                add_field(&mut digest, canonical.as_os_str().as_bytes());
+            }
+            // A former input may have disappeared, become a directory, or
+            // now sit below a regular file. Let rustc resolve the new inputs.
+            match fs::metadata(path).and_then(|metadata| {
+                if metadata.is_file() {
+                    fs::read(path)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "input is not a file",
+                    ))
+                }
+            }) {
                 Ok(bytes) => {
                     add_field(&mut digest, b"present");
                     add_field(&mut digest, &bytes);
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    add_field(&mut digest, b"missing");
-                }
-                Err(error) => return Err(error),
+                Err(_) => add_field(&mut digest, b"unreadable"),
             }
         }
         for name in &self.env {
@@ -533,7 +589,34 @@ impl CompilerInputs {
                 add_field(&mut digest, b"missing");
             }
         }
-        Ok(digest.finalize().into())
+        digest.finalize().into()
+    }
+
+    fn validated(
+        mut self,
+        target: &TargetInput,
+        discovered: &Self,
+        before: Fingerprint,
+        compiled: Fingerprint,
+    ) -> io::Result<Self> {
+        if self.files != discovered.files
+            || self.env != discovered.env
+            || self.digest(target, true) != before
+            || self.digest(target, false) != compiled
+            || project(
+                target.target.src_path.as_std_path(),
+                &target.cfg,
+                target.binary,
+            )?
+            .body
+                != target.body
+        {
+            return Err(io::Error::other(
+                "Rust inputs changed during compilation; retry the build",
+            ));
+        }
+        self.compiled = compiled;
+        Ok(self)
     }
 }
 
@@ -600,47 +683,77 @@ impl CargoBackend {
         let scratch = Scratch::new(&self.scratch)?;
         let name = crate_name(&target.target);
         let dep_info = scratch.0.join("inputs.d");
-        let mut command = Command::new("rustc");
-        // Keep implicit cross-crate sharing and non-annotated cross-crate
-        // inlining out of the native ABI. Explicit A7 handoffs are independent.
-        command
-            .current_dir(&scratch.0)
-            .envs(&target.env)
-            .arg("--emit=link,dep-info=inputs.d")
-            .args([
-                "-Zshare-generics=no",
-                "-Zcross-crate-inline-threshold=0",
-                "-Copt-level=0",
-                "-Ccodegen-units=1",
-                "-Cpanic=abort",
-                "-Csymbol-mangling-version=v0",
-            ])
-            .arg(format!("-Cmetadata={}", target.identity))
-            .arg(format!("-Cextra-filename=-{}", target.identity))
-            .arg(format!("--edition={}", target.target.edition))
-            .args(["--crate-name", &name]);
-        for feature in &target.features {
-            command.arg("--cfg").arg(format!("feature={feature:?}"));
+        let command_for = |emit: &str| {
+            let mut command = Command::new("rustc");
+            // Keep implicit cross-crate sharing and non-annotated cross-crate
+            // inlining out of the native ABI. Explicit A7 handoffs are independent.
+            // A remaining limitation is that a body edit can change rustc's
+            // closure numbering and break linkage against retained metadata.
+            command
+                .current_dir(&scratch.0)
+                .envs(&target.env)
+                .arg(emit)
+                .arg(if target.binary {
+                    "--crate-type=bin"
+                } else {
+                    "--crate-type=rlib"
+                })
+                .args([
+                    "-Zshare-generics=no",
+                    "-Zcross-crate-inline-threshold=0",
+                    "-Copt-level=0",
+                    "-Ccodegen-units=1",
+                    "-Cpanic=abort",
+                    "-Csymbol-mangling-version=v0",
+                ])
+                .arg(format!("-Cmetadata={}", target.identity))
+                .arg(format!("-Cextra-filename=-{}", target.identity))
+                .arg(format!("--edition={}", target.target.edition))
+                .args(["--crate-name", &name]);
+            for feature in &target.features {
+                command.arg("--cfg").arg(format!("feature={feature:?}"));
+            }
+            // rustc resolves indirect crate metadata by filename in -Ldependency.
+            // Only libraries in this target's closure may be visible to rustc.
+            let mut dependencies = BTreeSet::new();
+            self.collect_dependencies(target, &mut dependencies);
+            for dependency in dependencies {
+                let directory = self.libraries[dependency].metadata.parent().unwrap();
+                command.arg(format!("-Ldependency={}", directory.display()));
+            }
+            for (alias, dependency) in &target.dependencies {
+                command.arg("--extern").arg(format!(
+                    "{alias}={}",
+                    self.libraries[dependency].metadata.display()
+                ));
+            }
+            command.arg(&target.target.src_path);
+            command
+        };
+
+        // Expansion can discover new files. Obtain the dependency set before
+        // codegen so files first seen in this build are covered too.
+        run_command(&mut command_for("--emit=dep-info=inputs.d"))?;
+        let discovered = CompilerInputs::read(&dep_info, &scratch.0, target)?;
+        let before = discovered.digest(target, true);
+        let compiled = discovered.digest(target, false);
+        if let Some(previous) = self.inputs.get(unit.name) {
+            if target.expected_inputs != Some(previous.digest(target, false)) {
+                return Err(io::Error::other(
+                    "Rust inputs changed before compilation; retry the build",
+                ));
+            }
         }
-        // rustc resolves indirect crate metadata by filename in -Ldependency.
-        // Only libraries in this target's closure may be visible to rustc.
-        let mut dependencies = BTreeSet::new();
-        self.collect_dependencies(target, &mut dependencies);
-        for dependency in dependencies {
-            let directory = self.libraries[dependency].metadata.parent().unwrap();
-            command.arg(format!("-Ldependency={}", directory.display()));
-        }
-        for (alias, dependency) in &target.dependencies {
-            command.arg("--extern").arg(format!(
-                "{alias}={}",
-                self.libraries[dependency].metadata.display()
-            ));
-        }
-        command.arg(&target.target.src_path);
+        let mut command = command_for("--emit=link,dep-info=inputs.d");
 
         if target.binary {
             let (binary, object) = capture_binary(command, scratch)?;
-            let inputs = CompilerInputs::read(&dep_info, &binary.scratch.0, target)?;
+            let inputs = CompilerInputs::read(&dep_info, &binary.scratch.0, target)?.validated(
+                target,
+                &discovered,
+                before,
+                compiled,
+            )?;
             self.inputs.insert(unit.name.to_owned(), inputs);
             self.binary = Some(Rc::new(binary));
             self.binary_rebuilt = true;
@@ -650,9 +763,14 @@ impl CargoBackend {
         let metadata = scratch
             .0
             .join(format!("lib{name}-{}.rlib", target.identity));
-        run_command(command.arg("--crate-type=rlib").arg("-o").arg(&metadata))?;
+        run_command(command.arg("-o").arg(&metadata))?;
         let archive = fs::read(&metadata)?;
-        let inputs = CompilerInputs::read(&dep_info, &scratch.0, target)?;
+        let inputs = CompilerInputs::read(&dep_info, &scratch.0, target)?.validated(
+            target,
+            &discovered,
+            before,
+            compiled,
+        )?;
         self.inputs.insert(unit.name.to_owned(), inputs);
         if !preserve_metadata || !self.libraries.contains_key(unit.name) {
             // The original metadata stays available for downstream rustc
@@ -784,7 +902,7 @@ fn capture_binary(mut command: Command, scratch: Scratch) -> io::Result<(Binary,
     fs::set_permissions(&capture, fs::Permissions::from_mode(0o700))?;
     run_command(
         command
-            .args(["--crate-type=bin", "-Clinker-flavor=gcc"])
+            .arg("-Clinker-flavor=gcc")
             .arg(format!("-Clinker={}", capture.display()))
             .arg("-o")
             .arg(scratch.0.join("unused")),
