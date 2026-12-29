@@ -62,14 +62,105 @@ pub struct Provenance {
     pub language: SourceLanguage,
 }
 
-/// Fixed integer bit width. One variant for this task's declared subset
-/// (both `rust-src/add_or_double.rs` and `nim-src/add_or_double.nim` are
-/// `i32`/`int32` only) -- not hard-coded into [`Expr`]/[`Stmt`] themselves,
-/// so a later task can add `I64`/`U32`/etc. without changing the grammar
-/// shape, only this enum.
+/// Fixed integer bit width carried by an integer literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntWidth {
     I32,
+    I64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ValueType {
+    I32,
+    I64,
+    Bool,
+    Unit,
+    Struct(String),
+}
+
+impl ValueType {
+    pub fn is_integer(&self) -> bool {
+        matches!(self, Self::I32 | Self::I64)
+    }
+}
+
+impl From<IntWidth> for ValueType {
+    fn from(width: IntWidth) -> Self {
+        match width {
+            IntWidth::I32 => Self::I32,
+            IntWidth::I64 => Self::I64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StructField {
+    pub name: String,
+    pub ty: ValueType,
+    pub public: bool,
+}
+
+/// Declaration order defines the owned aggregate ABI.
+pub type StructLayouts = BTreeMap<String, Vec<StructField>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FnSignature {
+    pub params: Vec<ValueType>,
+    pub result: ValueType,
+}
+
+impl FnSignature {
+    pub fn i32(arity: usize) -> Self {
+        Self {
+            params: vec![ValueType::I32; arity],
+            result: ValueType::I32,
+        }
+    }
+
+    pub fn types(&self) -> impl Iterator<Item = &ValueType> {
+        self.params.iter().chain(std::iter::once(&self.result))
+    }
+}
+
+/// Stable rows for A6. Function parameter names and body provenance do not
+/// participate in the interface. Struct field order and visibility do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PublicInterface {
+    pub functions: BTreeMap<String, FnSignature>,
+    pub structs: StructLayouts,
+}
+
+impl PublicInterface {
+    pub fn legacy_i32(functions: &BTreeMap<String, usize>) -> Self {
+        Self {
+            functions: functions
+                .iter()
+                .map(|(name, arity)| (name.clone(), FnSignature::i32(*arity)))
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Collect the layouts needed to interpret these by-value types. The output
+/// can be extended by multiple roots, including public structs with no users.
+pub fn add_referenced_layouts(
+    ty: &ValueType,
+    available: &StructLayouts,
+    needed: &mut StructLayouts,
+) -> Result<(), String> {
+    if let ValueType::Struct(name) = ty {
+        if !needed.contains_key(name) {
+            let fields = available
+                .get(name)
+                .ok_or_else(|| format!("unknown struct {name}"))?;
+            needed.insert(name.clone(), fields.clone());
+            for field in fields {
+                add_referenced_layouts(&field.ty, available, needed)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Identifies one `let`-bound local within a single function body. Scoped
@@ -90,6 +181,11 @@ pub struct FnId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     IntLit(i64, IntWidth, Provenance),
+    BoolLit(bool, Provenance),
+    Unit(Provenance),
+    /// Field initializers retain source evaluation order.
+    Struct(String, Vec<(String, Expr)>, Provenance),
+    Field(Box<Expr>, String, Provenance),
     /// Reference to the enclosing function's `n`-th parameter.
     Param(usize, Provenance),
     /// Reference to a `let`-bound local, by the [`LocalId`] its introducing
@@ -100,9 +196,9 @@ pub enum Expr {
     WrappingAdd(Box<Expr>, Box<Expr>, Provenance),
     WrappingSub(Box<Expr>, Box<Expr>, Provenance),
     WrappingMul(Box<Expr>, Box<Expr>, Provenance),
-    /// Whether `Expr` is nonzero -- this subset's only condition form
-    /// (`!= 0`/`== 0` against a literal zero).
+    /// Whether an integer expression is nonzero.
     NotEqZero(Box<Expr>, Provenance),
+    BoolNot(Box<Expr>, Provenance),
     /// Call another function (by name, looked up in the same
     /// [`Program::functions`] map) with the given argument expressions, in
     /// left-to-right source order.
@@ -123,12 +219,17 @@ impl Expr {
     pub fn provenance(&self) -> &Provenance {
         match self {
             Expr::IntLit(_, _, p)
+            | Expr::BoolLit(_, p)
+            | Expr::Unit(p)
+            | Expr::Struct(_, _, p)
+            | Expr::Field(_, _, p)
             | Expr::Param(_, p)
             | Expr::Local(_, p)
             | Expr::WrappingAdd(_, _, p)
             | Expr::WrappingSub(_, _, p)
             | Expr::WrappingMul(_, _, p)
             | Expr::NotEqZero(_, p)
+            | Expr::BoolNot(_, p)
             | Expr::Call(_, _, p)
             | Expr::Let { provenance: p, .. } => p,
         }
@@ -159,7 +260,23 @@ pub enum Stmt {
         els: Box<Stmt>,
         provenance: Provenance,
     },
+    /// Run one branch, then run the shared continuation on fallthrough.
+    IfThen {
+        cond: Expr,
+        then: Box<Stmt>,
+        els: Box<Stmt>,
+        next: Box<Stmt>,
+        provenance: Provenance,
+    },
+    Eval {
+        expr: Expr,
+        body: Box<Stmt>,
+        provenance: Provenance,
+    },
+    /// End a branch of an `IfThen` and resume its continuation.
+    Fallthrough(Provenance),
     Return(Expr, Provenance),
+    ReturnUnit(Provenance),
 }
 
 impl Stmt {
@@ -167,13 +284,14 @@ impl Stmt {
         match self {
             Stmt::Let { provenance: p, .. } => p,
             Stmt::If { provenance: p, .. } => p,
-            Stmt::Return(_, p) => p,
+            Stmt::IfThen { provenance: p, .. } | Stmt::Eval { provenance: p, .. } => p,
+            Stmt::Return(_, p) | Stmt::ReturnUnit(p) | Stmt::Fallthrough(p) => p,
         }
     }
 }
 
 /// One function's semantic facts: its parameters (name kept for
-/// diagnostics/debugging, width for the actual semantics), return width,
+/// diagnostics/debugging, type for the actual semantics), return type,
 /// body, and where it was declared. Unlike the fixture's `FnFact`, there is
 /// no `has_side_effects: bool` here -- whether a function can have an
 /// observable effect is derived structurally (does its body transitively
@@ -183,15 +301,25 @@ impl Stmt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnFact {
     pub name: String,
-    pub params: Vec<(String, IntWidth)>,
-    pub return_width: IntWidth,
+    pub params: Vec<(String, ValueType)>,
+    pub return_type: ValueType,
     pub body: Stmt,
     pub provenance: Provenance,
+}
+
+impl FnFact {
+    pub fn signature(&self) -> FnSignature {
+        FnSignature {
+            params: self.params.iter().map(|(_, ty)| ty.clone()).collect(),
+            result: self.return_type.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Program {
     pub functions: BTreeMap<String, FnFact>,
+    pub structs: StructLayouts,
 }
 
 impl Program {
@@ -208,11 +336,18 @@ impl Program {
 /// to get out of sync with the real body.
 pub fn expr_contains_call(expr: &Expr) -> bool {
     match expr {
-        Expr::IntLit(..) | Expr::Param(..) | Expr::Local(..) => false,
+        Expr::IntLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Unit(..)
+        | Expr::Param(..)
+        | Expr::Local(..) => false,
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             expr_contains_call(a) || expr_contains_call(b)
         }
-        Expr::NotEqZero(inner, _) => expr_contains_call(inner),
+        Expr::NotEqZero(inner, _) | Expr::BoolNot(inner, _) | Expr::Field(inner, ..) => {
+            expr_contains_call(inner)
+        }
+        Expr::Struct(_, fields, _) => fields.iter().any(|(_, value)| expr_contains_call(value)),
         Expr::Call(..) => true,
         Expr::Let { value, body, .. } => expr_contains_call(value) || expr_contains_call(body),
     }
@@ -224,7 +359,21 @@ pub fn stmt_contains_call(stmt: &Stmt) -> bool {
         Stmt::If {
             cond, then, els, ..
         } => expr_contains_call(cond) || stmt_contains_call(then) || stmt_contains_call(els),
+        Stmt::IfThen {
+            cond,
+            then,
+            els,
+            next,
+            ..
+        } => {
+            expr_contains_call(cond)
+                || stmt_contains_call(then)
+                || stmt_contains_call(els)
+                || stmt_contains_call(next)
+        }
+        Stmt::Eval { expr, body, .. } => expr_contains_call(expr) || stmt_contains_call(body),
         Stmt::Return(expr, _) => expr_contains_call(expr),
+        Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) => false,
     }
 }
 
@@ -242,12 +391,18 @@ pub fn stmt_contains_call(stmt: &Stmt) -> bool {
 /// read of the original variable resolve to the new one instead.
 pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
     match expr {
-        Expr::IntLit(..) | Expr::Param(..) => None,
+        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Param(..) => None,
         Expr::Local(id, _) => Some(id.0),
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             max_opt(max_local_id_in_expr(a), max_local_id_in_expr(b))
         }
-        Expr::NotEqZero(inner, _) => max_local_id_in_expr(inner),
+        Expr::NotEqZero(inner, _) | Expr::BoolNot(inner, _) | Expr::Field(inner, ..) => {
+            max_local_id_in_expr(inner)
+        }
+        Expr::Struct(_, fields, _) => fields
+            .iter()
+            .filter_map(|(_, value)| max_local_id_in_expr(value))
+            .max(),
         Expr::Call(_, args, _) => args.iter().filter_map(max_local_id_in_expr).max(),
         Expr::Let {
             local, value, body, ..
@@ -273,6 +428,25 @@ pub fn max_local_id_in_stmt(stmt: &Stmt) -> Option<u32> {
             max_opt(max_local_id_in_stmt(then), max_local_id_in_stmt(els)),
         ),
         Stmt::Return(expr, _) => max_local_id_in_expr(expr),
+        Stmt::IfThen {
+            cond,
+            then,
+            els,
+            next,
+            ..
+        } => [
+            max_local_id_in_expr(cond),
+            max_local_id_in_stmt(then),
+            max_local_id_in_stmt(els),
+            max_local_id_in_stmt(next),
+        ]
+        .into_iter()
+        .flatten()
+        .max(),
+        Stmt::Eval { expr, body, .. } => {
+            max_opt(max_local_id_in_expr(expr), max_local_id_in_stmt(body))
+        }
+        Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) => None,
     }
 }
 

@@ -29,7 +29,8 @@
 
 #[cfg(target_os = "linux")]
 use crate::llvm_handoff::{
-    BuildResult, CompiledUnit, LlvmHandoff, LlvmIrBackend, LlvmSource, RustUnit,
+    BuildResult, CompiledUnit, LlvmHandoff, LlvmInterfaceWire, LlvmIrBackend, LlvmSource,
+    PreparedRustUnit, RustUnit,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -1132,13 +1133,30 @@ pub fn llvm_compile_unit_action(
     exports: &BTreeMap<String, usize>,
     source: &LlvmSource,
 ) -> Action {
+    let payload =
+        serde_json::to_string(&(exports, source)).expect("LLVM unit declaration serializes");
+    llvm_unit_action(name, dependencies, payload)
+}
+
+/// Create an A1 action from the Rust frontend's source-derived interface.
+#[cfg(target_os = "linux")]
+pub fn llvm_compile_prepared_rust_unit_action(
+    name: &str,
+    dependencies: &[&str],
+    prepared: &PreparedRustUnit,
+) -> Action {
+    let unit = prepared.as_unit(name, dependencies);
+    let interface = std::str::from_utf8(unit.interface).expect("prepared interface is JSON");
+    let body = std::str::from_utf8(unit.body).expect("prepared body is JSON");
+    llvm_unit_action(name, dependencies, format!("[{interface},{body}]"))
+}
+
+#[cfg(target_os = "linux")]
+fn llvm_unit_action(name: &str, dependencies: &[&str], payload: String) -> Action {
     Action {
         id: name.into(),
         kind: ActionKind::LlvmCompileUnit,
-        command_identity: format!(
-            "llvm-unit-v1:{}",
-            serde_json::to_string(&(exports, source)).expect("LLVM unit declaration serializes")
-        ),
+        command_identity: format!("llvm-unit-v1:{payload}"),
         inputs: dependencies
             .iter()
             .map(|name| ArtifactRef::declared(*name))
@@ -1185,9 +1203,9 @@ fn dispatch_llvm(action: &Action, shared: &SharedStore) -> Result<(), CompilerWo
                 .command_identity
                 .strip_prefix("llvm-unit-v1:")
                 .ok_or_else(|| failure("unknown LLVM unit declaration version".into()))?;
-            let (exports, source): (BTreeMap<String, usize>, LlvmSource) =
+            let (exports, source): (LlvmInterfaceWire, LlvmSource) =
                 serde_json::from_str(payload).map_err(|error| failure(error.to_string()))?;
-            if !source.instantiation_imports.is_empty() {
+            if !source.instantiation_imports.functions.is_empty() {
                 return Err(failure(
                     "planned units require direct unit dependencies for imports".into(),
                 ));
@@ -1886,14 +1904,14 @@ mod tests {
         body: laminaria_ir::types::Stmt,
     ) -> laminaria_ir::types::FnFact {
         use laminaria_ir::types::{
-            IntWidth, Provenance, SourceLanguage, SourcePosition, SourceSpan,
+            Provenance, SourceLanguage, SourcePosition, SourceSpan, ValueType,
         };
         laminaria_ir::types::FnFact {
             name: name.to_string(),
             params: (0..params)
-                .map(|i| (format!("p{i}"), IntWidth::I32))
+                .map(|i| (format!("p{i}"), ValueType::I32))
                 .collect(),
-            return_width: IntWidth::I32,
+            return_type: ValueType::I32,
             body,
             provenance: Provenance {
                 source_file: PathBuf::from("test"),

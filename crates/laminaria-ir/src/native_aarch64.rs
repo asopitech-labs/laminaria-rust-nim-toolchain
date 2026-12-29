@@ -10,11 +10,12 @@ use object::{
 };
 
 use crate::rust_generic_fold::{GenericFoldIr, OverflowPolicy, ScalarType};
-use crate::types::{Expr, FnFact, FnId, IntWidth, LocalId, Stmt};
+use crate::types::{Expr, FnFact, FnId, IntWidth, LocalId, Stmt, ValueType};
 use crate::validate::ValidatedProgram;
 
 #[derive(Debug)]
 pub enum NativeCodegenError {
+    UnsupportedIr(String),
     TooManyParameters(String),
     FrameTooLarge(String),
     Object(object::write::Error),
@@ -23,6 +24,7 @@ pub enum NativeCodegenError {
 impl std::fmt::Display for NativeCodegenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnsupportedIr(name) => write!(f, "{name}: outside the AArch64 i32 subset"),
             Self::TooManyParameters(name) => {
                 write!(f, "{name}: more than eight integer parameters")
             }
@@ -54,7 +56,13 @@ impl FunctionCode {
         if fact.params.len() > 8 {
             return Err(NativeCodegenError::TooManyParameters(fact.name.clone()));
         }
-        let slots = fact.params.len() + count_stmt_slots(&fact.body);
+        let slots = count_stmt_slots(&fact.body)
+            .filter(|_| {
+                fact.return_type == ValueType::I32
+                    && fact.params.iter().all(|(_, ty)| *ty == ValueType::I32)
+            })
+            .ok_or_else(|| NativeCodegenError::UnsupportedIr(fact.name.clone()))?;
+        let slots = fact.params.len() + slots;
         let frame_bytes = (slots * 4).div_ceil(16) * 16;
         // LDUR/STUR use a signed 9-bit byte offset from x29. Reserve the
         // first four bytes below the frame pointer for slot zero.
@@ -152,6 +160,12 @@ impl FunctionCode {
                 self.expr(value);
                 self.epilogue();
             }
+            Stmt::IfThen { .. }
+            | Stmt::Eval { .. }
+            | Stmt::ReturnUnit(_)
+            | Stmt::Fallthrough(_) => {
+                unreachable!("validated scalar codegen subset")
+            }
         }
     }
 
@@ -217,29 +231,52 @@ impl FunctionCode {
                 self.expr(body);
                 self.pop_local(*local);
             }
+            Expr::IntLit(_, IntWidth::I64, _)
+            | Expr::BoolLit(..)
+            | Expr::BoolNot(..)
+            | Expr::Unit(_)
+            | Expr::Struct(..)
+            | Expr::Field(..) => {
+                unreachable!("validated scalar codegen subset")
+            }
         }
     }
 }
 
-fn count_expr_slots(expr: &Expr) -> usize {
+fn count_expr_slots(expr: &Expr) -> Option<usize> {
     match expr {
-        Expr::IntLit(..) | Expr::Param(..) | Expr::Local(..) => 0,
+        Expr::IntLit(_, IntWidth::I32, _) | Expr::Param(..) | Expr::Local(..) => Some(0),
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
-            1 + count_expr_slots(a) + count_expr_slots(b)
+            Some(1 + count_expr_slots(a)? + count_expr_slots(b)?)
         }
         Expr::NotEqZero(inner, _) => count_expr_slots(inner),
-        Expr::Call(_, args, _) => args.len() + args.iter().map(count_expr_slots).sum::<usize>(),
-        Expr::Let { value, body, .. } => 1 + count_expr_slots(value) + count_expr_slots(body),
+        Expr::Call(_, args, _) => args.iter().try_fold(args.len(), |slots, arg| {
+            Some(slots + count_expr_slots(arg)?)
+        }),
+        Expr::Let { value, body, .. } => {
+            Some(1 + count_expr_slots(value)? + count_expr_slots(body)?)
+        }
+        Expr::IntLit(_, IntWidth::I64, _)
+        | Expr::BoolLit(..)
+        | Expr::BoolNot(..)
+        | Expr::Unit(_)
+        | Expr::Struct(..)
+        | Expr::Field(..) => None,
     }
 }
 
-fn count_stmt_slots(stmt: &Stmt) -> usize {
+fn count_stmt_slots(stmt: &Stmt) -> Option<usize> {
     match stmt {
-        Stmt::Let { value, body, .. } => 1 + count_expr_slots(value) + count_stmt_slots(body),
+        Stmt::Let { value, body, .. } => {
+            Some(1 + count_expr_slots(value)? + count_stmt_slots(body)?)
+        }
         Stmt::If {
             cond, then, els, ..
-        } => count_expr_slots(cond) + count_stmt_slots(then) + count_stmt_slots(els),
+        } => Some(count_expr_slots(cond)? + count_stmt_slots(then)? + count_stmt_slots(els)?),
         Stmt::Return(value, _) => count_expr_slots(value),
+        Stmt::IfThen { .. } | Stmt::Eval { .. } | Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) => {
+            None
+        }
     }
 }
 

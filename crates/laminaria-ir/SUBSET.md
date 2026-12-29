@@ -1,4 +1,31 @@
-# Declared subset acceptance table (issue #27 A1)
+# Declared source subsets
+
+## Rust LLVM units (Phase 2 Step 2.3a)
+
+`lower_rust_unit` reads one source file and produces owned function bodies
+and a public interface. The unit may define named-field structs and ordinary
+functions. Direct dependency interfaces supply unqualified struct and function
+names. The graph requires a single owner for each exported function name.
+
+- Parameters, results, locals, and fields can use `i32`, `i64`, `bool`, `()`,
+  and named structs by value. A struct has a finite layout in declaration
+  order. Field initializers evaluate in source order. A dependency's fields
+  must be public for construction or access from the caller.
+- Integer arithmetic uses the width of its operands and the explicit
+  `wrapping_add`, `wrapping_sub`, and `wrapping_mul` methods. An unsuffixed
+  literal takes the width supplied by its immediate context and otherwise
+  defaults to `i32`.
+- Blocks support expressions followed by a semicolon, explicit returns, and
+  unit conditionals with optional `else`. A unit `main` returns status 0
+  through the Linux process entry ABI.
+- The public interface records typed public signatures and ordered struct
+  layouts, including layouts referenced through a public signature. Private
+  functions are ordinary definitions in the unit body.
+
+The Linux LLVM path implements this slice. The Nim frontend and the legacy
+scalar backend signatures still use their existing integer subset.
+
+## Issue #27 A1 acceptance table at the Step 2.3a baseline
 
 Every accept/reject/ignore branch in `rust_frontend.rs`/`nim_frontend.rs`,
 mapped to the real function/match-arm that implements it and the test that

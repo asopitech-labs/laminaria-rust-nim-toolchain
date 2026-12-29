@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use laminaria_ir::invalidation::DirtyReason;
 use laminaria_ir::monomorphization::{InstantiationKey, InstantiationRequest};
+use laminaria_ir::types::PublicInterface;
 use laminaria_run::llvm_handoff::{
     BuildResult, LlvmHandoff, LlvmIrBackend, LlvmSource, LlvmSourceLanguage, PreparedInstantiation,
-    RustUnit,
+    PreparedRustUnit, RustUnit,
 };
 
 struct Fixture {
@@ -116,7 +117,7 @@ fn source(
         language,
         source: text.into(),
         definitions: vec![definition.into()],
-        instantiation_imports: imports,
+        instantiation_imports: PublicInterface::legacy_i32(&imports),
     })
     .unwrap()
 }
@@ -331,7 +332,7 @@ fn llvm_ir_backend_preserves_user_libc_names_at_o2() {
         definitions: ["abs", "isdigit", "ffs", "toascii", "local_abs"]
             .map(String::from)
             .into(),
-        instantiation_imports: BTreeMap::new(),
+        instantiation_imports: PublicInterface::default(),
     })
     .unwrap();
     let app = rust(
@@ -944,9 +945,35 @@ fn llvm_ir_backend_repairs_executable_permissions() {
     fixture.assert_calls(0, 1);
 }
 
+fn llvm_test_plan(actions: Vec<laminaria_plan::types::Action>) -> laminaria_plan::ExecutionPlan {
+    use laminaria_plan::{llvm_link_planning_input, validate, ExecutionPlan};
+    let input = llvm_link_planning_input(actions, "executable");
+    // Exercise the executor with a validated planner-shaped fixture, with no
+    // requirement to build a planner executable in this test.
+    let plan = ExecutionPlan {
+        schema_version: input.schema_version.clone(),
+        produced_by: laminaria_plan::types::PRODUCED_BY.into(),
+        producer_version: "test".into(),
+        plan_id: "llvm-cross-language".into(),
+        ordered_actions: input
+            .actions
+            .iter()
+            .map(|action| action.id.clone())
+            .collect(),
+        actions: input
+            .actions
+            .iter()
+            .map(|action| (action.id.clone(), action.clone()))
+            .collect(),
+        physical_work: BTreeMap::new(),
+    };
+    validate(&plan, &input).unwrap();
+
+    plan
+}
+
 #[test]
 fn compiler_work_plan_links_rust_and_nim_and_reuses_llvm_cas() {
-    use laminaria_plan::{llvm_link_planning_input, validate, ExecutionPlan};
     use laminaria_run::compiler_work_executor::{
         llvm_compile_unit_action, run_compiler_work_plan, ArtifactStore,
     };
@@ -962,36 +989,11 @@ fn compiler_work_plan_links_rust_and_nim_and_reuses_llvm_cas() {
                 language,
                 source: text.into(),
                 definitions: vec![name.into()],
-                instantiation_imports: BTreeMap::new(),
+                instantiation_imports: PublicInterface::default(),
             },
         )
     };
-    let plan_for = |actions| {
-        let input = llvm_link_planning_input(actions, "executable");
-        // Exercise the executor with a validated planner-shaped fixture, with no
-        // requirement to build a planner executable in this test.
-        let plan = ExecutionPlan {
-            schema_version: input.schema_version.clone(),
-            produced_by: laminaria_plan::types::PRODUCED_BY.into(),
-            producer_version: "test".into(),
-            plan_id: "llvm-cross-language".into(),
-            ordered_actions: input
-                .actions
-                .iter()
-                .map(|action| action.id.clone())
-                .collect(),
-            actions: input
-                .actions
-                .iter()
-                .map(|action| (action.id.clone(), action.clone()))
-                .collect(),
-            physical_work: BTreeMap::new(),
-        };
-        validate(&plan, &input).unwrap();
-
-        plan
-    };
-    let plan = plan_for(vec![
+    let plan = llvm_test_plan(vec![
         action(
             "base",
             &[],
@@ -1024,7 +1026,7 @@ fn compiler_work_plan_links_rust_and_nim_and_reuses_llvm_cas() {
         fixture.assert_calls(compiles, links);
     }
 
-    let failed = plan_for(vec![action(
+    let failed = llvm_test_plan(vec![action(
         "orphan",
         &[],
         LlvmSourceLanguage::Rust,
@@ -1046,4 +1048,302 @@ fn compiler_work_plan_links_rust_and_nim_and_reuses_llvm_cas() {
     let mut resumed = fixture.handoff();
     assert_eq!(resumed.evict_stale_cas().unwrap().len(), 1);
     assert_no_orphan_blobs(&fixture, &resumed);
+}
+
+const TYPED_CORE: &str = "
+    pub struct Range { pub start: i64, pub end: i64 }
+    pub fn range() -> Range { Range { end: 4294967337, start: 0 } }
+    pub fn span(r: Range) -> i64 {
+        if r.start != 0 { return 0; }
+        offset(r.end)
+    }
+    fn offset(n: i64) -> i64 { n }
+    pub fn note() {}
+    pub fn gate(flag: bool, _note: ()) -> bool { flag }
+";
+
+const TYPED_MID: &str = "
+    pub fn make() -> Range { range() }
+    pub fn length(r: Range) -> i64 {
+        if r.end == 0 { return 0; }
+        span(r)
+    }
+    pub fn ping() -> () { note() }
+    pub fn pass(flag: bool, token: ()) -> bool { gate(flag, token) }
+";
+
+const TYPED_APP: &str = "
+    fn main() -> i32 {
+        let range = make();
+        if pass(false, ping()) { return 99; }
+        if pass(true, ()) { ping(); } else { return 98; }
+        let span = length(range);
+        if span.wrapping_sub(4294967337) == 0 { 41 }
+        else if span.wrapping_sub(4294967338) == 0 { 42 }
+        else if span.wrapping_sub(4294967339) == 0 { 43 }
+        else { 97 }
+    }
+";
+
+fn typed_chain(core: &str, app: &str) -> [PreparedRustUnit; 3] {
+    let core = PreparedRustUnit::new(core, &[]).unwrap();
+    let mid = PreparedRustUnit::new(TYPED_MID, &[core.interface()]).unwrap();
+    let app = PreparedRustUnit::new(app, &[mid.interface()]).unwrap();
+    [core, mid, app]
+}
+
+fn build_typed_chain(
+    handoff: &mut LlvmHandoff<LlvmIrBackend>,
+    [core, mid, app]: &[PreparedRustUnit; 3],
+) -> BuildResult {
+    handoff
+        .build(&[
+            core.as_unit("core", &[]),
+            mid.as_unit("mid", &["core"]),
+            app.as_unit("app", &["mid"]),
+        ])
+        .unwrap()
+}
+
+#[test]
+fn llvm_ir_backend_builds_source_derived_typed_units() {
+    use laminaria_ir::interpreter::{eval_typed_function, Value};
+    use laminaria_ir::rust_frontend::lower_rust_unit;
+    use laminaria_run::compiler_work_executor::{
+        llvm_compile_prepared_rust_unit_action, run_compiler_work_plan, ArtifactStore,
+    };
+
+    let fixture = Fixture::new();
+    fixture.install_tools();
+    let chain = typed_chain(TYPED_CORE, TYPED_APP);
+    assert_eq!(
+        chain[0]
+            .interface()
+            .functions
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["gate", "note", "range", "span"]
+    );
+    assert_eq!(chain[1].interface().structs, chain[0].interface().structs);
+    assert!(chain[2].interface().functions.is_empty());
+    let plan = llvm_test_plan(vec![
+        llvm_compile_prepared_rust_unit_action("core", &[], &chain[0]),
+        llvm_compile_prepared_rust_unit_action("mid", &["core"], &chain[1]),
+        llvm_compile_prepared_rust_unit_action("app", &["mid"], &chain[2]),
+    ]);
+    let mut store = ArtifactStore::with_llvm(fixture.backend(), fixture.cas());
+    run_compiler_work_plan(&plan, &mut store, 2.try_into().unwrap()).unwrap();
+    let build = store.llvm_executable("executable").unwrap();
+    assert_eq!(exit_code(&build.executable), 41);
+
+    let core = lower_rust_unit(
+        Path::new("core.rs"),
+        TYPED_CORE,
+        &PublicInterface::default(),
+    )
+    .unwrap();
+    let range = eval_typed_function(&core.program, "range", &[])
+        .unwrap()
+        .value;
+    let span = eval_typed_function(&core.program, "span", &[range]).unwrap();
+    assert_eq!(span.value, Value::I64(4294967337));
+    fixture.assert_calls(3, 1);
+
+    // Ordinary Rust main has unit semantics internally and returns zero
+    // across the process entry ABI, even after a false branch.
+    let unit_main = typed_chain(
+        TYPED_CORE,
+        "
+        fn main() {
+            if pass(true, ping()) { ping() }
+            if pass(false, ()) { ping(); }
+            ping();
+        }
+    ",
+    );
+    let build = build_typed_chain(&mut fixture.handoff(), &unit_main);
+    assert_eq!(exit_code(&build.executable), 0);
+    fixture.assert_calls(1, 1);
+}
+
+#[test]
+fn llvm_ir_backend_keeps_public_and_private_body_edits_local() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let original = typed_chain(TYPED_CORE, TYPED_APP);
+    assert_eq!(
+        exit_code(&build_typed_chain(&mut handoff, &original).executable),
+        41
+    );
+    fixture.assert_calls(3, 1);
+
+    let public_body = TYPED_CORE.replace("offset(r.end)", "offset(r.end).wrapping_add(1)");
+    let private_body = public_body.replace(
+        "fn offset(n: i64) -> i64 { n }",
+        "fn offset(input: i64) -> i64 { input.wrapping_add(1) }",
+    );
+    for (core, expected) in [(public_body, 42), (private_body, 43)] {
+        let updated = typed_chain(&core, TYPED_APP);
+        assert_eq!(original[0].interface(), updated[0].interface());
+        let build = build_typed_chain(&mut handoff, &updated);
+        assert_eq!(build.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+        assert_eq!(exit_code(&build.executable), expected);
+        fixture.assert_calls(1, 1);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_propagates_struct_field_type_order_and_addition() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let original = typed_chain(TYPED_CORE, TYPED_APP);
+    assert_eq!(
+        exit_code(&build_typed_chain(&mut handoff, &original).executable),
+        41
+    );
+    fixture.assert_calls(3, 1);
+
+    let field_type = TYPED_CORE.replace("start: i64", "start: i32");
+    let reordered = field_type.replace(
+        "pub start: i32, pub end: i64",
+        "pub end: i64, pub start: i32",
+    );
+    let added = reordered
+        .replace(
+            "pub end: i64, pub start: i32",
+            "pub end: i64, pub start: i32, pub valid: bool",
+        )
+        .replace(
+            "end: 4294967337, start: 0",
+            "valid: true, end: 4294967337, start: 0",
+        );
+    let mut previous = original;
+    for source in [&field_type, &reordered, &added] {
+        let changed = typed_chain(source, TYPED_APP);
+        assert_ne!(previous[0].interface(), changed[0].interface());
+        assert_ne!(previous[1].interface(), changed[1].interface());
+        assert_eq!(previous[2].interface(), changed[2].interface());
+        let build = build_typed_chain(&mut handoff, &changed);
+        assert_eq!(
+            build.rebuilt,
+            ["core", "mid", "app"].map(|name| (name.into(), DirtyReason::InterfaceChanged))
+        );
+        assert_eq!(exit_code(&build.executable), 41);
+        fixture.assert_calls(3, 1);
+        previous = changed;
+    }
+}
+
+#[test]
+fn llvm_ir_backend_rejects_same_arity_stale_unit_calls() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = PreparedRustUnit::new("pub fn score(n: i32) -> i32 { n }", &[]).unwrap();
+    let app =
+        PreparedRustUnit::new("fn main() -> i32 { score(41i32) }", &[core.interface()]).unwrap();
+    let build = handoff
+        .build(&[core.as_unit("core", &[]), app.as_unit("app", &["core"])])
+        .unwrap();
+    assert_eq!(exit_code(&build.executable), 41);
+    fixture.assert_calls(2, 1);
+
+    for (provider, caller) in [
+        (
+            "pub fn score(n: i64) -> i32 { if n != 0 { 42 } else { 0 } }",
+            "fn main() -> i32 { score(41i64) }",
+        ),
+        (
+            "pub fn score(n: i32) -> i64 { if n != 0 { 42 } else { 0 } }",
+            "fn main() -> i32 { if score(41).wrapping_sub(42) != 0 { 0 } else { 42 } }",
+        ),
+    ] {
+        let changed = PreparedRustUnit::new(provider, &[]).unwrap();
+        let units = [changed.as_unit("core", &[]), app.as_unit("app", &["core"])];
+        let error = handoff.build(&units).unwrap_err();
+        assert!(error.to_string().contains("expected"), "{error}");
+        fixture.assert_calls(1, 0);
+        let updated = PreparedRustUnit::new(caller, &[changed.interface()]).unwrap();
+        let build = handoff
+            .build(&[
+                changed.as_unit("core", &[]),
+                updated.as_unit("app", &["core"]),
+            ])
+            .unwrap();
+        assert!(build
+            .rebuilt
+            .contains(&("app".into(), DirtyReason::InterfaceChanged)));
+        assert_eq!(exit_code(&build.executable), 42);
+        fixture.assert_calls(2, 1);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_checks_instance_types_and_referenced_layouts_before_codegen() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let key = instance_key();
+    let requests = [InstantiationRequest {
+        key: key.clone(),
+        requesting_declaration: "main".into(),
+    }];
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>,
+                 provider: &str,
+                 caller: &str,
+                 imports: &PublicInterface| {
+        let instance = rust(provider, "instance");
+        let app = serde_json::to_vec(&LlvmSource {
+            language: LlvmSourceLanguage::Rust,
+            source: caller.into(),
+            definitions: vec!["main".into()],
+            instantiation_imports: imports.clone(),
+        })
+        .unwrap();
+        handoff.build_with_instantiations(
+            &[unit("app", &[], br#"{"main":0}"#, &app)],
+            &requests,
+            &[PreparedInstantiation {
+                key: &key,
+                body: &instance,
+            }],
+        )
+    };
+
+    let original = "pub struct Range { pub start: i64, pub end: i64 }
+        pub fn instance(r: Range) -> i32 { if r.start != 0 { 0 } else { 41 } }";
+    let original_api = PreparedRustUnit::new(original, &[]).unwrap();
+    let call = "fn main() -> i32 { instance(Range { end: 1, start: 0 }) }";
+    let result = build(&mut handoff, original, call, original_api.interface()).unwrap();
+    assert_eq!(exit_code(&result.executable), 41);
+    fixture.assert_calls(2, 1);
+
+    let layout = original.replace(
+        "pub start: i64, pub end: i64",
+        "pub end: i64, pub start: i32",
+    );
+    for (changed, updated_call) in [
+        (layout.as_str(), call),
+        (
+            "pub fn instance(r: i64) -> i32 { if r != 0 { 41 } else { 0 } }",
+            "fn main() -> i32 { instance(1i64) }",
+        ),
+        (
+            "pub struct Range { pub start: i64, pub end: i64 }
+          pub fn instance(r: Range) -> bool { r.end != 0 }",
+            "fn main() -> i32 { if instance(Range { start: 0, end: 1 }) { 41 } else { 0 } }",
+        ),
+    ] {
+        let error = build(&mut handoff, changed, call, original_api.interface()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("signature mismatch for instance"),
+            "{error}"
+        );
+        fixture.assert_calls(0, 0);
+        let updated_api = PreparedRustUnit::new(changed, &[]).unwrap();
+        let result = build(&mut handoff, changed, updated_call, updated_api.interface()).unwrap();
+        assert_eq!(exit_code(&result.executable), 41);
+        fixture.assert_calls(2, 1);
+    }
 }

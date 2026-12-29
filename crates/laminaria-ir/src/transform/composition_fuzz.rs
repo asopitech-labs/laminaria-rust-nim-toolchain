@@ -33,7 +33,7 @@ use super::checked_inline::checked_inline;
 use crate::interpreter::eval_function;
 use crate::types::{
     Expr, FnFact, FnId, IntWidth, Program, Provenance, SourceLanguage, SourcePosition, SourceSpan,
-    Stmt,
+    Stmt, ValueType,
 };
 use std::path::PathBuf;
 
@@ -97,9 +97,9 @@ fn fact(name: &str, params: usize, body: Stmt) -> FnFact {
     FnFact {
         name: name.to_string(),
         params: (0..params)
-            .map(|i| (format!("p{i}"), IntWidth::I32))
+            .map(|i| (format!("p{i}"), ValueType::I32))
             .collect(),
-        return_width: IntWidth::I32,
+        return_type: ValueType::I32,
         body,
         provenance: prov(),
     }

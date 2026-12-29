@@ -152,7 +152,7 @@ impl ResidentIrBuild {
                 // These diagnostic hashes are scoped to this compiler build.
                 // Validation reuse compares the typed facts directly.
                 let signature =
-                    hash_bytes(format!("{name:?} {widths:?} {:?}", fact.return_width).as_bytes());
+                    hash_bytes(format!("{name:?} {widths:?} {:?}", fact.return_type).as_bytes());
                 let body_with_provenance = hash_bytes(format!("{:?}", fact.body).as_bytes());
                 (
                     name.clone(),

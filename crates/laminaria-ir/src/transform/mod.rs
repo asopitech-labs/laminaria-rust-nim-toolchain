@@ -123,7 +123,7 @@ fn alpha_rename_callee_body(
     next_local: &mut u32,
 ) -> Expr {
     match expr {
-        Expr::IntLit(..) | Expr::Param(..) => expr.clone(),
+        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Param(..) => expr.clone(),
         Expr::Local(id, p) => {
             let renamed = remap.get(id).copied().unwrap_or(*id);
             Expr::Local(renamed, p.clone())
@@ -141,6 +141,28 @@ fn alpha_rename_callee_body(
         Expr::WrappingMul(a, b, p) => Expr::WrappingMul(
             Box::new(alpha_rename_callee_body(a, remap, next_local)),
             Box::new(alpha_rename_callee_body(b, remap, next_local)),
+            p.clone(),
+        ),
+        Expr::BoolNot(inner, p) => Expr::BoolNot(
+            Box::new(alpha_rename_callee_body(inner, remap, next_local)),
+            p.clone(),
+        ),
+        Expr::Field(inner, field, p) => Expr::Field(
+            Box::new(alpha_rename_callee_body(inner, remap, next_local)),
+            field.clone(),
+            p.clone(),
+        ),
+        Expr::Struct(name, fields, p) => Expr::Struct(
+            name.clone(),
+            fields
+                .iter()
+                .map(|(field, value)| {
+                    (
+                        field.clone(),
+                        alpha_rename_callee_body(value, remap, next_local),
+                    )
+                })
+                .collect(),
             p.clone(),
         ),
         Expr::NotEqZero(inner, p) => Expr::NotEqZero(
@@ -166,8 +188,13 @@ fn alpha_rename_callee_body(
             let renamed_value = alpha_rename_callee_body(value, remap, next_local);
             let new_id = LocalId(*next_local);
             *next_local += 1;
-            remap.insert(*local, new_id);
+            let previous = remap.insert(*local, new_id);
             let renamed_body = alpha_rename_callee_body(body, remap, next_local);
+            if let Some(previous) = previous {
+                remap.insert(*local, previous);
+            } else {
+                remap.remove(local);
+            }
             Expr::Let {
                 local: new_id,
                 value: Box::new(renamed_value),
@@ -218,11 +245,17 @@ fn alpha_rename_for_one_graft(raw_callee_body: &Expr, next_local: &mut u32) -> E
 fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
     match expr {
         Expr::Param(i, _) => usize::from(*i == target),
-        Expr::IntLit(..) | Expr::Local(..) => 0,
+        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => 0,
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             count_param_occurrences(a, target) + count_param_occurrences(b, target)
         }
-        Expr::NotEqZero(inner, _) => count_param_occurrences(inner, target),
+        Expr::NotEqZero(inner, _) | Expr::BoolNot(inner, _) | Expr::Field(inner, ..) => {
+            count_param_occurrences(inner, target)
+        }
+        Expr::Struct(_, fields, _) => fields
+            .iter()
+            .map(|(_, value)| count_param_occurrences(value, target))
+            .sum(),
         Expr::Call(_, args, _) => args
             .iter()
             .map(|a| count_param_occurrences(a, target))
@@ -241,12 +274,19 @@ fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
 fn param_evaluation_order(expr: &Expr, out: &mut Vec<usize>) {
     match expr {
         Expr::Param(i, _) => out.push(*i),
-        Expr::IntLit(..) | Expr::Local(..) => {}
+        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {}
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             param_evaluation_order(a, out);
             param_evaluation_order(b, out);
         }
-        Expr::NotEqZero(inner, _) => param_evaluation_order(inner, out),
+        Expr::NotEqZero(inner, _) | Expr::BoolNot(inner, _) | Expr::Field(inner, ..) => {
+            param_evaluation_order(inner, out)
+        }
+        Expr::Struct(_, fields, _) => {
+            for (_, value) in fields {
+                param_evaluation_order(value, out);
+            }
+        }
         Expr::Call(_, args, _) => {
             for a in args {
                 param_evaluation_order(a, out);
@@ -288,12 +328,19 @@ enum ObservedEvent {
 fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
     match expr {
         Expr::Param(i, _) => out.push(ObservedEvent::Param(*i)),
-        Expr::IntLit(..) | Expr::Local(..) => {}
+        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {}
         Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
             observed_event_order(a, out);
             observed_event_order(b, out);
         }
-        Expr::NotEqZero(inner, _) => observed_event_order(inner, out),
+        Expr::NotEqZero(inner, _) | Expr::BoolNot(inner, _) | Expr::Field(inner, ..) => {
+            observed_event_order(inner, out)
+        }
+        Expr::Struct(_, fields, _) => {
+            for (_, value) in fields {
+                observed_event_order(value, out);
+            }
+        }
         Expr::Call(_, args, _) => {
             for a in args {
                 observed_event_order(a, out);
@@ -313,7 +360,9 @@ fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
 fn substitute_params_verbatim(callee_body: &Expr, args: &[Expr]) -> Expr {
     match callee_body {
         Expr::Param(i, _) => args[*i].clone(),
-        Expr::IntLit(..) | Expr::Local(..) => callee_body.clone(),
+        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {
+            callee_body.clone()
+        }
         Expr::WrappingAdd(a, b, p) => Expr::WrappingAdd(
             Box::new(substitute_params_verbatim(a, args)),
             Box::new(substitute_params_verbatim(b, args)),
@@ -327,6 +376,22 @@ fn substitute_params_verbatim(callee_body: &Expr, args: &[Expr]) -> Expr {
         Expr::WrappingMul(a, b, p) => Expr::WrappingMul(
             Box::new(substitute_params_verbatim(a, args)),
             Box::new(substitute_params_verbatim(b, args)),
+            p.clone(),
+        ),
+        Expr::BoolNot(inner, p) => {
+            Expr::BoolNot(Box::new(substitute_params_verbatim(inner, args)), p.clone())
+        }
+        Expr::Field(inner, field, p) => Expr::Field(
+            Box::new(substitute_params_verbatim(inner, args)),
+            field.clone(),
+            p.clone(),
+        ),
+        Expr::Struct(name, fields, p) => Expr::Struct(
+            name.clone(),
+            fields
+                .iter()
+                .map(|(field, value)| (field.clone(), substitute_params_verbatim(value, args)))
+                .collect(),
             p.clone(),
         ),
         Expr::NotEqZero(inner, p) => {
@@ -366,7 +431,9 @@ fn substitute_params_with_locals(
 ) -> Expr {
     match callee_body {
         Expr::Param(i, _) => Expr::Local(locals[*i], provenance.clone()),
-        Expr::IntLit(..) | Expr::Local(..) => callee_body.clone(),
+        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Unit(..) | Expr::Local(..) => {
+            callee_body.clone()
+        }
         Expr::WrappingAdd(a, b, p) => Expr::WrappingAdd(
             Box::new(substitute_params_with_locals(a, locals, provenance)),
             Box::new(substitute_params_with_locals(b, locals, provenance)),
@@ -380,6 +447,28 @@ fn substitute_params_with_locals(
         Expr::WrappingMul(a, b, p) => Expr::WrappingMul(
             Box::new(substitute_params_with_locals(a, locals, provenance)),
             Box::new(substitute_params_with_locals(b, locals, provenance)),
+            p.clone(),
+        ),
+        Expr::BoolNot(inner, p) => Expr::BoolNot(
+            Box::new(substitute_params_with_locals(inner, locals, provenance)),
+            p.clone(),
+        ),
+        Expr::Field(inner, field, p) => Expr::Field(
+            Box::new(substitute_params_with_locals(inner, locals, provenance)),
+            field.clone(),
+            p.clone(),
+        ),
+        Expr::Struct(name, fields, p) => Expr::Struct(
+            name.clone(),
+            fields
+                .iter()
+                .map(|(field, value)| {
+                    (
+                        field.clone(),
+                        substitute_params_with_locals(value, locals, provenance),
+                    )
+                })
+                .collect(),
             p.clone(),
         ),
         Expr::NotEqZero(inner, p) => Expr::NotEqZero(
@@ -441,6 +530,29 @@ fn rewrite_calls_in_stmt(
             els: Box::new(rewrite_calls_in_stmt(els, callee_name, replace)?),
             provenance: provenance.clone(),
         },
+        Stmt::IfThen {
+            cond,
+            then,
+            els,
+            next,
+            provenance,
+        } => Stmt::IfThen {
+            cond: rewrite_calls_in_expr(cond, callee_name, replace)?,
+            then: Box::new(rewrite_calls_in_stmt(then, callee_name, replace)?),
+            els: Box::new(rewrite_calls_in_stmt(els, callee_name, replace)?),
+            next: Box::new(rewrite_calls_in_stmt(next, callee_name, replace)?),
+            provenance: provenance.clone(),
+        },
+        Stmt::Eval {
+            expr,
+            body,
+            provenance,
+        } => Stmt::Eval {
+            expr: rewrite_calls_in_expr(expr, callee_name, replace)?,
+            body: Box::new(rewrite_calls_in_stmt(body, callee_name, replace)?),
+            provenance: provenance.clone(),
+        },
+        Stmt::ReturnUnit(_) | Stmt::Fallthrough(_) => stmt.clone(),
         Stmt::Return(expr, provenance) => Stmt::Return(
             rewrite_calls_in_expr(expr, callee_name, replace)?,
             provenance.clone(),
@@ -454,7 +566,11 @@ fn rewrite_calls_in_expr(
     replace: &mut impl FnMut(&[Expr], &Provenance) -> Result<Expr, TransformError>,
 ) -> Result<Expr, TransformError> {
     Ok(match expr {
-        Expr::IntLit(..) | Expr::Param(..) | Expr::Local(..) => expr.clone(),
+        Expr::IntLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Unit(..)
+        | Expr::Param(..)
+        | Expr::Local(..) => expr.clone(),
         Expr::WrappingAdd(a, b, p) => Expr::WrappingAdd(
             Box::new(rewrite_calls_in_expr(a, callee_name, replace)?),
             Box::new(rewrite_calls_in_expr(b, callee_name, replace)?),
@@ -468,6 +584,28 @@ fn rewrite_calls_in_expr(
         Expr::WrappingMul(a, b, p) => Expr::WrappingMul(
             Box::new(rewrite_calls_in_expr(a, callee_name, replace)?),
             Box::new(rewrite_calls_in_expr(b, callee_name, replace)?),
+            p.clone(),
+        ),
+        Expr::BoolNot(inner, p) => Expr::BoolNot(
+            Box::new(rewrite_calls_in_expr(inner, callee_name, replace)?),
+            p.clone(),
+        ),
+        Expr::Field(inner, field, p) => Expr::Field(
+            Box::new(rewrite_calls_in_expr(inner, callee_name, replace)?),
+            field.clone(),
+            p.clone(),
+        ),
+        Expr::Struct(name, fields, p) => Expr::Struct(
+            name.clone(),
+            fields
+                .iter()
+                .map(|(field, value)| {
+                    Ok((
+                        field.clone(),
+                        rewrite_calls_in_expr(value, callee_name, replace)?,
+                    ))
+                })
+                .collect::<Result<_, TransformError>>()?,
             p.clone(),
         ),
         Expr::NotEqZero(inner, p) => Expr::NotEqZero(
@@ -541,7 +679,7 @@ mod tests {
     use super::checked_inline::checked_inline;
     use super::*;
     use crate::interpreter::eval_function;
-    use crate::types::{IntWidth, SourceLanguage, SourcePosition, SourceSpan};
+    use crate::types::{IntWidth, SourceLanguage, SourcePosition, SourceSpan, ValueType};
     use std::path::PathBuf;
 
     fn prov() -> Provenance {
@@ -559,9 +697,9 @@ mod tests {
         FnFact {
             name: name.to_string(),
             params: (0..params)
-                .map(|i| (format!("p{i}"), IntWidth::I32))
+                .map(|i| (format!("p{i}"), ValueType::I32))
                 .collect(),
-            return_width: IntWidth::I32,
+            return_type: ValueType::I32,
             body,
             provenance: prov(),
         }

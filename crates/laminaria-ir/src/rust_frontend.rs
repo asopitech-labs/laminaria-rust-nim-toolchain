@@ -1,37 +1,22 @@
-//! Lowers a declared subset of real Rust source into [`crate::types::Program`].
-//!
-//! Uses the `syn` crate for the *syntax* layer only (tokenizing and parsing
-//! into a `syn::File`/`syn::Item`/`syn::Expr` tree) -- `syn` performs zero
-//! semantic analysis, zero type checking, and zero macro expansion. Every
-//! semantic fact (what `+` means, what `i32` means, whether a construct is
-//! in the supported subset) is derived by this module's own code walking
-//! that tree. This matches `docs/01-foundations/compiler-ownership-contract.md`'s
-//! lexical/syntactic-parsing-reuse boundary directly: a parsing library
-//! producing a syntax tree is not itself "meaning."
-//!
-//! The supported subset is exactly: `i32` parameters/locals/return type,
-//! integer literals, `.wrapping_add/sub/mul(..)`, `!= 0`/`0 != ..` as an
-//! `if` condition, `if { .. } else { .. }` at a block's tail position,
-//! `let NAME = EXPR;` prefixing a block, calls to other functions lowered
-//! in the same request, and a trailing tail expression or `return EXPR;`.
-//! Anything else is a [`LoweringError::UnsupportedConstruct`] naming the
-//! real span -- never a panic, never a partial `Program`, never a fallback
-//! to invoking `rustc`.
+//! Lower the declared Rust subset from a syntax tree into owned, typed IR.
+//! The frontend resolves types, bindings, and visibility for one source unit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use proc_macro2::{LineColumn, Span};
 use syn::spanned::Spanned;
+use syn::visit::Visit;
 use syn::{
-    BinOp, Block, Expr as SynExpr, ExprIf, FnArg, Item, ItemFn, Lit, Local, Pat, ReturnType,
+    BinOp, Block, Expr as SynExpr, ExprIf, FnArg, Item, ItemFn, Lit, Pat, ReturnType,
     Stmt as SynStmt, Type,
 };
 
 use crate::diagnostics::{Diagnostic, LoweringError};
 use crate::types::{
-    Expr, FnFact, FnId, IntWidth, LocalId, Program, Provenance, SourceLanguage, SourcePosition,
-    SourceSpan, Stmt,
+    add_referenced_layouts, Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, Program,
+    Provenance, PublicInterface, SourceLanguage, SourcePosition, SourceSpan, Stmt, StructField,
+    ValueType,
 };
 
 pub(crate) fn to_source_position(lc: LineColumn) -> SourcePosition {
@@ -52,26 +37,6 @@ fn to_provenance(source_file: &Path, span: Span) -> Provenance {
             end: to_source_position(span.end()),
         },
         language: SourceLanguage::Rust,
-    }
-}
-
-struct Ctx<'a> {
-    source_file: &'a Path,
-    declared_functions: &'a std::collections::BTreeSet<String>,
-    params: BTreeMap<String, usize>,
-    locals: BTreeMap<String, LocalId>,
-    next_local: u32,
-}
-
-impl<'a> Ctx<'a> {
-    fn prov(&self, span: Span) -> Provenance {
-        to_provenance(self.source_file, span)
-    }
-
-    fn fresh_local(&mut self) -> LocalId {
-        let id = LocalId(self.next_local);
-        self.next_local += 1;
-        id
     }
 }
 
@@ -116,569 +81,748 @@ fn reject_unsupported_attrs(attrs: &[syn::Attribute], errors: &mut Vec<LoweringE
     }
 }
 
-/// Lowers exactly the named top-level functions from `source_text` (a whole
-/// Rust file) into a [`Program`]. Only these functions -- and any function
-/// they call, which must *also* be in `requested_functions` -- are ever
-/// lowered; other items in the file (a `main` with a `for` loop and
-/// `println!`, a `const`, ...) are never inspected, so a workload file that
-/// mixes a supported library subset with an unrelated unsupported driver
-/// (exactly `rust-src/add_or_double.rs`'s own shape) does not need every
-/// item in the file to be in-subset, only the ones actually requested.
+/// The body contains all selected definitions, including private helpers.
+pub struct LoweredRustUnit {
+    pub interface: PublicInterface,
+    pub program: Program,
+}
+
+pub fn lower_rust_unit(
+    source_file: &Path,
+    source: &str,
+    imports: &PublicInterface,
+) -> Result<LoweredRustUnit, Vec<Diagnostic>> {
+    lower(source_file, source, None, imports)
+}
+
 pub fn lower_rust_source(
     source_file: &Path,
-    source_text: &str,
-    requested_functions: &[&str],
+    source: &str,
+    requested: &[&str],
 ) -> Result<Program, Vec<Diagnostic>> {
-    lower_rust_source_with_externals(
+    lower_rust_source_typed(source_file, source, requested, &PublicInterface::default())
+}
+
+pub fn lower_rust_source_with_externals(
+    source_file: &Path,
+    source: &str,
+    requested: &[&str],
+    imports: &BTreeMap<String, usize>,
+) -> Result<Program, Vec<Diagnostic>> {
+    lower_rust_source_typed(
         source_file,
-        source_text,
-        requested_functions,
-        &std::collections::BTreeMap::new(),
+        source,
+        requested,
+        &PublicInterface::legacy_i32(imports),
     )
 }
 
-/// Lowers the requested definitions and permits calls to separately owned symbols.
-pub fn lower_rust_source_with_externals(
+/// Explicit definition selection for existing callers and prepared A7 owners.
+pub fn lower_rust_source_typed(
     source_file: &Path,
-    source_text: &str,
-    requested_functions: &[&str],
-    external_functions: &std::collections::BTreeMap<String, usize>,
+    source: &str,
+    requested: &[&str],
+    imports: &PublicInterface,
 ) -> Result<Program, Vec<Diagnostic>> {
-    let file = syn::parse_file(source_text).map_err(|e| {
-        vec![Diagnostic::from_lowering_error(
-            LoweringError::ParseError {
-                detail: e.to_string(),
-                span: SourceSpan {
-                    start: to_source_position(e.span().start()),
-                    end: to_source_position(e.span().end()),
-                },
-            },
-            SourceLanguage::Rust,
-        )]
-    })?;
-
-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
-
-    // A review caught a real gap: this module only ever inspects the
-    // *items* it's asked about, but a file-level inner attribute
-    // (`#![cfg(..)]`, `#![feature(..)]`, ...) can change what the file
-    // even means as a whole -- rustc's own `StripUnconfigured::configure`
-    // (issue #27's reference table) applies `cfg` at the crate-root level
-    // too, not only per-item. This subset implements no `cfg` at all, so
-    // a file-level attribute must be diagnosed the same way a function's/
-    // parameter's/let's/if's own attribute already is, not silently
-    // ignored because only `file.items` was ever walked.
-    let mut file_attr_errors = Vec::new();
-    reject_unsupported_attrs(&file.attrs, &mut file_attr_errors);
-    diagnostics.extend(
-        file_attr_errors
-            .into_iter()
-            .map(|e| Diagnostic::from_lowering_error(e, SourceLanguage::Rust)),
-    );
-
-    // Grouped by name (not overwritten) specifically so a duplicate
-    // declaration of a *requested* function can be diagnosed below,
-    // instead of `BTreeMap::insert` silently keeping whichever
-    // declaration happens to appear last in the file -- a review caught
-    // that this previously picked one definition with no diagnostic at
-    // all, even though real Rust rejects a duplicate item definition
-    // outright as a hard compile error.
-    let mut by_name: BTreeMap<String, Vec<&ItemFn>> = BTreeMap::new();
-    for item in &file.items {
-        if let Item::Fn(f) = item {
-            by_name.entry(f.sig.ident.to_string()).or_default().push(f);
-        }
-    }
-    let declared_functions: std::collections::BTreeSet<String> = requested_functions
-        .iter()
-        .map(|s| s.to_string())
-        .chain(external_functions.keys().cloned())
-        .collect();
-
-    let mut program = Program::default();
-    for name in requested_functions {
-        let Some(candidates) = by_name.get(*name) else {
-            diagnostics.push(Diagnostic::from_lowering_error(
-                LoweringError::UnsupportedShape {
-                    detail: format!("requested function '{name}' is not declared in this file"),
-                    span: SourceSpan {
-                        start: SourcePosition { line: 1, column: 1 },
-                        end: SourcePosition { line: 1, column: 1 },
-                    },
-                },
-                SourceLanguage::Rust,
-            ));
-            continue;
-        };
-        if candidates.len() > 1 {
-            diagnostics.push(Diagnostic::from_lowering_error(
-                LoweringError::UnsupportedShape {
-                    detail: format!(
-                        "'{name}' is declared {} times in this file -- real Rust rejects a \
-                         duplicate item definition outright, so this lowering does not pick one \
-                         arbitrarily either",
-                        candidates.len()
-                    ),
-                    span: SourceSpan {
-                        start: to_source_position(candidates[1].span().start()),
-                        end: to_source_position(candidates[1].span().end()),
-                    },
-                },
-                SourceLanguage::Rust,
-            ));
-            continue;
-        }
-        let item_fn = candidates[0];
-        match lower_item_fn(source_file, item_fn, &declared_functions) {
-            Ok(fact) => program.insert(fact),
-            Err(errors) => diagnostics.extend(
-                errors
-                    .into_iter()
-                    .map(|e| Diagnostic::from_lowering_error(e, SourceLanguage::Rust)),
-            ),
-        }
-    }
-
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
-    }
-
-    // A live postcondition (issue #27 A2: "検証はlowering後...で行う"),
-    // not merely a comment claiming this lowering's output is
-    // well-formed -- see `validate::validate_program`'s own doc comment.
-    if let Err(e) = crate::validate::validate_module(&program, external_functions) {
-        return Err(vec![Diagnostic::from_lowering_error(
-            LoweringError::PostconditionViolated {
-                detail: e.to_string(),
-                span: SourceSpan {
-                    start: SourcePosition { line: 1, column: 1 },
-                    end: SourcePosition { line: 1, column: 1 },
-                },
-            },
-            SourceLanguage::Rust,
-        )]);
-    }
-
-    Ok(program)
+    lower(source_file, source, Some(requested), imports).map(|unit| unit.program)
 }
 
-fn type_is_i32(ty: &Type) -> bool {
-    matches!(ty, Type::Path(p) if p.path.is_ident("i32"))
-}
-
-/// Parses an integer literal into a value guaranteed to fit `i32`,
-/// fixing two bugs a review reproduced:
-///
-/// - **The unary-minus path skipped the suffix check entirely** --
-///   `syn::LitInt::base10_parse::<i32>()` only looks at the digits, never
-///   the suffix, so `-1u64` (a `u64`-typed literal, a completely
-///   different, unsigned 64-bit type) silently parsed as `IntLit(-1,
-///   I32)` through the unary-negation arm, while the *non-negated*
-///   literal path already correctly rejected a non-`i32` suffix. Both
-///   paths now go through this one function.
-/// - **`i32::MIN` (`-2147483648`) was rejected outright.** Rust's own
-///   surface syntax has no single "negative literal" token -- `-N` is
-///   always unary negation of a separately-tokenized *positive* digit
-///   sequence, and `2147483648` alone does not fit in `i32`
-///   (`i32::MAX` is `2147483647`), so parsing the pre-negation digits
-///   directly as `i32` failed before negation could ever bring the value
-///   back into range. Fixed by parsing the digits as `i64` first (wide
-///   enough for any value this literal could name), negating in `i64`,
-///   *then* range-checking the final value against `i32::MIN..=i32::MAX`
-///   -- correctly accepting `-2147483648` while still rejecting a
-///   genuinely out-of-range value like `-2147483649`.
-fn parse_i32_literal(
-    lit: &syn::LitInt,
-    negate: bool,
-    span: Span,
-) -> Result<i64, Vec<LoweringError>> {
-    if !lit.suffix().is_empty() && lit.suffix() != "i32" {
-        return Err(vec![unsupported(
-            "integer literal suffix other than i32",
-            span,
-        )]);
-    }
-    let digits: i64 = lit
-        .base10_parse::<i64>()
-        .map_err(|e| vec![unsupported_shape(format!("integer literal: {e}"), span)])?;
-    let value = if negate { -digits } else { digits };
-    if value < i32::MIN as i64 || value > i32::MAX as i64 {
-        return Err(vec![unsupported_shape(
-            format!("integer literal {value} does not fit in i32"),
-            span,
-        )]);
-    }
-    Ok(value)
-}
-
-fn lower_item_fn(
+fn lower(
     source_file: &Path,
-    item_fn: &ItemFn,
-    declared_functions: &std::collections::BTreeSet<String>,
-) -> Result<FnFact, Vec<LoweringError>> {
-    let mut errors = Vec::new();
-
-    // A review caught that these were silently ignored rather than
-    // rejected: an `async fn`, a generic `fn f<T>(...)`, or a
-    // `#[cfg(...)]`-style attribute on a requested function all lowered
-    // as if they were ordinary, unconditional `i32`-only functions --
-    // e.g. `fn identity<T>(x: T) -> T { x }` slipped past the *existing*
-    // generic-rejection test only by accident (its parameter type `T`
-    // happens to fail the unrelated `i32`-only type check first), so a
-    // generic function whose parameters/return type *do* happen to be
-    // `i32` was never actually rejected for being generic at all.
-    // Checked explicitly here instead of relying on an unrelated check to
-    // coincidentally catch it. Doc-comment attributes (`#[doc = ...]`,
-    // what a `///` comment desugars to) are allowed through, since they
-    // carry no semantic effect on the function itself.
-    if item_fn.sig.asyncness.is_some() {
-        errors.push(unsupported("async fn", item_fn.sig.span()));
-    }
-    if item_fn.sig.unsafety.is_some() {
-        errors.push(unsupported("unsafe fn", item_fn.sig.span()));
-    }
-    if item_fn.sig.abi.is_some() {
-        errors.push(unsupported("extern fn", item_fn.sig.span()));
-    }
-    if !item_fn.sig.generics.params.is_empty() {
-        errors.push(unsupported("generic function", item_fn.sig.generics.span()));
-    }
-    if let Some(where_clause) = &item_fn.sig.generics.where_clause {
-        errors.push(unsupported("where clause", where_clause.span()));
-    }
-    reject_unsupported_attrs(&item_fn.attrs, &mut errors);
-
-    let mut params = Vec::new();
-    let mut param_index = BTreeMap::new();
-
-    for (index, arg) in item_fn.sig.inputs.iter().enumerate() {
-        match arg {
-            FnArg::Typed(pat_type) => {
-                // A parameter can carry its own attribute independent of
-                // the function's own (`fn f(#[cfg(test)] x: i32) -> i32`)
-                // -- rustc's `flat_map_param` (issue #27's reference table)
-                // strips `cfg` here specifically, one of the positions the
-                // function-level-only check above did not cover.
-                reject_unsupported_attrs(&pat_type.attrs, &mut errors);
-                let name = match pat_type.pat.as_ref() {
-                    Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => {
-                        pi.ident.to_string()
-                    }
-                    other => {
-                        errors.push(unsupported(
-                            "non-identifier parameter pattern",
-                            other.span(),
-                        ));
-                        continue;
-                    }
-                };
-                if !type_is_i32(&pat_type.ty) {
-                    errors.push(unsupported(
-                        "parameter type other than i32",
-                        pat_type.ty.span(),
-                    ));
-                    continue;
-                }
-                param_index.insert(name.clone(), index);
-                params.push((name, IntWidth::I32));
-            }
-            FnArg::Receiver(r) => errors.push(unsupported("self parameter", r.span())),
-        }
-    }
-
-    let return_width = match &item_fn.sig.output {
-        ReturnType::Type(_, ty) if type_is_i32(ty) => IntWidth::I32,
-        ReturnType::Type(_, ty) => {
-            errors.push(unsupported("return type other than i32", ty.span()));
-            IntWidth::I32
-        }
-        ReturnType::Default => {
-            errors.push(unsupported(
-                "function with no return type",
-                item_fn.sig.span(),
-            ));
-            IntWidth::I32
-        }
+    source: &str,
+    requested: Option<&[&str]>,
+    imports: &PublicInterface,
+) -> Result<LoweredRustUnit, Vec<Diagnostic>> {
+    let diagnostics = |errors: Vec<_>| {
+        errors
+            .into_iter()
+            .map(|error| Diagnostic::from_lowering_error(error, SourceLanguage::Rust))
+            .collect::<Vec<_>>()
     };
+    let file = syn::parse_file(source).map_err(|error| {
+        diagnostics(vec![LoweringError::ParseError {
+            detail: error.to_string(),
+            span: to_provenance(source_file, error.span()).span,
+        }])
+    })?;
+    lower_file(source_file, &file, requested, imports).map_err(diagnostics)
+}
 
+fn lower_file(
+    source_file: &Path,
+    file: &syn::File,
+    requested: Option<&[&str]>,
+    imports: &PublicInterface,
+) -> Result<LoweredRustUnit, Vec<LoweringError>> {
+    let mut errors = Vec::new();
+    reject_unsupported_attrs(&file.attrs, &mut errors);
     if !errors.is_empty() {
         return Err(errors);
     }
 
-    let mut ctx = Ctx {
-        source_file,
-        declared_functions,
-        params: param_index,
-        locals: BTreeMap::new(),
-        next_local: 0,
-    };
-
-    let body = lower_block(&item_fn.block, &mut ctx)?;
-
-    Ok(FnFact {
-        name: item_fn.sig.ident.to_string(),
-        params,
-        return_width,
-        provenance: ctx.prov(item_fn.span()),
-        body,
-    })
-}
-
-/// Lowers a block whose shape is: zero or more `let NAME = EXPR;`
-/// statements, followed by exactly one tail form (a trailing expression
-/// with no semicolon, an `if` used at the tail, or a `return EXPR;`).
-/// Anything else (extra statements after the tail, a `let` with no
-/// initializer, item/macro statements, ...) is rejected.
-fn lower_block(block: &Block, ctx: &mut Ctx) -> Result<Stmt, Vec<LoweringError>> {
-    let mut lets: Vec<(&Local, Span)> = Vec::new();
-    let mut tail: Option<&SynStmt> = None;
-    for stmt in &block.stmts {
-        if tail.is_some() {
-            return Err(vec![unsupported_shape(
-                "a statement follows this block's tail form; only a let-prefix followed by \
-                 exactly one tail expression/return is supported",
-                stmt.span(),
-            )]);
+    let mut struct_items: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    let mut definitions = BTreeMap::new();
+    for item in &file.items {
+        match item {
+            Item::Fn(function) => {
+                let name = function.sig.ident.to_string();
+                if requested.is_some_and(|names| !names.contains(&name.as_str())) {
+                    continue;
+                }
+                if definitions.insert(name.clone(), function).is_some() {
+                    return Err(vec![unsupported_shape(
+                        format!("duplicate declaration of '{name}'"),
+                        function.span(),
+                    )]);
+                }
+            }
+            Item::Struct(item) => {
+                struct_items
+                    .entry(item.ident.to_string())
+                    .or_default()
+                    .push(item);
+            }
+            other if requested.is_none() => {
+                return Err(vec![unsupported(
+                    "unit item other than struct or function",
+                    other.span(),
+                )]);
+            }
+            _ => {}
         }
-        match stmt {
-            SynStmt::Local(local) => lets.push((local, local.span())),
-            SynStmt::Expr(_, _) => tail = Some(stmt),
-            other => {
-                return Err(vec![unsupported("item/macro statement", other.span())]);
+    }
+    if let Some(names) = requested {
+        for name in names {
+            if !definitions.contains_key(*name) {
+                return Err(vec![unsupported_shape(
+                    format!("requested function '{name}' is not declared in this file"),
+                    file.span(),
+                )]);
             }
         }
     }
-    let Some(tail_stmt) = tail else {
-        return Err(vec![unsupported_shape(
-            "block has no tail expression/return",
-            block.span(),
+
+    let mut referenced = StructReferences::default();
+    if requested.is_some() {
+        for function in definitions.values() {
+            referenced.visit_item_fn(function);
+        }
+    } else {
+        referenced.0.extend(struct_items.keys().cloned());
+    }
+    let mut structs = imports.structs.clone();
+    let mut local_structs = BTreeSet::new();
+    let mut public_structs = Vec::new();
+    while let Some(name) = referenced.0.pop_first() {
+        let Some(items) = struct_items.get(&name) else {
+            continue;
+        };
+        if !local_structs.insert(name.clone()) {
+            continue;
+        }
+        let item = items[0];
+        if items.len() != 1 || structs.contains_key(&name) {
+            return Err(vec![unsupported_shape(
+                format!("duplicate struct '{name}'"),
+                item.span(),
+            )]);
+        }
+        structs.insert(name.clone(), lower_struct(item)?);
+        referenced.visit_item_struct(item);
+        if is_public(&item.vis) {
+            public_structs.push(ValueType::Struct(name));
+        }
+    }
+
+    let mut signatures = imports.functions.clone();
+    let mut parameters = BTreeMap::new();
+    for (name, function) in &definitions {
+        let (params, signature) = lower_fn_signature(function)?;
+        if signatures.insert(name.clone(), signature).is_some() {
+            return Err(vec![unsupported_shape(
+                format!("'{name}' is both imported and defined"),
+                function.span(),
+            )]);
+        }
+        parameters.insert(name.clone(), params);
+    }
+
+    let mut interface = PublicInterface::default();
+    let mut functions = BTreeMap::new();
+    for (name, function) in definitions {
+        let signature = &signatures[&name];
+        let params = parameters.remove(&name).unwrap();
+        let mut ctx = Ctx {
+            source_file,
+            params: params
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.clone(), i))
+                .collect(),
+            locals: BTreeMap::new(),
+            next_local: 0,
+            local_structs: &local_structs,
+            types: crate::validate::TypeContext {
+                function: &name,
+                signature,
+                signatures: &signatures,
+                structs: &structs,
+                locals: BTreeMap::new(),
+            },
+        };
+        let body = lower_block(
+            &function.block,
+            &mut ctx,
+            BlockEnd::Return(&signature.result),
+        )?;
+        if is_public(&function.vis) {
+            interface.functions.insert(name.clone(), signature.clone());
+        }
+        functions.insert(
+            name.clone(),
+            FnFact {
+                name: name.clone(),
+                params: params
+                    .into_iter()
+                    .zip(signature.params.iter().cloned())
+                    .collect(),
+                return_type: signature.result.clone(),
+                body,
+                provenance: ctx.prov(function.span()),
+            },
+        );
+    }
+    let program = Program { functions, structs };
+    crate::validate::validate_module(&program, &imports.functions).map_err(|error| {
+        vec![LoweringError::PostconditionViolated {
+            detail: error.to_string(),
+            span: to_provenance(source_file, file.span()).span,
+        }]
+    })?;
+    for ty in public_structs
+        .iter()
+        .chain(interface.functions.values().flat_map(FnSignature::types))
+    {
+        add_referenced_layouts(ty, &program.structs, &mut interface.structs)
+            .map_err(|error| vec![unsupported_shape(error, file.span())])?;
+    }
+    Ok(LoweredRustUnit { program, interface })
+}
+
+/// Preserve explicit function selection in a file containing unrelated
+/// syntax. A selected function's named types bring their field types along.
+#[derive(Default)]
+struct StructReferences(BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for StructReferences {
+    fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
+        if let Some(name) = path.path.get_ident() {
+            self.0.insert(name.to_string());
+        }
+        syn::visit::visit_type_path(self, path);
+    }
+
+    fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
+        if let Some(name) = expr.path.get_ident() {
+            self.0.insert(name.to_string());
+        }
+        syn::visit::visit_expr_struct(self, expr);
+    }
+}
+
+fn is_public(vis: &syn::Visibility) -> bool {
+    matches!(vis, syn::Visibility::Public(_))
+}
+
+fn lower_struct(item: &syn::ItemStruct) -> Result<Vec<StructField>, Vec<LoweringError>> {
+    let mut errors = Vec::new();
+    reject_unsupported_attrs(&item.attrs, &mut errors);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    if !item.generics.params.is_empty() || item.generics.where_clause.is_some() {
+        return Err(vec![unsupported("generic struct", item.span())]);
+    }
+    let syn::Fields::Named(fields) = &item.fields else {
+        return Err(vec![unsupported(
+            "struct without named fields",
+            item.span(),
         )]);
     };
-
-    // Lower each let's *value* expression and bind it in forward (source)
-    // order first -- a later let's initializer, and the tail itself, must
-    // be able to see every earlier let's binding. The nested `Stmt::Let`
-    // tree is then built in reverse afterward, since the first let must
-    // end up as the *outermost* node (its `body` is everything that
-    // follows it, matching `types::Stmt::Let`'s own doc comment) -- name
-    // resolution order and tree-construction order are different passes
-    // over the same list, not the same loop.
-    struct PendingLet {
-        name: String,
-        id: LocalId,
-        value: Expr,
-        span: Span,
-        shadowed: Option<LocalId>,
-    }
-    let mut pending = Vec::with_capacity(lets.len());
-    for (local, span) in &lets {
-        // `cfg` and other attributes can attach to a `let` statement itself
-        // (`#[cfg(test)] let x = 1;`), not only to a function/parameter --
-        // rustc's `flat_map_stmt` (issue #27's reference table) is exactly
-        // where a real compiler applies `cfg` at this position. This
-        // subset implements no `cfg`, so any non-doc attribute here is
-        // diagnosed the same way a function-level one already is, instead
-        // of being silently accepted because only `ItemFn.attrs` was ever
-        // checked.
-        let mut attr_errors = Vec::new();
-        reject_unsupported_attrs(&local.attrs, &mut attr_errors);
-        if !attr_errors.is_empty() {
-            return Err(attr_errors);
-        }
-        let name = match &local.pat {
-            Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => pi.ident.to_string(),
-            other => {
-                return Err(vec![unsupported(
-                    "non-identifier let pattern",
-                    other.span(),
-                )])
+    fields
+        .named
+        .iter()
+        .map(|field| {
+            let mut errors = Vec::new();
+            reject_unsupported_attrs(&field.attrs, &mut errors);
+            if !errors.is_empty() {
+                return Err(errors);
             }
-        };
-        let Some(init) = &local.init else {
-            return Err(vec![unsupported_shape(
-                "let binding with no initializer",
-                *span,
-            )]);
-        };
-        if init.diverge.is_some() {
-            return Err(vec![unsupported("let-else", *span)]);
-        }
-        let value = lower_expr(&init.expr, ctx)?;
-        let id = ctx.fresh_local();
-        let shadowed = ctx.locals.insert(name.clone(), id);
-        pending.push(PendingLet {
-            name,
-            id,
-            value,
-            span: *span,
-            shadowed,
-        });
-    }
-
-    let mut inner = lower_tail_stmt(tail_stmt, ctx)?;
-
-    for p in pending.into_iter().rev() {
-        match p.shadowed {
-            Some(prev) => {
-                ctx.locals.insert(p.name, prev);
-            }
-            None => {
-                ctx.locals.remove(&p.name);
-            }
-        }
-        inner = Stmt::Let {
-            local: p.id,
-            value: p.value,
-            body: Box::new(inner),
-            provenance: to_provenance(ctx.source_file, p.span),
-        };
-    }
-    Ok(inner)
+            Ok(StructField {
+                name: field.ident.as_ref().unwrap().to_string(),
+                ty: lower_type(&field.ty)?,
+                public: is_public(&field.vis),
+            })
+        })
+        .collect()
 }
 
-fn lower_tail_stmt(stmt: &SynStmt, ctx: &mut Ctx) -> Result<Stmt, Vec<LoweringError>> {
-    let SynStmt::Expr(expr, semi) = stmt else {
-        unreachable!("lower_block only ever stores an Expr statement as `tail`")
-    };
-    match expr {
-        SynExpr::If(expr_if) if semi.is_none() => lower_if(expr_if, ctx),
-        SynExpr::Return(ret) if semi.is_some() => {
-            let Some(inner) = &ret.expr else {
-                return Err(vec![unsupported_shape(
-                    "bare return with no value",
-                    ret.span(),
-                )]);
-            };
-            let e = lower_expr(inner, ctx)?;
-            Ok(Stmt::Return(e, to_provenance(ctx.source_file, ret.span())))
+fn lower_type(ty: &Type) -> Result<ValueType, Vec<LoweringError>> {
+    match ty {
+        Type::Tuple(tuple) if tuple.elems.is_empty() => Ok(ValueType::Unit),
+        Type::Path(path) if path.qself.is_none() && path.path.get_ident().is_some() => {
+            let name = path.path.get_ident().unwrap().to_string();
+            Ok(match name.as_str() {
+                "i32" => ValueType::I32,
+                "i64" => ValueType::I64,
+                "bool" => ValueType::Bool,
+                _ => ValueType::Struct(name),
+            })
         }
-        _ if semi.is_none() => {
-            let e = lower_expr(expr, ctx)?;
-            let prov = e.provenance().clone();
-            Ok(Stmt::Return(e, prov))
-        }
-        _ => Err(vec![unsupported_shape(
-            "a semicolon-terminated non-return tail statement (implicit () return) is not \
-             supported",
-            expr.span(),
+        _ => Err(vec![unsupported(
+            "type outside the owned value subset",
+            ty.span(),
         )]),
     }
 }
 
-fn lower_if(expr_if: &ExprIf, ctx: &mut Ctx) -> Result<Stmt, Vec<LoweringError>> {
-    let mut attr_errors = Vec::new();
-    reject_unsupported_attrs(&expr_if.attrs, &mut attr_errors);
-    if !attr_errors.is_empty() {
-        return Err(attr_errors);
+fn lower_fn_signature(item: &ItemFn) -> Result<(Vec<String>, FnSignature), Vec<LoweringError>> {
+    struct Attributes(Vec<LoweringError>);
+    impl<'ast> Visit<'ast> for Attributes {
+        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+            reject_unsupported_attrs(std::slice::from_ref(attr), &mut self.0);
+        }
     }
-    let (cond, swap) = lower_condition(&expr_if.cond, ctx)?;
-    let then = lower_block(&expr_if.then_branch, ctx)?;
-    let Some((_, else_expr)) = &expr_if.else_branch else {
-        return Err(vec![unsupported_shape(
-            "if with no else (every path must return)",
-            expr_if.span(),
+    let mut attrs = Attributes(Vec::new());
+    attrs.visit_item_fn(item);
+    if !attrs.0.is_empty() {
+        return Err(attrs.0);
+    }
+    let sig = &item.sig;
+    if sig.asyncness.is_some()
+        || sig.unsafety.is_some()
+        || sig.abi.is_some()
+        || sig.constness.is_some()
+        || sig.variadic.is_some()
+        || !sig.generics.params.is_empty()
+        || sig.generics.where_clause.is_some()
+    {
+        return Err(vec![unsupported(
+            "function signature outside the owned subset",
+            sig.span(),
         )]);
-    };
-    let els = match else_expr.as_ref() {
-        SynExpr::Block(b) => lower_block(&b.block, ctx)?,
-        SynExpr::If(inner) => lower_if(inner, ctx)?,
-        other => return Err(vec![unsupported("else-branch shape", other.span())]),
-    };
-    let provenance = to_provenance(ctx.source_file, expr_if.span());
-    Ok(if swap {
-        Stmt::If {
-            cond,
-            then: Box::new(els),
-            els: Box::new(then),
-            provenance,
+    }
+    let mut names = Vec::new();
+    let mut params = Vec::new();
+    for arg in &sig.inputs {
+        let FnArg::Typed(arg) = arg else {
+            return Err(vec![unsupported("self parameter", arg.span())]);
+        };
+        let name = binding_name(&arg.pat)?;
+        if names.contains(&name) {
+            return Err(vec![unsupported_shape(
+                format!("duplicate parameter '{name}'"),
+                arg.span(),
+            )]);
         }
-    } else {
-        Stmt::If {
-            cond,
-            then: Box::new(then),
-            els: Box::new(els),
-            provenance,
+        names.push(name);
+        params.push(lower_type(&arg.ty)?);
+    }
+    let result = match &sig.output {
+        ReturnType::Type(_, ty) => lower_type(ty)?,
+        ReturnType::Default => ValueType::Unit,
+    };
+    Ok((names, FnSignature { params, result }))
+}
+
+fn binding_name(pat: &Pat) -> Result<String, Vec<LoweringError>> {
+    if let Pat::Ident(ident) = pat {
+        if ident.by_ref.is_none() && ident.subpat.is_none() {
+            return Ok(ident.ident.to_string());
         }
+    }
+    Err(vec![unsupported(
+        "non-identifier binding pattern",
+        pat.span(),
+    )])
+}
+
+struct Ctx<'a> {
+    source_file: &'a Path,
+    params: BTreeMap<String, usize>,
+    locals: BTreeMap<String, LocalId>,
+    next_local: u32,
+    local_structs: &'a BTreeSet<String>,
+    types: crate::validate::TypeContext<'a>,
+}
+
+impl Ctx<'_> {
+    fn prov(&self, span: Span) -> Provenance {
+        to_provenance(self.source_file, span)
+    }
+
+    fn type_of(&mut self, expr: &Expr, span: Span) -> Result<ValueType, Vec<LoweringError>> {
+        self.types
+            .expr(expr)
+            .map_err(|err| vec![unsupported_shape(err.to_string(), span)])
+    }
+
+    fn require_type(
+        &mut self,
+        expected: &ValueType,
+        expr: &Expr,
+        span: Span,
+    ) -> Result<(), Vec<LoweringError>> {
+        let actual = self.type_of(expr, span)?;
+        self.types
+            .require(expected, actual)
+            .map_err(|err| vec![unsupported_shape(err.to_string(), span)])
+    }
+
+    fn field_is_accessible(&self, name: &str, field: &StructField) -> bool {
+        field.public || self.local_structs.contains(name)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BlockEnd<'a> {
+    Return(&'a ValueType),
+    Branch,
+}
+
+impl BlockEnd<'_> {
+    fn expected(self) -> ValueType {
+        match self {
+            Self::Return(ty) => ty.clone(),
+            Self::Branch => ValueType::Unit,
+        }
+    }
+
+    fn finish(self, provenance: Provenance, span: Span) -> Result<Stmt, Vec<LoweringError>> {
+        match self {
+            Self::Return(ValueType::Unit) => Ok(Stmt::ReturnUnit(provenance)),
+            Self::Branch => Ok(Stmt::Fallthrough(provenance)),
+            Self::Return(_) => Err(vec![unsupported_shape(
+                "block has no value to return",
+                span,
+            )]),
+        }
+    }
+}
+
+enum Prefix {
+    Let {
+        name: String,
+        previous: Option<LocalId>,
+        id: LocalId,
+        value: Expr,
+        provenance: Provenance,
+    },
+    Eval(Expr, Provenance),
+    If(Branches),
+}
+
+fn lower_block(
+    block: &Block,
+    ctx: &mut Ctx,
+    end: BlockEnd<'_>,
+) -> Result<Stmt, Vec<LoweringError>> {
+    let mut prefixes = Vec::new();
+    let mut tail = None;
+    let expected = end.expected();
+    for (index, stmt) in block.stmts.iter().enumerate() {
+        let last = index + 1 == block.stmts.len();
+        match stmt {
+            SynStmt::Local(local) => {
+                let (pat, annotation) = match &local.pat {
+                    Pat::Type(typed) => (typed.pat.as_ref(), Some(lower_type(&typed.ty)?)),
+                    pat => (pat, None),
+                };
+                let name = binding_name(pat)?;
+                let init = local.init.as_ref().ok_or_else(|| {
+                    vec![unsupported_shape(
+                        "let binding with no initializer",
+                        local.span(),
+                    )]
+                })?;
+                if init.diverge.is_some() {
+                    return Err(vec![unsupported("let-else", local.span())]);
+                }
+                let value = lower_expr(&init.expr, ctx, annotation.as_ref())?;
+                let ty = ctx.type_of(&value, init.expr.span())?;
+                if let Some(annotation) = annotation {
+                    ctx.types
+                        .require(&annotation, ty.clone())
+                        .map_err(|error| {
+                            vec![unsupported_shape(error.to_string(), local.span())]
+                        })?;
+                }
+                let id = LocalId(ctx.next_local);
+                ctx.next_local += 1;
+                let previous = ctx.locals.insert(name.clone(), id);
+                ctx.types.locals.insert(id, ty);
+                prefixes.push(Prefix::Let {
+                    name,
+                    previous,
+                    id,
+                    value,
+                    provenance: ctx.prov(local.span()),
+                });
+            }
+            SynStmt::Expr(SynExpr::Return(ret), _) => {
+                if !last {
+                    return Err(vec![unsupported_shape(
+                        "statement after an unconditional return",
+                        ret.span(),
+                    )]);
+                }
+                let return_type = ctx.types.signature.result.clone();
+                let provenance = ctx.prov(ret.span());
+                tail = Some(match &ret.expr {
+                    Some(expr) => {
+                        Stmt::Return(lower_expr(expr, ctx, Some(&return_type))?, provenance)
+                    }
+                    None => Stmt::ReturnUnit(provenance),
+                });
+            }
+            SynStmt::Expr(SynExpr::If(expr), semi) if last && semi.is_none() => {
+                tail = Some(lower_branches(expr, ctx, end)?.finish());
+            }
+            SynStmt::Expr(SynExpr::If(expr), _) => {
+                prefixes.push(Prefix::If(lower_branches(expr, ctx, BlockEnd::Branch)?));
+            }
+            SynStmt::Expr(expr, None) if last => {
+                let value = lower_expr(expr, ctx, Some(&expected))?;
+                let provenance = ctx.prov(expr.span());
+                tail = Some(match end {
+                    BlockEnd::Return(_) => Stmt::Return(value, provenance),
+                    BlockEnd::Branch => {
+                        ctx.require_type(&ValueType::Unit, &value, expr.span())?;
+                        Stmt::Eval {
+                            expr: value,
+                            body: Box::new(Stmt::Fallthrough(provenance.clone())),
+                            provenance,
+                        }
+                    }
+                });
+            }
+            SynStmt::Expr(expr, Some(_)) => {
+                prefixes.push(Prefix::Eval(
+                    lower_expr(expr, ctx, None)?,
+                    ctx.prov(expr.span()),
+                ));
+            }
+            other => {
+                return Err(vec![unsupported(
+                    "statement outside the owned subset",
+                    other.span(),
+                )])
+            }
+        }
+    }
+    let mut body = match tail {
+        Some(tail) => tail,
+        None => end.finish(ctx.prov(block.span()), block.span())?,
+    };
+    for prefix in prefixes.into_iter().rev() {
+        body = match prefix {
+            Prefix::Let {
+                name,
+                previous,
+                id,
+                value,
+                provenance,
+            } => {
+                ctx.types.locals.remove(&id);
+                if let Some(previous) = previous {
+                    ctx.locals.insert(name, previous);
+                } else {
+                    ctx.locals.remove(&name);
+                }
+                Stmt::Let {
+                    local: id,
+                    value,
+                    body: Box::new(body),
+                    provenance,
+                }
+            }
+            Prefix::Eval(expr, provenance) => Stmt::Eval {
+                expr,
+                body: Box::new(body),
+                provenance,
+            },
+            Prefix::If(Branches {
+                cond,
+                then,
+                els,
+                provenance,
+            }) => Stmt::IfThen {
+                cond,
+                then,
+                els,
+                next: Box::new(body),
+                provenance,
+            },
+        };
+    }
+    Ok(body)
+}
+
+struct Branches {
+    cond: Expr,
+    then: Box<Stmt>,
+    els: Box<Stmt>,
+    provenance: Provenance,
+}
+
+impl Branches {
+    fn finish(self) -> Stmt {
+        Stmt::If {
+            cond: self.cond,
+            then: self.then,
+            els: self.els,
+            provenance: self.provenance,
+        }
+    }
+}
+
+fn lower_branches(
+    expr: &ExprIf,
+    ctx: &mut Ctx,
+    end: BlockEnd<'_>,
+) -> Result<Branches, Vec<LoweringError>> {
+    let cond = lower_expr(&expr.cond, ctx, Some(&ValueType::Bool))?;
+    let then = lower_block(&expr.then_branch, ctx, end)?;
+    let provenance = ctx.prov(expr.span());
+    let els = match &expr.else_branch {
+        None => end.finish(provenance.clone(), expr.span())?,
+        Some((_, expr)) => match expr.as_ref() {
+            SynExpr::Block(block) if block.label.is_none() => lower_block(&block.block, ctx, end)?,
+            SynExpr::If(inner) => lower_branches(inner, ctx, end)?.finish(),
+            other => return Err(vec![unsupported("else-branch shape", other.span())]),
+        },
+    };
+    let (cond, then, els) = match cond {
+        Expr::BoolNot(inner, _) => (*inner, els, then),
+        cond => (cond, then, els),
+    };
+    Ok(Branches {
+        cond,
+        then: Box::new(then),
+        els: Box::new(els),
+        provenance,
     })
 }
 
-/// Lowers an `if` condition, which this subset restricts to `EXPR != 0`,
-/// `0 != EXPR`, `EXPR == 0`, or `0 == EXPR`. Returns the lowered
-/// `NotEqZero` expression plus whether the caller must swap its `then`/
-/// `else` branches (true for the `== 0` forms, since this IR has no
-/// standalone boolean negation).
-fn lower_condition(expr: &SynExpr, ctx: &mut Ctx) -> Result<(Expr, bool), Vec<LoweringError>> {
-    let SynExpr::Binary(bin) = expr else {
-        return Err(vec![unsupported_shape(
-            "if condition must be `EXPR != 0` or `EXPR == 0`",
-            expr.span(),
-        )]);
-    };
-    let swap = match bin.op {
-        BinOp::Ne(_) => false,
-        BinOp::Eq(_) => true,
+fn integer_literal(
+    lit: &syn::LitInt,
+    negate: bool,
+    expected: Option<&ValueType>,
+    provenance: Provenance,
+    span: Span,
+) -> Result<Expr, Vec<LoweringError>> {
+    let width = match lit.suffix() {
+        "i64" => IntWidth::I64,
+        "i32" => IntWidth::I32,
+        "" if expected == Some(&ValueType::I64) => IntWidth::I64,
+        "" => IntWidth::I32,
         _ => {
-            return Err(vec![unsupported_shape(
-                "if condition must use != or ==",
-                bin.span(),
+            return Err(vec![unsupported(
+                "integer literal suffix outside i32/i64",
+                span,
             )])
         }
     };
-    let is_zero_lit = |e: &SynExpr| -> bool {
-        matches!(e, SynExpr::Lit(l) if matches!(&l.lit, Lit::Int(i) if i.base10_digits() == "0"))
+    let digits = lit
+        .base10_parse::<i128>()
+        .map_err(|error| vec![unsupported_shape(format!("integer literal: {error}"), span)])?;
+    let value = if negate { -digits } else { digits };
+    let range_error = || {
+        vec![unsupported_shape(
+            format!("integer literal {value} does not fit in {width:?}"),
+            span,
+        )]
     };
-    let inner = if is_zero_lit(&bin.right) {
-        &bin.left
-    } else if is_zero_lit(&bin.left) {
-        &bin.right
-    } else {
-        return Err(vec![unsupported_shape(
-            "if condition must compare against a literal 0",
-            bin.span(),
-        )]);
-    };
-    let lowered_inner = lower_expr(inner, ctx)?;
-    let provenance = to_provenance(ctx.source_file, bin.span());
-    Ok((Expr::NotEqZero(Box::new(lowered_inner), provenance), swap))
+    let value = i64::try_from(value).map_err(|_| range_error())?;
+    if width == IntWidth::I32 && i32::try_from(value).is_err() {
+        return Err(range_error());
+    }
+    Ok(Expr::IntLit(value, width, provenance))
 }
 
-fn lower_expr(expr: &SynExpr, ctx: &mut Ctx) -> Result<Expr, Vec<LoweringError>> {
+fn lower_expr(
+    expr: &SynExpr,
+    ctx: &mut Ctx,
+    expected: Option<&ValueType>,
+) -> Result<Expr, Vec<LoweringError>> {
+    let span = expr.span();
+    let provenance = ctx.prov(span);
     match expr {
-        SynExpr::Paren(p) => lower_expr(&p.expr, ctx),
-        SynExpr::Group(g) => lower_expr(&g.expr, ctx),
-        SynExpr::Lit(l) => match &l.lit {
-            Lit::Int(i) => {
-                let value = parse_i32_literal(i, false, l.span())?;
-                Ok(Expr::IntLit(
-                    value,
-                    IntWidth::I32,
-                    to_provenance(ctx.source_file, l.span()),
-                ))
-            }
-            _ => Err(vec![unsupported("non-integer literal", l.span())]),
+        SynExpr::Paren(p) => lower_expr(&p.expr, ctx, expected),
+        SynExpr::Group(g) => lower_expr(&g.expr, ctx, expected),
+        SynExpr::Lit(lit) => match &lit.lit {
+            Lit::Int(lit) => integer_literal(lit, false, expected, provenance, span),
+            Lit::Bool(lit) => Ok(Expr::BoolLit(lit.value, provenance)),
+            _ => Err(vec![unsupported(
+                "literal outside the owned value subset",
+                span,
+            )]),
         },
-        SynExpr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
-            // `-N` for a literal is folded directly; `-x` for a general
-            // expression is out of scope for this subset (no standalone
-            // negation operator in the IR).
-            if let SynExpr::Lit(l) = u.expr.as_ref() {
-                if let Lit::Int(i) = &l.lit {
-                    let value = parse_i32_literal(i, true, u.span())?;
-                    return Ok(Expr::IntLit(
-                        value,
-                        IntWidth::I32,
-                        to_provenance(ctx.source_file, u.span()),
-                    ));
+        SynExpr::Tuple(tuple) if tuple.elems.is_empty() => Ok(Expr::Unit(provenance)),
+        SynExpr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+            if let SynExpr::Lit(lit) = unary.expr.as_ref() {
+                if let Lit::Int(lit) = &lit.lit {
+                    return integer_literal(lit, true, expected, provenance, span);
                 }
             }
-            Err(vec![unsupported(
-                "unary negation of a non-literal",
-                u.span(),
-            )])
+            Err(vec![unsupported("unary negation of a non-literal", span)])
         }
-        SynExpr::Path(p) if p.path.get_ident().is_some() => {
-            let name = p.path.get_ident().unwrap().to_string();
-            let provenance = to_provenance(ctx.source_file, p.span());
+        SynExpr::Unary(unary) if matches!(unary.op, syn::UnOp::Not(_)) => {
+            let value = lower_expr(&unary.expr, ctx, Some(&ValueType::Bool))?;
+            Ok(Expr::BoolNot(Box::new(value), provenance))
+        }
+        SynExpr::Binary(bin) if matches!(bin.op, BinOp::Eq(_) | BinOp::Ne(_)) => {
+            let zero = |expr: &SynExpr| match expr {
+                SynExpr::Lit(lit) => match &lit.lit {
+                    Lit::Int(int) if int.base10_digits() == "0" => Some(int.suffix().to_owned()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let (inner, suffix) = if let Some(suffix) = zero(&bin.right) {
+                (&bin.left, suffix)
+            } else if let Some(suffix) = zero(&bin.left) {
+                (&bin.right, suffix)
+            } else {
+                return Err(vec![unsupported_shape(
+                    "comparison must use a literal zero",
+                    span,
+                )]);
+            };
+            let ty = match suffix.as_str() {
+                "" => None,
+                "i32" => Some(ValueType::I32),
+                "i64" => Some(ValueType::I64),
+                _ => {
+                    return Err(vec![unsupported(
+                        "comparison against a non-i32/i64 literal",
+                        span,
+                    )])
+                }
+            };
+            let inner = lower_expr(inner, ctx, ty.as_ref())?;
+            if let Some(ty) = ty {
+                ctx.require_type(&ty, &inner, span)?;
+            }
+            let nonzero = Expr::NotEqZero(Box::new(inner), provenance.clone());
+            Ok(if matches!(bin.op, BinOp::Eq(_)) {
+                Expr::BoolNot(Box::new(nonzero), provenance)
+            } else {
+                nonzero
+            })
+        }
+        SynExpr::Path(path) if path.qself.is_none() && path.path.get_ident().is_some() => {
+            let name = path.path.get_ident().unwrap().to_string();
             if let Some(local) = ctx.locals.get(&name) {
                 Ok(Expr::Local(*local, provenance))
             } else if let Some(index) = ctx.params.get(&name) {
@@ -686,103 +830,114 @@ fn lower_expr(expr: &SynExpr, ctx: &mut Ctx) -> Result<Expr, Vec<LoweringError>>
             } else {
                 Err(vec![unsupported_shape(
                     format!("reference to undeclared identifier '{name}'"),
-                    p.span(),
+                    span,
                 )])
             }
         }
-        SynExpr::MethodCall(m) => {
-            let method = m.method.to_string();
-            let kind = match method.as_str() {
-                "wrapping_add" => 0,
-                "wrapping_sub" => 1,
-                "wrapping_mul" => 2,
-                _ => {
-                    return Err(vec![unsupported(
-                        format!("method call '{method}'"),
-                        m.span(),
-                    )])
-                }
-            };
-            if m.args.len() != 1 {
+        SynExpr::MethodCall(call) => {
+            let method = call.method.to_string();
+            if call.args.len() != 1 || call.turbofish.is_some() {
                 return Err(vec![unsupported_shape(
-                    format!("'{method}' with other than one argument"),
-                    m.span(),
+                    format!("'{method}' requires one argument and no type parameters"),
+                    span,
                 )]);
             }
-            let receiver = lower_expr(&m.receiver, ctx)?;
-            let arg = lower_expr(&m.args[0], ctx)?;
-            let provenance = to_provenance(ctx.source_file, m.span());
-            Ok(match kind {
-                0 => Expr::WrappingAdd(Box::new(receiver), Box::new(arg), provenance),
-                1 => Expr::WrappingSub(Box::new(receiver), Box::new(arg), provenance),
-                _ => Expr::WrappingMul(Box::new(receiver), Box::new(arg), provenance),
-            })
+            let receiver = lower_expr(&call.receiver, ctx, expected)?;
+            let ty = ctx.type_of(&receiver, call.receiver.span())?;
+            let receiver = Box::new(receiver);
+            let arg = Box::new(lower_expr(&call.args[0], ctx, Some(&ty))?);
+            match method.as_str() {
+                "wrapping_add" => Ok(Expr::WrappingAdd(receiver, arg, provenance)),
+                "wrapping_sub" => Ok(Expr::WrappingSub(receiver, arg, provenance)),
+                "wrapping_mul" => Ok(Expr::WrappingMul(receiver, arg, provenance)),
+                _ => Err(vec![unsupported(format!("method call '{method}'"), span)]),
+            }
         }
-        // A review caught a real type-consistency bug: an earlier arm
-        // here accepted `!=`/`==` as a *general*, `i32`-valued expression
-        // (via `lower_condition`), so `fn f(x: i32) -> i32 { x != 0 }`
-        // lowered successfully even though real Rust rejects it outright
-        // -- `x != 0` has type `bool`, not `i32`, and cannot be returned
-        // from a function declared to return `i32`. `NotEqZero` is only
-        // ever constructed by `lower_condition`, called directly from
-        // `lower_if`'s condition position (the one place this subset
-        // actually has a boolean-shaped value to consume) -- never
-        // through this general, `i32`-typed-value path; that arm has been
-        // removed, so a bare `!=`/`==` reaching this match now falls
-        // through to the generic `unsupported` case below, matching real
-        // Rust's own type error.
-        SynExpr::Call(c) => {
-            let SynExpr::Path(p) = c.func.as_ref() else {
-                return Err(vec![unsupported(
-                    "call to a non-identifier callee",
-                    c.span(),
-                )]);
+        SynExpr::Call(call) => {
+            let SynExpr::Path(path) = call.func.as_ref() else {
+                return Err(vec![unsupported("call to a non-identifier callee", span)]);
             };
-            let Some(ident) = p.path.get_ident() else {
-                return Err(vec![unsupported("call to a qualified path", c.span())]);
-            };
-            let name = ident.to_string();
-            // A review caught a real name-resolution gap: this only ever
-            // checked `declared_functions`, never whether `name` is *also*
-            // bound as a local/parameter in scope at the call site. Real
-            // Rust would reject calling a plain `i32` local even when a
-            // function of the same name exists elsewhere (`let double =
-            // 5; double(x)` is a type error: `i32` isn't callable) --
-            // this subset has no callable local values at all (no
-            // closures/fn pointers), so a local/parameter shadowing a
-            // function name in call position is never valid here either,
-            // and must not silently fall through to calling the
-            // differently-scoped function of the same name instead.
+            let name = path
+                .path
+                .get_ident()
+                .filter(|_| path.qself.is_none())
+                .ok_or_else(|| vec![unsupported("call to a qualified path", span)])?
+                .to_string();
             if ctx.locals.contains_key(&name) || ctx.params.contains_key(&name) {
                 return Err(vec![unsupported_shape(
-                    format!(
-                        "'{name}' is a local/parameter here, not a callable value -- this subset \
-                         has no function-valued locals"
-                    ),
-                    c.span(),
+                    format!("'{name}' is a local/parameter, not a callable value"),
+                    span,
                 )]);
             }
-            if !ctx.declared_functions.contains(&name) {
-                return Err(vec![unsupported_shape(
+            let signature = ctx.types.signatures.get(&name).ok_or_else(|| {
+                vec![unsupported_shape(
                     format!("call to '{name}', which is not in this lowering request"),
-                    c.span(),
+                    span,
+                )]
+            })?;
+            let args = call
+                .args
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| lower_expr(arg, ctx, signature.params.get(i)))
+                .collect::<Result<_, _>>()?;
+            Ok(Expr::Call(FnId(name), args, provenance))
+        }
+        SynExpr::Struct(literal) if literal.rest.is_none() && literal.qself.is_none() => {
+            let name = literal
+                .path
+                .get_ident()
+                .ok_or_else(|| vec![unsupported("qualified struct literal", span)])?
+                .to_string();
+            let layout =
+                ctx.types.structs.get(&name).ok_or_else(|| {
+                    vec![unsupported_shape(format!("unknown struct '{name}'"), span)]
+                })?;
+            let mut fields = Vec::new();
+            for field in &literal.fields {
+                let syn::Member::Named(ident) = &field.member else {
+                    return Err(vec![unsupported("unnamed struct field", field.span())]);
+                };
+                let field_name = ident.to_string();
+                let declared = layout
+                    .iter()
+                    .find(|field| field.name == field_name && ctx.field_is_accessible(&name, field))
+                    .ok_or_else(|| {
+                        vec![unsupported_shape(
+                            format!("unknown or private field '{name}.{field_name}'"),
+                            field.span(),
+                        )]
+                    })?;
+                let value = lower_expr(&field.expr, ctx, Some(&declared.ty))?;
+                fields.push((field_name, value));
+            }
+            Ok(Expr::Struct(name, fields, provenance))
+        }
+        SynExpr::Field(field) => {
+            let syn::Member::Named(ident) = &field.member else {
+                return Err(vec![unsupported("unnamed field access", span)]);
+            };
+            let field_name = ident.to_string();
+            let base = lower_expr(&field.base, ctx, None)?;
+            let ValueType::Struct(name) = ctx.type_of(&base, field.base.span())? else {
+                return Err(vec![unsupported_shape(
+                    "field access requires a struct",
+                    span,
+                )]);
+            };
+            if !ctx.types.structs.get(&name).is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|field| field.name == field_name && ctx.field_is_accessible(&name, field))
+            }) {
+                return Err(vec![unsupported_shape(
+                    format!("unknown or private field '{name}.{field_name}'"),
+                    span,
                 )]);
             }
-            let mut args = Vec::with_capacity(c.args.len());
-            for a in &c.args {
-                args.push(lower_expr(a, ctx)?);
-            }
-            Ok(Expr::Call(
-                FnId(name),
-                args,
-                to_provenance(ctx.source_file, c.span()),
-            ))
+            Ok(Expr::Field(Box::new(base), field_name, provenance))
         }
-        SynExpr::If(_) => Err(vec![unsupported(
-            "if used as a value expression (only supported at a block's tail position)",
-            expr.span(),
-        )]),
-        other => Err(vec![unsupported(describe_expr_kind(other), other.span())]),
+        other => Err(vec![unsupported(describe_expr_kind(other), span)]),
     }
 }
 
@@ -911,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_struct_definition_referenced_from_the_requested_function() {
+    fn lowers_a_struct_definition_referenced_from_the_requested_function() {
         let source = r#"
             struct Point { x: i32 }
             fn f(a: i32) -> i32 {
@@ -919,13 +1074,14 @@ mod tests {
                 p.x
             }
         "#;
-        let result = lower_rust_source(&path(), source, &["f"]);
-        assert!(result.is_err());
+        let program = lower_rust_source(&path(), source, &["f"]).unwrap();
+        assert_eq!(eval_function(&program, "f", &[42]).unwrap().value, 42);
     }
 
     #[test]
     fn rejects_a_generic_function() {
         let source = r#"
+            struct Unrelated<T> { data: T }
             fn identity<T>(x: T) -> T { x }
             fn f(a: i32) -> i32 {
                 a
@@ -1181,15 +1337,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_return_type_other_than_i32() {
+    fn accepts_a_bool_return_type() {
         let source = "fn f(x: i32) -> bool { true }";
-        assert!(lower_rust_source(&path(), source, &["f"]).is_err());
+        let program = lower_rust_source(&path(), source, &["f"]).unwrap();
+        assert_eq!(eval_function(&program, "f", &[0]).unwrap().value, 1);
     }
 
     #[test]
-    fn rejects_a_function_with_no_return_type() {
+    fn accepts_a_function_with_implicit_unit_return_type() {
         let source = "fn f(x: i32) { }";
-        assert!(lower_rust_source(&path(), source, &["f"]).is_err());
+        let program = lower_rust_source(&path(), source, &["f"]).unwrap();
+        assert_eq!(program.functions["f"].return_type, ValueType::Unit);
     }
 
     #[test]

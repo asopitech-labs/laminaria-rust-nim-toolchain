@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::types::{Expr, FnFact, FnId, IntWidth, LocalId, Stmt};
+use crate::types::{Expr, FnFact, FnId, IntWidth, LocalId, Stmt, ValueType};
 use crate::validate::ValidatedProgram;
 
 /// No variant is constructed by this module today -- every `Expr`/
@@ -29,11 +29,17 @@ use crate::validate::ValidatedProgram;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodegenError {
     UnsupportedIntWidth(IntWidth),
+    UnsupportedType(ValueType),
+    UnsupportedFieldAccess,
 }
 
 impl std::fmt::Display for CodegenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CodegenError::UnsupportedFieldAccess => {
+                write!(f, "wasm_target: unsupported field access")
+            }
+            CodegenError::UnsupportedType(ty) => write!(f, "wasm_target: unsupported type: {ty:?}"),
             CodegenError::UnsupportedIntWidth(width) => {
                 write!(f, "wasm_target: unsupported IntWidth: {width:?}")
             }
@@ -142,15 +148,11 @@ impl FunctionCtx<'_> {
     }
 }
 
-fn lower_int_width(width: IntWidth) -> Result<(), CodegenError> {
-    // Exhaustive, no wildcard: the one arm that exists today is a no-op
-    // (i32 is WASM's native 32-bit integer type, nothing to encode here
-    // beyond what each call site already does) -- this function exists
-    // so that adding `IntWidth::I64` (or any other variant) without also
-    // teaching every call site how to encode it is a compile error, not
-    // a silent i32 mis-encoding.
-    match width {
-        IntWidth::I32 => Ok(()),
+fn require_i32(ty: &ValueType) -> Result<(), CodegenError> {
+    if *ty == ValueType::I32 {
+        Ok(())
+    } else {
+        Err(CodegenError::UnsupportedType(ty.clone()))
     }
 }
 
@@ -161,10 +163,27 @@ fn lower_expr(
 ) -> Result<(), CodegenError> {
     match expr {
         Expr::IntLit(value, width, _) => {
-            lower_int_width(*width)?;
+            if *width != IntWidth::I32 {
+                return Err(CodegenError::UnsupportedIntWidth(*width));
+            }
             out.push(OP_I32_CONST);
             write_sleb128_i32(out, *value as i32);
         }
+        Expr::BoolLit(value, _) => {
+            out.push(OP_I32_CONST);
+            write_sleb128_i32(out, i32::from(*value));
+        }
+        Expr::BoolNot(inner, _) => {
+            lower_expr(inner, ctx, out)?;
+            out.push(OP_I32_EQZ);
+        }
+        Expr::Unit(_) => return Err(CodegenError::UnsupportedType(ValueType::Unit)),
+        Expr::Struct(name, _, _) => {
+            return Err(CodegenError::UnsupportedType(ValueType::Struct(
+                name.clone(),
+            )))
+        }
+        Expr::Field(..) => return Err(CodegenError::UnsupportedFieldAccess),
         Expr::Param(index, _) => {
             out.push(OP_LOCAL_GET);
             write_uleb128(out, *index as u64);
@@ -226,6 +245,7 @@ fn lower_stmt(
     stmt: &Stmt,
     ctx: &mut FunctionCtx<'_>,
     out: &mut Vec<u8>,
+    can_fall_through: bool,
 ) -> Result<(), CodegenError> {
     match stmt {
         Stmt::Let {
@@ -236,7 +256,7 @@ fn lower_stmt(
             out.push(OP_LOCAL_SET);
             write_uleb128(out, index as u64);
             ctx.scope.push((*local, index));
-            let result = lower_stmt(body, ctx, out);
+            let result = lower_stmt(body, ctx, out, can_fall_through);
             ctx.scope.pop();
             result?;
         }
@@ -245,29 +265,38 @@ fn lower_stmt(
         } => {
             lower_expr(cond, ctx, out)?;
             out.push(OP_IF);
-            // Blocktype must be `i32`, not "empty": both `then`/`els` are
-            // `Stmt`s, and this IR's grammar guarantees every `Stmt` leaf
-            // is a `Return` (Let/If bodies are themselves `Stmt`s that
-            // bottom out the same way) -- so both arms always terminate
-            // via an explicit `return` before falling off their own end.
-            // WASM's block-typing is structural, not reachability-aware,
-            // though: regardless of that internal early-return, exiting
-            // `if...end` still pushes exactly the *declared* blocktype's
-            // result arity onto the enclosing stack. An empty (0x40)
-            // blocktype here pushed zero values, starving the function
-            // body's own final `end`, which always expects one `i32`
-            // (`type mismatch: expected i32 but nothing on stack`) --
-            // caught by `debug_if_else` isolating this exact construct.
-            // `i32` here is always correct, never merely convenient: both
-            // arms are unreachable at their own `end` (post-`return`), so
-            // wasmtime's polymorphic-stack rule accepts any synthesized
-            // value there, and it is provably never observed at runtime.
-            out.push(WASM_I32);
-            lower_stmt(then, ctx, out)?;
+            // A terminal conditional leaves the function result shape on the
+            // enclosing stack. A conditional in an IfThen branch may fall
+            // through with an empty stack to the shared continuation.
+            out.push(if can_fall_through { 0x40 } else { WASM_I32 });
+            lower_stmt(then, ctx, out, can_fall_through)?;
             out.push(OP_ELSE);
-            lower_stmt(els, ctx, out)?;
+            lower_stmt(els, ctx, out, can_fall_through)?;
             out.push(OP_END);
         }
+        Stmt::Eval { expr, body, .. } => {
+            lower_expr(expr, ctx, out)?;
+            out.push(0x1a); // drop
+            lower_stmt(body, ctx, out, can_fall_through)?;
+        }
+        Stmt::IfThen {
+            cond,
+            then,
+            els,
+            next,
+            ..
+        } => {
+            lower_expr(cond, ctx, out)?;
+            out.push(OP_IF);
+            out.push(0x40); // empty block type
+            lower_stmt(then, ctx, out, true)?;
+            out.push(OP_ELSE);
+            lower_stmt(els, ctx, out, true)?;
+            out.push(OP_END);
+            lower_stmt(next, ctx, out, can_fall_through)?;
+        }
+        Stmt::Fallthrough(_) => {}
+        Stmt::ReturnUnit(_) => return Err(CodegenError::UnsupportedType(ValueType::Unit)),
         Stmt::Return(expr, _) => {
             lower_expr(expr, ctx, out)?;
             out.push(OP_RETURN);
@@ -280,11 +309,6 @@ fn lower_function(
     f: &FnFact,
     function_index: &BTreeMap<&str, u32>,
 ) -> Result<Vec<u8>, CodegenError> {
-    for (_, width) in &f.params {
-        lower_int_width(*width)?;
-    }
-    lower_int_width(f.return_width)?;
-
     let mut ctx = FunctionCtx {
         scope: Vec::new(),
         next_local_index: f.params.len() as u32,
@@ -292,7 +316,7 @@ fn lower_function(
         function_index,
     };
     let mut body = Vec::new();
-    lower_stmt(&f.body, &mut ctx, &mut body)?;
+    lower_stmt(&f.body, &mut ctx, &mut body, false)?;
     body.push(OP_END);
 
     let mut code = Vec::new();
@@ -312,10 +336,16 @@ fn lower_function(
 /// `memory`/`table`/`global`, since the current IR has no arrays,
 /// pointers, or global state -- T0 doc §4). Every `FnFact` becomes one
 /// exported WASM function with the same name, `(params.len() i32s) ->
-/// (1 i32)` signature (`FnFact.return_width` is always `IntWidth::I32`,
-/// so the result type is always a single `i32`).
+/// (1 i32)` signature.
 pub fn generate_wasm_module(program: &ValidatedProgram) -> Result<Vec<u8>, CodegenError> {
     let program = program.program();
+    // Check every signature before encoding any caller's arguments.
+    for fact in program.functions.values() {
+        require_i32(&fact.return_type)?;
+        for (_, ty) in &fact.params {
+            require_i32(ty)?;
+        }
+    }
     let names: Vec<&str> = program.functions.keys().map(String::as_str).collect();
     let function_index: BTreeMap<&str, u32> = names
         .iter()
@@ -418,8 +448,8 @@ mod tests {
         let mut program = Program::default();
         program.insert(FnFact {
             name: "f".to_string(),
-            params: vec![("x".to_string(), IntWidth::I32)],
-            return_width: IntWidth::I32,
+            params: vec![("x".to_string(), ValueType::I32)],
+            return_type: ValueType::I32,
             provenance: prov(),
             body: Stmt::Return(Expr::Param(0, prov()), prov()),
         });
@@ -536,8 +566,8 @@ mod tests {
         let mut program = Program::default();
         program.insert(FnFact {
             name: "shadow_test".to_string(),
-            params: vec![("x".to_string(), IntWidth::I32)],
-            return_width: IntWidth::I32,
+            params: vec![("x".to_string(), ValueType::I32)],
+            return_type: ValueType::I32,
             provenance: prov(),
             body,
         });
@@ -620,8 +650,8 @@ mod tests {
         let mut program = Program::default();
         program.insert(FnFact {
             name: "countdown".to_string(),
-            params: vec![("n".to_string(), IntWidth::I32)],
-            return_width: IntWidth::I32,
+            params: vec![("n".to_string(), ValueType::I32)],
+            return_type: ValueType::I32,
             provenance: prov(),
             body,
         });

@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::types::{Expr, FnId, LocalId, Program, Stmt};
+use crate::types::{Expr, FnId, IntWidth, LocalId, Program, Stmt, ValueType};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallEvent {
@@ -60,6 +60,59 @@ pub fn observed_calls(effects: &[CallEvent], observed_fn_name: &str) -> Vec<i64>
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    I32(i32),
+    I64(i64),
+    Bool(bool),
+    Unit,
+    Struct(String, BTreeMap<String, Value>),
+}
+
+impl Value {
+    fn scalar(&self) -> Result<i64, EvalError> {
+        match self {
+            Self::I32(value) => Ok(i64::from(*value)),
+            Self::I64(value) => Ok(*value),
+            Self::Bool(value) => Ok(i64::from(*value)),
+            Self::Unit => Ok(0),
+            Self::Struct(..) => Err(EvalError::InvalidValue("expected a scalar value")),
+        }
+    }
+
+    fn matches(&self, ty: &ValueType, program: &Program) -> bool {
+        match (self, ty) {
+            (Self::I32(_), ValueType::I32)
+            | (Self::I64(_), ValueType::I64)
+            | (Self::Bool(_), ValueType::Bool)
+            | (Self::Unit, ValueType::Unit) => true,
+            (Self::Struct(name, fields), ValueType::Struct(expected)) if name == expected => {
+                program.structs.get(name).is_some_and(|layout| {
+                    fields.len() == layout.len()
+                        && layout.iter().all(|field| {
+                            fields
+                                .get(&field.name)
+                                .is_some_and(|value| value.matches(&field.ty, program))
+                        })
+                })
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedCallEvent {
+    pub fn_name: String,
+    pub args: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedEvalOutcome {
+    pub value: Value,
+    pub effects: Vec<TypedCallEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalError {
     UnknownFunction(String),
     ArityMismatch {
@@ -68,20 +121,17 @@ pub enum EvalError {
         got: usize,
     },
     UnboundLocal(LocalId),
+    InvalidValue(&'static str),
 }
 
 struct EvalState<'a> {
     program: &'a Program,
-    params: &'a [i64],
-    locals: BTreeMap<LocalId, i64>,
-    effects: Vec<CallEvent>,
+    params: &'a [Value],
+    locals: BTreeMap<LocalId, Value>,
+    effects: &'a mut Vec<TypedCallEvent>,
 }
 
-/// Evaluates `function_name(args)` in `program`, wrapping wrapping-arithmetic
-/// in real 32-bit two's-complement semantics (`i32::wrapping_*`) --
-/// matching both `rustc`'s `wrapping_add`/etc. and Nim's `+%`/`-%`/`*%`
-/// exactly, per `fixtures/llvm-rediscovery-semantic-workload`'s own
-/// established cross-language equivalence.
+/// Scalar compatibility API for the existing transform observations.
 pub fn eval_function(
     program: &Program,
     function_name: &str,
@@ -90,131 +140,237 @@ pub fn eval_function(
     let fact = program
         .functions
         .get(function_name)
-        .ok_or_else(|| EvalError::UnknownFunction(function_name.to_string()))?;
+        .ok_or_else(|| EvalError::UnknownFunction(function_name.into()))?;
     if fact.params.len() != args.len() {
         return Err(EvalError::ArityMismatch {
-            function: function_name.to_string(),
+            function: function_name.into(),
             expected: fact.params.len(),
             got: args.len(),
         });
     }
+    let args = fact
+        .params
+        .iter()
+        .zip(args)
+        .map(|((_, ty), value)| match ty {
+            ValueType::I32 => Ok(Value::I32(*value as i32)),
+            ValueType::I64 => Ok(Value::I64(*value)),
+            ValueType::Bool => Ok(Value::Bool(*value != 0)),
+            ValueType::Unit => Ok(Value::Unit),
+            ValueType::Struct(_) => Err(EvalError::InvalidValue(
+                "use eval_typed_function for aggregate arguments",
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let outcome = eval_typed_function(program, function_name, &args)?;
+    let effects = outcome
+        .effects
+        .into_iter()
+        .enumerate()
+        .map(|(order_index, event)| {
+            Ok(CallEvent {
+                fn_name: event.fn_name,
+                args: event
+                    .args
+                    .iter()
+                    .map(Value::scalar)
+                    .collect::<Result<_, _>>()?,
+                order_index,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(EvalOutcome {
+        value: outcome.value.scalar()?,
+        effects,
+    })
+}
 
+pub fn eval_typed_function(
+    program: &Program,
+    function_name: &str,
+    args: &[Value],
+) -> Result<TypedEvalOutcome, EvalError> {
+    let mut effects = Vec::new();
+    let value = eval_call(program, function_name, args, &mut effects)?;
+    Ok(TypedEvalOutcome { value, effects })
+}
+
+fn eval_call(
+    program: &Program,
+    function_name: &str,
+    args: &[Value],
+    effects: &mut Vec<TypedCallEvent>,
+) -> Result<Value, EvalError> {
+    let fact = program
+        .functions
+        .get(function_name)
+        .ok_or_else(|| EvalError::UnknownFunction(function_name.into()))?;
+    if fact.params.len() != args.len() {
+        return Err(EvalError::ArityMismatch {
+            function: function_name.into(),
+            expected: fact.params.len(),
+            got: args.len(),
+        });
+    }
+    if !fact
+        .params
+        .iter()
+        .zip(args)
+        .all(|((_, ty), value)| value.matches(ty, program))
+    {
+        return Err(EvalError::InvalidValue(
+            "call arguments do not match the declared types",
+        ));
+    }
     let mut state = EvalState {
         program,
         params: args,
         locals: BTreeMap::new(),
-        effects: Vec::new(),
+        effects,
     };
-    let value = eval_stmt(&fact.body, &mut state)?;
-    Ok(EvalOutcome {
-        value,
-        effects: state.effects,
-    })
-}
-
-fn eval_stmt(stmt: &Stmt, state: &mut EvalState) -> Result<i64, EvalError> {
-    match stmt {
-        Stmt::Let {
-            local, value, body, ..
-        } => {
-            let v = eval_expr(value, state)?;
-            let previous = state.locals.insert(*local, v);
-            let result = eval_stmt(body, state);
-            match previous {
-                Some(p) => {
-                    state.locals.insert(*local, p);
-                }
-                None => {
-                    state.locals.remove(local);
-                }
-            }
-            result
-        }
-        Stmt::If {
-            cond, then, els, ..
-        } => {
-            if eval_expr(cond, state)? != 0 {
-                eval_stmt(then, state)
-            } else {
-                eval_stmt(els, state)
-            }
-        }
-        Stmt::Return(expr, _) => eval_expr(expr, state),
+    let value = state
+        .stmt(&fact.body)?
+        .ok_or(EvalError::InvalidValue("function fell through"))?;
+    if !value.matches(&fact.return_type, program) {
+        return Err(EvalError::InvalidValue(
+            "return value does not match the declared type",
+        ));
     }
+    Ok(value)
 }
 
-fn eval_expr(expr: &Expr, state: &mut EvalState) -> Result<i64, EvalError> {
-    match expr {
-        Expr::IntLit(v, _, _) => Ok(*v),
-        Expr::Param(n, _) => Ok(state.params[*n]),
-        Expr::Local(id, _) => state
-            .locals
-            .get(id)
-            .copied()
-            .ok_or(EvalError::UnboundLocal(*id)),
-        Expr::WrappingAdd(a, b, _) => {
-            let a = eval_expr(a, state)? as i32;
-            let b = eval_expr(b, state)? as i32;
-            Ok(a.wrapping_add(b) as i64)
+impl EvalState<'_> {
+    fn with_local<T>(
+        &mut self,
+        local: LocalId,
+        value: Value,
+        eval: impl FnOnce(&mut Self) -> Result<T, EvalError>,
+    ) -> Result<T, EvalError> {
+        let previous = self.locals.insert(local, value);
+        let result = eval(self);
+        if let Some(previous) = previous {
+            self.locals.insert(local, previous);
+        } else {
+            self.locals.remove(&local);
         }
-        Expr::WrappingSub(a, b, _) => {
-            let a = eval_expr(a, state)? as i32;
-            let b = eval_expr(b, state)? as i32;
-            Ok(a.wrapping_sub(b) as i64)
+        result
+    }
+
+    fn branch(&mut self, cond: &Expr, then: &Stmt, els: &Stmt) -> Result<Option<Value>, EvalError> {
+        match self.expr(cond)? {
+            Value::Bool(true) => self.stmt(then),
+            Value::Bool(false) => self.stmt(els),
+            _ => Err(EvalError::InvalidValue("condition requires a bool")),
         }
-        Expr::WrappingMul(a, b, _) => {
-            let a = eval_expr(a, state)? as i32;
-            let b = eval_expr(b, state)? as i32;
-            Ok(a.wrapping_mul(b) as i64)
-        }
-        Expr::NotEqZero(inner, _) => Ok((eval_expr(inner, state)? != 0) as i64),
-        Expr::Call(FnId(name), args, _) => {
-            let mut evaluated = Vec::with_capacity(args.len());
-            for a in args {
-                evaluated.push(eval_expr(a, state)?);
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) -> Result<Option<Value>, EvalError> {
+        match stmt {
+            Stmt::Let {
+                local, value, body, ..
+            } => {
+                let value = self.expr(value)?;
+                self.with_local(*local, value, |state| state.stmt(body))
             }
-            let order_index = state.effects.len();
-            state.effects.push(CallEvent {
-                fn_name: name.clone(),
-                args: evaluated.clone(),
-                order_index,
-            });
-            let outcome = eval_function(state.program, name, &evaluated)?;
-            // `outcome.effects` was built by `eval_function`'s own fresh
-            // `EvalState`, whose `order_index` values count from 0 within
-            // *that* call alone -- not globally across the whole
-            // evaluation. A review caught the real consequence directly:
-            // splicing them in as-is produces duplicate/out-of-order
-            // indices (e.g. `[0, 0, 2, 0]`) whenever the callee's own body
-            // makes more than one call and the caller already has earlier
-            // effects recorded. Renumbered here to continue from this
-            // call's own position in the *caller's* trace, so the final
-            // `order_index` sequence is globally monotonic regardless of
-            // call nesting depth.
-            let base = state.effects.len();
-            state
-                .effects
-                .extend(outcome.effects.into_iter().enumerate().map(|(i, mut e)| {
-                    e.order_index = base + i;
-                    e
-                }));
-            Ok(outcome.value)
+            Stmt::If {
+                cond, then, els, ..
+            } => self.branch(cond, then, els),
+            Stmt::IfThen {
+                cond,
+                then,
+                els,
+                next,
+                ..
+            } => match self.branch(cond, then, els)? {
+                None => self.stmt(next),
+                returned => Ok(returned),
+            },
+            Stmt::Eval { expr, body, .. } => {
+                self.expr(expr)?;
+                self.stmt(body)
+            }
+            Stmt::Fallthrough(_) => Ok(None),
+            Stmt::Return(expr, _) => self.expr(expr).map(Some),
+            Stmt::ReturnUnit(_) => Ok(Some(Value::Unit)),
         }
-        Expr::Let {
-            local, value, body, ..
-        } => {
-            let v = eval_expr(value, state)?;
-            let previous = state.locals.insert(*local, v);
-            let result = eval_expr(body, state);
-            match previous {
-                Some(p) => {
-                    state.locals.insert(*local, p);
-                }
-                None => {
-                    state.locals.remove(local);
+    }
+
+    fn expr(&mut self, expr: &Expr) -> Result<Value, EvalError> {
+        match expr {
+            Expr::IntLit(value, IntWidth::I32, _) => Ok(Value::I32(*value as i32)),
+            Expr::IntLit(value, IntWidth::I64, _) => Ok(Value::I64(*value)),
+            Expr::BoolLit(value, _) => Ok(Value::Bool(*value)),
+            Expr::Unit(_) => Ok(Value::Unit),
+            Expr::Param(index, _) => self
+                .params
+                .get(*index)
+                .cloned()
+                .ok_or(EvalError::InvalidValue("parameter index out of range")),
+            Expr::Local(id, _) => self
+                .locals
+                .get(id)
+                .cloned()
+                .ok_or(EvalError::UnboundLocal(*id)),
+            Expr::WrappingAdd(a, b, _)
+            | Expr::WrappingSub(a, b, _)
+            | Expr::WrappingMul(a, b, _) => {
+                let lhs = self.expr(a)?;
+                let rhs = self.expr(b)?;
+                match (lhs, rhs) {
+                    (Value::I32(a), Value::I32(b)) => Ok(Value::I32(match expr {
+                        Expr::WrappingAdd(..) => a.wrapping_add(b),
+                        Expr::WrappingSub(..) => a.wrapping_sub(b),
+                        _ => a.wrapping_mul(b),
+                    })),
+                    (Value::I64(a), Value::I64(b)) => Ok(Value::I64(match expr {
+                        Expr::WrappingAdd(..) => a.wrapping_add(b),
+                        Expr::WrappingSub(..) => a.wrapping_sub(b),
+                        _ => a.wrapping_mul(b),
+                    })),
+                    _ => Err(EvalError::InvalidValue(
+                        "arithmetic requires matching integer widths",
+                    )),
                 }
             }
-            result
+            Expr::NotEqZero(inner, _) => match self.expr(inner)? {
+                Value::I32(value) => Ok(Value::Bool(value != 0)),
+                Value::I64(value) => Ok(Value::Bool(value != 0)),
+                _ => Err(EvalError::InvalidValue("comparison requires an integer")),
+            },
+            Expr::BoolNot(inner, _) => match self.expr(inner)? {
+                Value::Bool(value) => Ok(Value::Bool(!value)),
+                _ => Err(EvalError::InvalidValue("boolean negation requires a bool")),
+            },
+            Expr::Struct(name, fields, _) => {
+                let mut values = BTreeMap::new();
+                for (field, expr) in fields {
+                    values.insert(field.clone(), self.expr(expr)?);
+                }
+                Ok(Value::Struct(name.clone(), values))
+            }
+            Expr::Field(base, field, _) => match self.expr(base)? {
+                Value::Struct(_, mut fields) => fields
+                    .remove(field)
+                    .ok_or(EvalError::InvalidValue("unknown field")),
+                _ => Err(EvalError::InvalidValue("field access requires a struct")),
+            },
+            Expr::Call(FnId(name), args, _) => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.expr(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.effects.push(TypedCallEvent {
+                    fn_name: name.clone(),
+                    args: args.clone(),
+                });
+                eval_call(self.program, name, &args, self.effects)
+            }
+            Expr::Let {
+                local, value, body, ..
+            } => {
+                let value = self.expr(value)?;
+                self.with_local(*local, value, |state| state.expr(body))
+            }
         }
     }
 }
@@ -241,8 +397,8 @@ mod tests {
         // double(x) = x +% x
         program.insert(FnFact {
             name: "double".to_string(),
-            params: vec![("x".to_string(), crate::types::IntWidth::I32)],
-            return_width: crate::types::IntWidth::I32,
+            params: vec![("x".to_string(), crate::types::ValueType::I32)],
+            return_type: crate::types::ValueType::I32,
             provenance: prov(),
             body: Stmt::Return(
                 Expr::WrappingAdd(
@@ -262,8 +418,8 @@ mod tests {
         // caller(a) = double(a)
         program.insert(FnFact {
             name: "caller".to_string(),
-            params: vec![("a".to_string(), crate::types::IntWidth::I32)],
-            return_width: crate::types::IntWidth::I32,
+            params: vec![("a".to_string(), crate::types::ValueType::I32)],
+            return_type: crate::types::ValueType::I32,
             provenance: prov(),
             body: Stmt::Return(
                 Expr::Call(
@@ -295,7 +451,7 @@ mod tests {
         program.insert(FnFact {
             name: "caller".to_string(),
             params: vec![],
-            return_width: crate::types::IntWidth::I32,
+            return_type: crate::types::ValueType::I32,
             provenance: prov(),
             body: Stmt::Return(
                 Expr::Call(
@@ -328,7 +484,7 @@ mod tests {
         program.insert(FnFact {
             name: "caller".to_string(),
             params: vec![],
-            return_width: crate::types::IntWidth::I32,
+            return_type: crate::types::ValueType::I32,
             provenance: prov(),
             body: Stmt::Let {
                 local: LocalId(0),
@@ -380,8 +536,8 @@ mod tests {
         // inner(x) = mark(x) +% mark(x +% 1)
         program.insert(FnFact {
             name: "inner".to_string(),
-            params: vec![("x".to_string(), crate::types::IntWidth::I32)],
-            return_width: crate::types::IntWidth::I32,
+            params: vec![("x".to_string(), crate::types::ValueType::I32)],
+            return_type: crate::types::ValueType::I32,
             provenance: prov(),
             body: Stmt::Return(
                 Expr::WrappingAdd(
@@ -408,7 +564,7 @@ mod tests {
         program.insert(FnFact {
             name: "caller".to_string(),
             params: vec![],
-            return_width: crate::types::IntWidth::I32,
+            return_type: crate::types::ValueType::I32,
             provenance: prov(),
             body: Stmt::Return(
                 Expr::WrappingAdd(
@@ -431,8 +587,8 @@ mod tests {
         fn mark_fact() -> FnFact {
             FnFact {
                 name: "mark".to_string(),
-                params: vec![("v".to_string(), crate::types::IntWidth::I32)],
-                return_width: crate::types::IntWidth::I32,
+                params: vec![("v".to_string(), crate::types::ValueType::I32)],
+                return_type: crate::types::ValueType::I32,
                 provenance: prov(),
                 body: Stmt::Return(Expr::Param(0, prov()), prov()),
             }

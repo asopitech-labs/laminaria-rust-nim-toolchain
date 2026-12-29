@@ -56,7 +56,7 @@ use std::path::Path;
 use crate::diagnostics::{Diagnostic, LoweringError};
 use crate::types::{
     Expr, FnFact, FnId, IntWidth, LocalId, Program, Provenance, SourceLanguage, SourcePosition,
-    SourceSpan, Stmt,
+    SourceSpan, Stmt, ValueType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,7 +521,10 @@ pub fn lower_nim_source_with_externals(
     // A live postcondition (issue #27 A2: "検証はlowering後...で行う"),
     // not merely a comment claiming this lowering's output is
     // well-formed -- see `validate::validate_program`'s own doc comment.
-    if let Err(e) = crate::validate::validate_module(&program, external_functions) {
+    if let Err(e) = crate::validate::validate_module(
+        &program,
+        &crate::types::PublicInterface::legacy_i32(external_functions).functions,
+    ) {
         return Err(vec![Diagnostic::from_lowering_error(
             LoweringError::PostconditionViolated {
                 detail: e.to_string(),
@@ -642,7 +645,7 @@ fn parse_proc(p: &mut Parser) -> PResult<FnFact> {
     }
     p.bump();
 
-    let mut params: Vec<(String, IntWidth)> = Vec::new();
+    let mut params: Vec<(String, ValueType)> = Vec::new();
     p.params.clear();
     if !matches!(p.tok().kind, TokenKind::RParen) {
         loop {
@@ -650,7 +653,7 @@ fn parse_proc(p: &mut Parser) -> PResult<FnFact> {
             p.expect_type_i32()?;
             for n in names {
                 p.params.insert(n.clone(), params.len());
-                params.push((n, IntWidth::I32));
+                params.push((n, ValueType::I32));
             }
             if matches!(p.tok().kind, TokenKind::Comma) {
                 p.bump();
@@ -683,7 +686,7 @@ fn parse_proc(p: &mut Parser) -> PResult<FnFact> {
     Ok(FnFact {
         name,
         params,
-        return_width: IntWidth::I32,
+        return_type: ValueType::I32,
         body,
         provenance: Provenance {
             source_file: p.source_file.to_path_buf(),

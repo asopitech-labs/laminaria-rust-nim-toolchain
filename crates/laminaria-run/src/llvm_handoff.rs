@@ -22,6 +22,8 @@ use laminaria_ir::invalidation::DirtyReason;
 use laminaria_ir::monomorphization::{
     InstantiationKey, InstantiationRequest, MonomorphizationWorklist,
 };
+#[cfg(target_os = "linux")]
+use laminaria_ir::types::{add_referenced_layouts, FnSignature, PublicInterface};
 use sha2::{Digest, Sha256};
 
 /// One unit of the graph, with its direct dependencies named in input order.
@@ -669,12 +671,9 @@ impl LlvmHandoff<LlvmIrBackend> {
         &mut self,
         units: Vec<CompiledUnit>,
     ) -> io::Result<BuildResult> {
-        let mut exports = BTreeMap::new();
+        let mut exports = PublicInterface::default();
         for unit in &units {
-            for (name, arity) in serde_json::from_slice::<BTreeMap<String, usize>>(&unit.interface)?
-            {
-                insert_llvm_export(&mut exports, name, arity)?;
-            }
+            extend_llvm_interface(&mut exports, decode_llvm_interface(&unit.interface)?)?;
         }
         let known_entries = self.state.cas_entries.len();
         let result = self.finish(units, BTreeMap::new(), 0, false);
@@ -831,18 +830,18 @@ fn publish_linux_executable(cas: &Path, path: &Path, bytes: &[u8]) -> io::Result
 }
 
 /// Source and selected definitions for one A9 unit. Serialize this as the
-/// unit body. The interface is serialized separately as a map from exported
-/// names to their i32 parameter counts.
+/// unit body. The frontend derives the public projection for ordinary Rust
+/// units. Prepared instances and the legacy subset select definitions explicitly.
 #[cfg(target_os = "linux")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct LlvmSource {
     pub language: LlvmSourceLanguage,
     pub source: String,
+    /// An empty selection lets the Rust frontend discover all definitions.
     pub definitions: Vec<String>,
-    /// Separately owned signatures selected for this body. In normal units
-    /// these name A7 instances. Instance bodies may also import unit exports.
-    #[serde(default)]
-    pub instantiation_imports: BTreeMap<String, usize>,
+    /// Separately owned A7 symbols (or upstream exports for an A7 owner).
+    #[serde(default, deserialize_with = "deserialize_llvm_interface")]
+    pub instantiation_imports: PublicInterface,
 }
 
 #[cfg(target_os = "linux")]
@@ -850,6 +849,65 @@ pub struct LlvmSource {
 pub enum LlvmSourceLanguage {
     Rust,
     Nim,
+}
+
+/// Source-derived inputs ready for the A6/A9 graph. The source is retained
+/// so an invalidated body can be lowered against the new dependency interfaces.
+#[cfg(target_os = "linux")]
+pub struct PreparedRustUnit {
+    interface: PublicInterface,
+    interface_bytes: Vec<u8>,
+    body: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedRustUnit {
+    pub fn new(source: &str, dependencies: &[&PublicInterface]) -> io::Result<Self> {
+        let mut imports = PublicInterface::default();
+        for interface in dependencies {
+            extend_llvm_interface(&mut imports, (*interface).clone())?;
+        }
+        let unit = lower_llvm_auto_rust(source, &imports)?;
+        let interface_bytes = serde_json::to_vec(&unit.interface)?;
+        let body = serde_json::to_vec(&LlvmSource {
+            language: LlvmSourceLanguage::Rust,
+            source: source.into(),
+            definitions: Vec::new(),
+            instantiation_imports: PublicInterface::default(),
+        })?;
+        Ok(Self {
+            interface: unit.interface,
+            interface_bytes,
+            body,
+        })
+    }
+
+    pub fn interface(&self) -> &PublicInterface {
+        &self.interface
+    }
+
+    pub fn as_unit<'a>(&'a self, name: &'a str, dependencies: &'a [&'a str]) -> RustUnit<'a> {
+        RustUnit {
+            name,
+            dependencies,
+            interface: &self.interface_bytes,
+            body: &self.body,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn llvm_diagnostics(diagnostics: Vec<laminaria_ir::diagnostics::Diagnostic>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{diagnostics:?}"))
+}
+
+#[cfg(target_os = "linux")]
+fn lower_llvm_auto_rust(
+    source: &str,
+    imports: &PublicInterface,
+) -> io::Result<laminaria_ir::rust_frontend::LoweredRustUnit> {
+    laminaria_ir::rust_frontend::lower_rust_unit(Path::new("unit.rs"), source, imports)
+        .map_err(llvm_diagnostics)
 }
 
 /// A10 uses LLVM 14's native tools. A12 uses clang as the link driver for the
@@ -865,7 +923,7 @@ pub struct LlvmIrBackend {
 impl LlvmIrBackend {
     fn lower(
         body: &[u8],
-        exports: Option<BTreeMap<String, usize>>,
+        published: Option<PublicInterface>,
         interfaces: &[&[u8]],
     ) -> io::Result<laminaria_ir::llvm_ir_target::LoweredModule> {
         use laminaria_ir::{llvm_ir_target::LoweredModule, nim_frontend, rust_frontend};
@@ -873,56 +931,91 @@ impl LlvmIrBackend {
         let source: LlvmSource = serde_json::from_slice(body)?;
         let mut imports = source.instantiation_imports;
         for interface in interfaces {
-            for (name, arity) in serde_json::from_slice::<BTreeMap<String, usize>>(interface)? {
-                if imports.insert(name.clone(), arity).is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("multiple import owners for {name}"),
-                    ));
-                }
-            }
+            extend_llvm_interface(&mut imports, decode_llvm_interface(interface)?)?;
         }
+        if matches!(source.language, LlvmSourceLanguage::Rust) && source.definitions.is_empty() {
+            let unit = lower_llvm_auto_rust(&source.source, &imports)?;
+            if published
+                .as_ref()
+                .is_some_and(|expected| *expected != unit.interface)
+            {
+                return Err(llvm_invalid(
+                    "source does not match its published Rust interface",
+                ));
+            }
+            let mut exports: BTreeSet<_> = unit.interface.functions.into_keys().collect();
+            if unit.program.functions.contains_key("main") {
+                exports.insert("main".into());
+            }
+            return Ok(LoweredModule {
+                program: unit.program,
+                exports,
+                imports: imports.functions,
+            });
+        }
+
         let definitions = source
             .definitions
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
         let program = match source.language {
-            LlvmSourceLanguage::Rust => rust_frontend::lower_rust_source_with_externals(
+            LlvmSourceLanguage::Rust => rust_frontend::lower_rust_source_typed(
                 Path::new("unit.rs"),
                 &source.source,
                 &definitions,
                 &imports,
-            ),
-            LlvmSourceLanguage::Nim => nim_frontend::lower_nim_source_with_externals(
-                Path::new("unit.nim"),
-                &source.source,
-                &definitions,
-                &imports,
-            ),
-        }
-        .map_err(|diagnostics| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("{diagnostics:?}"))
-        })?;
-        let exports = match exports {
+            )
+            .map_err(llvm_diagnostics)?,
+            LlvmSourceLanguage::Nim => {
+                let scalar_imports = imports
+                    .functions
+                    .iter()
+                    .map(|(name, signature)| {
+                        let arity = signature.params.len();
+                        if *signature == FnSignature::i32(arity) {
+                            Ok((name.clone(), arity))
+                        } else {
+                            Err(llvm_invalid(format!(
+                                "Nim i32 subset cannot import {name} with signature {signature:?}"
+                            )))
+                        }
+                    })
+                    .collect::<io::Result<_>>()?;
+                nim_frontend::lower_nim_source_with_externals(
+                    Path::new("unit.nim"),
+                    &source.source,
+                    &definitions,
+                    &scalar_imports,
+                )
+                .map_err(llvm_diagnostics)?
+            }
+        };
+        let exports = match published {
             Some(exports) => {
-                for (name, arity) in &exports {
-                    if program.functions.get(name).map(|fact| fact.params.len()) != Some(*arity) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("definition of {name} does not match its published signature"),
-                        ));
+                for (name, signature) in &exports.functions {
+                    let actual = program.functions.get(name).map(|fact| fact.signature());
+                    if actual.as_ref() != Some(signature) {
+                        return Err(llvm_invalid(format!(
+                            "definition of {name} does not match its published signature"
+                        )));
+                    }
+                    if symbol_layouts(signature, &exports.structs)?
+                        != symbol_layouts(signature, &program.structs)?
+                    {
+                        return Err(llvm_invalid(format!(
+                            "definition of {name} does not match its published layouts"
+                        )));
                     }
                 }
-                exports.into_keys().collect()
+                exports.functions.into_keys().collect()
             }
-            // A prepared instantiation names its A11 exports in its source.
             None => program.functions.keys().cloned().collect(),
         };
         Ok(LoweredModule {
             program,
             exports,
-            imports,
+            imports: imports.functions,
         })
     }
 
@@ -958,7 +1051,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"1";
+        const IR_OUTPUT_VERSION: &[u8] = b"2";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);
@@ -984,29 +1077,30 @@ impl NativeBackend for LlvmIrBackend {
         units: &[RustUnit<'_>],
         instances: &BTreeMap<&InstantiationKey, &[u8]>,
     ) -> io::Result<AbiInputs> {
-        let mut instance_exports = BTreeMap::new();
+        let mut instance_exports = PublicInterface::default();
         let mut instance_imports = BTreeMap::new();
         for (&key, &body) in instances {
+            let source: LlvmSource = serde_json::from_slice(body)?;
             let module = Self::lower(body, None, &[])?;
-            for name in &module.exports {
-                insert_llvm_export(
-                    &mut instance_exports,
-                    name.clone(),
-                    module.program.functions[name].params.len(),
-                )?;
+            let mut exports = PublicInterface::default();
+            for name in module.exports {
+                let signature = module.program.functions[&name].signature();
+                for ty in signature.types() {
+                    add_referenced_layouts(ty, &module.program.structs, &mut exports.structs)
+                        .map_err(llvm_invalid)?;
+                }
+                exports.functions.insert(name, signature);
             }
-            instance_imports.insert(key, module.imports);
+            extend_llvm_interface(&mut instance_exports, exports)?;
+            instance_imports.insert(key, source.instantiation_imports);
         }
 
         let mut all_exports = instance_exports.clone();
         let mut inputs = AbiInputs::default();
         for unit in units {
-            for (name, arity) in serde_json::from_slice::<BTreeMap<String, usize>>(unit.interface)?
-            {
-                insert_llvm_export(&mut all_exports, name, arity)?;
-            }
+            extend_llvm_interface(&mut all_exports, decode_llvm_interface(unit.interface)?)?;
             let source: LlvmSource = serde_json::from_slice(unit.body)?;
-            if !source.instantiation_imports.is_empty() {
+            if !source.instantiation_imports.functions.is_empty() {
                 inputs.units.insert(
                     unit.name.to_owned(),
                     checked_llvm_imports(&source.instantiation_imports, &instance_exports)?,
@@ -1022,7 +1116,7 @@ impl NativeBackend for LlvmIrBackend {
     }
 
     fn compile(&mut self, unit: &RustUnit<'_>, interfaces: &[&[u8]]) -> io::Result<Vec<u8>> {
-        let exports = serde_json::from_slice(unit.interface)?;
+        let exports = decode_llvm_interface(unit.interface)?;
         let scratch = self.codegen(Self::lower(unit.body, Some(exports), interfaces)?)?;
         fs::read(scratch.0.join("unit.o"))
     }
@@ -1057,43 +1151,102 @@ impl NativeBackend for LlvmIrBackend {
 }
 
 #[cfg(target_os = "linux")]
-fn insert_llvm_export(
-    exports: &mut BTreeMap<String, usize>,
-    name: String,
-    arity: usize,
-) -> io::Result<()> {
-    if exports.contains_key(&name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("multiple export owners for {name}"),
-        ));
+fn llvm_invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum LlvmInterfaceWire {
+    Typed(PublicInterface),
+    LegacyI32(BTreeMap<String, usize>),
+}
+
+#[cfg(target_os = "linux")]
+impl From<LlvmInterfaceWire> for PublicInterface {
+    fn from(wire: LlvmInterfaceWire) -> Self {
+        match wire {
+            LlvmInterfaceWire::Typed(interface) => interface,
+            LlvmInterfaceWire::LegacyI32(arities) => Self::legacy_i32(&arities),
+        }
     }
-    exports.insert(name, arity);
+}
+
+#[cfg(target_os = "linux")]
+fn deserialize_llvm_interface<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<PublicInterface, D::Error> {
+    use serde::Deserialize;
+    LlvmInterfaceWire::deserialize(de).map(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+fn decode_llvm_interface(bytes: &[u8]) -> io::Result<PublicInterface> {
+    Ok(serde_json::from_slice::<LlvmInterfaceWire>(bytes)?.into())
+}
+
+#[cfg(target_os = "linux")]
+fn extend_llvm_interface(into: &mut PublicInterface, interface: PublicInterface) -> io::Result<()> {
+    for (name, signature) in interface.functions {
+        if into.functions.contains_key(&name) {
+            return Err(llvm_invalid(format!("multiple owners for symbol {name}")));
+        }
+        into.functions.insert(name, signature);
+    }
+    for (name, fields) in interface.structs {
+        match into.structs.entry(name) {
+            std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != fields => {
+                return Err(llvm_invalid(format!(
+                    "conflicting layouts for struct {}",
+                    entry.key()
+                )));
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {}
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(fields);
+            }
+        }
+    }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn checked_llvm_imports(
-    imports: &BTreeMap<String, usize>,
-    exports: &BTreeMap<String, usize>,
-) -> io::Result<Vec<u8>> {
-    let mut signatures = BTreeMap::new();
-    for (name, declared) in imports {
-        let actual = exports.get(name).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("no definition for imported symbol {name}"),
-            )
-        })?;
-        if declared != actual {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("signature mismatch for {name}: declared {declared}, defined {actual}"),
-            ));
-        }
-        signatures.insert(name, actual);
+fn symbol_layouts(
+    signature: &FnSignature,
+    available: &laminaria_ir::types::StructLayouts,
+) -> io::Result<laminaria_ir::types::StructLayouts> {
+    let mut needed = BTreeMap::new();
+    for ty in signature.types() {
+        add_referenced_layouts(ty, available, &mut needed).map_err(llvm_invalid)?;
     }
-    Ok(serde_json::to_vec(&signatures)?)
+    Ok(needed)
+}
+
+#[cfg(target_os = "linux")]
+fn checked_llvm_imports(
+    imports: &PublicInterface,
+    exports: &PublicInterface,
+) -> io::Result<Vec<u8>> {
+    let mut checked = PublicInterface::default();
+    for (name, declared) in &imports.functions {
+        let actual = exports
+            .functions
+            .get(name)
+            .ok_or_else(|| llvm_invalid(format!("no definition for imported symbol {name}")))?;
+        if declared != actual
+            || symbol_layouts(declared, &imports.structs)?
+                != symbol_layouts(actual, &exports.structs)?
+        {
+            return Err(llvm_invalid(format!("signature mismatch for {name}: declared {declared:?}, defined {actual:?} (including struct layouts)")));
+        }
+        checked.functions.insert(name.clone(), actual.clone());
+        for ty in actual.types() {
+            add_referenced_layouts(ty, &exports.structs, &mut checked.structs)
+                .map_err(llvm_invalid)?;
+        }
+    }
+    Ok(serde_json::to_vec(&checked)?)
 }
 
 /// Linux native adapter for prepared Rust source units with an explicit

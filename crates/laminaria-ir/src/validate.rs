@@ -1,33 +1,10 @@
-//! Issue #27's A2: the API boundary between an unvalidated `Program`
-//! candidate (whatever a frontend or transform produced) and one whose
-//! bindings, calls, argument counts, and literal ranges have actually
-//! been checked. `ValidatedProgram` has no public constructor other than
-//! [`validate_program`] -- there is no way to obtain one without actually
-//! running the checks, matching A2's own text directly: "検証前の
-//! Programと検証済み入力をAPI上区別する... 未検証IRをexecutorが黙って実行
-//! してはならない."
-//!
-//! Called from both points A2 names: `rust_frontend::lower_rust_source`/
-//! `nim_frontend::lower_nim_source` run this as a genuine postcondition
-//! before ever returning `Ok` ("lowering後"), and
-//! `transform::{anf_insert, checked_inline}` run it on their own output
-//! before returning `Ok` ("変換後") -- a live invariant check on the
-//! transforms themselves, not merely a type a caller could choose to run
-//! or skip.
-//!
-//! What this does *not* do: it does not introduce a new IR representation
-//! or SSA form (A2's own text: "新IR体系やSSAの導入は条件にしない"), and it
-//! does not change [`crate::interpreter::eval_function`]'s own signature
-//! -- that function is this crate's *test* harness for semantic-
-//! preservation, used across hundreds of existing call sites for a
-//! different concern (does a transform preserve behavior?) than the one
-//! this module closes (must an executor be able to silently run
-//! unvalidated IR? -- no such executor exists in this crate yet; issue
-//! #27's stage C is where this type will actually gate execution).
+//! Checks bindings, control flow, and the types of owned IR and imported symbols.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::types::{Expr, FnFact, FnId, IntWidth, LocalId, Program, Stmt};
+use crate::types::{
+    Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, Program, Stmt, StructLayouts, ValueType,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgramValidationError {
@@ -36,7 +13,10 @@ pub enum ProgramValidationError {
     /// introduced it (after its scope closed). Source-level shadowing is
     /// unaffected: each `let` gets its own distinct `LocalId`, so a
     /// shadowing binding is never confused with the one it shadows.
-    UnboundLocal { function: String, local: LocalId },
+    UnboundLocal {
+        function: String,
+        local: LocalId,
+    },
     /// An `Expr::Param` index beyond the function's own declared
     /// parameter count.
     ParamOutOfRange {
@@ -45,7 +25,10 @@ pub enum ProgramValidationError {
         param_count: usize,
     },
     /// A `Call` names a function this `Program` does not declare.
-    UnknownCallee { function: String, callee: String },
+    UnknownCallee {
+        function: String,
+        callee: String,
+    },
     /// A `Call`'s argument count does not match the callee's own declared
     /// parameter count.
     ArityMismatch {
@@ -60,21 +43,22 @@ pub enum ProgramValidationError {
         value: i64,
         width: IntWidth,
     },
-    /// A `NotEqZero` (this subset's only condition form) appears
-    /// somewhere other than directly as an `Stmt::If`'s own `cond` --
-    /// e.g. nested inside an arithmetic expression or a `Return`. This
-    /// subset has no general boolean value, so a condition used as a
-    /// value is exactly the "condition/value" distinction A2 names.
-    ConditionUsedAsValue { function: String },
-    /// The reverse direction of the same distinction, caught by a review:
-    /// an `Stmt::If`'s own `cond` is *not* a `NotEqZero` at all (a bare
-    /// value used directly as a condition, e.g. `if x { .. }` with no
-    /// comparison). The interpreter's own `eval_stmt` would still treat
-    /// any value as an implicit `!= 0` test, so this was previously
-    /// accepted silently -- but this subset's own declared grammar has
-    /// exactly one condition form, and a real `if` position must actually
-    /// contain it, not merely be permitted to.
-    ValueUsedAsCondition { function: String },
+    /// A boolean was used as an operand of integer arithmetic.
+    ConditionUsedAsValue {
+        function: String,
+    },
+    ValueUsedAsCondition {
+        function: String,
+    },
+    TypeMismatch {
+        function: String,
+        expected: ValueType,
+        actual: ValueType,
+    },
+    InvalidType {
+        function: String,
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for ProgramValidationError {
@@ -118,15 +102,24 @@ impl std::fmt::Display for ProgramValidationError {
             ),
             ProgramValidationError::ConditionUsedAsValue { function } => write!(
                 f,
-                "function {function:?} uses a condition (NotEqZero) somewhere other than an \
-                 if's own condition position -- this subset has no general boolean value"
+                "function {function:?} uses a bool operand in integer arithmetic"
             ),
-            ProgramValidationError::ValueUsedAsCondition { function } => write!(
-                f,
-                "function {function:?} uses a bare value directly as an if's own condition, not \
-                 a NotEqZero comparison -- this subset's only condition form must actually \
-                 appear there"
-            ),
+            ProgramValidationError::ValueUsedAsCondition { function } => {
+                write!(f, "function {function:?} requires a bool condition")
+            }
+            ProgramValidationError::TypeMismatch {
+                function,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "function {function:?}: expected {expected:?}, got {actual:?}"
+                )
+            }
+            ProgramValidationError::InvalidType { function, detail } => {
+                write!(f, "{function}: {detail}")
+            }
         }
     }
 }
@@ -151,228 +144,349 @@ impl ValidatedProgram {
     }
 }
 
-/// Checks every function `program` declares: every `Local` reference
-/// resolves to a binding in scope at that position (A2: "すべてのLocal
-///参照はその位置で有効な束縛へ解決する"), every `Call` names a declared
-/// function with a matching argument count (A2: "関数存在・引数個数...を
-/// ...検証する"), every literal fits its declared width (A2: "i32値域...
-/// を検証する"), and every condition form appears only where this subset
-/// actually has a boolean-shaped position (A2: "条件/値の区別").
 pub fn validate_program(program: &Program) -> Result<ValidatedProgram, ProgramValidationError> {
     validate_module(program, &BTreeMap::new())?;
     Ok(ValidatedProgram(program.clone()))
 }
 
-/// Check an independently compiled module using the imported i32 signatures.
 pub(crate) fn validate_module(
     program: &Program,
-    imports: &BTreeMap<String, usize>,
+    imports: &BTreeMap<String, FnSignature>,
 ) -> Result<(), ProgramValidationError> {
-    let signatures = module_signatures(program, imports);
-    for (name, fact) in &program.functions {
-        validate_fn(name, fact, &signatures)?;
+    let signatures = module_signatures(program, imports)?;
+    check_layouts(&program.structs, &signatures)?;
+    for fact in program.functions.values() {
+        validate_fn(fact, &signatures, &program.structs)?;
     }
     Ok(())
 }
 
 fn module_signatures(
     program: &Program,
-    imports: &BTreeMap<String, usize>,
-) -> BTreeMap<String, usize> {
+    imports: &BTreeMap<String, FnSignature>,
+) -> Result<BTreeMap<String, FnSignature>, ProgramValidationError> {
     let mut signatures = imports.clone();
-    signatures.extend(
-        program
-            .functions
-            .iter()
-            .map(|(name, fact)| (name.clone(), fact.params.len())),
-    );
-    signatures
+    for (name, fact) in &program.functions {
+        if signatures.insert(name.clone(), fact.signature()).is_some() {
+            return Err(ProgramValidationError::InvalidType {
+                function: name.clone(),
+                detail: "symbol is both imported and defined".into(),
+            });
+        }
+    }
+    Ok(signatures)
 }
 
-/// Recheck functions whose bodies or visible signatures changed. The whole
-/// signature table is the dependency boundary for this first slice. Body
-/// equality includes provenance, so diagnostic positions cannot go stale.
+fn check_layouts(
+    structs: &StructLayouts,
+    signatures: &BTreeMap<String, FnSignature>,
+) -> Result<(), ProgramValidationError> {
+    fn visit<'a>(
+        ty: &'a ValueType,
+        structs: &'a StructLayouts,
+        visiting: &mut BTreeSet<&'a str>,
+        complete: &mut BTreeSet<&'a str>,
+    ) -> Result<(), ProgramValidationError> {
+        let ValueType::Struct(name) = ty else {
+            return Ok(());
+        };
+        if complete.contains(name.as_str()) {
+            return Ok(());
+        }
+        let invalid = |detail: &str| ProgramValidationError::InvalidType {
+            function: name.clone(),
+            detail: detail.into(),
+        };
+        let fields = structs
+            .get(name)
+            .ok_or_else(|| invalid("unknown struct layout"))?;
+        if !visiting.insert(name) {
+            return Err(invalid("recursive by-value struct layout"));
+        }
+        let mut names = BTreeSet::new();
+        for field in fields {
+            if !names.insert(&field.name) {
+                return Err(invalid("duplicate struct field"));
+            }
+            visit(&field.ty, structs, visiting, complete)?;
+        }
+        visiting.remove(name.as_str());
+        complete.insert(name);
+        Ok(())
+    }
+
+    let roots: Vec<_> = structs.keys().cloned().map(ValueType::Struct).collect();
+    let mut complete = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    for ty in roots
+        .iter()
+        .chain(signatures.values().flat_map(FnSignature::types))
+    {
+        visit(ty, structs, &mut visiting, &mut complete)?;
+    }
+    Ok(())
+}
+
+/// Recheck bodies whenever their visible signatures or layouts changed.
 pub fn revalidate_program(
     program: &Program,
     previous: &ValidatedProgram,
 ) -> Result<(ValidatedProgram, Vec<String>), ProgramValidationError> {
     let old = &previous.0.functions;
-    let signatures_match = old.len() == program.functions.len()
-        && program.functions.iter().all(|(name, fact)| {
-            old.get(name).is_some_and(|prior| {
-                fact.return_width == prior.return_width
-                    && fact
-                        .params
-                        .iter()
-                        .map(|(_, width)| width)
-                        .eq(prior.params.iter().map(|(_, width)| width))
-            })
-        });
+    let signatures = module_signatures(program, &BTreeMap::new())?;
+    let signatures_match = program.structs == previous.0.structs
+        && old.len() == signatures.len()
+        && old
+            .iter()
+            .all(|(name, fact)| signatures.get(name) == Some(&fact.signature()));
+    if !signatures_match {
+        check_layouts(&program.structs, &signatures)?;
+    }
     let mut retained = Vec::new();
-    let signatures = module_signatures(program, &BTreeMap::new());
     for (name, fact) in &program.functions {
         if signatures_match && fact.body == old[name].body {
             retained.push(name.clone());
         } else {
-            validate_fn(name, fact, &signatures)?;
+            validate_fn(fact, &signatures, &program.structs)?;
         }
     }
     Ok((ValidatedProgram(program.clone()), retained))
 }
 
 fn validate_fn(
-    name: &str,
     fact: &FnFact,
-    signatures: &BTreeMap<String, usize>,
+    signatures: &BTreeMap<String, FnSignature>,
+    structs: &StructLayouts,
 ) -> Result<(), ProgramValidationError> {
-    let mut bound: BTreeSet<LocalId> = BTreeSet::new();
-    validate_stmt(name, &fact.body, fact.params.len(), &mut bound, signatures)
-}
-
-/// Binds/unbinds `local` around `f`, mirroring
-/// `interpreter::eval_stmt`/`eval_expr`'s own save-then-restore Let
-/// scoping exactly -- a `Local` is only ever "in scope" for the dynamic
-/// extent this same discipline gives it at evaluation time, so validating
-/// against a *different* scoping rule would validate a fact the
-/// interpreter doesn't actually rely on.
-fn with_bound<T>(
-    bound: &mut BTreeSet<LocalId>,
-    local: LocalId,
-    f: impl FnOnce(&mut BTreeSet<LocalId>) -> Result<T, ProgramValidationError>,
-) -> Result<T, ProgramValidationError> {
-    let newly_inserted = bound.insert(local);
-    let result = f(bound);
-    if newly_inserted {
-        bound.remove(&local);
+    let signature = fact.signature();
+    TypeContext {
+        function: &fact.name,
+        signature: &signature,
+        signatures,
+        structs,
+        locals: BTreeMap::new(),
     }
-    result
+    .stmt(&fact.body, false)
 }
 
-fn validate_stmt(
-    fn_name: &str,
-    stmt: &Stmt,
-    param_count: usize,
-    bound: &mut BTreeSet<LocalId>,
-    signatures: &BTreeMap<String, usize>,
-) -> Result<(), ProgramValidationError> {
-    match stmt {
-        Stmt::Let {
-            local, value, body, ..
-        } => {
-            validate_expr(fn_name, value, param_count, bound, signatures, false)?;
-            with_bound(bound, *local, |bound| {
-                validate_stmt(fn_name, body, param_count, bound, signatures)
+pub(crate) struct TypeContext<'a> {
+    pub function: &'a str,
+    pub signature: &'a FnSignature,
+    pub signatures: &'a BTreeMap<String, FnSignature>,
+    pub structs: &'a StructLayouts,
+    pub locals: BTreeMap<LocalId, ValueType>,
+}
+
+impl TypeContext<'_> {
+    fn invalid(&self, detail: impl Into<String>) -> ProgramValidationError {
+        ProgramValidationError::InvalidType {
+            function: self.function.into(),
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn require(
+        &self,
+        expected: &ValueType,
+        actual: ValueType,
+    ) -> Result<(), ProgramValidationError> {
+        if *expected == actual {
+            Ok(())
+        } else {
+            Err(ProgramValidationError::TypeMismatch {
+                function: self.function.into(),
+                expected: expected.clone(),
+                actual,
             })
         }
-        Stmt::If {
-            cond, then, els, ..
-        } => {
-            // A review caught this check was one-directional: it rejected
-            // a `NotEqZero` used as a value, but never required an `If`'s
-            // own `cond` to actually *be* one -- the interpreter's own
-            // `eval_stmt` implicitly treats any value as a `!= 0` test, so
-            // a bare value directly in condition position (never produced
-            // by either real frontend, but constructible at the IR level)
-            // previously validated successfully.
-            if !matches!(cond, Expr::NotEqZero(..)) {
-                return Err(ProgramValidationError::ValueUsedAsCondition {
-                    function: fn_name.to_string(),
-                });
-            }
-            validate_expr(fn_name, cond, param_count, bound, signatures, true)?;
-            validate_stmt(fn_name, then, param_count, bound, signatures)?;
-            validate_stmt(fn_name, els, param_count, bound, signatures)
+    }
+
+    fn with_local<T>(
+        &mut self,
+        id: LocalId,
+        ty: ValueType,
+        f: impl FnOnce(&mut Self) -> Result<T, ProgramValidationError>,
+    ) -> Result<T, ProgramValidationError> {
+        let previous = self.locals.insert(id, ty);
+        let result = f(self);
+        if let Some(ty) = previous {
+            self.locals.insert(id, ty);
+        } else {
+            self.locals.remove(&id);
         }
-        Stmt::Return(expr, _) => {
-            validate_expr(fn_name, expr, param_count, bound, signatures, false)
+        result
+    }
+
+    fn branches(
+        &mut self,
+        cond: &Expr,
+        then: &Stmt,
+        els: &Stmt,
+        can_fall_through: bool,
+    ) -> Result<(), ProgramValidationError> {
+        if self.expr(cond)? != ValueType::Bool {
+            return Err(ProgramValidationError::ValueUsedAsCondition {
+                function: self.function.into(),
+            });
+        }
+        self.stmt(then, can_fall_through)?;
+        self.stmt(els, can_fall_through)
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, can_fall_through: bool) -> Result<(), ProgramValidationError> {
+        match stmt {
+            Stmt::Let {
+                local, value, body, ..
+            } => {
+                let ty = self.expr(value)?;
+                self.with_local(*local, ty, |ctx| ctx.stmt(body, can_fall_through))
+            }
+            Stmt::If {
+                cond, then, els, ..
+            } => self.branches(cond, then, els, can_fall_through),
+            Stmt::IfThen {
+                cond,
+                then,
+                els,
+                next,
+                ..
+            } => {
+                self.branches(cond, then, els, true)?;
+                self.stmt(next, can_fall_through)
+            }
+            Stmt::Eval { expr, body, .. } => {
+                self.expr(expr)?;
+                self.stmt(body, can_fall_through)
+            }
+            Stmt::Fallthrough(_) if can_fall_through => Ok(()),
+            Stmt::Fallthrough(_) => Err(self.invalid("fallthrough outside a conditional branch")),
+            Stmt::Return(expr, _) => {
+                let ty = self.expr(expr)?;
+                self.require(&self.signature.result, ty)
+            }
+            Stmt::ReturnUnit(_) => self.require(&self.signature.result, ValueType::Unit),
         }
     }
-}
 
-/// `is_condition_position` is true only for an `Stmt::If`'s own `cond` --
-/// never propagated into any sub-expression, so a `NotEqZero` nested
-/// *inside* a condition (`(x != 0) != 0`, say) is still correctly
-/// rejected as a condition used as a value.
-fn validate_expr(
-    fn_name: &str,
-    expr: &Expr,
-    param_count: usize,
-    bound: &mut BTreeSet<LocalId>,
-    signatures: &BTreeMap<String, usize>,
-    is_condition_position: bool,
-) -> Result<(), ProgramValidationError> {
-    match expr {
-        Expr::IntLit(value, width, _) => {
-            let (lo, hi) = match width {
-                IntWidth::I32 => (i32::MIN as i64, i32::MAX as i64),
-            };
-            if *value < lo || *value > hi {
-                return Err(ProgramValidationError::ValueOutOfRange {
-                    function: fn_name.to_string(),
-                    value: *value,
-                    width: *width,
-                });
-            }
-            Ok(())
+    fn integer(&mut self, expr: &Expr) -> Result<ValueType, ProgramValidationError> {
+        let ty = self.expr(expr)?;
+        match ty {
+            ValueType::I32 | ValueType::I64 => Ok(ty),
+            ValueType::Bool => Err(ProgramValidationError::ConditionUsedAsValue {
+                function: self.function.into(),
+            }),
+            _ => Err(self.invalid(format!("expected integer, got {ty:?}"))),
         }
-        Expr::Param(index, _) => {
-            if *index >= param_count {
-                return Err(ProgramValidationError::ParamOutOfRange {
-                    function: fn_name.to_string(),
-                    index: *index,
-                    param_count,
-                });
-            }
-            Ok(())
-        }
-        Expr::Local(id, _) => {
-            if !bound.contains(id) {
-                return Err(ProgramValidationError::UnboundLocal {
-                    function: fn_name.to_string(),
-                    local: *id,
-                });
-            }
-            Ok(())
-        }
-        Expr::WrappingAdd(a, b, _) | Expr::WrappingSub(a, b, _) | Expr::WrappingMul(a, b, _) => {
-            validate_expr(fn_name, a, param_count, bound, signatures, false)?;
-            validate_expr(fn_name, b, param_count, bound, signatures, false)
-        }
-        Expr::NotEqZero(inner, _) => {
-            if !is_condition_position {
-                return Err(ProgramValidationError::ConditionUsedAsValue {
-                    function: fn_name.to_string(),
-                });
-            }
-            validate_expr(fn_name, inner, param_count, bound, signatures, false)
-        }
-        Expr::Call(FnId(callee_name), args, _) => {
-            let &arity = signatures.get(callee_name).ok_or_else(|| {
-                ProgramValidationError::UnknownCallee {
-                    function: fn_name.to_string(),
-                    callee: callee_name.clone(),
+    }
+
+    pub(crate) fn expr(&mut self, expr: &Expr) -> Result<ValueType, ProgramValidationError> {
+        match expr {
+            Expr::IntLit(value, width, _) => {
+                if *width == IntWidth::I32 && i32::try_from(*value).is_err() {
+                    return Err(ProgramValidationError::ValueOutOfRange {
+                        function: self.function.into(),
+                        value: *value,
+                        width: *width,
+                    });
                 }
-            })?;
-            if arity != args.len() {
-                return Err(ProgramValidationError::ArityMismatch {
-                    function: fn_name.to_string(),
-                    callee: callee_name.clone(),
-                    expected: arity,
-                    got: args.len(),
-                });
+                Ok((*width).into())
             }
-            for arg in args {
-                validate_expr(fn_name, arg, param_count, bound, signatures, false)?;
+            Expr::Unit(_) => Ok(ValueType::Unit),
+            Expr::BoolLit(..) => Ok(ValueType::Bool),
+            Expr::Param(index, _) => self.signature.params.get(*index).cloned().ok_or_else(|| {
+                ProgramValidationError::ParamOutOfRange {
+                    function: self.function.into(),
+                    index: *index,
+                    param_count: self.signature.params.len(),
+                }
+            }),
+            Expr::Local(id, _) => {
+                self.locals
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| ProgramValidationError::UnboundLocal {
+                        function: self.function.into(),
+                        local: *id,
+                    })
             }
-            Ok(())
-        }
-        Expr::Let {
-            local, value, body, ..
-        } => {
-            validate_expr(fn_name, value, param_count, bound, signatures, false)?;
-            with_bound(bound, *local, |bound| {
-                validate_expr(fn_name, body, param_count, bound, signatures, false)
-            })
+            Expr::WrappingAdd(a, b, _)
+            | Expr::WrappingSub(a, b, _)
+            | Expr::WrappingMul(a, b, _) => {
+                let lhs = self.integer(a)?;
+                let rhs = self.integer(b)?;
+                self.require(&lhs, rhs)?;
+                Ok(lhs)
+            }
+            Expr::NotEqZero(inner, _) => {
+                self.integer(inner)?;
+                Ok(ValueType::Bool)
+            }
+            Expr::BoolNot(inner, _) => {
+                let ty = self.expr(inner)?;
+                self.require(&ValueType::Bool, ty)?;
+                Ok(ValueType::Bool)
+            }
+            Expr::Call(FnId(name), args, _) => {
+                let signature = self.signatures.get(name).ok_or_else(|| {
+                    ProgramValidationError::UnknownCallee {
+                        function: self.function.into(),
+                        callee: name.clone(),
+                    }
+                })?;
+                if signature.params.len() != args.len() {
+                    return Err(ProgramValidationError::ArityMismatch {
+                        function: self.function.into(),
+                        callee: name.clone(),
+                        expected: signature.params.len(),
+                        got: args.len(),
+                    });
+                }
+                for (expected, arg) in signature.params.iter().zip(args) {
+                    let ty = self.expr(arg)?;
+                    self.require(expected, ty)?;
+                }
+                Ok(signature.result.clone())
+            }
+            Expr::Struct(name, fields, _) => {
+                let layout = self
+                    .structs
+                    .get(name)
+                    .ok_or_else(|| self.invalid(format!("unknown struct {name}")))?;
+                let mut initialized = BTreeSet::new();
+                for (field, value) in fields {
+                    let ty = self.expr(value)?;
+                    let declared = layout
+                        .iter()
+                        .find(|item| item.name == *field)
+                        .ok_or_else(|| self.invalid(format!("unknown field {name}.{field}")))?;
+                    self.require(&declared.ty, ty)?;
+                    if !initialized.insert(field) {
+                        return Err(
+                            self.invalid(format!("duplicate initializer for {name}.{field}"))
+                        );
+                    }
+                }
+                if layout.len() != fields.len() {
+                    return Err(self.invalid(format!("missing field initializer for {name}")));
+                }
+                Ok(ValueType::Struct(name.clone()))
+            }
+            Expr::Field(base, field, _) => {
+                let ValueType::Struct(name) = self.expr(base)? else {
+                    return Err(self.invalid(format!("field {field} requires a struct")));
+                };
+                self.structs[&name]
+                    .iter()
+                    .find(|item| item.name == *field)
+                    .map(|item| item.ty.clone())
+                    .ok_or_else(|| self.invalid(format!("unknown field {name}.{field}")))
+            }
+            Expr::Let {
+                local, value, body, ..
+            } => {
+                let ty = self.expr(value)?;
+                self.with_local(*local, ty, |ctx| ctx.expr(body))
+            }
         }
     }
 }
@@ -398,9 +512,9 @@ mod tests {
         FnFact {
             name: name.to_string(),
             params: (0..params)
-                .map(|i| (format!("p{i}"), IntWidth::I32))
+                .map(|i| (format!("p{i}"), ValueType::I32))
                 .collect(),
-            return_width: IntWidth::I32,
+            return_type: ValueType::I32,
             body,
             provenance: prov(),
         }

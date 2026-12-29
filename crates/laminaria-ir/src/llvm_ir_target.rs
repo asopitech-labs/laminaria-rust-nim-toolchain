@@ -1,92 +1,112 @@
-//! LLVM 14 text emission for the shared i32 subset. Each lowered module owns
-//! its definitions and sees only the signatures of separately owned symbols.
+//! LLVM 14 text emission for separately owned modules of typed IR.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io;
 
-use crate::types::{Expr, FnId, LocalId, Program, Stmt};
+use crate::types::{Expr, FnId, FnSignature, LocalId, Program, Stmt, StructLayouts, ValueType};
 use crate::validate::validate_module;
 
-/// The A9 handoff for a single source unit. Signatures are parameter counts
-/// because every argument and result in the current ABI is i32.
 pub struct LoweredModule {
     pub program: Program,
     pub exports: BTreeSet<String>,
-    pub imports: BTreeMap<String, usize>,
+    pub imports: BTreeMap<String, FnSignature>,
 }
 
 impl LoweredModule {
     pub fn emit_llvm_ir(&self) -> io::Result<String> {
-        for name in self.program.functions.keys() {
-            if self.imports.contains_key(name) {
-                return Err(invalid(format!(
-                    "symbol {name} is both imported and defined"
-                )));
-            }
-        }
         validate_module(&self.program, &self.imports)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        for name in &self.exports {
-            let arity = self
-                .program
+        let mut signatures = self.imports.clone();
+        signatures.extend(
+            self.program
                 .functions
-                .get(name)
-                .map(|fact| fact.params.len());
-            if arity.is_none() || (name == "main" && arity != Some(0)) {
-                return Err(invalid(format!("invalid exported definition of {name}")));
+                .iter()
+                .map(|(name, fact)| (name.clone(), fact.signature())),
+        );
+        for name in &self.exports {
+            if !self.program.functions.contains_key(name) {
+                return Err(invalid(format!("missing exported definition of {name}")));
+            }
+        }
+        let entry = self.exports.contains("main") || self.imports.contains_key("main");
+        if entry {
+            let main = &signatures["main"];
+            if !main.params.is_empty() || !matches!(main.result, ValueType::I32 | ValueType::Unit) {
+                return Err(invalid("main must have no parameters and return i32 or ()"));
             }
         }
 
         let mut output = String::from("source_filename = \"laminaria\"\n");
-        for (name, arity) in &self.imports {
-            let params = (0..*arity).map(|_| "i32").collect::<Vec<_>>().join(", ");
+        for (name, fields) in &self.program.structs {
+            let fields = fields
+                .iter()
+                .map(|field| llvm_type(&field.ty))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(output, "{} = type {{ {fields} }}", struct_type(name)).unwrap();
+        }
+        for (name, signature) in &self.imports {
+            let params = signature
+                .params
+                .iter()
+                .filter(|ty| **ty != ValueType::Unit)
+                .map(llvm_type)
+                .collect::<Vec<_>>()
+                .join(", ");
             writeln!(
                 output,
-                "declare i32 {}({params}) nobuiltin",
+                "declare {} {}({params}) nobuiltin",
+                llvm_result(&signature.result, name == "main"),
                 symbol(name, true)
             )
             .unwrap();
         }
         for (name, fact) in &self.program.functions {
-            let params = (0..fact.params.len())
-                .map(|i| format!("i32 %arg{i}"))
+            let exported = self.exports.contains(name);
+            let is_entry = name == "main" && exported;
+            let params = fact
+                .params
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, ty))| *ty != ValueType::Unit)
+                .map(|(i, (_, ty))| format!("{} %arg{i}", llvm_type(ty)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let linkage = if self.exports.contains(name) {
-                ""
-            } else {
-                "internal "
-            };
+            let linkage = if exported { "" } else { "internal " };
             writeln!(
                 output,
-                "\ndefine {linkage}i32 {}({params}) nobuiltin {{\nentry:",
-                symbol(name, self.exports.contains(name))
+                "\ndefine {linkage}{} {}({params}) nobuiltin {{\nentry:",
+                llvm_result(&fact.return_type, is_entry),
+                symbol(name, exported)
             )
             .unwrap();
             Function {
                 output: &mut output,
                 next: 0,
                 locals: BTreeMap::new(),
-                entry: self.exports.contains("main") || self.imports.contains_key("main"),
+                signature: &signatures[name],
+                signatures: &signatures,
+                structs: &self.program.structs,
+                external_main: entry,
+                is_entry,
             }
-            .stmt(&fact.body);
-            output.push_str("}\n");
+            .stmt(&fact.body, None);
+            output.push_str(
+                "}
+",
+            );
         }
         Ok(output)
     }
 }
 
-fn invalid(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn symbol(name: &str, external: bool) -> String {
-    if name == "main" && external {
-        return "@\"main\"".into();
-    }
-    // Quoted LLVM identifiers can encode any byte using two hex digits.
-    let mut quoted = String::from("@\"laminaria.");
+fn quoted_name(prefix: &str, name: &str) -> String {
+    let mut quoted = prefix.to_string();
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$') {
             quoted.push(char::from(byte));
@@ -98,11 +118,67 @@ fn symbol(name: &str, external: bool) -> String {
     quoted
 }
 
+fn struct_type(name: &str) -> String {
+    quoted_name("%\"struct.", name)
+}
+
+fn symbol(name: &str, external: bool) -> String {
+    if name == "main" && external {
+        return "@\"main\"".into();
+    }
+    quoted_name("@\"laminaria.", name)
+}
+
+fn llvm_type(ty: &ValueType) -> String {
+    match ty {
+        ValueType::I32 => "i32".into(),
+        ValueType::I64 => "i64".into(),
+        ValueType::Bool => "i1".into(),
+        ValueType::Unit => "{}".into(),
+        ValueType::Struct(name) => struct_type(name),
+    }
+}
+
+fn llvm_result(ty: &ValueType, entry: bool) -> String {
+    match ty {
+        ValueType::Unit if entry => "i32".into(),
+        ValueType::Unit => "void".into(),
+        _ => llvm_type(ty),
+    }
+}
+
+#[derive(Clone)]
+struct Operand {
+    ty: ValueType,
+    value: String,
+}
+
+impl Operand {
+    fn new(ty: ValueType, value: impl Into<String>) -> Self {
+        Self {
+            ty,
+            value: value.into(),
+        }
+    }
+
+    fn unit() -> Self {
+        Self::new(ValueType::Unit, "zeroinitializer")
+    }
+
+    fn typed(&self) -> String {
+        format!("{} {}", llvm_type(&self.ty), self.value)
+    }
+}
+
 struct Function<'a> {
     output: &'a mut String,
     next: usize,
-    entry: bool,
-    locals: BTreeMap<LocalId, String>,
+    locals: BTreeMap<LocalId, Operand>,
+    signature: &'a FnSignature,
+    signatures: &'a BTreeMap<String, FnSignature>,
+    structs: &'a StructLayouts,
+    external_main: bool,
+    is_entry: bool,
 }
 
 impl Function<'_> {
@@ -112,16 +188,37 @@ impl Function<'_> {
         next
     }
 
-    fn instruction(&mut self, instruction: String) -> String {
+    fn instruction(&mut self, ty: ValueType, instruction: String) -> Operand {
         let result = format!("%v{}", self.fresh());
         writeln!(self.output, "  {result} = {instruction}").unwrap();
-        result
+        Operand::new(ty, result)
     }
 
-    fn expr(&mut self, expr: &Expr) -> String {
+    fn field(&self, ty: &ValueType, name: &str) -> (usize, ValueType) {
+        let ValueType::Struct(struct_name) = ty else {
+            unreachable!("validated aggregate");
+        };
+        let (index, field) = self.structs[struct_name]
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.name == name)
+            .expect("validated field");
+        (index, field.ty.clone())
+    }
+
+    fn expr(&mut self, expr: &Expr) -> Operand {
         match expr {
-            Expr::IntLit(value, _, _) => value.to_string(),
-            Expr::Param(index, _) => format!("%arg{index}"),
+            Expr::IntLit(value, width, _) => Operand::new((*width).into(), value.to_string()),
+            Expr::BoolLit(value, _) => Operand::new(ValueType::Bool, value.to_string()),
+            Expr::Unit(_) => Operand::unit(),
+            Expr::Param(index, _) => {
+                let ty = &self.signature.params[*index];
+                if *ty == ValueType::Unit {
+                    Operand::unit()
+                } else {
+                    Operand::new(ty.clone(), format!("%arg{index}"))
+                }
+            }
             Expr::Local(id, _) => self.locals[id].clone(),
             Expr::WrappingAdd(lhs, rhs, _)
             | Expr::WrappingSub(lhs, rhs, _)
@@ -133,22 +230,63 @@ impl Function<'_> {
                 };
                 let lhs = self.expr(lhs);
                 let rhs = self.expr(rhs);
-                self.instruction(format!("{op} i32 {lhs}, {rhs}"))
+                self.instruction(
+                    lhs.ty.clone(),
+                    format!("{op} {}, {}", lhs.typed(), rhs.value),
+                )
             }
             Expr::NotEqZero(value, _) => {
                 let value = self.expr(value);
-                self.instruction(format!("icmp ne i32 {value}, 0"))
+                self.instruction(ValueType::Bool, format!("icmp ne {}, 0", value.typed()))
+            }
+            Expr::BoolNot(value, _) => {
+                let value = self.expr(value);
+                self.instruction(ValueType::Bool, format!("xor {}, true", value.typed()))
+            }
+            Expr::Struct(name, fields, _) => {
+                let mut aggregate =
+                    Operand::new(ValueType::Struct(name.clone()), "zeroinitializer");
+                for (field, value) in fields {
+                    let (index, _) = self.field(&aggregate.ty, field);
+                    let value = self.expr(value);
+                    aggregate = self.instruction(
+                        aggregate.ty.clone(),
+                        format!(
+                            "insertvalue {}, {}, {index}",
+                            aggregate.typed(),
+                            value.typed()
+                        ),
+                    );
+                }
+                aggregate
+            }
+            Expr::Field(base, field, _) => {
+                let base = self.expr(base);
+                let (index, ty) = self.field(&base.ty, field);
+                self.instruction(ty, format!("extractvalue {}, {index}", base.typed()))
             }
             Expr::Call(FnId(name), args, _) => {
+                // Unit arguments occupy no ABI slots, but their expressions run
+                // in argument order just like those with an LLVM operand.
                 let args = args
                     .iter()
-                    .map(|arg| format!("i32 {}", self.expr(arg)))
+                    .map(|arg| self.expr(arg))
+                    .filter(|arg| arg.ty != ValueType::Unit)
+                    .map(|arg| arg.typed())
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.instruction(format!(
-                    "call i32 {}({args}) nobuiltin",
-                    symbol(name, self.entry)
-                ))
+                let ty = self.signatures[name].result.clone();
+                let call = format!(
+                    "call {} {}({args}) nobuiltin",
+                    llvm_result(&ty, name == "main" && self.external_main),
+                    symbol(name, self.external_main)
+                );
+                if ty == ValueType::Unit {
+                    writeln!(self.output, "  {call}").unwrap();
+                    Operand::unit()
+                } else {
+                    self.instruction(ty, call)
+                }
             }
             Expr::Let {
                 local, value, body, ..
@@ -162,46 +300,79 @@ impl Function<'_> {
         }
     }
 
-    fn restore(&mut self, local: LocalId, previous: Option<String>) {
-        match previous {
-            Some(value) => {
-                self.locals.insert(local, value);
-            }
-            None => {
-                self.locals.remove(&local);
-            }
+    fn restore(&mut self, local: LocalId, previous: Option<Operand>) {
+        if let Some(value) = previous {
+            self.locals.insert(local, value);
+        } else {
+            self.locals.remove(&local);
         }
     }
 
-    fn stmt(&mut self, stmt: &Stmt) {
+    fn branches(&mut self, cond: &Expr, then: &Stmt, els: &Stmt, continuation: Option<usize>) {
+        let flag = self.expr(cond);
+        let label = self.fresh();
+        writeln!(
+            self.output,
+            "  br i1 {}, label %then{label}, label %else{label}\nthen{label}:",
+            flag.value
+        )
+        .unwrap();
+        self.stmt(then, continuation);
+        writeln!(self.output, "else{label}:").unwrap();
+        self.stmt(els, continuation);
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, continuation: Option<usize>) {
         match stmt {
             Stmt::Return(value, _) => {
                 let value = self.expr(value);
-                writeln!(self.output, "  ret i32 {value}").unwrap();
+                if value.ty == ValueType::Unit {
+                    self.return_unit();
+                } else {
+                    writeln!(self.output, "  ret {}", value.typed()).unwrap();
+                }
+            }
+            Stmt::ReturnUnit(_) => self.return_unit(),
+            Stmt::Fallthrough(_) => {
+                let label = continuation.expect("validated branch continuation");
+                writeln!(self.output, "  br label %join{label}").unwrap();
+            }
+            Stmt::Eval { expr, body, .. } => {
+                self.expr(expr);
+                self.stmt(body, continuation);
             }
             Stmt::Let {
                 local, value, body, ..
             } => {
                 let value = self.expr(value);
                 let previous = self.locals.insert(*local, value);
-                self.stmt(body);
+                self.stmt(body, continuation);
                 self.restore(*local, previous);
             }
             Stmt::If {
                 cond, then, els, ..
+            } => self.branches(cond, then, els, continuation),
+            Stmt::IfThen {
+                cond,
+                then,
+                els,
+                next,
+                ..
             } => {
-                let flag = self.expr(cond);
                 let label = self.fresh();
-                writeln!(
-                    self.output,
-                    "  br i1 {flag}, label %then{label}, label %else{label}\nthen{label}:"
-                )
-                .unwrap();
-                self.stmt(then);
-                writeln!(self.output, "else{label}:").unwrap();
-                self.stmt(els);
+                self.branches(cond, then, els, Some(label));
+                writeln!(self.output, "join{label}:").unwrap();
+                self.stmt(next, continuation);
             }
         }
+    }
+
+    fn return_unit(&mut self) {
+        self.output.push_str(if self.is_entry {
+            "  ret i32 0\n"
+        } else {
+            "  ret void\n"
+        });
     }
 }
 
@@ -241,7 +412,7 @@ mod tests {
             )
             .unwrap(),
             exports: ["main".to_string()].into(),
-            imports: [("step".to_string(), 1)].into(),
+            imports: [("step".to_string(), FnSignature::i32(1))].into(),
         };
         let ir = consumer.emit_llvm_ir().unwrap();
         for expected in [
@@ -255,7 +426,7 @@ mod tests {
         ] {
             assert!(ir.contains(expected), "{ir}");
         }
-        consumer.imports.insert("step".into(), 2);
+        consumer.imports.insert("step".into(), FnSignature::i32(2));
         assert!(consumer.emit_llvm_ir().is_err());
     }
 }
