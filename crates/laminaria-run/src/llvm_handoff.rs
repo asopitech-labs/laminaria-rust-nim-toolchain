@@ -276,12 +276,15 @@ impl<B: NativeBackend> LlvmHandoff<B> {
         let mut rebuilt = Vec::new();
         let mut objects = Vec::new();
         for unit in units {
-            let body = Sha256::digest(unit.body).into();
+            let mut body = Sha256::new();
+            add_field(&mut body, unit.body);
+            // Resolved instance imports affect only the unit that uses them.
+            if let Some(input) = abi.units.get(unit.name) {
+                add_field(&mut body, input);
+            }
+            let body = body.finalize().into();
             let mut interface = Sha256::new();
             add_field(&mut interface, unit.interface);
-            if let Some(input) = abi.units.get(unit.name) {
-                add_field(&mut interface, input);
-            }
             for name in unit.dependencies {
                 add_field(&mut interface, name.as_bytes());
                 add_field(&mut interface, &next[*name].interface);

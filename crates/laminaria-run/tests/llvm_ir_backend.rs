@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,10 +42,21 @@ impl Fixture {
             let wrapper = bin.join(tool);
             // Only the native toolchain is available to the backend in this
             // directory. clang receives objects and invokes the wrapped lld.
-            fs::write(&wrapper, format!(
+            let script = format!(
                 "#!/bin/sh\nprintf '%s\\n' '{tool}' >> \"$(dirname \"$0\")/../calls\"\nexec /usr/lib/llvm-14/bin/{tool} \"$@\"\n"
-            )).unwrap();
-            fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            );
+            // Write in a child so parallel test processes cannot inherit the writable descriptor.
+            assert!(Command::new("/bin/sh")
+                .args([
+                    "-ec",
+                    r#"printf '%s' "$1" > "$2.tmp"; chmod 755 "$2.tmp"; mv "$2.tmp" "$2""#,
+                    "install-wrapper"
+                ])
+                .arg(script)
+                .arg(wrapper)
+                .status()
+                .unwrap()
+                .success());
         }
         LlvmHandoff::new(
             LlvmIrBackend {
@@ -337,6 +347,69 @@ fn llvm_ir_backend_preserves_user_libc_names_at_o2() {
 }
 
 #[test]
+fn llvm_ir_backend_keeps_downstream_objects_when_internal_instance_changes() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let key = instance_key();
+    let request = [InstantiationRequest {
+        key: key.clone(),
+        requesting_declaration: "lib_value".into(),
+    }];
+    let mid = rust("fn mid_value() -> i32 { lib_value() }", "mid_value");
+    let app = rust("fn main() -> i32 { mid_value() }", "main");
+    let mut build = |lib: &[u8], instance: Option<&[u8]>| {
+        let units = [
+            unit("lib", &[], br#"{"lib_value":0}"#, lib),
+            unit("mid", &["lib"], br#"{"mid_value":0}"#, &mid),
+            unit("app", &["mid"], br#"{"main":0}"#, &app),
+        ];
+        match instance {
+            Some(body) => handoff.build_with_instantiations(
+                &units,
+                &request,
+                &[PreparedInstantiation { key: &key, body }],
+            ),
+            None => handoff.build_with_instantiations(&units, &[], &[]),
+        }
+        .unwrap()
+    };
+
+    let initial = rust("fn lib_value() -> i32 { 3 }", "lib_value");
+    let result = build(&initial, None);
+    assert_eq!(exit_code(&result.executable), 3);
+    fixture.assert_calls(3, 1);
+
+    for (lib_source, arity, instance_source, expected_exit) in [
+        (
+            "fn lib_value() -> i32 { instance(5) }",
+            1,
+            Some("fn instance(x: i32) -> i32 { x }"),
+            5,
+        ),
+        (
+            "fn lib_value() -> i32 { instance(5, 17) }",
+            2,
+            Some("fn instance(x: i32, y: i32) -> i32 { y }"),
+            17,
+        ),
+        ("fn lib_value() -> i32 { 23 }", 0, None, 23),
+    ] {
+        let imports = instance_source
+            .map(|_| [("instance".into(), arity)].into())
+            .unwrap_or_default();
+        let lib = source(LlvmSourceLanguage::Rust, lib_source, "lib_value", imports);
+        let instance = instance_source.map(|text| rust(text, "instance"));
+        let result = build(&lib, instance.as_deref());
+        let instance_compiles = usize::from(instance.is_some());
+        assert_eq!(result.rebuilt, [("lib".into(), DirtyReason::BodyOnly)]);
+        assert_eq!(result.llvm_invocations, instance_compiles);
+        assert!(result.relinked);
+        assert_eq!(exit_code(&result.executable), expected_exit);
+        fixture.assert_calls(1 + instance_compiles, 1);
+    }
+}
+
+#[test]
 fn llvm_ir_backend_rejects_stale_instance_caller_signature() {
     let fixture = Fixture::new();
     let mut handoff = fixture.handoff();
@@ -387,10 +460,7 @@ fn llvm_ir_backend_rejects_stale_instance_caller_signature() {
         &new,
     )
     .unwrap();
-    assert_eq!(
-        updated.rebuilt,
-        [("app".into(), DirtyReason::InterfaceChanged)]
-    );
+    assert_eq!(updated.rebuilt, [("app".into(), DirtyReason::BodyOnly)]);
     assert_eq!(updated.llvm_invocations, 1);
     assert_eq!(exit_code(&updated.executable), 17);
     fixture.assert_calls(2, 1);
