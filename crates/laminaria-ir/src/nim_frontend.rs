@@ -309,7 +309,8 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     source_file: &'a Path,
-    declared_functions: &'a std::collections::BTreeSet<String>,
+    requested_functions: &'a [&'a str],
+    external_functions: &'a std::collections::BTreeMap<String, usize>,
     params: std::collections::BTreeMap<String, usize>,
     locals: std::collections::BTreeMap<String, LocalId>,
     next_local: u32,
@@ -458,7 +459,8 @@ pub fn lower_nim_source_with_externals(
         tokens,
         pos: 0,
         source_file,
-        declared_functions: &declared_functions,
+        requested_functions,
+        external_functions,
         params: std::collections::BTreeMap::new(),
         locals: std::collections::BTreeMap::new(),
         next_local: 0,
@@ -1024,13 +1026,32 @@ fn parse_atom_expr(p: &mut Parser) -> PResult<Expr> {
                     }]);
                 }
                 p.bump();
-                if !p.declared_functions.contains(&name) {
-                    return Err(vec![LoweringError::UnsupportedShape {
-                        detail: format!("call to '{name}', which is not in this lowering request"),
-                        span: provenance.span,
-                    }]);
-                }
-                return Ok(Expr::Call(FnId(name), args, provenance));
+                let symbol = if p.requested_functions.contains(&name.as_str()) {
+                    name
+                } else {
+                    let mut candidates = p
+                        .external_functions
+                        .keys()
+                        .filter(|symbol| symbol.rsplit("::").next() == Some(name.as_str()));
+                    let error = |detail| {
+                        vec![LoweringError::UnsupportedShape {
+                            detail,
+                            span: provenance.span,
+                        }]
+                    };
+                    let symbol = candidates.next().ok_or_else(|| {
+                        error(format!(
+                            "call to '{name}', which is not in this lowering request"
+                        ))
+                    })?;
+                    if let Some(other) = candidates.next() {
+                        return Err(error(format!(
+                            "ambiguous name '{name}': '{symbol}' and '{other}'"
+                        )));
+                    }
+                    symbol.clone()
+                };
+                return Ok(Expr::Call(FnId(symbol), args, provenance));
             }
             if let Some(local) = p.locals.get(&name) {
                 return Ok(Expr::Local(*local, provenance));

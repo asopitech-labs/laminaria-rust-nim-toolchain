@@ -202,9 +202,9 @@ fn llvm_ir_backend_incremental_native_chain_and_cas_eviction() {
     assert_eq!(exit_code(&signature.executable), 20);
     assert_eq!(
         signature.rebuilt,
-        ["core", "mid", "app"].map(|name| (name.into(), DirtyReason::InterfaceChanged))
+        ["core", "mid"].map(|name| (name.into(), DirtyReason::InterfaceChanged))
     );
-    fixture.assert_calls(3, 1);
+    fixture.assert_calls(2, 1);
 
     let live = handoff.live_cas_entries();
     let before = fs::read_dir(fixture.root.join("cas"))
@@ -1086,9 +1086,9 @@ const TYPED_APP: &str = "
 ";
 
 fn typed_chain(core: &str, app: &str) -> [PreparedRustUnit; 3] {
-    let core = PreparedRustUnit::new(core, &[]).unwrap();
-    let mid = PreparedRustUnit::new(TYPED_MID, &[core.interface()]).unwrap();
-    let app = PreparedRustUnit::new(app, &[mid.interface()]).unwrap();
+    let core = PreparedRustUnit::new("core", core, &[]).unwrap();
+    let mid = PreparedRustUnit::new("mid", TYPED_MID, &[("core", core.interface())]).unwrap();
+    let app = PreparedRustUnit::new("app", app, &[("mid", mid.interface())]).unwrap();
     [core, mid, app]
 }
 
@@ -1098,9 +1098,9 @@ fn build_typed_chain(
 ) -> BuildResult {
     handoff
         .build(&[
-            core.as_unit("core", &[]),
-            mid.as_unit("mid", &["core"]),
-            app.as_unit("app", &["mid"]),
+            core.as_unit(&[]),
+            mid.as_unit(&["core"]),
+            app.as_unit(&["mid"]),
         ])
         .unwrap()
 }
@@ -1123,14 +1123,14 @@ fn llvm_ir_backend_builds_source_derived_typed_units() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["gate", "note", "range", "span"]
+        ["core::gate", "core::note", "core::range", "core::span"]
     );
-    assert_eq!(chain[1].interface().structs, chain[0].interface().structs);
+    assert_eq!(chain[1].interface().layouts, chain[0].interface().layouts);
     assert!(chain[2].interface().functions.is_empty());
     let plan = llvm_test_plan(vec![
-        llvm_compile_prepared_rust_unit_action("core", &[], &chain[0]),
-        llvm_compile_prepared_rust_unit_action("mid", &["core"], &chain[1]),
-        llvm_compile_prepared_rust_unit_action("app", &["mid"], &chain[2]),
+        llvm_compile_prepared_rust_unit_action(&[], &chain[0]),
+        llvm_compile_prepared_rust_unit_action(&["core"], &chain[1]),
+        llvm_compile_prepared_rust_unit_action(&["mid"], &chain[2]),
     ]);
     let mut store = ArtifactStore::with_llvm(fixture.backend(), fixture.cas());
     run_compiler_work_plan(&plan, &mut store, 2.try_into().unwrap()).unwrap();
@@ -1239,11 +1239,15 @@ fn llvm_ir_backend_propagates_struct_field_type_order_and_addition() {
 fn llvm_ir_backend_rejects_same_arity_stale_unit_calls() {
     let fixture = Fixture::new();
     let mut handoff = fixture.handoff();
-    let core = PreparedRustUnit::new("pub fn score(n: i32) -> i32 { n }", &[]).unwrap();
-    let app =
-        PreparedRustUnit::new("fn main() -> i32 { score(41i32) }", &[core.interface()]).unwrap();
+    let core = PreparedRustUnit::new("core", "pub fn score(n: i32) -> i32 { n }", &[]).unwrap();
+    let app = PreparedRustUnit::new(
+        "app",
+        "fn main() -> i32 { score(41i32) }",
+        &[("core", core.interface())],
+    )
+    .unwrap();
     let build = handoff
-        .build(&[core.as_unit("core", &[]), app.as_unit("app", &["core"])])
+        .build(&[core.as_unit(&[]), app.as_unit(&["core"])])
         .unwrap();
     assert_eq!(exit_code(&build.executable), 41);
     fixture.assert_calls(2, 1);
@@ -1258,17 +1262,15 @@ fn llvm_ir_backend_rejects_same_arity_stale_unit_calls() {
             "fn main() -> i32 { if score(41).wrapping_sub(42) != 0 { 0 } else { 42 } }",
         ),
     ] {
-        let changed = PreparedRustUnit::new(provider, &[]).unwrap();
-        let units = [changed.as_unit("core", &[]), app.as_unit("app", &["core"])];
+        let changed = PreparedRustUnit::new("core", provider, &[]).unwrap();
+        let units = [changed.as_unit(&[]), app.as_unit(&["core"])];
         let error = handoff.build(&units).unwrap_err();
         assert!(error.to_string().contains("expected"), "{error}");
         fixture.assert_calls(1, 0);
-        let updated = PreparedRustUnit::new(caller, &[changed.interface()]).unwrap();
+        let updated =
+            PreparedRustUnit::new("app", caller, &[("core", changed.interface())]).unwrap();
         let build = handoff
-            .build(&[
-                changed.as_unit("core", &[]),
-                updated.as_unit("app", &["core"]),
-            ])
+            .build(&[changed.as_unit(&[]), updated.as_unit(&["core"])])
             .unwrap();
         assert!(build
             .rebuilt
@@ -1311,9 +1313,18 @@ fn llvm_ir_backend_checks_instance_types_and_referenced_layouts_before_codegen()
 
     let original = "pub struct Range { pub start: i64, pub end: i64 }
         pub fn instance(r: Range) -> i32 { if r.start != 0 { 0 } else { 41 } }";
-    let original_api = PreparedRustUnit::new(original, &[]).unwrap();
+    let instance_interface = |source| {
+        laminaria_ir::rust_frontend::lower_rust_unit(
+            Path::new("instance.rs"),
+            source,
+            &PublicInterface::default(),
+        )
+        .unwrap()
+        .interface
+    };
+    let original_api = instance_interface(original);
     let call = "fn main() -> i32 { instance(Range { end: 1, start: 0 }) }";
-    let result = build(&mut handoff, original, call, original_api.interface()).unwrap();
+    let result = build(&mut handoff, original, call, &original_api).unwrap();
     assert_eq!(exit_code(&result.executable), 41);
     fixture.assert_calls(2, 1);
 
@@ -1333,7 +1344,7 @@ fn llvm_ir_backend_checks_instance_types_and_referenced_layouts_before_codegen()
             "fn main() -> i32 { if instance(Range { start: 0, end: 1 }) { 41 } else { 0 } }",
         ),
     ] {
-        let error = build(&mut handoff, changed, call, original_api.interface()).unwrap_err();
+        let error = build(&mut handoff, changed, call, &original_api).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1341,9 +1352,498 @@ fn llvm_ir_backend_checks_instance_types_and_referenced_layouts_before_codegen()
             "{error}"
         );
         fixture.assert_calls(0, 0);
-        let updated_api = PreparedRustUnit::new(changed, &[]).unwrap();
-        let result = build(&mut handoff, changed, updated_call, updated_api.interface()).unwrap();
+        let updated_api = instance_interface(changed);
+        let result = build(&mut handoff, changed, updated_call, &updated_api).unwrap();
         assert_eq!(exit_code(&result.executable), 41);
         fixture.assert_calls(2, 1);
     }
+}
+
+#[test]
+fn llvm_ir_backend_resolves_names_and_distinguishes_same_named_structs() {
+    for (extra_field, extra_value) in [("", ""), (", pub wide: i64", ", wide: 4294967296")] {
+        let fixture = Fixture::new();
+        let mut handoff = fixture.handoff();
+        let a = PreparedRustUnit::new(
+            "unit_a",
+            "pub struct Config { pub value: i32 }
+             pub fn make() -> Config { Config { value: 20 } }
+             pub fn take_a(input: Config) -> i32 { input.value }",
+            &[],
+        )
+        .unwrap();
+        let b = PreparedRustUnit::new(
+            "unit_b",
+            &format!(
+                "pub struct Config {{ pub value: i32{extra_field} }}
+             pub fn make() -> Config {{ Config {{ value: 21{extra_value} }} }}
+             pub fn take_b(input: Config) -> i32 {{ input.value }}"
+            ),
+            &[],
+        )
+        .unwrap();
+        let imports = [("unit_a", a.interface()), ("unit_b", b.interface())];
+        let app = PreparedRustUnit::new(
+            "app",
+            &format!(
+                "use unit_a::Config;
+             use unit_a::make;
+             use unit_b::Config as OtherConfig;
+             fn main() -> i32 {{
+                 let a: Config = make();
+                 let b: OtherConfig = unit_b::make();
+                 let third: unit_b::Config = unit_b::Config {{ value: 1{extra_value} }};
+                 take_a(a).wrapping_add(unit_b::take_b(b)).wrapping_add(third.value)
+             }}"
+            ),
+            &imports,
+        )
+        .unwrap();
+        let units = [
+            a.as_unit(&[]),
+            b.as_unit(&[]),
+            app.as_unit(&["unit_a", "unit_b"]),
+        ];
+        let build = handoff.build(&units).unwrap();
+        assert_eq!(exit_code(&build.executable), 42);
+        fixture.assert_calls(3, 1);
+
+        for (source, diagnostic) in [
+            (
+                "fn main() -> i32 { unit_a::take_a(unit_b::make()) }",
+                "unit_a::Config",
+            ),
+            (
+                "fn main() -> i32 { let x: Config = unit_a::make(); x.value }",
+                "ambiguous name 'Config'",
+            ),
+            ("fn main() -> i32 { make().value }", "ambiguous name 'make'"),
+        ] {
+            let error = PreparedRustUnit::new("app", source, &imports)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(diagnostic), "{error}");
+            if source.contains("take_a") {
+                assert!(error.contains("unit_b::Config"), "{error}");
+            }
+        }
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_keeps_private_signature_types_opaque() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = PreparedRustUnit::new(
+        "core",
+        "
+        struct Record { pub value: i32 }
+        enum State { Empty, Ready(Record) }
+        pub fn record() -> Record { Record { value: 41 } }
+        pub fn state() -> State { State::Ready(record()) }
+        pub fn read_record(input: Record) -> i32 { input.value }
+        pub fn read_state(input: State) -> i32 {
+            match input { State::Empty => 0, State::Ready(record) => record.value }
+        }
+    ",
+        &[],
+    )
+    .unwrap();
+    let imports = [("core", core.interface())];
+    let app = PreparedRustUnit::new(
+        "app",
+        "
+        fn main() -> i32 {
+            let opaque = state();
+            if read_record(record()) == 0 { return 1; }
+            read_state(opaque)
+        }
+    ",
+        &imports,
+    )
+    .unwrap();
+    let build = handoff
+        .build(&[core.as_unit(&[]), app.as_unit(&["core"])])
+        .unwrap();
+    assert_eq!(exit_code(&build.executable), 41);
+    fixture.assert_calls(2, 1);
+
+    for (source, diagnostic) in [
+        ("use core::Record; fn main() -> i32 { 0 }", "private import"),
+        ("use core::State; fn main() -> i32 { 0 }", "private import"),
+        (
+            "fn main() -> i32 { let x: core::Record = record(); 0 }",
+            "private type",
+        ),
+        (
+            "fn main() -> i32 { let x: core::State = state(); 0 }",
+            "private type",
+        ),
+        (
+            "fn main() -> i32 { read_record(core::Record { value: 1 }) }",
+            "private type",
+        ),
+        (
+            "fn main() -> i32 { read_state(core::State::Empty) }",
+            "private type",
+        ),
+        (
+            "fn main() -> i32 { match state() { core::State::Empty => 1, _ => 0 } }",
+            "private type",
+        ),
+        ("fn main() -> i32 { record().value }", "private field"),
+    ] {
+        let error = PreparedRustUnit::new("app", source, &imports)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(diagnostic), "{error}");
+    }
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_stops_interface_invalidation_at_unchanged_middle_unit() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let first = typed_chain(TYPED_CORE, TYPED_APP);
+    let build = build_typed_chain(&mut handoff, &first);
+    assert_eq!(exit_code(&build.executable), 41);
+    fixture.assert_calls(3, 1);
+
+    let extended = format!("{TYPED_CORE}\npub fn unrelated() -> i32 {{ 7 }}");
+    let second = typed_chain(&extended, TYPED_APP);
+    assert_ne!(first[0].interface(), second[0].interface());
+    assert_eq!(first[1].interface(), second[1].interface());
+    let build = build_typed_chain(&mut handoff, &second);
+    assert_eq!(
+        build.rebuilt,
+        ["core", "mid"].map(|name| (name.into(), DirtyReason::InterfaceChanged)),
+    );
+    assert_eq!(exit_code(&build.executable), 41);
+    fixture.assert_calls(2, 1);
+
+    let changed = extended.replace("pub start: i64", "pub start: i32");
+    let third = typed_chain(&changed, TYPED_APP);
+    assert_ne!(second[1].interface(), third[1].interface());
+    let build = build_typed_chain(&mut handoff, &third);
+    assert_eq!(
+        build.rebuilt,
+        ["core", "mid", "app"].map(|name| (name.into(), DirtyReason::InterfaceChanged)),
+    );
+    assert_eq!(exit_code(&build.executable), 41);
+    fixture.assert_calls(3, 1);
+}
+
+#[test]
+fn llvm_ir_backend_builds_enum_match_and_tracks_variant_layout_changes() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = "
+        pub struct Range { pub base: i32 }
+        pub enum Lookup { Missing, Found(i64), Range(Range, i32, ()) }
+        pub fn lookup() -> Lookup { Lookup::Range(Range { base: 19 }, 20, ()) }
+        pub fn missing() -> Lookup { Lookup::Missing }
+        pub fn found() -> Lookup { Lookup::Found(4294967296) }
+        pub fn wide(n: i64) -> i32 { if n.wrapping_sub(4294967296) == 0 { 1 } else { 99 } }
+    ";
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>, source: &str, expected| {
+        let core = PreparedRustUnit::new("core", source, &[]).unwrap();
+        let mid = PreparedRustUnit::new(
+            "mid",
+            "
+            use core::Lookup;
+            use core::lookup as find;
+            pub fn forward() -> Lookup { find() }
+            pub fn empty() -> Lookup { core::missing() }
+            pub fn hit() -> Lookup { core::found() }
+            pub fn score(input: core::Lookup) -> i32 {
+                let base = 1;
+                let score = match input {
+                    Lookup::Missing => base,
+                    core::Lookup::Found(n) => core::wide(n),
+                    Lookup::Range(range, points, _) => {
+                        let base = range.base;
+                        match core::Lookup::Missing {
+                            Lookup::Missing => base.wrapping_add(points),
+                            _ => 99,
+                        }
+                    }
+                    _ => 0,
+                };
+                score
+            }
+        ",
+            &[("core", core.interface())],
+        )
+        .unwrap();
+        let app = PreparedRustUnit::new("app", "
+            fn main() -> i32 {
+                mid::score(mid::forward()).wrapping_add(score(mid::empty())).wrapping_add(score(mid::hit()))
+            }
+        ", &[("mid", mid.interface())]).unwrap();
+        let build = build_typed_chain(handoff, &[core, mid, app]);
+        assert_eq!(exit_code(&build.executable), expected);
+        build
+    };
+
+    // A spare variant makes the wildcard reachable in every source revision.
+    let core = core.replace("Missing, Found(i64)", "Missing, Spare, Found(i64)");
+    assert_eq!(build(&mut handoff, &core, 41).rebuilt.len(), 3);
+    fixture.assert_calls(3, 1);
+
+    let body = core.replace("base: 19", "base: 20");
+    let changed = build(&mut handoff, &body, 42);
+    assert_eq!(changed.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert!(changed.relinked);
+    fixture.assert_calls(1, 1);
+
+    let added = body.replace(
+        "Missing, Spare, Found(i64)",
+        "Missing, Extra, Spare, Found(i64)",
+    );
+    let reordered = added.replace(
+        "Missing, Extra, Spare, Found(i64)",
+        "Found(i64), Spare, Missing, Extra",
+    );
+    let payload = reordered
+        .replace("Range(Range, i32, ())", "Range(Range, i32, bool)")
+        .replace("20, ())", "20, true)");
+    let removed = payload.replace("Missing, Extra", "Missing");
+    let nested_layout = removed
+        .replace("pub base: i32", "pub pad: bool, pub base: i32")
+        .replace("Range { base: 20 }", "Range { pad: true, base: 20 }");
+    for source in [&added, &reordered, &payload, &removed, &nested_layout] {
+        let changed = build(&mut handoff, source, 42);
+        assert_eq!(
+            changed.rebuilt,
+            ["core", "mid", "app"].map(|name| (name.into(), DirtyReason::InterfaceChanged))
+        );
+        fixture.assert_calls(3, 1);
+    }
+    let unchanged = build(&mut handoff, &nested_layout, 42);
+    assert!(unchanged.rebuilt.is_empty());
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_rejects_invalid_enum_matches_and_constructors() {
+    for (expression, diagnostic) in [
+        ("match value { Choice::Empty => 0 }", "missing Data"),
+        (
+            "match value { Choice::Empty => 0, Choice::Empty => 1, _ => 2 }",
+            "duplicate match arm",
+        ),
+        (
+            "match value { _ => 0, Choice::Empty => 1 }",
+            "unreachable match arm",
+        ),
+        (
+            "match value { Choice::Empty => 0, Choice::Data(n) => n }",
+            "expected I32, got I64",
+        ),
+        (
+            "match value { Choice::Empty => 0, Choice::Data => 1 }",
+            "wrong pattern shape",
+        ),
+        (
+            "match value { Choice::Empty => 0, Other::Data(n) => 1 }",
+            "expected a variant",
+        ),
+        ("read(Choice::Empty())", "wrong constructor shape"),
+        ("read(Choice::Data(true))", "expected I64, got Bool"),
+        ("read(Choice::Data)", "wrong constructor shape"),
+    ] {
+        let source = format!(
+            "enum Choice {{ Empty, Data(i64) }}
+             enum Other {{ Data(i64) }}
+             fn read(value: Choice) -> i32 {{ {expression} }}"
+        );
+        let error = PreparedRustUnit::new("bad", &source, &[])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(diagnostic), "{expression}: {error}");
+    }
+}
+
+#[test]
+fn llvm_ir_backend_match_bindings_preserve_interpreter_effect_order_under_anf() {
+    use laminaria_ir::interpreter::{eval_typed_function, TypedEvalOutcome, Value};
+    use laminaria_ir::rust_frontend::lower_rust_unit;
+    use laminaria_ir::transform::{
+        anf_insert::anf_insert, checked_inline::checked_inline, TransformError,
+    };
+
+    let lowered = lower_rust_unit(
+        Path::new("match.rs"),
+        "
+        enum Choice { Empty, Data(i32, i32) }
+        fn mark(n: i32) -> i32 { n }
+        fn make(hit: bool) -> Choice {
+            mark(2);
+            if hit { Choice::Data(1, 10) } else { Choice::Empty }
+        }
+        fn pick(value: Choice, extra: i32) -> i32 {
+            match value {
+                Choice::Empty => 0,
+                Choice::Data(x, _) => mark(x).wrapping_add(extra),
+            }
+        }
+        fn main() -> i32 {
+            let x = 20;
+            pick(make(false), mark(x)).wrapping_add(pick(make(true), mark(x))).wrapping_add(x)
+        }
+    ",
+        &PublicInterface::default(),
+    )
+    .unwrap();
+    let marked = |outcome: &TypedEvalOutcome| {
+        outcome
+            .effects
+            .iter()
+            .filter(|event| event.fn_name == "mark")
+            .map(|event| event.args[0].clone())
+            .collect::<Vec<_>>()
+    };
+    let expected = [2, 20, 2, 20, 1].map(Value::I32);
+    let before = eval_typed_function(&lowered.program, "main", &[]).unwrap();
+    assert_eq!(before.value, Value::I32(41));
+    assert_eq!(marked(&before), expected);
+    let transformed = anf_insert(&lowered.program, "main", "pick").unwrap();
+    let after = eval_typed_function(&transformed, "main", &[]).unwrap();
+    assert_eq!(after.value, before.value);
+    assert_eq!(marked(&after), expected);
+    assert!(matches!(
+        checked_inline(&lowered.program, "main", "pick"),
+        Err(TransformError::WouldDropEffect { param_index: 1, .. })
+    ));
+}
+
+#[test]
+fn llvm_ir_backend_resolves_owned_and_legacy_symbols_across_rust_and_nim() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = PreparedRustUnit::new(
+        "core",
+        "
+        pub fn base(n: i32) -> i32 { n.wrapping_add(1) }
+    ",
+        &[],
+    )
+    .unwrap();
+    let mid = source(
+        LlvmSourceLanguage::Nim,
+        "proc middle(x: int32): int32 =\n  base(x)\n",
+        "middle",
+        BTreeMap::new(),
+    );
+    let published = PublicInterface::legacy_i32(&[("middle".into(), 1)].into());
+    let app = PreparedRustUnit::new(
+        "app",
+        "
+        use mid::middle;
+        fn main() -> i32 { middle(20).wrapping_add(mid::middle(20)) }
+    ",
+        &[("mid", &published)],
+    )
+    .unwrap();
+    let result = handoff
+        .build(&[
+            core.as_unit(&[]),
+            unit("mid", &["core"], br#"{"middle":1}"#, &mid),
+            app.as_unit(&["mid"]),
+        ])
+        .unwrap();
+    assert_eq!(exit_code(&result.executable), 42);
+    fixture.assert_calls(3, 1);
+}
+
+#[test]
+fn llvm_ir_backend_names_only_direct_types_and_prefers_local_enum_variants() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let core = PreparedRustUnit::new(
+        "core",
+        "
+        pub struct Config { pub value: i32 }
+        pub fn build() -> Config { Config { value: 41 } }
+    ",
+        &[],
+    )
+    .unwrap();
+    let mid = PreparedRustUnit::new(
+        "mid",
+        "
+        pub struct Config { pub inner: core::Config }
+        pub fn make() -> Config { Config { inner: core::build() } }
+        pub fn Select(n: i32) -> i32 { n }
+    ",
+        &[("core", core.interface())],
+    )
+    .unwrap();
+    let imports = [("mid", mid.interface())];
+    let app = PreparedRustUnit::new(
+        "app",
+        "
+        enum mid { Select(i32) }
+        fn main() -> i32 {
+            let x: Config = make();
+            match mid::Select(x.inner.value) { mid::Select(value) => value }
+        }
+    ",
+        &imports,
+    )
+    .unwrap();
+    let build = build_typed_chain(&mut handoff, &[core, mid, app]);
+    assert_eq!(exit_code(&build.executable), 41);
+    fixture.assert_calls(3, 1);
+}
+
+#[test]
+fn llvm_ir_backend_rejects_transitive_type_names_while_carrying_layouts() {
+    let core = PreparedRustUnit::new(
+        "core",
+        "
+        pub struct Config { pub value: i32 }
+        pub fn build() -> Config { Config { value: 41 } }
+    ",
+        &[],
+    )
+    .unwrap();
+    let mid = PreparedRustUnit::new(
+        "mid",
+        "
+        pub fn make() -> core::Config { core::build() }
+    ",
+        &[("core", core.interface())],
+    )
+    .unwrap();
+    for source in [
+        "use core::Config; fn main() -> i32 { 0 }",
+        "fn main() -> i32 { let c: core::Config = make(); c.value }",
+        "fn main() -> i32 { core::Config { value: 1 }.value }",
+    ] {
+        let error = PreparedRustUnit::new("app", source, &[("mid", mid.interface())])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("unknown or private"), "{error}");
+    }
+}
+
+#[test]
+fn llvm_ir_backend_selected_rust_ignores_unrelated_import_syntax() {
+    let program = laminaria_ir::rust_frontend::lower_rust_source(
+        Path::new("selected.rs"),
+        "use std::collections::BTreeMap;
+         fn unrelated(_: BTreeMap<i32, i32>) {}
+         fn selected(n: i32) -> i32 { n }",
+        &["selected"],
+    )
+    .unwrap();
+    let value = laminaria_ir::interpreter::eval_function(&program, "selected", &[41]).unwrap();
+    assert_eq!(value.value, 41);
 }

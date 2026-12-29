@@ -235,6 +235,8 @@ impl FunctionCode {
             | Expr::BoolLit(..)
             | Expr::BoolNot(..)
             | Expr::Unit(_)
+            | Expr::Variant(..)
+            | Expr::Match(..)
             | Expr::Struct(..)
             | Expr::Field(..) => {
                 unreachable!("validated scalar codegen subset")
@@ -260,6 +262,8 @@ fn count_expr_slots(expr: &Expr) -> Option<usize> {
         | Expr::BoolLit(..)
         | Expr::BoolNot(..)
         | Expr::Unit(_)
+        | Expr::Variant(..)
+        | Expr::Match(..)
         | Expr::Struct(..)
         | Expr::Field(..) => None,
     }

@@ -73,7 +73,7 @@ pub fn checked_inline(
                     param_index: i,
                 });
             }
-            if occurrences == 0 {
+            if !evaluation_order.contains(&i) {
                 return Err(TransformError::WouldDropEffect {
                     callee: callee_name.to_string(),
                     param_index: i,

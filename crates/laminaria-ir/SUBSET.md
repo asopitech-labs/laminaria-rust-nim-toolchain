@@ -1,29 +1,45 @@
 # Declared source subsets
 
-## Rust LLVM units (Phase 2 Step 2.3a)
+## Rust LLVM units (Phase 2 Step 2.3b)
 
-`lower_rust_unit` reads one source file and produces owned function bodies
-and a public interface. The unit may define named-field structs and ordinary
-functions. Direct dependency interfaces supply unqualified struct and function
-names. The graph requires a single owner for each exported function name.
+`lower_named_rust_unit` lowers one source file into owned IR and a public
+interface. Named types have the identity `unit::Type`. Identical layouts in
+different units still denote different types.
 
-- Parameters, results, locals, and fields can use `i32`, `i64`, `bool`, `()`,
-  and named structs by value. A struct has a finite layout in declaration
-  order. Field initializers evaluate in source order. A dependency's fields
-  must be public for construction or access from the caller.
-- Integer arithmetic uses the width of its operands and the explicit
-  `wrapping_add`, `wrapping_sub`, and `wrapping_mul` methods. An unsuffixed
-  literal takes the width supplied by its immediate context and otherwise
-  defaults to `i32`.
-- Blocks support expressions followed by a semicolon, explicit returns, and
-  unit conditionals with optional `else`. A unit `main` returns status 0
-  through the Linux process entry ABI.
-- The public interface records typed public signatures and ordered struct
-  layouts, including layouts referenced through a public signature. Private
-  functions are ordinary definitions in the unit body.
+- Public types and functions can be referenced as `unit::Type` and
+  `unit::func(...)`. Explicit imports use `use unit::Name;` or
+  `use unit::Name as Alias;`. Local declarations and explicit imports
+  take precedence over the unqualified lookup, which requires a unique
+  match among direct dependencies. Legacy scalar exports keep their
+  original link symbols behind these paths.
+- Parameters, results, locals, and fields support `i32`, `i64`, `bool`,
+  `()`, and named structs and enums by value. Struct fields follow
+  declaration order. Initializers evaluate in source order. Downstream
+  code can name and construct public types of direct dependencies. Public
+  fields of public values are accessible. Layouts carried through a
+  signature support value passing even when the type is private or its
+  owning unit is outside the caller's direct dependencies.
+- Enums support unit variants and tuple variants with one or more payload
+  values. Variants use source declaration order for their LLVM tags.
+  `Enum::Variant` and `unit::Enum::Variant(...)` construct values with the
+  declared payload types. The layout stores the tag and typed payload slots.
+- `match` evaluates its enum scrutinee once. Arms support enum-qualified
+  unit or tuple patterns, identifier bindings and ignored payload slots
+  (`_`), and a wildcard arm. All arms must return the same type. Missing
+  variants, repeated patterns, and unreachable arms are diagnosed. Arm
+  bodies can use expressions and straight-line value blocks.
+- Arithmetic uses explicit `wrapping_add`, `wrapping_sub`, and
+  `wrapping_mul`. Unsuffixed integers use their immediate type context and
+  default to `i32`. Function blocks support explicit returns and unit
+  conditionals. A unit `main` exits with status 0.
+- The public interface records typed public signatures and ordered aggregate
+  layouts, including private or upstream layouts reachable by value. A unit's
+  compilation depends on its direct dependencies' published interfaces.
+  An upstream change reaches further consumers when the intermediate unit's
+  own public interface changes.
 
-The Linux LLVM path implements this slice. The Nim frontend and the legacy
-scalar backend signatures still use their existing integer subset.
+This slice uses LLVM on Linux. Nim and the legacy scalar backends retain
+their integer subsets.
 
 ## Issue #27 A1 acceptance table at the Step 2.3a baseline
 
@@ -133,9 +149,9 @@ closure).
 | Call to a function *not* in the same lowering request (even if declared elsewhere in the file) | R | R | Same two check sites, the negative branch | `rejects_a_call_to_a_function_not_in_the_lowering_request` (both) |
 | Call to a name shadowed by a local/parameter | R | A -- **a known, named asymmetry, not a gap in this table**: Nim's `parse_atom_expr` checks `p.locals`/`p.params` for a call-syntax name resolution *after* already committing to the call form only when `p.declared_functions.contains(&name)`; a shadowing local of the *same name as a declared function* is not separately probed the way Rust's frontend does, so this specific hazard is Rust-only tested and Rust-only fixed today | `lower_expr`'s explicit `ctx.locals`/`ctx.params` pre-check before consulting `declared_functions` (Nim has no equivalent pre-check) | `rejects_calling_a_local_that_shadows_a_declared_functions_name` (Rust only) |
 | Call to a non-identifier callee (`(f)(x)`, a closure call, ...) | R | n/a (Nim's grammar here only ever parses a call as `Ident LParen ...`, so this shape is not reachable through this parser's own call syntax at all) | `SynExpr::Call`'s `c.func.as_ref()` non-`Path` arm | No dedicated test (a direct, minimal repro of this exact shape from stable Rust surface syntax is awkward -- `(f)(x)` still parses as `SynExpr::Path`/paren-wrapped path, not a non-`Path` callee -- left open) |
-| Call through a qualified path (`mod::f(x)`) | R | n/a | `p.path.get_ident()` is `None` arm | `rejects_a_call_through_a_qualified_path` |
+| Call through a qualified path (`mod::f(x)`) | R | n/a | `p.path.get_ident()` is `None` arm | `rejects_a_call_through_an_unknown_qualified_path` |
 | Parenthesized/grouped expression (`(x)`) | A | A | `SynExpr::Paren`/`SynExpr::Group` arms; `parse_atom_expr`'s `LParen` arm | Not directly asserted by a dedicated test, but present incidentally in several existing multi-operator test sources |
-| Any other expression kind not named above (array/assign/async/await/block/break/cast/closure/continue/field/for/index/loop/macro/match/range/reference/repeat/struct-literal/try/try-block/tuple/unsafe-block/while) | R, each with its own named diagnostic string | R (falls through to `parse_atom_expr`'s final catch-all `UnsupportedConstruct`, since none of these have dedicated Nim syntax support to even reach a named branch) | `describe_expr_kind`'s full match (Rust names each kind individually); Nim's single catch-all | `rejects_a_match_expression_as_unsupported`, `rejects_a_while_loop_as_unsupported` (2 of the ~20 named Rust kinds explicitly tested; the rest share the same `unsupported(describe_expr_kind(other), ..)` call site and are not independently at risk of regressing per-kind) |
+| Any other expression kind not named above (array/assign/async/await/block/break/cast/closure/continue/field/for/index/loop/macro/match/range/reference/repeat/struct-literal/try/try-block/tuple/unsafe-block/while) | R, each with its own named diagnostic string | R (falls through to `parse_atom_expr`'s final catch-all `UnsupportedConstruct`, since none of these have dedicated Nim syntax support to even reach a named branch) | `describe_expr_kind`'s full match (Rust names each kind individually); Nim's single catch-all | `rejects_match_on_a_non_enum_value`, `rejects_a_while_loop_as_unsupported` (2 of the ~20 named Rust kinds explicitly tested; the rest share the same `unsupported(describe_expr_kind(other), ..)` call site and are not independently at risk of regressing per-kind) |
 
 ## Unknown-token / structural level (Nim only -- no Rust equivalent, `syn` owns tokenization there)
 

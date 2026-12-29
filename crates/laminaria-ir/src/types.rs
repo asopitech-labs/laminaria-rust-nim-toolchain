@@ -19,7 +19,7 @@
 //! eventual compiler (see `docs/02-research-areas/compiler/llvm-rediscovery-research.md`: arriving at a
 //! different architecture later is equally acceptable).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// Which source language a [`Provenance`] (and therefore an IR node) was
@@ -69,16 +69,24 @@ pub enum IntWidth {
     I64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum ValueType {
     I32,
     I64,
     Bool,
     Unit,
     Struct(String),
+    Enum(String),
 }
 
 impl ValueType {
+    pub fn named(&self) -> Option<&str> {
+        match self {
+            Self::Struct(name) | Self::Enum(name) => Some(name),
+            _ => None,
+        }
+    }
+
     pub fn is_integer(&self) -> bool {
         matches!(self, Self::I32 | Self::I64)
     }
@@ -100,8 +108,68 @@ pub struct StructField {
     pub public: bool,
 }
 
-/// Declaration order defines the owned aggregate ABI.
-pub type StructLayouts = BTreeMap<String, Vec<StructField>>;
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EnumVariant {
+    pub name: String,
+    pub payload: Vec<ValueType>,
+}
+
+/// Named layouts use the defining unit's identity. Field and variant order
+/// participate in the ABI. Private types can still have a by-value ABI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TypeLayouts {
+    pub structs: BTreeMap<String, Vec<StructField>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enums: BTreeMap<String, Vec<EnumVariant>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub private: BTreeSet<String>,
+}
+
+impl TypeLayouts {
+    pub fn types(&self) -> impl Iterator<Item = ValueType> + '_ {
+        self.structs
+            .keys()
+            .cloned()
+            .map(ValueType::Struct)
+            .chain(self.enums.keys().cloned().map(ValueType::Enum))
+    }
+
+    /// Include the transitive ABI of a by-value type in an interface.
+    pub fn include(&mut self, ty: &ValueType, available: &Self) -> Result<(), String> {
+        let (name, children): (_, Vec<_>) = match ty {
+            ValueType::Struct(name) if !self.structs.contains_key(name) => {
+                let fields = available
+                    .structs
+                    .get(name)
+                    .ok_or_else(|| format!("unknown struct {name}"))?;
+                self.structs.insert(name.clone(), fields.clone());
+                (name, fields.iter().map(|field| &field.ty).collect())
+            }
+            ValueType::Enum(name) if !self.enums.contains_key(name) => {
+                let variants = available
+                    .enums
+                    .get(name)
+                    .ok_or_else(|| format!("unknown enum {name}"))?;
+                self.enums.insert(name.clone(), variants.clone());
+                (
+                    name,
+                    variants
+                        .iter()
+                        .flat_map(|variant| &variant.payload)
+                        .collect(),
+                )
+            }
+            _ => return Ok(()),
+        };
+        if available.private.contains(name) {
+            self.private.insert(name.clone());
+        }
+        for ty in children {
+            self.include(ty, available)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FnSignature {
@@ -127,7 +195,8 @@ impl FnSignature {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublicInterface {
     pub functions: BTreeMap<String, FnSignature>,
-    pub structs: StructLayouts,
+    #[serde(flatten)]
+    pub layouts: TypeLayouts,
 }
 
 impl PublicInterface {
@@ -140,27 +209,6 @@ impl PublicInterface {
             ..Self::default()
         }
     }
-}
-
-/// Collect the layouts needed to interpret these by-value types. The output
-/// can be extended by multiple roots, including public structs with no users.
-pub fn add_referenced_layouts(
-    ty: &ValueType,
-    available: &StructLayouts,
-    needed: &mut StructLayouts,
-) -> Result<(), String> {
-    if let ValueType::Struct(name) = ty {
-        if !needed.contains_key(name) {
-            let fields = available
-                .get(name)
-                .ok_or_else(|| format!("unknown struct {name}"))?;
-            needed.insert(name.clone(), fields.clone());
-            for field in fields {
-                add_referenced_layouts(&field.ty, available, needed)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Identifies one `let`-bound local within a single function body. Scoped
@@ -176,6 +224,31 @@ pub struct LocalId(pub u32);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FnId(pub String);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchPattern {
+    Variant {
+        index: usize,
+        /// An ignored payload slot has no binding.
+        bindings: Vec<Option<LocalId>>,
+    },
+    Wildcard,
+}
+
+impl MatchPattern {
+    pub fn bindings(&self) -> &[Option<LocalId>] {
+        match self {
+            Self::Variant { bindings, .. } => bindings,
+            Self::Wildcard => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub pattern: MatchPattern,
+    pub body: Expr,
+}
+
 /// The owned expression grammar. Every variant carries the [`Provenance`]
 /// of the exact source construct it was lowered from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +259,8 @@ pub enum Expr {
     /// Field initializers retain source evaluation order.
     Struct(String, Vec<(String, Expr)>, Provenance),
     Field(Box<Expr>, String, Provenance),
+    Variant(String, usize, Vec<Expr>, Provenance),
+    Match(Box<Expr>, Vec<MatchArm>, Provenance),
     /// Reference to the enclosing function's `n`-th parameter.
     Param(usize, Provenance),
     /// Reference to a `let`-bound local, by the [`LocalId`] its introducing
@@ -223,6 +298,8 @@ impl Expr {
             | Expr::Unit(p)
             | Expr::Struct(_, _, p)
             | Expr::Field(_, _, p)
+            | Expr::Variant(_, _, _, p)
+            | Expr::Match(_, _, p)
             | Expr::Param(_, p)
             | Expr::Local(_, p)
             | Expr::WrappingAdd(_, _, p)
@@ -319,7 +396,7 @@ impl FnFact {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Program {
     pub functions: BTreeMap<String, FnFact>,
-    pub structs: StructLayouts,
+    pub layouts: TypeLayouts,
 }
 
 impl Program {
@@ -348,6 +425,10 @@ pub fn expr_contains_call(expr: &Expr) -> bool {
             expr_contains_call(inner)
         }
         Expr::Struct(_, fields, _) => fields.iter().any(|(_, value)| expr_contains_call(value)),
+        Expr::Variant(_, _, args, _) => args.iter().any(expr_contains_call),
+        Expr::Match(value, arms, _) => {
+            expr_contains_call(value) || arms.iter().any(|arm| expr_contains_call(&arm.body))
+        }
         Expr::Call(..) => true,
         Expr::Let { value, body, .. } => expr_contains_call(value) || expr_contains_call(body),
     }
@@ -403,7 +484,19 @@ pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
             .iter()
             .filter_map(|(_, value)| max_local_id_in_expr(value))
             .max(),
-        Expr::Call(_, args, _) => args.iter().filter_map(max_local_id_in_expr).max(),
+        Expr::Call(_, args, _) | Expr::Variant(_, _, args, _) => {
+            args.iter().filter_map(max_local_id_in_expr).max()
+        }
+        Expr::Match(value, arms, _) => {
+            let arm_max = arms
+                .iter()
+                .filter_map(|arm| {
+                    let bindings = arm.pattern.bindings().iter().flatten().map(|id| id.0).max();
+                    max_opt(bindings, max_local_id_in_expr(&arm.body))
+                })
+                .max();
+            max_opt(max_local_id_in_expr(value), arm_max)
+        }
         Expr::Let {
             local, value, body, ..
         } => max_opt(

@@ -30,7 +30,7 @@
 #[cfg(target_os = "linux")]
 use crate::llvm_handoff::{
     BuildResult, CompiledUnit, LlvmHandoff, LlvmInterfaceWire, LlvmIrBackend, LlvmSource,
-    PreparedRustUnit, RustUnit,
+    PreparedRustUnit,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -1141,14 +1141,13 @@ pub fn llvm_compile_unit_action(
 /// Create an A1 action from the Rust frontend's source-derived interface.
 #[cfg(target_os = "linux")]
 pub fn llvm_compile_prepared_rust_unit_action(
-    name: &str,
     dependencies: &[&str],
     prepared: &PreparedRustUnit,
 ) -> Action {
-    let unit = prepared.as_unit(name, dependencies);
+    let unit = prepared.as_unit(dependencies);
     let interface = std::str::from_utf8(unit.interface).expect("prepared interface is JSON");
     let body = std::str::from_utf8(unit.body).expect("prepared body is JSON");
-    llvm_unit_action(name, dependencies, format!("[{interface},{body}]"))
+    llvm_unit_action(unit.name, dependencies, format!("[{interface},{body}]"))
 }
 
 #[cfg(target_os = "linux")]
@@ -1210,16 +1209,12 @@ fn dispatch_llvm(action: &Action, shared: &SharedStore) -> Result<(), CompilerWo
                     "planned units require direct unit dependencies for imports".into(),
                 ));
             }
-            let unit = RustUnit {
-                name: artifact_id,
-                dependencies: &[],
-                interface: &serde_json::to_vec(&exports)
-                    .map_err(|error| failure(error.to_string()))?,
-                body: &serde_json::to_vec(&source).map_err(|error| failure(error.to_string()))?,
-            };
+            let interface =
+                serde_json::to_vec(&exports).map_err(|error| failure(error.to_string()))?;
+            let body = serde_json::to_vec(&source).map_err(|error| failure(error.to_string()))?;
             let _compute = shared.enter_compute();
             let compiled = handoff
-                .compile_planned_unit(&unit, &inputs)
+                .compile_planned_unit(artifact_id, &interface, &body, &inputs)
                 .map_err(|error| failure(error.to_string()))?;
             shared
                 .store

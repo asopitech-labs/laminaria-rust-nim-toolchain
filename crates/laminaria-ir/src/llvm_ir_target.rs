@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io;
 
-use crate::types::{Expr, FnId, FnSignature, LocalId, Program, Stmt, StructLayouts, ValueType};
+use crate::types::{
+    Expr, FnId, FnSignature, LocalId, MatchArm, MatchPattern, Program, Stmt, TypeLayouts, ValueType,
+};
 use crate::validate::validate_module;
 
 pub struct LoweredModule {
@@ -38,13 +40,28 @@ impl LoweredModule {
         }
 
         let mut output = String::from("source_filename = \"laminaria\"\n");
-        for (name, fields) in &self.program.structs {
+        for (name, fields) in &self.program.layouts.structs {
             let fields = fields
                 .iter()
                 .map(|field| llvm_type(&field.ty))
                 .collect::<Vec<_>>()
                 .join(", ");
             writeln!(output, "{} = type {{ {fields} }}", struct_type(name)).unwrap();
+        }
+        for (name, variants) in &self.program.layouts.enums {
+            // Each data variant has a typed slot. Inactive slots are zeroed.
+            // The tag and slots follow declaration order across all units.
+            write!(output, "{} = type {{ i32", enum_type(name)).unwrap();
+            for variant in variants {
+                let fields = variant
+                    .payload
+                    .iter()
+                    .map(llvm_type)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(output, ", {{ {fields} }}").unwrap();
+            }
+            writeln!(output, " }}").unwrap();
         }
         for (name, signature) in &self.imports {
             let params = signature
@@ -87,7 +104,7 @@ impl LoweredModule {
                 locals: BTreeMap::new(),
                 signature: &signatures[name],
                 signatures: &signatures,
-                structs: &self.program.structs,
+                layouts: &self.program.layouts,
                 external_main: entry,
                 is_entry,
             }
@@ -122,6 +139,10 @@ fn struct_type(name: &str) -> String {
     quoted_name("%\"struct.", name)
 }
 
+fn enum_type(name: &str) -> String {
+    quoted_name("%\"enum.", name)
+}
+
 fn symbol(name: &str, external: bool) -> String {
     if name == "main" && external {
         return "@\"main\"".into();
@@ -136,6 +157,7 @@ fn llvm_type(ty: &ValueType) -> String {
         ValueType::Bool => "i1".into(),
         ValueType::Unit => "{}".into(),
         ValueType::Struct(name) => struct_type(name),
+        ValueType::Enum(name) => enum_type(name),
     }
 }
 
@@ -176,7 +198,7 @@ struct Function<'a> {
     locals: BTreeMap<LocalId, Operand>,
     signature: &'a FnSignature,
     signatures: &'a BTreeMap<String, FnSignature>,
-    structs: &'a StructLayouts,
+    layouts: &'a TypeLayouts,
     external_main: bool,
     is_entry: bool,
 }
@@ -198,7 +220,7 @@ impl Function<'_> {
         let ValueType::Struct(struct_name) = ty else {
             unreachable!("validated aggregate");
         };
-        let (index, field) = self.structs[struct_name]
+        let (index, field) = self.layouts.structs[struct_name]
             .iter()
             .enumerate()
             .find(|(_, field)| field.name == name)
@@ -260,6 +282,30 @@ impl Function<'_> {
                 }
                 aggregate
             }
+            Expr::Variant(name, index, args, _) => {
+                let ty = ValueType::Enum(name.clone());
+                let mut value = self.instruction(
+                    ty.clone(),
+                    format!(
+                        "insertvalue {} zeroinitializer, i32 {index}, 0",
+                        llvm_type(&ty)
+                    ),
+                );
+                let slot = index + 1;
+                for (field, arg) in args.iter().enumerate() {
+                    let arg = self.expr(arg);
+                    value = self.instruction(
+                        ty.clone(),
+                        format!(
+                            "insertvalue {}, {}, {slot}, {field}",
+                            value.typed(),
+                            arg.typed()
+                        ),
+                    );
+                }
+                value
+            }
+            Expr::Match(value, arms, _) => self.match_expr(value, arms),
             Expr::Field(base, field, _) => {
                 let base = self.expr(base);
                 let (index, ty) = self.field(&base.ty, field);
@@ -298,6 +344,69 @@ impl Function<'_> {
                 result
             }
         }
+    }
+
+    fn match_expr(&mut self, value: &Expr, arms: &[MatchArm]) -> Operand {
+        let value = self.expr(value);
+        let ValueType::Enum(name) = &value.ty else {
+            unreachable!("validated enum match");
+        };
+        let tag = self.instruction(ValueType::I32, format!("extractvalue {}, 0", value.typed()));
+        let label = self.fresh();
+        let wildcard = arms
+            .iter()
+            .position(|arm| matches!(arm.pattern, MatchPattern::Wildcard));
+        let default = match wildcard {
+            Some(i) => format!("arm{label}_{i}"),
+            None => format!("invalid{label}"),
+        };
+        writeln!(self.output, "  switch {}, label %{default} [", tag.typed()).unwrap();
+        for (i, arm) in arms.iter().enumerate() {
+            if let MatchPattern::Variant { index, .. } = arm.pattern {
+                writeln!(self.output, "    i32 {index}, label %arm{label}_{i}").unwrap();
+            }
+        }
+        writeln!(self.output, "  ]").unwrap();
+        if wildcard.is_none() {
+            writeln!(self.output, "invalid{label}:\n  unreachable").unwrap();
+        }
+        let mut results = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            writeln!(self.output, "arm{label}_{i}:").unwrap();
+            let mut bound = Vec::new();
+            if let MatchPattern::Variant { index, bindings } = &arm.pattern {
+                let payload = &self.layouts.enums[name][*index].payload;
+                let slot = index + 1;
+                for (field, (binding, ty)) in bindings.iter().zip(payload).enumerate() {
+                    if let Some(id) = binding {
+                        let operand = self.instruction(
+                            ty.clone(),
+                            format!("extractvalue {}, {slot}, {field}", value.typed()),
+                        );
+                        bound.push((*id, self.locals.insert(*id, operand)));
+                    }
+                }
+            }
+            results.push(self.expr(&arm.body));
+            for (id, old) in bound.into_iter().rev() {
+                self.restore(id, old);
+            }
+            // A nested match can end in its own join block. Give every
+            // incoming value a known phi predecessor.
+            writeln!(self.output, "  br label %arm_exit{label}_{i}\narm_exit{label}_{i}:\n  br label %match_join{label}").unwrap();
+        }
+        writeln!(self.output, "match_join{label}:").unwrap();
+        let ty = results[0].ty.clone();
+        if ty == ValueType::Unit {
+            return Operand::unit();
+        }
+        let incoming = results
+            .iter()
+            .enumerate()
+            .map(|(i, result)| format!("[ {}, %arm_exit{label}_{i} ]", result.value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.instruction(ty.clone(), format!("phi {} {incoming}", llvm_type(&ty)))
     }
 
     fn restore(&mut self, local: LocalId, previous: Option<Operand>) {

@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, Program, Stmt, StructLayouts, ValueType,
+    Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt,
+    TypeLayouts, ValueType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,9 +155,9 @@ pub(crate) fn validate_module(
     imports: &BTreeMap<String, FnSignature>,
 ) -> Result<(), ProgramValidationError> {
     let signatures = module_signatures(program, imports)?;
-    check_layouts(&program.structs, &signatures)?;
+    check_layouts(&program.layouts, &signatures)?;
     for fact in program.functions.values() {
-        validate_fn(fact, &signatures, &program.structs)?;
+        validate_fn(fact, &signatures, &program.layouts)?;
     }
     Ok(())
 }
@@ -178,51 +179,73 @@ fn module_signatures(
 }
 
 fn check_layouts(
-    structs: &StructLayouts,
+    layouts: &TypeLayouts,
     signatures: &BTreeMap<String, FnSignature>,
 ) -> Result<(), ProgramValidationError> {
-    fn visit<'a>(
-        ty: &'a ValueType,
-        structs: &'a StructLayouts,
-        visiting: &mut BTreeSet<&'a str>,
-        complete: &mut BTreeSet<&'a str>,
+    fn visit(
+        ty: &ValueType,
+        layouts: &TypeLayouts,
+        visiting: &mut BTreeSet<ValueType>,
+        complete: &mut BTreeSet<ValueType>,
     ) -> Result<(), ProgramValidationError> {
-        let ValueType::Struct(name) = ty else {
+        let Some(name) = ty.named() else {
             return Ok(());
         };
-        if complete.contains(name.as_str()) {
+        if complete.contains(ty) {
             return Ok(());
         }
         let invalid = |detail: &str| ProgramValidationError::InvalidType {
-            function: name.clone(),
+            function: name.into(),
             detail: detail.into(),
         };
-        let fields = structs
-            .get(name)
-            .ok_or_else(|| invalid("unknown struct layout"))?;
-        if !visiting.insert(name) {
-            return Err(invalid("recursive by-value struct layout"));
+        if !visiting.insert(ty.clone()) {
+            return Err(invalid("recursive by-value layout"));
         }
         let mut names = BTreeSet::new();
-        for field in fields {
-            if !names.insert(&field.name) {
-                return Err(invalid("duplicate struct field"));
+        match ty {
+            ValueType::Struct(name) => {
+                let fields = layouts
+                    .structs
+                    .get(name)
+                    .ok_or_else(|| invalid("unknown struct layout"))?;
+                for field in fields {
+                    if !names.insert(&field.name) {
+                        return Err(invalid("duplicate struct field"));
+                    }
+                    visit(&field.ty, layouts, visiting, complete)?;
+                }
             }
-            visit(&field.ty, structs, visiting, complete)?;
+            ValueType::Enum(name) => {
+                let variants = layouts
+                    .enums
+                    .get(name)
+                    .ok_or_else(|| invalid("unknown enum layout"))?;
+                if variants.is_empty() {
+                    return Err(invalid("enum has no variants"));
+                }
+                for variant in variants {
+                    if !names.insert(&variant.name) {
+                        return Err(invalid("duplicate enum variant"));
+                    }
+                    for ty in &variant.payload {
+                        visit(ty, layouts, visiting, complete)?;
+                    }
+                }
+            }
+            _ => unreachable!("named type"),
         }
-        visiting.remove(name.as_str());
-        complete.insert(name);
+        visiting.remove(ty);
+        complete.insert(ty.clone());
         Ok(())
     }
 
-    let roots: Vec<_> = structs.keys().cloned().map(ValueType::Struct).collect();
     let mut complete = BTreeSet::new();
     let mut visiting = BTreeSet::new();
-    for ty in roots
-        .iter()
-        .chain(signatures.values().flat_map(FnSignature::types))
+    for ty in layouts
+        .types()
+        .chain(signatures.values().flat_map(FnSignature::types).cloned())
     {
-        visit(ty, structs, &mut visiting, &mut complete)?;
+        visit(&ty, layouts, &mut visiting, &mut complete)?;
     }
     Ok(())
 }
@@ -234,20 +257,20 @@ pub fn revalidate_program(
 ) -> Result<(ValidatedProgram, Vec<String>), ProgramValidationError> {
     let old = &previous.0.functions;
     let signatures = module_signatures(program, &BTreeMap::new())?;
-    let signatures_match = program.structs == previous.0.structs
+    let signatures_match = program.layouts == previous.0.layouts
         && old.len() == signatures.len()
         && old
             .iter()
             .all(|(name, fact)| signatures.get(name) == Some(&fact.signature()));
     if !signatures_match {
-        check_layouts(&program.structs, &signatures)?;
+        check_layouts(&program.layouts, &signatures)?;
     }
     let mut retained = Vec::new();
     for (name, fact) in &program.functions {
         if signatures_match && fact.body == old[name].body {
             retained.push(name.clone());
         } else {
-            validate_fn(fact, &signatures, &program.structs)?;
+            validate_fn(fact, &signatures, &program.layouts)?;
         }
     }
     Ok((ValidatedProgram(program.clone()), retained))
@@ -256,14 +279,14 @@ pub fn revalidate_program(
 fn validate_fn(
     fact: &FnFact,
     signatures: &BTreeMap<String, FnSignature>,
-    structs: &StructLayouts,
+    layouts: &TypeLayouts,
 ) -> Result<(), ProgramValidationError> {
     let signature = fact.signature();
     TypeContext {
         function: &fact.name,
         signature: &signature,
         signatures,
-        structs,
+        layouts,
         locals: BTreeMap::new(),
     }
     .stmt(&fact.body, false)
@@ -273,7 +296,7 @@ pub(crate) struct TypeContext<'a> {
     pub function: &'a str,
     pub signature: &'a FnSignature,
     pub signatures: &'a BTreeMap<String, FnSignature>,
-    pub structs: &'a StructLayouts,
+    pub layouts: &'a TypeLayouts,
     pub locals: BTreeMap<LocalId, ValueType>,
 }
 
@@ -449,6 +472,7 @@ impl TypeContext<'_> {
             }
             Expr::Struct(name, fields, _) => {
                 let layout = self
+                    .layouts
                     .structs
                     .get(name)
                     .ok_or_else(|| self.invalid(format!("unknown struct {name}")))?;
@@ -471,11 +495,35 @@ impl TypeContext<'_> {
                 }
                 Ok(ValueType::Struct(name.clone()))
             }
+            Expr::Variant(name, index, args, _) => {
+                let variant = self
+                    .layouts
+                    .enums
+                    .get(name)
+                    .and_then(|variants| variants.get(*index))
+                    .ok_or_else(|| {
+                        self.invalid(format!("unknown variant {index} of enum {name}"))
+                    })?;
+                if args.len() != variant.payload.len() {
+                    return Err(
+                        self.invalid(format!("wrong payload arity for {name}::{}", variant.name))
+                    );
+                }
+                for (expected, arg) in variant.payload.iter().zip(args) {
+                    let actual = self.expr(arg)?;
+                    self.require(expected, actual)?;
+                }
+                Ok(ValueType::Enum(name.clone()))
+            }
+            Expr::Match(value, arms, _) => self.match_expr(value, arms),
             Expr::Field(base, field, _) => {
                 let ValueType::Struct(name) = self.expr(base)? else {
                     return Err(self.invalid(format!("field {field} requires a struct")));
                 };
-                self.structs[&name]
+                self.layouts
+                    .structs
+                    .get(&name)
+                    .ok_or_else(|| self.invalid(format!("unknown struct {name}")))?
                     .iter()
                     .find(|item| item.name == *field)
                     .map(|item| item.ty.clone())
@@ -488,6 +536,79 @@ impl TypeContext<'_> {
                 self.with_local(*local, ty, |ctx| ctx.expr(body))
             }
         }
+    }
+    fn match_expr(
+        &mut self,
+        value: &Expr,
+        arms: &[MatchArm],
+    ) -> Result<ValueType, ProgramValidationError> {
+        let ValueType::Enum(name) = self.expr(value)? else {
+            return Err(self.invalid("match requires an enum"));
+        };
+        let variants = self
+            .layouts
+            .enums
+            .get(&name)
+            .ok_or_else(|| self.invalid(format!("unknown enum {name}")))?;
+        let mut seen = BTreeSet::new();
+        let mut wildcard = false;
+        let mut result = None;
+        for arm in arms {
+            if wildcard || seen.len() == variants.len() {
+                return Err(self.invalid("unreachable match arm"));
+            }
+            let mut bound = Vec::new();
+            match &arm.pattern {
+                MatchPattern::Wildcard => wildcard = true,
+                MatchPattern::Variant { index, bindings } => {
+                    let variant = variants.get(*index).ok_or_else(|| {
+                        self.invalid(format!("unknown variant {index} of enum {name}"))
+                    })?;
+                    if !seen.insert(*index) {
+                        return Err(
+                            self.invalid(format!("duplicate match arm {name}::{}", variant.name))
+                        );
+                    }
+                    if bindings.len() != variant.payload.len() {
+                        return Err(self
+                            .invalid(format!("wrong pattern arity for {name}::{}", variant.name)));
+                    }
+                    let mut ids = BTreeSet::new();
+                    for (binding, ty) in bindings.iter().zip(&variant.payload) {
+                        if let Some(id) = binding {
+                            if !ids.insert(*id) {
+                                return Err(self.invalid("duplicate match binding"));
+                            }
+                            bound.push((*id, self.locals.insert(*id, ty.clone())));
+                        }
+                    }
+                }
+            }
+            let arm_type = self.expr(&arm.body);
+            for (id, old) in bound.into_iter().rev() {
+                if let Some(old) = old {
+                    self.locals.insert(id, old);
+                } else {
+                    self.locals.remove(&id);
+                }
+            }
+            let arm_type = arm_type?;
+            match &result {
+                Some(expected) => self.require(expected, arm_type)?,
+                None => result = Some(arm_type),
+            }
+        }
+        if !wildcard && seen.len() != variants.len() {
+            let missing = variants
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !seen.contains(index))
+                .map(|(_, variant)| variant.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(self.invalid(format!("non-exhaustive match on {name}; missing {missing}")));
+        }
+        result.ok_or_else(|| self.invalid("match has no arms"))
     }
 }
 

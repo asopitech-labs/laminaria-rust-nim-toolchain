@@ -29,7 +29,9 @@ pub mod checked_inline;
 #[cfg(test)]
 mod composition_fuzz;
 
-use crate::types::{Expr, FnFact, FnId, LocalId, Program, Provenance, Stmt};
+use crate::types::{
+    Expr, FnFact, FnId, LocalId, MatchArm, MatchPattern, Program, Provenance, Stmt,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransformError {
@@ -165,6 +167,41 @@ fn alpha_rename_callee_body(
                 .collect(),
             p.clone(),
         ),
+        Expr::Variant(name, index, args, p) => Expr::Variant(
+            name.clone(),
+            *index,
+            args.iter()
+                .map(|arg| alpha_rename_callee_body(arg, remap, next_local))
+                .collect(),
+            p.clone(),
+        ),
+        Expr::Match(value, arms, p) => Expr::Match(
+            Box::new(alpha_rename_callee_body(value, remap, next_local)),
+            arms.iter()
+                .map(|arm| {
+                    let mut previous = Vec::new();
+                    let mut pattern = arm.pattern.clone();
+                    if let MatchPattern::Variant { bindings, .. } = &mut pattern {
+                        for id in bindings.iter_mut().flatten() {
+                            let new_id = LocalId(*next_local);
+                            *next_local += 1;
+                            previous.push((*id, remap.insert(*id, new_id)));
+                            *id = new_id;
+                        }
+                    }
+                    let body = alpha_rename_callee_body(&arm.body, remap, next_local);
+                    for (id, old) in previous.into_iter().rev() {
+                        if let Some(old) = old {
+                            remap.insert(id, old);
+                        } else {
+                            remap.remove(&id);
+                        }
+                    }
+                    MatchArm { pattern, body }
+                })
+                .collect(),
+            p.clone(),
+        ),
         Expr::NotEqZero(inner, p) => Expr::NotEqZero(
             Box::new(alpha_rename_callee_body(inner, remap, next_local)),
             p.clone(),
@@ -256,7 +293,14 @@ fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
             .iter()
             .map(|(_, value)| count_param_occurrences(value, target))
             .sum(),
-        Expr::Call(_, args, _) => args
+        Expr::Match(value, arms, _) => {
+            count_param_occurrences(value, target)
+                + arms
+                    .iter()
+                    .map(|arm| count_param_occurrences(&arm.body, target))
+                    .sum::<usize>()
+        }
+        Expr::Call(_, args, _) | Expr::Variant(_, _, args, _) => args
             .iter()
             .map(|a| count_param_occurrences(a, target))
             .sum(),
@@ -287,7 +331,9 @@ fn param_evaluation_order(expr: &Expr, out: &mut Vec<usize>) {
                 param_evaluation_order(value, out);
             }
         }
-        Expr::Call(_, args, _) => {
+        // Only the scrutinee is guaranteed to run at a match.
+        Expr::Match(value, _, _) => param_evaluation_order(value, out),
+        Expr::Call(_, args, _) | Expr::Variant(_, _, args, _) => {
             for a in args {
                 param_evaluation_order(a, out);
             }
@@ -341,6 +387,18 @@ fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
                 observed_event_order(value, out);
             }
         }
+        Expr::Variant(_, _, args, _) => {
+            for arg in args {
+                observed_event_order(arg, out);
+            }
+        }
+        Expr::Match(value, arms, _) => {
+            observed_event_order(value, out);
+            // A call in any arm can occur before a subsequent parameter use.
+            for arm in arms {
+                observed_event_order(&arm.body, out);
+            }
+        }
         Expr::Call(_, args, _) => {
             for a in args {
                 observed_event_order(a, out);
@@ -391,6 +449,25 @@ fn substitute_params_verbatim(callee_body: &Expr, args: &[Expr]) -> Expr {
             fields
                 .iter()
                 .map(|(field, value)| (field.clone(), substitute_params_verbatim(value, args)))
+                .collect(),
+            p.clone(),
+        ),
+        Expr::Variant(name, index, values, p) => Expr::Variant(
+            name.clone(),
+            *index,
+            values
+                .iter()
+                .map(|value| substitute_params_verbatim(value, args))
+                .collect(),
+            p.clone(),
+        ),
+        Expr::Match(value, arms, p) => Expr::Match(
+            Box::new(substitute_params_verbatim(value, args)),
+            arms.iter()
+                .map(|arm| MatchArm {
+                    pattern: arm.pattern.clone(),
+                    body: substitute_params_verbatim(&arm.body, args),
+                })
                 .collect(),
             p.clone(),
         ),
@@ -467,6 +544,25 @@ fn substitute_params_with_locals(
                         field.clone(),
                         substitute_params_with_locals(value, locals, provenance),
                     )
+                })
+                .collect(),
+            p.clone(),
+        ),
+        Expr::Variant(name, index, values, p) => Expr::Variant(
+            name.clone(),
+            *index,
+            values
+                .iter()
+                .map(|value| substitute_params_with_locals(value, locals, provenance))
+                .collect(),
+            p.clone(),
+        ),
+        Expr::Match(value, arms, p) => Expr::Match(
+            Box::new(substitute_params_with_locals(value, locals, provenance)),
+            arms.iter()
+                .map(|arm| MatchArm {
+                    pattern: arm.pattern.clone(),
+                    body: substitute_params_with_locals(&arm.body, locals, provenance),
                 })
                 .collect(),
             p.clone(),
@@ -606,6 +702,26 @@ fn rewrite_calls_in_expr(
                     ))
                 })
                 .collect::<Result<_, TransformError>>()?,
+            p.clone(),
+        ),
+        Expr::Variant(name, index, args, p) => Expr::Variant(
+            name.clone(),
+            *index,
+            args.iter()
+                .map(|arg| rewrite_calls_in_expr(arg, callee_name, replace))
+                .collect::<Result<_, _>>()?,
+            p.clone(),
+        ),
+        Expr::Match(value, arms, p) => Expr::Match(
+            Box::new(rewrite_calls_in_expr(value, callee_name, replace)?),
+            arms.iter()
+                .map(|arm| {
+                    Ok(MatchArm {
+                        pattern: arm.pattern.clone(),
+                        body: rewrite_calls_in_expr(&arm.body, callee_name, replace)?,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
             p.clone(),
         ),
         Expr::NotEqZero(inner, p) => Expr::NotEqZero(

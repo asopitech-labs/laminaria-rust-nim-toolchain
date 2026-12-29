@@ -76,6 +76,7 @@ impl CargoHandoff {
         // The dependency set is discovered at compile time. Advance the A6
         // fingerprint on a change to the last successful snapshot, then
         // commit the replacement snapshot only if A12 succeeds.
+        let mut published = BTreeMap::<String, Fingerprint>::new();
         for target in &mut targets {
             if let Some(previous) = self.graph.backend.inputs.get(&target.name) {
                 target.input_revision = previous.revision;
@@ -91,7 +92,15 @@ impl CargoHandoff {
             let mut interface = Sha256::new();
             add_field(&mut interface, &target.interface);
             add_field(&mut interface, &target.input_revision);
+            // Rustc's metadata and native symbol identities can change with
+            // the upstream crate identities even if this source projection
+            // stayed the same. Publish that dependency as part of this ABI.
+            for (_, dependency) in &target.dependencies {
+                add_field(&mut interface, dependency.as_bytes());
+                add_field(&mut interface, &published[dependency]);
+            }
             target.interface = interface.finalize().into();
+            published.insert(target.name.clone(), target.interface);
         }
         let dependency_names = targets
             .iter()

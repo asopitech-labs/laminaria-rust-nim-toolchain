@@ -12,7 +12,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::types::{Expr, FnId, IntWidth, LocalId, Program, Stmt, ValueType};
+use crate::types::{
+    Expr, FnId, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt, ValueType,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallEvent {
@@ -66,6 +68,7 @@ pub enum Value {
     Bool(bool),
     Unit,
     Struct(String, BTreeMap<String, Value>),
+    Enum(String, usize, Vec<Value>),
 }
 
 impl Value {
@@ -75,7 +78,9 @@ impl Value {
             Self::I64(value) => Ok(*value),
             Self::Bool(value) => Ok(i64::from(*value)),
             Self::Unit => Ok(0),
-            Self::Struct(..) => Err(EvalError::InvalidValue("expected a scalar value")),
+            Self::Struct(..) | Self::Enum(..) => {
+                Err(EvalError::InvalidValue("expected a scalar value"))
+            }
         }
     }
 
@@ -86,7 +91,7 @@ impl Value {
             | (Self::Bool(_), ValueType::Bool)
             | (Self::Unit, ValueType::Unit) => true,
             (Self::Struct(name, fields), ValueType::Struct(expected)) if name == expected => {
-                program.structs.get(name).is_some_and(|layout| {
+                program.layouts.structs.get(name).is_some_and(|layout| {
                     fields.len() == layout.len()
                         && layout.iter().all(|field| {
                             fields
@@ -94,6 +99,20 @@ impl Value {
                                 .is_some_and(|value| value.matches(&field.ty, program))
                         })
                 })
+            }
+            (Self::Enum(name, index, values), ValueType::Enum(expected)) if name == expected => {
+                program
+                    .layouts
+                    .enums
+                    .get(name)
+                    .and_then(|variants| variants.get(*index))
+                    .is_some_and(|variant| {
+                        values.len() == variant.payload.len()
+                            && values
+                                .iter()
+                                .zip(&variant.payload)
+                                .all(|(value, ty)| value.matches(ty, program))
+                    })
             }
             _ => false,
         }
@@ -157,7 +176,7 @@ pub fn eval_function(
             ValueType::I64 => Ok(Value::I64(*value)),
             ValueType::Bool => Ok(Value::Bool(*value != 0)),
             ValueType::Unit => Ok(Value::Unit),
-            ValueType::Struct(_) => Err(EvalError::InvalidValue(
+            ValueType::Struct(_) | ValueType::Enum(_) => Err(EvalError::InvalidValue(
                 "use eval_typed_function for aggregate arguments",
             )),
         })
@@ -295,6 +314,35 @@ impl EvalState<'_> {
         }
     }
 
+    fn match_expr(&mut self, value: &Expr, arms: &[MatchArm]) -> Result<Value, EvalError> {
+        let Value::Enum(_, tag, values) = self.expr(value)? else {
+            return Err(EvalError::InvalidValue("match requires an enum"));
+        };
+        let arm = arms
+            .iter()
+            .find(|arm| match &arm.pattern {
+                MatchPattern::Wildcard => true,
+                MatchPattern::Variant { index, .. } => *index == tag,
+            })
+            .ok_or(EvalError::InvalidValue("non-exhaustive match"))?;
+        let bound = arm
+            .pattern
+            .bindings()
+            .iter()
+            .zip(values)
+            .filter_map(|(id, value)| id.map(|id| (id, self.locals.insert(id, value))))
+            .collect::<Vec<_>>();
+        let result = self.expr(&arm.body);
+        for (id, old) in bound.into_iter().rev() {
+            if let Some(old) = old {
+                self.locals.insert(id, old);
+            } else {
+                self.locals.remove(&id);
+            }
+        }
+        result
+    }
+
     fn expr(&mut self, expr: &Expr) -> Result<Value, EvalError> {
         match expr {
             Expr::IntLit(value, IntWidth::I32, _) => Ok(Value::I32(*value as i32)),
@@ -348,6 +396,14 @@ impl EvalState<'_> {
                 }
                 Ok(Value::Struct(name.clone(), values))
             }
+            Expr::Variant(name, index, args, _) => {
+                let payload = args
+                    .iter()
+                    .map(|arg| self.expr(arg))
+                    .collect::<Result<_, _>>()?;
+                Ok(Value::Enum(name.clone(), *index, payload))
+            }
+            Expr::Match(value, arms, _) => self.match_expr(value, arms),
             Expr::Field(base, field, _) => match self.expr(base)? {
                 Value::Struct(_, mut fields) => fields
                     .remove(field)
