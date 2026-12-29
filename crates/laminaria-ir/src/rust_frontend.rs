@@ -252,7 +252,8 @@ fn lower(
     })?;
     let configuration = RustConfiguration::for_target(std::env::consts::OS);
     let dependencies = BTreeMap::new();
-    let mut preprocess = preprocess::Preprocessor::new(&configuration, &[], &dependencies);
+    let mut preprocess =
+        preprocess::Preprocessor::new(&configuration, std::env::consts::OS, &[], &dependencies);
     preprocess.select_functions(requested);
     let source = SourceTree::flat(source_file, file, &mut preprocess).map_err(diagnostics)?;
     lower_file(

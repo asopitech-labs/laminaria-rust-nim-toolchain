@@ -1,7 +1,7 @@
 //! Shared parsing for the foreign-discovery and owned Rust cfg predicates.
 //!
 //! Discovery evaluates its caller's identifiers and features. The owned
-//! frontend additionally checks an explicit vocabulary and target OS.
+//! frontend and manifest resolver share an explicit target vocabulary.
 
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
@@ -79,9 +79,19 @@ pub struct CfgContext {
 }
 
 impl CfgPredicate {
+    /// Parse the condition inside a manifest's `cfg(...)` target selector.
+    pub fn parse(input: &str) -> syn::Result<Self> {
+        syn::parse_str(input)
+    }
+
     /// Evaluate the owned Rust frontend's declared vocabulary. Validate every
     /// operand, including operands whose truth value cannot affect the result.
-    pub(crate) fn evaluate_rust(&self, ctx: &CfgContext, os: &str) -> Result<bool, String> {
+    pub(crate) fn evaluate_rust(
+        &self,
+        ctx: &CfgContext,
+        target: &RustTarget,
+        manifest: bool,
+    ) -> Result<bool, String> {
         match self {
             Self::Ident(name) if matches!(name.as_str(), "unix" | "windows" | "test") => {
                 Ok(ctx.true_idents.contains(name))
@@ -89,12 +99,20 @@ impl CfgPredicate {
             Self::KeyValue(key, value) if key == "feature" => {
                 Ok(ctx.active_features.contains(value))
             }
-            Self::KeyValue(key, value) if key == "target_os" => Ok(value == os),
+            Self::KeyValue(key, value) if key == "target_os" => Ok(value == &target.os),
+            Self::KeyValue(key, value) if key == "target_arch" => Ok(value == &target.arch),
+            Self::KeyValue(key, value) if key == "target_endian" => Ok(value == target.endian),
+            Self::KeyValue(key, value) if key == "target_pointer_width" => {
+                Ok(value == target.pointer_width)
+            }
+            Self::KeyValue(key, value) if key == "target_family" => Ok(value == target.family),
+            Self::KeyValue(key, value) if key == "target_env" => Ok(value == target.environment),
+            Self::KeyValue(key, value) if key == "target_vendor" => Ok(value == target.vendor),
             Self::All(items) | Self::Any(items) => {
                 let all = matches!(self, Self::All(_));
                 let mut result = all;
                 for item in items {
-                    let value = item.evaluate_rust(ctx, os)?;
+                    let value = item.evaluate_rust(ctx, target, manifest)?;
                     result = if all {
                         result && value
                     } else {
@@ -103,7 +121,10 @@ impl CfgPredicate {
                 }
                 Ok(result)
             }
-            Self::Not(item) => Ok(!item.evaluate_rust(ctx, os)?),
+            Self::Not(item) => Ok(!item.evaluate_rust(ctx, target, manifest)?),
+            // Manifest selectors test the host's declared cfg set. Custom
+            // cfgs that were never supplied have no activation there.
+            _ if manifest => Ok(false),
             Self::Ident(key) | Self::KeyValue(key, _) => {
                 Err(format!("unsupported cfg predicate '{key}'"))
             }
@@ -120,6 +141,126 @@ impl CfgPredicate {
             CfgPredicate::Any(items) => items.iter().any(|p| p.evaluate(ctx)),
             CfgPredicate::Not(inner) => !inner.evaluate(ctx),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RustTarget {
+    pub os: String,
+    pub arch: String,
+    pub endian: &'static str,
+    pub pointer_width: &'static str,
+    pub family: &'static str,
+    environment: &'static str,
+    vendor: &'static str,
+}
+
+impl RustTarget {
+    pub fn host() -> Self {
+        Self {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            endian: if cfg!(target_endian = "little") {
+                "little"
+            } else {
+                "big"
+            },
+            pointer_width: if cfg!(target_pointer_width = "64") {
+                "64"
+            } else {
+                "32"
+            },
+            family: std::env::consts::FAMILY,
+            environment: if cfg!(target_env = "gnu") {
+                "gnu"
+            } else if cfg!(target_env = "musl") {
+                "musl"
+            } else if cfg!(target_env = "msvc") {
+                "msvc"
+            } else {
+                ""
+            },
+            vendor: if cfg!(target_vendor = "apple") {
+                "apple"
+            } else if cfg!(target_vendor = "pc") {
+                "pc"
+            } else {
+                "unknown"
+            },
+        }
+    }
+
+    pub fn set_os(&mut self, os: &str) {
+        self.os = os.into();
+        self.family = match os {
+            host if host == std::env::consts::OS => std::env::consts::FAMILY,
+            "linux" | "macos" | "freebsd" => "unix",
+            "windows" => "windows",
+            _ if self.arch.starts_with("wasm") => "wasm",
+            _ => "",
+        };
+    }
+
+    pub fn for_target(target: &str) -> Self {
+        let mut result = Self::host();
+        let first = target.split('-').next().unwrap_or_default();
+        let arch = match first {
+            "i386" | "i586" | "i686" => "x86",
+            "aarch64_be" => "aarch64",
+            "powerpc64le" => "powerpc64",
+            arch if arch.starts_with("arm") || arch.starts_with("thumb") => "arm",
+            arch if target.contains('-') => arch,
+            _ => std::env::consts::ARCH,
+        };
+        let os = target
+            .split('-')
+            .find(|part| {
+                matches!(
+                    *part,
+                    "linux" | "windows" | "darwin" | "macos" | "freebsd" | "wasi"
+                )
+            })
+            .unwrap_or(if arch.starts_with("wasm") {
+                "unknown"
+            } else {
+                std::env::consts::OS
+            });
+        let os = if os == "darwin" { "macos" } else { os };
+        if arch != result.arch || matches!(first, "aarch64_be" | "powerpc64le" | "powerpc64") {
+            result.endian = match first {
+                "aarch64_be" | "powerpc" | "powerpc64" | "s390x" => "big",
+                _ => "little",
+            };
+            result.pointer_width = if arch.contains("64") || arch == "s390x" {
+                "64"
+            } else {
+                "32"
+            };
+        }
+        result.arch = arch.into();
+        result.set_os(os);
+        if result.os != std::env::consts::OS {
+            result.environment = "";
+            result.vendor = if result.os == "macos" {
+                "apple"
+            } else {
+                "unknown"
+            };
+        }
+        for part in target.split('-').skip(1) {
+            match part {
+                "apple" => result.vendor = "apple",
+                "pc" => result.vendor = "pc",
+                "uwp" => result.vendor = "uwp",
+                "gnu" => result.environment = "gnu",
+                "musl" => result.environment = "musl",
+                "msvc" => result.environment = "msvc",
+                "p1" => result.environment = "p1",
+                "p2" => result.environment = "p2",
+                _ => {}
+            }
+        }
+        result
     }
 }
 

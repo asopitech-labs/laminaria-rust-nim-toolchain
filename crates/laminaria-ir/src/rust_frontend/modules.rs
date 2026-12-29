@@ -191,6 +191,7 @@ impl SourceTree {
         mut file: syn::File,
         preprocess: &mut Preprocessor,
     ) -> Result<Self, Vec<LoweringError>> {
+        preprocess.set_source_path(path);
         file.items = if preprocess.configured(&mut file.attrs) {
             preprocess.items(file.items)
         } else {
@@ -215,28 +216,24 @@ impl SourceTree {
         entry_point: bool,
         preprocess: &mut Preprocessor,
     ) -> Result<Self, Vec<LoweringError>> {
-        let mut scopes = ModuleScopes {
+        let scopes = ModuleScopes {
             dependencies: dependencies
                 .iter()
                 .map(|(alias, id)| ((*alias).into(), (*id).into()))
                 .collect(),
             ..ModuleScopes::default()
         };
-        let mut files = Vec::new();
-        read_module(
-            String::new(),
-            path,
-            path.parent().unwrap_or_else(|| Path::new(".")),
-            read_file(path)?,
-            &mut files,
-            &mut scopes,
-            preprocess,
-        )?;
+        let mut reader = ModuleReader {
+            files: Vec::new(),
+            scopes,
+            ancestors: BTreeSet::new(),
+        };
+        reader.read(String::new(), path, source_directory(path), preprocess)?;
         preprocess.take_errors()?;
         Ok(Self {
             root: path.to_owned(),
-            files,
-            scopes: Some(Arc::new(scopes)),
+            files: reader.files,
+            scopes: Some(Arc::new(reader.scopes)),
             entry_point,
         })
     }
@@ -255,126 +252,211 @@ fn module_error(path: &Path, detail: String, span: Span) -> Vec<LoweringError> {
     }]
 }
 
-fn read_module(
-    name: String,
-    path: &Path,
-    directory: &Path,
-    mut file: syn::File,
-    files: &mut Vec<SourceModule>,
-    scopes: &mut ModuleScopes,
-    preprocess: &mut Preprocessor,
-) -> Result<(), Vec<LoweringError>> {
-    if !preprocess.configured(&mut file.attrs) {
-        file.items.clear();
-    }
-    let mut errors = Vec::new();
-    reject_unsupported_attrs(&file.attrs, &mut errors);
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-    for raw in std::mem::take(&mut file.items) {
-        let items = preprocess.item(raw);
-        preprocess.take_errors()?;
-        for item in items {
-            let declaration = match &item {
-                Item::Mod(item) => Some((&item.ident, &item.vis)),
-                Item::Fn(item) => Some((&item.sig.ident, &item.vis)),
-                Item::Struct(item) => Some((&item.ident, &item.vis)),
-                Item::Enum(item) => Some((&item.ident, &item.vis)),
-                Item::Trait(item) => Some((&item.ident, &item.vis)),
-                Item::Const(item) => Some((&item.ident, &item.vis)),
-                Item::Static(item) => Some((&item.ident, &item.vis)),
-                Item::Type(item) => Some((&item.ident, &item.vis)),
-                _ => None,
-            };
-            if let Some((ident, visibility)) = declaration {
-                let id = qualify(&name, &ident.to_string());
-                if scopes
-                    .access
-                    .insert(id.clone(), access(visibility, &name)?)
-                    .is_some()
-                {
-                    return Err(vec![unsupported_shape(
-                        format!("duplicate declaration '{id}'"),
-                        ident.span(),
-                    )]);
-                }
-            }
-            let Item::Mod(item) = item else {
-                file.items.push(item);
-                continue;
-            };
-            reject_unsupported_attrs(&item.attrs, &mut errors);
-            if !errors.is_empty() {
-                return Err(errors);
-            }
-            let child = item.ident.to_string();
-            let module = qualify(&name, &child);
-            scopes.modules.insert(module.clone());
-            let child_directory = directory.join(child.strip_prefix("r#").unwrap_or(&child));
-            let scope = preprocess.save_scope();
-            if let Some((_, items)) = item.content {
-                read_module(
-                    module,
-                    path,
-                    &child_directory,
-                    syn::File {
-                        shebang: None,
-                        attrs: item.attrs,
-                        items,
-                    },
-                    files,
-                    scopes,
-                    preprocess,
-                )?;
-            } else {
-                let sibling = child_directory.with_extension("rs");
-                let nested = child_directory.join("mod.rs");
-                let child_path = match (file_exists(&sibling)?, file_exists(&nested)?) {
-                    (true, false) => sibling,
-                    (false, true) => nested,
-                    (true, true) => {
-                        return Err(module_error(
-                            path,
-                            format!(
-                                "ambiguous module '{module}' at {} and {}",
-                                sibling.display(),
-                                nested.display()
-                            ),
-                            item.span(),
-                        ));
-                    }
-                    (false, false) => {
-                        return Err(module_error(
-                            path,
-                            format!(
-                                "missing module '{module}' at {} or {}",
-                                sibling.display(),
-                                nested.display()
-                            ),
-                            item.span(),
-                        ));
-                    }
-                };
-                read_module(
-                    module,
-                    &child_path,
-                    &child_directory,
-                    read_file(&child_path)?,
-                    files,
-                    scopes,
-                    preprocess,
-                )?;
-            }
-            preprocess.restore_scope(scope);
+fn source_directory(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("."))
+}
+
+fn module_path(
+    item: &mut syn::ItemMod,
+    declaring_file: &Path,
+) -> Result<Option<PathBuf>, Vec<LoweringError>> {
+    let mut result = None;
+    for attr in item
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("path"))
+    {
+        let invalid = || {
+            module_error(
+                declaring_file,
+                format!(
+                    "invalid #[path] for module '{}': expected one non-empty string",
+                    item.ident
+                ),
+                attr.span(),
+            )
+        };
+        let syn::Meta::NameValue(pair) = &attr.meta else {
+            return Err(invalid());
+        };
+        let SynExpr::Lit(syn::ExprLit {
+            lit: Lit::Str(value),
+            ..
+        }) = &pair.value
+        else {
+            return Err(invalid());
+        };
+        let value = value.value();
+        if value.is_empty() || value.contains('\0') || result.is_some() {
+            return Err(invalid());
         }
+        result = Some(PathBuf::from(value));
     }
-    files.push(SourceModule {
-        name,
-        path: path.to_owned(),
-        file,
-    });
-    Ok(())
+    item.attrs.retain(|attr| !attr.path().is_ident("path"));
+    Ok(result)
+}
+
+struct ModuleReader {
+    files: Vec<SourceModule>,
+    scopes: ModuleScopes,
+    ancestors: BTreeSet<PathBuf>,
+}
+
+impl ModuleReader {
+    fn read(
+        &mut self,
+        name: String,
+        path: &Path,
+        directory: &Path,
+        preprocess: &mut Preprocessor,
+    ) -> Result<(), Vec<LoweringError>> {
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| module_error(path, error.to_string(), Span::call_site()))?;
+        if !self.ancestors.insert(canonical.clone()) {
+            return Err(module_error(
+                path,
+                "recursive module file".into(),
+                Span::call_site(),
+            ));
+        }
+        preprocess.set_source_path(path);
+        self.read_module(
+            name,
+            path,
+            directory,
+            source_directory(path),
+            read_file(path)?,
+            preprocess,
+        )?;
+        self.ancestors.remove(&canonical);
+        Ok(())
+    }
+
+    fn read_module(
+        &mut self,
+        name: String,
+        path: &Path,
+        directory: &Path,
+        attribute_directory: &Path,
+        mut file: syn::File,
+        preprocess: &mut Preprocessor,
+    ) -> Result<(), Vec<LoweringError>> {
+        if !preprocess.configured(&mut file.attrs) {
+            file.items.clear();
+        }
+        let mut errors = Vec::new();
+        reject_unsupported_attrs(&file.attrs, &mut errors);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        for raw in std::mem::take(&mut file.items) {
+            let items = preprocess.item(raw);
+            preprocess.take_errors()?;
+            for item in items {
+                let declaration = match &item {
+                    Item::Mod(item) => Some((&item.ident, &item.vis)),
+                    Item::Fn(item) => Some((&item.sig.ident, &item.vis)),
+                    Item::Struct(item) => Some((&item.ident, &item.vis)),
+                    Item::Enum(item) => Some((&item.ident, &item.vis)),
+                    Item::Trait(item) => Some((&item.ident, &item.vis)),
+                    Item::Const(item) => Some((&item.ident, &item.vis)),
+                    Item::Static(item) => Some((&item.ident, &item.vis)),
+                    Item::Type(item) => Some((&item.ident, &item.vis)),
+                    _ => None,
+                };
+                if let Some((ident, visibility)) = declaration {
+                    let id = qualify(&name, &ident.to_string());
+                    if self
+                        .scopes
+                        .access
+                        .insert(id.clone(), access(visibility, &name)?)
+                        .is_some()
+                    {
+                        return Err(vec![unsupported_shape(
+                            format!("duplicate declaration '{id}'"),
+                            ident.span(),
+                        )]);
+                    }
+                }
+                let Item::Mod(mut item) = item else {
+                    file.items.push(item);
+                    continue;
+                };
+                let custom_path = module_path(&mut item, path)?
+                    .map(|relative| attribute_directory.join(relative));
+                reject_unsupported_attrs(&item.attrs, &mut errors);
+                if !errors.is_empty() {
+                    return Err(errors);
+                }
+                let child = item.ident.to_string();
+                let module = qualify(&name, &child);
+                self.scopes.modules.insert(module.clone());
+                let child_directory = directory.join(child.strip_prefix("r#").unwrap_or(&child));
+                let scope = preprocess.save_scope();
+                if let Some((_, items)) = item.content {
+                    let child_directory = custom_path.unwrap_or(child_directory);
+                    self.read_module(
+                        module,
+                        path,
+                        &child_directory,
+                        &child_directory,
+                        syn::File {
+                            shebang: None,
+                            attrs: item.attrs,
+                            items,
+                        },
+                        preprocess,
+                    )?;
+                } else if let Some(custom_path) = custom_path {
+                    self.read(
+                        module,
+                        &custom_path,
+                        source_directory(&custom_path),
+                        preprocess,
+                    )?;
+                } else {
+                    let sibling = child_directory.with_extension("rs");
+                    let nested = child_directory.join("mod.rs");
+                    let child_path = match (file_exists(&sibling)?, file_exists(&nested)?) {
+                        (true, false) => sibling,
+                        (false, true) => nested,
+                        (true, true) => {
+                            return Err(module_error(
+                                path,
+                                format!(
+                                    "ambiguous module '{module}' at {} and {}",
+                                    sibling.display(),
+                                    nested.display()
+                                ),
+                                item.span(),
+                            ));
+                        }
+                        (false, false) => {
+                            return Err(module_error(
+                                path,
+                                format!(
+                                    "missing module '{module}' at {} or {}",
+                                    sibling.display(),
+                                    nested.display()
+                                ),
+                                item.span(),
+                            ));
+                        }
+                    };
+                    self.read(module, &child_path, &child_directory, preprocess)?;
+                }
+                preprocess.restore_scope(scope);
+                preprocess.set_source_path(path);
+            }
+        }
+        self.files.push(SourceModule {
+            name,
+            path: path.to_owned(),
+            file,
+        });
+        Ok(())
+    }
 }
 
 fn file_exists(path: &Path) -> Result<bool, Vec<LoweringError>> {
@@ -408,21 +490,52 @@ pub(super) fn access(
     match visibility {
         syn::Visibility::Public(_) => Ok(Access::Public),
         syn::Visibility::Inherited => Ok(Access::Within(module.into())),
-        syn::Visibility::Restricted(restriction) if restriction.path.is_ident("crate") => {
-            Ok(Access::Within(String::new()))
+        syn::Visibility::Restricted(restriction) => {
+            let invalid = || {
+                vec![unsupported_shape(
+                "restricted visibility must name an ancestor module using crate, self, or super",
+                visibility.span(),
+            )]
+            };
+            if restriction.path.leading_colon.is_some()
+                || restriction
+                    .path
+                    .segments
+                    .iter()
+                    .any(|part| !part.arguments.is_empty())
+            {
+                return Err(invalid());
+            }
+            let mut segments = restriction
+                .path
+                .segments
+                .iter()
+                .map(|part| part.ident.to_string())
+                .peekable();
+            let mut scope = match segments.next().as_deref() {
+                Some("crate") => "",
+                Some("self") => module,
+                Some("super") if !module.is_empty() => {
+                    let mut scope = parent(module);
+                    while segments.next_if(|part| part == "super").is_some() {
+                        if scope.is_empty() {
+                            return Err(invalid());
+                        }
+                        scope = parent(scope);
+                    }
+                    scope
+                }
+                _ => return Err(invalid()),
+            }
+            .to_owned();
+            for segment in segments {
+                scope = qualify(&scope, &segment);
+            }
+            if !within(module, &scope) {
+                return Err(invalid());
+            }
+            Ok(Access::Within(scope))
         }
-        syn::Visibility::Restricted(restriction) if restriction.path.is_ident("self") => {
-            Ok(Access::Within(module.into()))
-        }
-        syn::Visibility::Restricted(restriction)
-            if restriction.path.is_ident("super") && !module.is_empty() =>
-        {
-            Ok(Access::Within(parent(module).into()))
-        }
-        _ => Err(vec![unsupported(
-            "restricted visibility",
-            visibility.span(),
-        )]),
     }
 }
 

@@ -14,7 +14,7 @@ mod projection;
 #[cfg(target_os = "linux")]
 mod workspace;
 #[cfg(target_os = "linux")]
-pub use workspace::RustWorkspaceFeatures;
+pub use workspace::{inspect_rust_workspace, RustWorkspaceCrate, RustWorkspaceFeatures};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -881,9 +881,11 @@ pub enum LlvmSourceLanguage {
 #[serde(untagged)]
 enum LlvmBody {
     Owned {
-        owned_ir: LoweredModule,
+        owned_ir: Box<LoweredModule>,
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         features: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        included_files: BTreeMap<PathBuf, [u8; 32]>,
     },
     Source(Box<LlvmSource>),
 }
@@ -896,11 +898,12 @@ fn encode_graph_module(module: RustGraphModule, features: BTreeSet<String>) -> i
     let exports = module.program.functions.keys().cloned().collect();
     Ok(serde_json::to_vec(&LlvmBody::Owned {
         features,
-        owned_ir: LoweredModule {
+        included_files: module.included_files,
+        owned_ir: Box::new(LoweredModule {
             program: module.program,
             exports,
             imports: module.imports,
-        },
+        }),
     })?)
 }
 
@@ -946,7 +949,27 @@ impl LlvmHandoff<LlvmIrBackend> {
         features: &RustWorkspaceFeatures,
         source_roots: &[PathBuf],
     ) -> io::Result<BuildResult> {
-        let crates = workspace::load(manifest, binary, features, source_roots)?;
+        let crates = inspect_rust_workspace(manifest, binary, features, source_roots)?;
+        for unit in &crates {
+            if unit.proc_macro || unit.build_script.is_some() {
+                let detail = if unit.proc_macro {
+                    "proc-macro target is unsupported".into()
+                } else {
+                    format!(
+                        "build.rs execution is unsupported ({})",
+                        unit.build_script.as_ref().unwrap().display()
+                    )
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "{}: crate '{}': {detail}",
+                        unit.manifest.display(),
+                        unit.name
+                    ),
+                ));
+            }
+        }
         let aliases = crates
             .iter()
             .map(|unit| {
@@ -960,6 +983,8 @@ impl LlvmHandoff<LlvmIrBackend> {
             .iter()
             .zip(&aliases)
             .map(|(unit, dependencies)| {
+                let mut configuration = RustConfiguration::host();
+                configuration.features.clone_from(&unit.features);
                 (
                     RustCrateSource {
                         name: &unit.name,
@@ -967,10 +992,7 @@ impl LlvmHandoff<LlvmIrBackend> {
                         dependencies,
                         entry_point: unit.entry_point,
                     },
-                    RustConfiguration {
-                        features: unit.features.clone(),
-                        ..RustConfiguration::for_target("linux")
-                    },
+                    configuration,
                 )
             })
             .collect::<Vec<_>>();
@@ -1175,7 +1197,7 @@ impl LlvmIrBackend {
                     }
                     checked_llvm_imports(&interface, &exports)?;
                 }
-                return Ok(owned_ir);
+                return Ok(*owned_ir);
             }
             LlvmBody::Source(source) => *source,
         };
@@ -1307,7 +1329,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"13";
+        const IR_OUTPUT_VERSION: &[u8] = b"14";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);

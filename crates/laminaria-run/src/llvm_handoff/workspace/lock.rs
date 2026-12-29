@@ -12,6 +12,7 @@ pub(super) struct LockedPackage {
     name: String,
     pub(super) version: String,
     source: Option<String>,
+    checksum: Option<String>,
     #[serde(default)]
     dependencies: Vec<String>,
 }
@@ -19,6 +20,33 @@ pub(super) struct LockedPackage {
 impl LockedPackage {
     pub(super) fn identity(&self) -> String {
         format!("{}@{}", self.name, self.version)
+    }
+
+    pub(super) fn verify_checksum(&self, directory: &Path) -> io::Result<()> {
+        let path = directory.join(".cargo-checksum.json");
+        let content = match fs::read(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        #[derive(Deserialize)]
+        struct LocalChecksum {
+            package: Option<String>,
+        }
+        let local: LocalChecksum =
+            serde_json::from_slice(&content).map_err(|error| invalid(&path, error))?;
+        if let Some(package) = local.package {
+            if self.checksum.as_deref() != Some(package.as_str()) {
+                return Err(invalid(
+                    &path,
+                    format!(
+                        "package checksum mismatch with Cargo.lock for '{}'",
+                        self.identity()
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -47,6 +75,20 @@ impl Lock {
                 ));
             }
             let unique: BTreeSet<_> = package.dependencies.iter().collect();
+            if package.checksum.as_ref().is_some_and(|checksum| {
+                checksum.len() != 64
+                    || !checksum
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            }) {
+                return Err(invalid(
+                    path,
+                    format!(
+                        "invalid SHA-256 checksum for '{}': expected 64 lowercase hex characters",
+                        package.identity()
+                    ),
+                ));
+            }
             if unique.len() != package.dependencies.len() {
                 return Err(invalid(
                     path,

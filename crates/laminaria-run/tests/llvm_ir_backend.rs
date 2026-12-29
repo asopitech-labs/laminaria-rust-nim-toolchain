@@ -4891,3 +4891,333 @@ fn llvm_ir_backend_step_25a_numeric_widths_and_bit_patterns() {
     assert_eq!(exit_code(&built.executable), interpreted);
     fixture.assert_calls(2, 1);
 }
+
+#[test]
+fn llvm_ir_backend_step_25b_optional_target_graph_and_body_only_relink() {
+    use laminaria_run::llvm_handoff::inspect_rust_workspace;
+
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_25b_optional_target_graph_and_body_only_relink",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let roots = [fixture.root.join("registry")];
+    let manifest = fixture.root.join("Cargo.toml");
+    let codec = roots[0].join("codec-0.1.0");
+    let checksum = "a4".repeat(32);
+    let lock = format!(
+        r#"
+version = 4
+[[package]]
+name = "engine"
+version = "0.1.0"
+dependencies = ["codec"]
+[[package]]
+name = "codec"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{checksum}"
+"#
+    );
+    let codec_manifest = r#"
+[package]
+name = "codec"
+version = "0.1.0"
+build = false
+[lib]
+name = "real-codec"
+path = "codec.rs"
+[features]
+default = []
+boost = []
+"#;
+    for (path, content) in [
+        ("Cargo.toml", r#"
+[workspace]
+members = ["app", "engine"]
+[workspace.dependencies]
+codec = { version = "0.1", default-features = false }
+"#),
+        ("Cargo.lock", &lock),
+        ("app/Cargo.toml", r#"
+[package]
+name = "app"
+[dependencies]
+engine = { path = "../engine" }
+relay = { path = "../relay", optional = true }
+[features]
+weak = ["engine/weak"]
+on = ["engine/on"]
+implicit = ["engine/extra"]
+via = ["dep:relay"]
+bad = ["engine/codec"]
+"#),
+        ("app/src/main.rs", "fn main() -> i32 { engine::score() }"),
+        ("engine/Cargo.toml", r#"
+[package]
+name = "engine"
+version = "0.1.0"
+[features]
+on = ["dep:codec"]
+weak = ["codec?/boost"]
+[target.'cfg(all(target_os = "linux", unix, not(windows), not(target_env = ""), target_endian = "little", target_pointer_width = "64"))'.dependencies]
+codec = { workspace = true, optional = true }
+base = { path = "../base", default_features = false }
+extra = { path = "../extra", optional = true }
+[target.'cfg(any(target_os = "windows", target_arch = "wasm32"))'.dependencies]
+missing = { path = "../missing" }
+[target.'cfg(any(tracing_unstable, getrandom_backend = "custom"))'.dependencies]
+custom = { path = "../custom" }
+"#),
+        ("engine/src/lib.rs", r#"
+pub fn score() -> i32 {
+    let n = base::score();
+    #[cfg(feature = "on")] let n = n + real_codec::score();
+    #[cfg(feature = "extra")] let n = n + extra::score();
+    n
+}
+"#),
+        ("relay/Cargo.toml", "[package]\nname = 'relay'\n[dependencies]\nengine = { path = '../engine', features = ['on'] }"),
+        ("relay/src/lib.rs", "pub fn marker() -> i32 { 0 }"),
+        ("base/Cargo.toml", "[package]\nname = 'base'\n[features]\ndefault = []"),
+        ("base/src/lib.rs", r#"
+#[cfg(not(feature = "default"))] pub fn score() -> i32 { 10 }
+"#),
+        ("extra/Cargo.toml", "[package]\nname = 'extra'"),
+        ("extra/src/lib.rs", "pub fn score() -> i32 { 3 }"),
+    ] {
+        write_workspace_file(&fixture.root, path, content);
+    }
+    write_workspace_file(&codec, "Cargo.toml", codec_manifest);
+    write_workspace_file(&codec, "build.rs", "must not execute");
+    write_workspace_file(
+        &codec,
+        ".cargo-checksum.json",
+        &format!(r#"{{"package":"{checksum}"}}"#),
+    );
+    let implementation = r#"
+#[cfg(all(feature = "boost", not(feature = "default")))] pub fn score() -> i32 { 5 }
+#[cfg(all(not(feature = "boost"), not(feature = "default")))] pub fn score() -> i32 { 1 }
+"#;
+    write_workspace_file(&codec, "codec.rs", implementation);
+    let features = |names: &[&str]| RustWorkspaceFeatures {
+        default_features: false,
+        features: names.iter().map(|name| (*name).into()).collect(),
+    };
+    let mut handoff = fixture.handoff();
+    let mut build = |names: &[&str]| {
+        handoff.build_rust_workspace_with_source_roots(&manifest, "app", &features(names), &roots)
+    };
+    for (names, expected, crates) in [
+        (&["weak"][..], 10, &["base", "engine", "app"][..]),
+        (
+            &["on"][..],
+            11,
+            &["base", "codec@0.1.0", "engine", "app"][..],
+        ),
+        (
+            &["implicit", "via", "weak"][..],
+            18,
+            &["base", "codec@0.1.0", "extra", "engine", "relay", "app"][..],
+        ),
+    ] {
+        let units = inspect_rust_workspace(&manifest, "app", &features(names), &roots).unwrap();
+        assert_eq!(
+            units
+                .iter()
+                .map(|unit| unit.name.as_str())
+                .collect::<Vec<_>>(),
+            crates
+        );
+        let built = build(names).unwrap();
+        assert_eq!(exit_code(&built.executable), expected);
+    }
+    assert!(build(&["bad"])
+        .unwrap_err()
+        .to_string()
+        .contains("unknown feature"));
+    let _ = fs::remove_file(fixture.root.join("calls"));
+    fs::write(
+        codec.join("codec.rs"),
+        implementation.replace("{ 5 }", "{ 7 }"),
+    )
+    .unwrap();
+    let rebuilt = build(&["implicit", "via", "weak"]).unwrap();
+    assert_eq!(
+        rebuilt.rebuilt,
+        [("codec@0.1.0".into(), DirtyReason::BodyOnly)]
+    );
+    assert_eq!(exit_code(&rebuilt.executable), 20);
+    fixture.assert_calls(1, 1);
+
+    let metadata = codec.join(".cargo-checksum.json");
+    fs::write(&metadata, format!(r#"{{"package":"{}"}}"#, "b0".repeat(32))).unwrap();
+    assert!(build(&["on"])
+        .unwrap_err()
+        .to_string()
+        .contains("package checksum mismatch"));
+    fs::remove_file(metadata).unwrap();
+    fs::write(
+        fixture.root.join("Cargo.lock"),
+        lock.replace(&checksum, &checksum.to_uppercase()),
+    )
+    .unwrap();
+    assert!(build(&["on"])
+        .unwrap_err()
+        .to_string()
+        .contains("invalid SHA-256 checksum"));
+    fs::write(fixture.root.join("Cargo.lock"), lock).unwrap();
+
+    for (contents, diagnostic, script) in [
+        (
+            codec_manifest.replace("[lib]", "[lib]\nproc-macro = true"),
+            "proc-macro target is unsupported",
+            None,
+        ),
+        (
+            codec_manifest.replace("build = false", ""),
+            "build.rs execution is unsupported",
+            Some("build.rs"),
+        ),
+        (
+            codec_manifest.replace("build = false", "build = 'scripts/gen.rs'"),
+            "build.rs execution is unsupported",
+            Some("scripts/gen.rs"),
+        ),
+    ] {
+        fs::write(codec.join("Cargo.toml"), contents).unwrap();
+        let units = inspect_rust_workspace(&manifest, "app", &features(&["on"]), &roots).unwrap();
+        let unit = units
+            .iter()
+            .find(|unit| unit.name == "codec@0.1.0")
+            .unwrap();
+        assert_eq!(unit.proc_macro, script.is_none());
+        assert_eq!(unit.build_script, script.map(|path| codec.join(path)));
+        let error = build(&["on"]).unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_step_25b_module_includes_and_restricted_visibility() {
+    use sha2::{Digest, Sha256};
+
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_25b_module_includes_and_restricted_visibility",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let library = r#"
+#[cfg(all(target_arch = "x86_64", target_endian = "little", target_pointer_width = "64", target_family = "unix", unix, not(windows)))]
+#[path = "parts/logic.rs"]
+pub mod api;
+#[cfg(windows)]
+#[path = "missing.rs"]
+mod unavailable;
+pub fn run() -> i32 { api::score() }
+"#;
+    let app = "fn main() -> i32 { engine::run() }";
+    let units = [("engine", &[][..], library), ("app", &["engine"][..], app)];
+    write_rust_workspace_fixture(&fixture, &units);
+    let root = fixture.root.join("engine/src");
+    write_workspace_file(
+        &root,
+        "parts/logic.rs",
+        r#"
+pub mod nested;
+pub fn score() -> i32 { nested::restricted() }
+"#,
+    );
+    let nested = r#"
+#[path = "detail/bytes.rs"]
+mod contents;
+const TEXT: &str = include_str!("label.txt");
+static BYTES: &[u8] = include_bytes!("data.bin");
+pub(in crate::api) fn restricted() -> i32 {
+    let tail = &BYTES[1..3];
+    tail[0] as i32 + tail.len() as i32 + TEXT.len() as i32
+        + contents::extra() + local() + include_str!("label.txt").len() as i32
+}
+pub(in self) fn local() -> i32 { 2 }
+"#;
+    write_workspace_file(&root, "parts/nested.rs", nested);
+    write_workspace_file(
+        &root,
+        "parts/detail/bytes.rs",
+        r#"
+pub(in super) fn extra() -> i32 { include_bytes!("../data.bin")[0] as i32 }
+"#,
+    );
+    write_workspace_file(&root, "parts/label.txt", "abc");
+    let data = root.join("parts/data.bin");
+    fs::write(&data, [9, 4, 255]).unwrap();
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let mut build = || handoff.build_rust_workspace(&manifest, "app");
+
+    let first = build().unwrap();
+    let graph = lower_workspace_fixture(&fixture, &units, &[]);
+    assert_eq!(graph.units[0].1.included_files.len(), 2);
+    assert_eq!(
+        graph.units[0].1.included_files[&data],
+        <[u8; 32]>::from(Sha256::digest([9, 4, 255]))
+    );
+    assert!(graph.units[1].1.included_files.is_empty());
+    assert_eq!(evaluate_lowered_workspace(graph).unwrap(), 23);
+    assert_eq!(exit_code(&first.executable), 23);
+    fixture.assert_calls(2, 1);
+
+    fs::write(&data, [9, 8, 255]).unwrap();
+    let changed = build().unwrap();
+    assert_eq!(changed.rebuilt, [("engine".into(), DirtyReason::BodyOnly)]);
+    assert!(changed.relinked);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 27);
+    assert_eq!(exit_code(&changed.executable), 27);
+    fixture.assert_calls(1, 1);
+
+    let library_path = root.join("lib.rs");
+    for (source, diagnostic) in [
+        (
+            library.replace("api::score()", "api::nested::restricted()"),
+            "private item",
+        ),
+        (
+            library.replace("parts/logic.rs", "parts/missing.rs"),
+            "parts/missing.rs",
+        ),
+        (
+            library.replace("\"parts/logic.rs\"", "42"),
+            "invalid #[path]",
+        ),
+    ] {
+        fs::write(&library_path, source).unwrap();
+        let error = build().unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+    fs::write(library_path, library).unwrap();
+    let app_path = fixture.root.join("app/src/main.rs");
+    fs::write(
+        &app_path,
+        "fn main() -> i32 { engine::api::nested::restricted() }",
+    )
+    .unwrap();
+    let error = build().unwrap_err();
+    assert!(error.to_string().contains("private item"), "{error}");
+    fixture.assert_calls(0, 0);
+    fs::write(app_path, app).unwrap();
+    fs::write(
+        root.join("parts/nested.rs"),
+        nested.replace("crate::api", "crate::other"),
+    )
+    .unwrap();
+    let error = build().unwrap_err();
+    assert!(
+        error.to_string().contains("must name an ancestor module"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+}

@@ -27,6 +27,8 @@ pub struct RustCrateSource<'a> {
 pub struct RustGraphModule {
     pub program: Program,
     pub imports: BTreeMap<String, FnSignature>,
+    /// Files read by compile-time includes in the owning source unit.
+    pub included_files: BTreeMap<std::path::PathBuf, [u8; 32]>,
 }
 
 pub struct LoweredRustGraph {
@@ -192,8 +194,12 @@ fn lower_graph<'a>(
                     .map_err(|error| vec![unsupported_shape(error, Span::call_site())])?;
             }
         }
-        let mut preprocess =
-            preprocess::Preprocessor::new(unit.configuration, &unit.aliases, &exported_macros);
+        let mut preprocess = preprocess::Preprocessor::new(
+            unit.configuration,
+            target,
+            &unit.aliases,
+            &exported_macros,
+        );
         let source = match unit.source {
             Some(text) => {
                 let file = syn::parse_file(text).map_err(|error| {
@@ -206,6 +212,7 @@ fn lower_graph<'a>(
             }
             None => SourceTree::read(unit.path, &unit.aliases, unit.entry_point, &mut preprocess)?,
         };
+        let included_files = preprocess.included_files();
         let macros = preprocess.exports;
         exported_macros.insert(name.to_owned(), macros);
         let (lowered, owner) = lower_file(
@@ -220,7 +227,8 @@ fn lower_graph<'a>(
         definition_scopes
             .borrow_mut()
             .insert(name.to_owned(), owner.names.clone());
-        let module = project_module(lowered.program, &owner.signatures)?;
+        let mut module = project_module(lowered.program, &owner.signatures)?;
+        module.included_files = included_files;
         positions.insert(name, modules.len());
         owners.insert(name, owner);
         modules.push((lowered.interface, module));
@@ -362,7 +370,11 @@ fn project_module(
     program.layouts = layouts;
     crate::validate::validate_module(&program, &imports)
         .map_err(|error| vec![unsupported_shape(error.to_string(), Span::call_site())])?;
-    Ok(RustGraphModule { program, imports })
+    Ok(RustGraphModule {
+        program,
+        imports,
+        included_files: BTreeMap::new(),
+    })
 }
 
 /// Canonical qualified names plus unqualified names of the current unit.

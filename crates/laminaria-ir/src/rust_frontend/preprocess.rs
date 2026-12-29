@@ -1,6 +1,8 @@
 use super::*;
-use crate::cfg_predicate::{combined_cfg_predicate, CfgContext};
+use crate::cfg_predicate::{combined_cfg_predicate, CfgContext, CfgPredicate, RustTarget};
 use macros::Definition;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 use syn::parse::Parser;
 use syn::visit_mut::{self, VisitMut};
 
@@ -15,20 +17,41 @@ pub struct RustConfiguration {
 
 impl RustConfiguration {
     pub fn for_target(target: &str) -> Self {
-        let target_os = target
-            .split('-')
-            .find(|part| matches!(*part, "linux" | "windows" | "darwin" | "macos" | "freebsd"))
-            .unwrap_or(std::env::consts::OS);
         Self {
-            target_os: if target_os == "darwin" {
-                "macos"
-            } else {
-                target_os
-            }
-            .into(),
+            target_os: RustTarget::for_target(target).os,
             features: BTreeSet::new(),
             test: false,
         }
+    }
+
+    pub fn host() -> Self {
+        Self::for_target(&format!(
+            "{}-{}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        ))
+    }
+
+    fn context(&self, target: &RustTarget) -> CfgContext {
+        let mut true_idents = BTreeSet::new();
+        if matches!(target.family, "unix" | "windows") {
+            true_idents.insert(target.family.into());
+        }
+        if self.test {
+            true_idents.insert("test".into());
+        }
+        CfgContext {
+            true_idents,
+            active_features: self.features.clone(),
+        }
+    }
+
+    /// Match a manifest target condition with the same predicates as source cfg.
+    pub fn matches_host_cfg(input: &str) -> Result<bool, String> {
+        let target = RustTarget::host();
+        CfgPredicate::parse(input)
+            .map_err(|error| error.to_string())?
+            .evaluate_rust(&Self::host().context(&target), &target, true)
     }
 }
 
@@ -41,7 +64,7 @@ pub(super) struct Scope {
 
 pub(super) struct Preprocessor<'a> {
     context: CfgContext,
-    os: &'a str,
+    target: RustTarget,
     aliases: &'a [(&'a str, &'a str)],
     dependencies: &'a BTreeMap<String, Exports>,
     pub exports: Exports,
@@ -49,33 +72,22 @@ pub(super) struct Preprocessor<'a> {
     scope: Scope,
     depth: usize,
     errors: Vec<LoweringError>,
+    source_path: PathBuf,
+    includes: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 impl<'a> Preprocessor<'a> {
     pub fn new(
-        configuration: &'a RustConfiguration,
+        configuration: &RustConfiguration,
+        target: &str,
         aliases: &'a [(&'a str, &'a str)],
         dependencies: &'a BTreeMap<String, Exports>,
     ) -> Self {
-        let mut true_idents = BTreeSet::new();
-        match configuration.target_os.as_str() {
-            "linux" | "macos" | "freebsd" => {
-                true_idents.insert("unix".into());
-            }
-            "windows" => {
-                true_idents.insert("windows".into());
-            }
-            _ => {}
-        }
-        if configuration.test {
-            true_idents.insert("test".into());
-        }
+        let mut target = RustTarget::for_target(target);
+        target.set_os(&configuration.target_os);
         Self {
-            context: CfgContext {
-                true_idents,
-                active_features: configuration.features.clone(),
-            },
-            os: &configuration.target_os,
+            context: configuration.context(&target),
+            target,
             aliases,
             dependencies,
             exports: Exports::new(),
@@ -83,7 +95,20 @@ impl<'a> Preprocessor<'a> {
             scope: Scope::default(),
             depth: 0,
             errors: Vec::new(),
+            source_path: PathBuf::new(),
+            includes: BTreeMap::new(),
         }
+    }
+
+    pub fn set_source_path(&mut self, path: &Path) {
+        self.source_path = path.to_owned();
+    }
+
+    pub fn included_files(&self) -> BTreeMap<PathBuf, [u8; 32]> {
+        self.includes
+            .iter()
+            .map(|(path, bytes)| (path.clone(), Sha256::digest(bytes).into()))
+            .collect()
     }
 
     pub fn select_functions(&mut self, selected: Option<&'a [&'a str]>) {
@@ -109,7 +134,7 @@ impl<'a> Preprocessor<'a> {
             let result = combined_cfg_predicate(std::slice::from_ref(attr)).and_then(|predicate| {
                 predicate
                     .unwrap()
-                    .evaluate_rust(&self.context, self.os)
+                    .evaluate_rust(&self.context, &self.target, false)
                     .map_err(|error| syn::Error::new(attr.span(), error))
             });
             match result {
@@ -317,7 +342,9 @@ impl<'a> Preprocessor<'a> {
                 SynStmt::Item(item) => {
                     result.extend(self.item(item).into_iter().map(SynStmt::Item))
                 }
-                SynStmt::Macro(mac) if self.builtin_format(&mac.mac) => {
+                SynStmt::Macro(mac)
+                    if self.builtin_format(&mac.mac) || self.builtin_include(&mac.mac) =>
+                {
                     let mut expr = SynExpr::Macro(syn::ExprMacro {
                         attrs: mac.attrs,
                         mac: mac.mac,
@@ -348,6 +375,49 @@ impl<'a> Preprocessor<'a> {
     fn builtin_format(&self, mac: &syn::Macro) -> bool {
         mac.path.is_ident("format") && self.lookup(&[mac.path.segments[0].ident.clone()]).is_none()
     }
+
+    fn builtin_include(&self, mac: &syn::Macro) -> bool {
+        (mac.path.is_ident("include_str") || mac.path.is_ident("include_bytes"))
+            && self.lookup(&[mac.path.segments[0].ident.clone()]).is_none()
+    }
+
+    fn include(&mut self, mac: &syn::Macro) -> syn::Result<Lit> {
+        let span = mac.span();
+        let name = &mac.path.segments[0].ident;
+        let args = syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())
+            .map_err(|_| syn::Error::new(span, format!("{name}! expects one literal file path")))?;
+        let arg = args
+            .first()
+            .filter(|_| args.len() == 1 && !args[0].value().is_empty())
+            .ok_or_else(|| {
+                syn::Error::new(span, format!("{name}! expects one literal file path"))
+            })?;
+        let path = self
+            .source_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(arg.value());
+        let error = |error: &dyn std::fmt::Display| {
+            syn::Error::new(
+                span,
+                format!("{name}! cannot read {}: {error}", path.display()),
+            )
+        };
+        let canonical = path.canonicalize().map_err(|cause| error(&cause))?;
+        let bytes = match self.includes.entry(canonical) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(std::fs::read(&path).map_err(|cause| error(&cause))?)
+            }
+        };
+        if name == "include_bytes" {
+            Ok(Lit::ByteStr(syn::LitByteStr::new(bytes, span)))
+        } else {
+            let value = std::str::from_utf8(bytes).map_err(|cause| error(&cause))?;
+            Ok(Lit::Str(syn::LitStr::new(value, span)))
+        }
+    }
 }
 
 impl VisitMut for Preprocessor<'_> {
@@ -366,6 +436,18 @@ impl VisitMut for Preprocessor<'_> {
             return;
         }
         if let SynExpr::Macro(mac) = expr {
+            if self.builtin_include(&mac.mac) {
+                match self.include(&mac.mac) {
+                    Ok(lit) => {
+                        *expr = SynExpr::Lit(syn::ExprLit {
+                            attrs: std::mem::take(&mut mac.attrs),
+                            lit,
+                        })
+                    }
+                    Err(error) => self.error(error),
+                }
+                return;
+            }
             if self.builtin_format(&mac.mac) {
                 match syn::punctuated::Punctuated::<SynExpr, syn::Token![,]>::parse_terminated
                     .parse2(mac.mac.tokens.clone())
