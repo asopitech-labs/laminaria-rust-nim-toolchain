@@ -1,115 +1,95 @@
-# alopexDB 全体を LAMINARIA 自身のパイプラインでビルドするための阻害要因と実装計画
+# alopexDB 全体を LAMINARIA の共有グラフで速く・小さくビルドするための LLVM 受け渡し設計と実装計画
 
-- 作成：2026-12-29（JST）。基準は main `49611c1`。読み取りのみで調査し、新しい計測はしていない。
-- 目的：LAMINARIA そのものを、実プロジェクト alopexDB 全体を実際に速く、生成ファイルのディスク容量を小さくビルドできるツールチェーンにする。計測はその結果を確かめる手段であり、目的ではない。
-- オーナーの訂正（2026-12-29 10:00・10:01 JST）：「LAMINARIA で alopexdb 全体をビルドして測れる状態ではない」「測るために作るんじゃない」。また、現行の委譲ベースラインのように rustc/LLVM へ呼び直すだけでは目的を満たさない。
-- 評価の基準：`cargo build` に勝つかではなく、alopexDB のビルドプロセス全体（依存解決・build script・rustc frontend・単相化/codegen・LLVM・リンク）を工程ごとに見て、全体の時間と生成ファイルのディスク容量がどれだけ縮むか。
-- 対象は Linux x86_64。macOS・Windows は研究段階のブロッカーにしない。
+- 改訂：2026-12-29（JST）。基準は main `a0525ae`。
+- 正本とする既存の全体設計（再発明せず本計画の土台にする）：
+  - **全体設計思想**：一つの型付き依存グラフ上での増分・同時解決（`docs/01-foundations/joint-symbol-schedule-layout-design_ja.md`、near-term program「one typed dependency graph with incremental joint resolution」）。
+  - **エンティティモデル（[#71](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/71)・[#82](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/82)）**：`docs/02-research-areas/compiler/laminaria-entity-model_ja.md` が確定した Rust 側 10 エンティティ（`Cgu` を意図的に除外）と **A0〜A12**、Nim 側 **N1〜N9**（[#76](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/76)）、foreign-native **F1〜F6**（[#71](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/71)・[#73](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/73)）。
+  - **全体ビルドフロー（[#74](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/74)）**：Rust A1〜A12・Nim N1〜N9・foreign-native F1〜F6 の完全並行と、唯一の収束点 **A12（リンク）**。
+  - **物理実行設計（[#83](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/83)・[#89](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/89)）**：A0・A1・N1 の同時着手、Nim planner サブプロセス + Rust 依存レディ実行器（`run_compiler_work_plan`）、意味解析済み IR 層（A6/A7）での状態保持と A9〜A10 のデマンド駆動化。
+- オーナーの方針訂正（2026-12-29 JST）：
+  1. **LLVM は使い続ける**：LLVM の最適化コード生成は十分に高速であり、即席の独自機械語生成で同等の実行性能は出ない（[#68](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/68) でも独自生成は LLVM 比 2.7〜3.0 倍遅い）。`a0525ae` 版の CP1「alopex-core の LLVM 工程を #68 の独自生成で置換する」方針は撤回する。中核の課題は **#71/#74/#83 の共有グラフから LLVM（A10）へどう渡すか** である。
+  2. **局所最適を廃し全体最適で進める**：工程ごとに測って最大ボトルネックを一つずつ潰す進め方は誤り（[#59](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/59)「局所最適は全体最適と矛盾する」）。全体設計は既に #71/#74/#83 にあり、問題は実装が局所最適へ流れていた点にある。
+  3. **合格条件は共有グラフ下での alopexDB 全体結果**：各コンポーネント単体を Cargo/rustc/LLVM/Nim と比較するのではなく、各チェックポイントの合格条件を **alopexDB 実プロジェクト全体のビルド時間（clean / incremental）と生成ファイルの総ディスク容量の同時改善** とする。計測は結果を確かめる手段であり、目的ではない。対象は Linux x86_64。
 
-## 1. 結論
+---
 
-現在の LAMINARIA は、alopexDB 全体を自分のパイプラインでビルドできない。`laminaria build` は Cargo を呼ぶ委譲であり、独自経路は小さな固定 fixture の範囲にとどまる。alopexDB の実コードに独自経路を当てた記録は #3 の適用境界だけで、`alopex-core` の `RowKeyRange::new` を要求した時点で `unsupported shape: requested function 'new' is not declared in this file` として止まっている（[`49611c1`](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/commit/49611c1)、`docs/03-work-items/design/issue-3-incremental-ir-evidence.md` CP4）。
+## 1. 既存の確定アーキテクチャ（#71 / #74 / #83）上での LLVM 受け渡し境界
 
-一方、LLVM IR を経由せずに機械語を出す方向は、すでに #68 で設計と実証がある。ただしその成果（設計文書、`experiments/unified-symbol-graph`、`experiments/rustc-driver-poc`）は main に入っておらず、`origin/codex/issue67-real-artifact-comparison` にだけある。通常の `fn main()` を独自に native 生成する経路も `origin/codex/product-persistent-ir` にだけあり、対象は AArch64 Darwin である。計画は、この二つを main に取り込んで Linux x86_64 の一本の経路にし、alopexDB の実クレートを単位に、ビルド工程と生成物を実際に減らす方向で広げる。
+`laminaria-entity-model_ja.md` は既に次を確定している。
 
-## 2. 既存記録にある alopexDB ビルド全体の工程（要約）
+- **中間表現の扱い**：Rust MIR / LLVM IR という既存表現をそのまま使い、LAMINARIA 独自の別中間表現へ再変換しない。変わるのは「どの単位でキーを割り当て、どこに保持し、どのスケジュールで A10（LLVM）へ渡すか」という管理方法である。
+- **`Cgu` をエンティティから除外**：クレート単独の `Cgu` 分割は「rustc が先、Cargo が後付け」という歴史的経緯の化石であり、39 rlib 間で **3,304 個の重複シンボルコピー**（[#14](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/14)・[#52](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/52)）を生む構造的原因である。
+- **A7〜A12 の責務分離**：
+  - **A6（意味解析）**：`SourceUnit` → `SemanticFact`。公開署名・型レイアウト・`#[inline]`/ジェネリック MIR と非インライン本体を分離して保持し、本体のみの編集で下流 A6 を無効化しない（[#6](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/6)・[#87](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/87) `DirtyReason`）。
+  - **A7（単相化）**：`GenericDefinition` → **`InstantiationKey`**（5 要素：宣言識別子, 型引数, const generic 値, ABI/ターゲット, 有効 feature 集合、[#86](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/86)）。依存クローズ全体で一意な単一所有キーとし、クレート境界を跨ぐ重複を構造的に排除する。
+  - **A8（最適化判断）**：`InstantiationKey` → `OptimizationDecision`（インライン化・最適化レベル等）。
+  - **A9（コード生成準備）**：`InstantiationKey` + A0 ターゲットパラメータ（`rustflags` / `config` / `compile_kind`） → `LoweredModule`。**厳密に 1:1 の関数適用**とし、`Cgu` 相当の集約グルーピングをエンティティモデルへ再導入しない（#71 訂正済み）。
+  - **A10（LLVM 最適化・コード生成）**：`LoweredModule` → `NativeObject`。**並列実行のためのバッチ切り出し・LLVM ワーカースレッド配分（`1 LLVMContext = 1 thread`、`llvm-internals-observed_ja.md` §5.1）は、エンティティではなく A10 のスケジューリング上の実行都合として完全に分離する**。
+  - **A11（シンボル登録）**：`NativeObject` → `LinkSymbol`。`(識別子, リンケージ)` に対する冪等な一意登録（A7 と同型の重複排除保証）。A11〜A12 間でアドバイザリな型・ABI 突合を行う（#74）。
+  - **A12（リンク）**：Rust A1〜A11・Nim N1〜N9（alopex-sql の Nim パーサー連鎖）・foreign-native F1〜F6（`aws-lc-sys` 等の C 依存）が合流する **唯一の収束点**。`ld.lld` を既定とし（mold は [#66](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/66) で棄却）、入力オブジェクト順序はグラフから決定的に固定する（#59・[#69](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/69)）。
 
-以下は 2026-09 に issue へ記録された既存の計測で、再計測していない。実行ごとに環境と条件が違うため、異なる issue の総時間どうしは直接比べない。alopexDB の revision は、記録に書かれている範囲で `06cd9594`（2026-09-12）。
+---
 
-| 工程 | 既存記録 | 出典 |
+## 2. 既存実測の前提（再発見しない一次データ）
+
+| 観点 | 既存の実測値（alopexDB `06cd9594` 付近） | 出典 |
 |---|---|---|
-| 全体（clean、`cargo build -p alopex-cli`、dev、nightly、self-profile 付き） | 2 分 59 秒。WSL2、12 論理コア | [#51 コメント4](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/51#issuecomment-5664637994) |
-| 全体の並列度とクリティカルパス（`cargo build -p alopex-cli --timings`） | wall 215.4 秒、CPU 合計 1,157.3 秒、平均並列度 5.37。pipelining を織り込んだ理論クリティカルパス 156.6 秒は、`alopex-cli` 完了 181.9 秒の 86.1%。順序だけで縮む余地は約 25.3 秒（14%） | [#59 本文](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/59)、[#59 コメント1](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/59#issuecomment-5672988585) |
-| build script・C 依存 | `aws-lc-sys` のビルド 45.73 秒（#59 全体への位置付けとして記載）。`bcm.c` 単体 12.30 秒。feature 削減の仮説は棄却 | [#64 コメント1](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/64#issuecomment-5678380122)、[#64 コメント2](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/64#issuecomment-5678492594) |
-| frontend（下流が着手できるまでの区間） | 自社クレートの多くは総時間の 26〜31%。`alopex-sql` は 30.11/49.1 秒（61.3%）、`alopex-cli` は 17.07/24.1 秒（70.9%）。frontend の 80% 以上は `typeck_root` と `mir_borrowck`。保存時の事前計算で縮む理論クリティカルパスは 16.58 秒（10.8%） | [#58 本文](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/58)、[#60 コメント1](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/60#issuecomment-5673233010) |
-| codegen・LLVM | `alopex-core`（codegen-units=1）28.246 秒中 `LLVM_passes` 21.206 秒（75.1%）。`alopex-cli` main（既定）6.250 秒中 `codegen_to_LLVM_IR` 3.912 秒、`LLVM_passes` 3.563 秒、`run_linker` 0.937 秒。`alopex-sql` CPU 50.895 秒中 `LLVM_module_codegen_emit_obj` 12.26 秒、`LLVM_passes` 6.53 秒、`codegen_module` 5.92 秒、`typeck_root` 3.86 秒、`mir_borrowck` 1.70 秒 | [#14 コメント1](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/14#issuecomment-5706183589)、#51 コメント4 |
-| クレート間の重複 | 39 rlib で余分なシンボルのコピー 3,304 個（単相化 2,893、インライン化 411）。時間換算は下限で約 0.65 秒（`alopex-core` 1 クレートからの外挿） | [#52 コメント3](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/52#issuecomment-5706738506) |
-| リンク | 既定 lld 122.78 秒、mold 124.71 秒で改善なし | [#66](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/66) |
-| 増分（本体のみの編集） | `alopex-core::RowKeyRange::new` の本体だけを等価に変えると、`alopex-core` と下流の `alopex-sql` が再コンパイルされ 5.03 秒。no-op は 0.19〜0.41 秒。原因はクレート全体を 1 個に潰す `crate_hash` | [#6 コメント2](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/6#issuecomment-5665223891) |
+| 全体クリティカルパス（`alopex-cli`） | wall 215.4 秒、CPU 1,157.3 秒、平均並列度 5.37（12 論理コア）。pipelining 込み理論クリティカルパス 156.6 秒（完了 181.9 秒の 86.1%）。末尾直列連鎖は `aws-lc-sys` → `rustls` → `tokio-rustls` → `hyper-rustls` → `reqwest` → `object_store` → `alopex-*` | [#59](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/59) |
+| A10（LLVM / codegen） | `alopex-core`（CGU=1）28.246 秒中 `LLVM_passes` 21.206 秒（75.1%）。`alopex-cli` 6.250 秒中 `codegen_to_LLVM_IR` 3.912 秒・`LLVM_passes` 3.563 秒・`run_linker` 0.937 秒。`alopex-sql` CPU 50.895 秒中 `LLVM_module_codegen_emit_obj` 12.26 秒・`LLVM_passes` 6.53 秒・`codegen_module` 5.92 秒 | [#14](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/14)、[#51](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/51) |
+| A6（frontend） | 自社クレートの多くは総時間の 26〜31%。`alopex-sql` 61.3%、`alopex-cli` 70.9%。80% 以上が `typeck_root` と `mir_borrowck` | [#58](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/58)、[#60](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/60) |
+| A7 重複（クレート横断） | 39 rlib で全定義シンボル 23,653（ユニーク 20,349）、余分なコピー **3,304 個**（単相化 2,893、インライン 411）。`alopex-core` 単相化アイテムの 69% が `core/alloc/std` 由来 | [#14](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/14)、[#52](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/52) |
+| 増分（本体のみ編集） | `alopex-core::RowKeyRange::new` 本体変更で `alopex-core` + `alopex-sql` 再コンパイル **5.03 秒**（no-op 0.19〜0.41 秒）。原因はスカラー `crate_hash` | [#6](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/6) |
+| 保持ディスク容量 | `target/debug/alopex` 514 MB（[#62](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/62)）、`alopex-core` rlib 47.8 MB / rmeta 6.20 MB（MIR 30.1%）、`alopex-sql` rmeta 12.18 MB（ゼロバイト 38.2%、MIR 43.8%、[#54](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/54)）、`alopex-sql` 増分 `dep_graph` 94.2 MB + `query_cache` 68.7 MB = 162.9 MB（#51） | 各 issue |
+| 棄却済みの局所施策 | mold 差し替え（[#66](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/66)）、`alopex-sql` 単独 CGU 調整（[#51](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/51)）、`aws-lc-sys` feature 削減（[#64](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/64)）、小規模 fixture での cross-layer feedback（[#94](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/94)） | 各 issue |
 
-ディスク容量の既存記録：
+**欠落している一次データ（CP1 で同一リビジョン `/home/roomtv/works/alopex-db/alopex` にて最小限に補完）**：
+1. `target/` 全体の総容量と区分内訳（`deps/*.rlib`、`.rmeta`、`incremental/`、`build/`、debuginfo、最終バイナリ）。
+2. `RowKeyRange::new` 本体変更時の共有グラフ全体での時間・ディスク書き込み内訳。
 
-| 区分 | 既存記録 | 出典 |
-|---|---|---|
-| 最終バイナリ | `target/debug/alopex` 513,711,880 bytes（約 514 MB） | [#62 本文](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/62) |
-| rlib / rmeta | `alopex_core` の rlib 47.8 MB、rmeta 6,202,456 bytes（MIR 30.1%）。`alopex_sql` の rmeta 12,179,264 bytes のうち 38.2%（約 4.65 MB）がゼロバイト、`mir` セクションが 43.8% | [#14 コメント4](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/14#issuecomment-5706355669)、[#54 本文](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/54) |
-| 増分キャッシュ | `alopex-sql` の `dep_graph` 94,228,182 bytes、`query_cache` 68,663,648 bytes、linked artifact 139,193,110 bytes | #51 コメント4 |
-| `target/` 全体 | alopexDB の `target/` 全体と区分ごとの内訳は、確認した issue には記録がない（欠落）。`cargo check` 3.2 GB / `cargo build` 3.5 GB は LAMINARIA 自身のビルドの値で、alopexDB の値ではない（[#83](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/83)） | — |
+---
 
-ログの所在：`cargo --timings` の一次データと self-profile（396 クレート、合計 12 GB）は issue コメントに集計値として残っている。2026-12-29 に hayabusa-dbook の `/home/roomtv/works` と `/tmp` を探したが、`cargo-timings` ディレクトリ、`cargo-timing*.html`、`*.mm_profdata` は見つからなかった。hayabusa-dbook の `/home/roomtv/works/alopex-db/alopex` は `06cd9594` を含み、現在の `target/` には release の `alopex-server` と `lib_alopex.so` だけがある。`origin/codex/issue67-real-artifact-comparison` の `experiments/unified-symbol-graph/alopex-build-trace.html`（`48b5965`）は、`alopex-cli` のビルド系統図であって `cargo --timings` の出力ではない。alopex-db/alopex の GitHub Actions の成果物は Nim パーサーの native library で、ビルド時間の記録ではない。
+## 3. LLVM 受け渡し境界の 6 つの結合設計判断（#71/#74/#83 準拠）
 
-欠落（推測で埋めない）：
-- alopexDB の `target/` 全体の容量と、区分（incremental、deps、debuginfo、build script 出力、fingerprint）ごとの内訳。
-- 依存解決そのものにかかった時間、リンク単体の時間（`run_linker` はクレート単位の記録のみ）。
-- 本体のみの編集後の増分ビルドについて、工程ごとの内訳とディスクの内訳。
-- 工程ごとの記録は単発で、同じ revision・同じ構成で全工程をそろえた系列はない。
+目的関数は、要求された最終 `LinkedArtifact`（pull 駆動、#62）に対する **(clean 全体時間 `T_clean`, 増分全体時間 `T_incr`, 保持ディスク総量 `D_retained`, 書き込み総量 `D_written`)** の同時最小化である。
 
-## 3. 独自パイプラインで alopexDB 全体をビルドできない理由（証拠つき）
-
-| # | 阻害要因 | 証拠 |
-|---|---|---|
-| B1 | `laminaria build` / `plan-build` は利用者プロジェクトを Cargo に委譲する。これで alopexDB がビルドできても、LAMINARIA 自身のパイプラインでビルドしたことにはならず、工程も生成物も Cargo と同じままになる | `crates/laminaria-run/src/project_build.rs`：`command_identity: "cargo build --release (target project)"`、`cargo_project_build_root` が `cargo build` を組み立てる |
-| B2 | main の共通 IR（`Program`）は、単一ファイルのトップレベル関数と固定幅 `i32` に限られる。`impl` の関連関数、`Option`・`Result`、構造体を扱えず、下流クレートへ公開メタデータを渡せない | `crates/laminaria-ir/SUBSET.md`（`self` 引数・`i32` 以外の型を拒否）。#3 CP4 の `RowKeyRange::new` での停止 |
-| B3 | main の独自 native 経路は、固定 fixture ごとの認識器でできている。共通 IR へ lowering していない | [#95](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/95) 本文：fixture 固有 module 合計 2,897 行、入力 fixture 145 行 |
-| B4 | #68 の経路（rustc 内部 API で借用チェック済み MIR を取得 → `CfgBody`/`AddressState` と `Ownership` タグ → x86_64/AArch64 の機械語を直接生成）は main にない | `git merge-base --is-ancestor origin/codex/issue67-real-artifact-comparison origin/main` は偽。main に `docs/02-research-areas/compiler/target-specific-ir-without-llvm_ja.md` と `experiments/` はない。分岐点 `8474251` から枝側 74 コミット、main 側 64 コミット |
-| B5 | #68 の経路でも、MIR の網羅は低い。`TerminatorKind` 14 種のうち対応済み 2・部分対応 3、`Rvalue` 12 種のうち対応済み 1・部分対応 2。`Drop`、`Discriminant`、`Ref`、`Aggregate`、`Cast` などが未対応で、`Call` は 1 引数・1 戻り値の固定形状だけ | 同ブランチの `target-specific-ir-without-llvm_ja.md` §5.11.1 |
-| B6 | 分岐・ループ・所有権・境界チェックの lowering が別々の型と関数に分かれていて、1 つの IR で同時に扱えない。レジスタ割り当てがなく、値を毎回スタックスロットへ読み書きする | 同 §6 |
-| B7 | 生成物は関数単位の機械語バイト列（`CodeBody`）で、クレート単位の再配置可能オブジェクト、シンボル表、クレートをまたぐ呼び出しの解決、rlib 相当のまとめ、最終リンクまでをつなぐ実装がない | `target_ir.rs` の lowering 関数は `Vec<u8>` または `CodeBody` を返す。複数クレートを独自にリンクした記録はない |
-| B8 | 借用チェック済み MIR の取得は nightly 専用（`rustc_private`）の `rustc-driver-poc` にあり、stable の `unified-symbol-graph` とはツールチェーンが分かれている | `experiments/rustc-driver-poc/src/main.rs` の `#![feature(rustc_private)]`、同 §6 |
-| B9 | 独自生成コードは、LLVM が最適化したコードより実行時に約 2.7〜3.0 倍遅い（最適化層を持たない） | 同 §5.2.3、§6 |
-| B10 | `product-persistent-ir` の独自 native 経路は AArch64 Darwin 専用で、pure `i32` の部分集合（引数・リテラル・wrapping 加減乗、`let`、`if`、同一オブジェクト内の呼び出し、`fn main()`）に限られる。Linux x86_64 の出力はない。main とは 10 ファイルが両方で変わっており、試しのマージ（`git merge-tree`）で衝突マーカーが 8 個出る | 同ブランチの `docs/03-work-items/design/owned-aarch64-darwin-executable.md`。`git merge-tree` で衝突マーカー 8 個 |
-| B11 | alopexDB には、独自経路がまだ扱っていないビルド要素がある。Cargo.lock に 694 パッケージ、proc macro（`serde_derive`、`tokio-macros`、`async-trait` など）、build script 3 本（`alopex-sql` は Nim 製パーサーの事前ビルド済み静的ライブラリをリンク、`alopex-server` は `tonic-prost-build` で proto から生成、`alopex-py` は Python の設定を読む）、C 依存（`aws-lc-sys`、`ring`、`zstd-sys`、`lz4-sys`）、`cdylib`（`alopex-py`） | hayabusa-dbook の `/home/roomtv/works/alopex-db/alopex`（HEAD `ff4148c2a`、読み取りのみ）の `Cargo.toml`、`Cargo.lock`、各 `build.rs` |
-| B12 | `reality_build`（同 issue67 ブランチ、`837d9b6`）は、解決済みのローカルクレート DAG について、変わったクレートと下流だけを rustc で作り直す試作。rustc への委譲であり、`Cargo.toml` の解析、外部パッケージ、feature、build script、proc macro を扱わない。ライブラリの rustc 呼び出しは依存の `--extern` を渡さない。対象は 4 クレートの fixture | `experiments/unified-symbol-graph/src/reality_build.rs` の module doc と `compile` |
-
-## 4. main に取り込むもの
-
-1. `origin/codex/issue67-real-artifact-comparison` から：
-   - 設計文書 `docs/02-research-areas/compiler/target-specific-ir-without-llvm_ja.md`（#68）、`removing-intermediate-representation_ja.md`、`llvm-internals-observed_ja.md`。LLVM 境界の問いは #68 で方向が出ているので、その判断を main の正本に置く。
-   - `experiments/unified-symbol-graph` のうち、`target_ir`（`CfgBody`、`diamond_and_loop_cfg`、`Ownership`、x86_64/AArch64 lowering）、`SharedSymbolGraph`/`AddressState` の需要駆動 promotion、ディスク退避（`disk_tiering`）。
-   - `experiments/rustc-driver-poc`（借用チェック済み MIR の取得と、borrow check を codegen の前提にするゲート）。
-   - 試しのマージ（`git merge-tree`）では main との衝突は出なかった。
-   - `reality_build` は rustc への委譲なので、ビルド経路としては取り込まない。変更クレートと下流を選ぶ考え方（ソース fingerprint と下流閉包）は、独自経路の再生成範囲の判定に使える。
-2. `origin/codex/product-persistent-ir` から：
-   - 共通 IR から通常の `fn main()`、`let`、条件分岐、関数間呼び出しを lowering する実装（`rust_frontend.rs` の `lower_rust_process_main` など）と、planner/executor への接続、plan revision をまたぐ IR の保持（`1c77947`）。
-   - AArch64 Darwin の Mach-O writer と `ld` 呼び出しは、Linux の対象ではないので取り込まない。Linux x86_64 では main の `native_x86_64.rs`（ELF オブジェクト書き出しに `object` crate を使用）と #68 の x86_64 lowering を合わせる。
-   - マージには 10 ファイルの衝突解消が要る。
-3. 取り込みの単位は、実験ディレクトリのままではなく、LAMINARIA の crate（`laminaria-ir` の lowering、`laminaria-run` の実行）として組み込み、CLI から呼べる一本の経路にする。
-
-## 5. 実装計画（各 checkpoint が alopexDB のビルド工程かディスクを実際に減らす）
-
-各 checkpoint は、alopexDB の実際のクレートを対象にし、成果物がそのクレートの契約（下流が読む公開メタデータ、リンクできるオブジェクト、実行結果）を満たすことを条件にする。時間とディスクは、結果を確かめるために既存記録（§2）と並べて見る。委譲が残る工程は、どの工程を独自に行い、どこを外部（C コンパイラ、リンカ、proc macro の実行など）に任せたかを記録する。rustc/LLVM に対象クレートの生成を任せることは、独自経路の成果に数えない。
-
-| CP | 実装すること | alopexDB で減る工程・ディスク | 確かめ方 |
+| 設計項目 | 決定（#71/#74/#83 上の配置） | 根拠となる既存データ | 欠落データと最小の判定実験 |
 |---|---|---|---|
-| CP0 | §4 の取り込み。#68 の経路と `product-persistent-ir` の `main`・制御構文・呼び出しの lowering を、Linux x86_64 の ELF オブジェクト出力として一本にし、CLI から呼べるようにする | まだ減らない。以降の前提 | 取り込んだ経路で、`product-persistent-ir` が扱えた `main` と呼び出しを Linux x86_64 で生成・リンク・実行できる |
-| CP1 | `alopex-core` を単位に、rustc 内部 API で取得した借用チェック済み MIR から、クレート内の全関数を 1 つの `CfgBody` で扱う（§6 の「別々の型体系」の統合）。`Drop`、`Ref`、`Aggregate`、`Discriminant`、`Cast`、一般の `Call` を足し、再配置可能な ELF オブジェクトと、下流が読む公開メタデータ（署名・型・ジェネリック本体の MIR）を出す。#3 で止まった `RowKeyRange::new` を含む | `alopex-core` の LLVM 工程（28.246 秒中 `LLVM_passes` 75.1%、#14）を LLVM IR を経由しない生成に置き換える。LLVM のビットコード・中間オブジェクトを書かない分のディスク | `alopex-core` の rlib の代わりに独自オブジェクトと公開メタデータを出し、それを使う下流を含めて `alopex-sql` までリンクし、既存テストの実行結果が一致する。`alopex-core` の生成にかかった工程の時間と、出力ファイルの容量を #14・#51 の記録と並べる |
-| CP2 | 公開メタデータを署名側と本体側に分けて保持し、本体だけの変更では下流の frontend をやり直さない（#6 のシグネチャ／本体ハッシュ分離）。独自経路の保持状態は `SharedSymbolGraph`/`AddressState` と、`product-persistent-ir` の plan revision をまたぐ IR 保持を使う | 本体のみの編集後の増分で、下流 `alopex-sql` の再コンパイル（5.03 秒、no-op は 0.19〜0.41 秒、#6）のうち、下流の再解析分 | #6 コメント2 と同じ編集（`RowKeyRange::new` の本体の等価な書き換え）を行い、下流の frontend が再実行されないこと、`alopex-sql` の成果物が正しいことを確かめる |
-| CP3 | クレートをまたぐ単相化を `SharedSymbolGraph` で 1 回にし、下流の rlib へ重複したコードを書かない。公開メタデータは、下流の型検査に要る情報だけを先に渡す形にする（rmeta のゼロバイト 38.2%、`mir` 43.8%、#54） | 重複シンボルのコピー 3,304 個（#52）。中間成果物のディスク（`alopex_core` rlib 47.8 MB、rmeta、#14・#54） | `alopex-core` → `alopex-sql` → `alopex-cli` の独自生成物について、重複シンボル数と中間ファイルの容量を #52・#54 の記録と並べる |
-| CP4 | 依存クレート（crates.io の 694 パッケージ）と proc macro、build script を含む alopexDB 全体を、独自経路で最後までビルドする。proc macro の実行と C 依存のコンパイルは外部に任せる工程として明示し、それ以外の Rust クレートの解析と生成は独自経路で行う。Nim 製パーサーの静的ライブラリは既存の vendor 成果物をリンクする | 全体の LLVM 工程と中間成果物。クリティカルパス上の外部依存（`parquet`、`arrow-cast`、`syn` など、#59・#60）も同じ経路で扱う | `alopex` バイナリが独自経路で生成され、alopexDB の既存テストが通る。生成された全ファイルの容量と、工程ごとの時間を §2 の記録と並べる |
-| CP5 | 独自生成コードの最適化（レジスタ割り当て、mem2reg 相当、分岐の整理）と、クリティカルパスを優先する実行順序（#59 の約 25.3 秒） | 実行時性能の差（§6、約 2.7〜3.0 倍）を縮める。順序による wall time | 生成した `alopex` の実行結果と実行時性能、ビルド全体の wall time を確かめる |
-| CP6 | デバッグ情報の扱い（debug バイナリ約 514 MB、#62）と、保持する状態のディスク退避・圧縮（#67 の `disk_tiering`） | 最終バイナリと保持状態のディスク | 生成ファイル全体の容量を区分ごとに確かめる |
+| **1. LLVM（A10）へ渡す単位** | エンティティは **A9 の 1:1 `InstantiationKey` → `LoweredModule`** を維持（`Cgu` をエンティティに戻さない）。A10 の実行バッチ（1 スレッド = 1 `LLVMContext` に投入するモジュール集合）は **スケジューラの動的判断** とし、クリティカルパス上のクレートは細粒度バッチ＋高優先スレッド予算、スラック大のクレートは粗粒度バッチでインライン重複とディスクを抑える（#59）。 | #71 A9 訂正、#52、#59（平均並列度 5.37・CP 86.1%）、`llvm-internals-observed_ja.md` §4–5。 | クリティカルパス上／外の最適バッチ係数と再結合コスト。CP2 で alopexDB 実グラフ上で測定して決定。 |
+| **2. クレート横断重複排除（A7）の実行場所** | **A10（LLVM 最適化・コード生成）の前** に依存クローズ全体で `InstantiationKey` の単一所有者を決定。<br>• **Tier 1（stable rustc 1.98.1 + LLVM ツール群で即実装）**：LAMINARIA オーケストレータが `--emit=metadata,llvm-bc` を制御し、重複定義された `InstantiationKey` を `opt`/`llc`/ThinLTO 実行前に単一所有者へ集約・除去し CAS に 1 回だけ保存。<br>• **Tier 2（MIR→LLVM IR 自体の重複も削減）**：nightly `rustc_driver` + `CodegenBackend` ラッパーで `rustc_monomorphize` に介入し、非所有 `InstantiationKey` の LLVM IR 生成自体をスキップ。 | #14・#52（3,304 重複、`alopex-core` 69% が `core/alloc/std`）、#86（`InstantiationKey` 実装済み）、`laminaria-bootstrap` に stable `rustc 1.98.1`・`opt`・`llc`・`llvm-link`・`ld.lld` が完備。 | Tier 1 適用後に `codegen_to_LLVM_IR` が全体目的関数で支配的か。CP2 実測で Tier 2 昇格を判定。 |
+| **3. LLVM 入力（`LoweredModule`）の生成方式** | **rustc 自身の A6（型検査・借用検査・MIR）と MIR→LLVM IR 生成を使い、LAMINARIA が A0〜A12 の共有グラフ・A7 所有権・A6/A9 無効化・A10 スケジューリング・CAS 状態保持を所有する。** #68 の LLVM なし独自機械語生成およびゼロからの独自 LLVM IR 再実装は採用しない（`removing-intermediate-representation_ja.md` の `noalias`/ABI リスクおよび #68 の 2.7〜3.0 倍の実行速度劣化）。 | オーナー方針（2026-12-29 10:11 JST）、#68 §5.2.3、`removing-intermediate-representation_ja.md`、`laminaria-entity-model_ja.md`（「Rust MIR/LLVM IR をそのまま使う」）。 | Tier 1（`RUSTC_WRAPPER` + `--emit=metadata,llvm-bc`）で alopexDB の proc macro・build script・C/Nim 依存を含む全ワークスペースを通せるか。CP1 で実証。 |
+| **4. 本体のみ編集時の下流 A6 スキップと最小 A10 再実行** | スカラー `crate_hash` を廃止し、A6 出力 `SemanticFact` を **公開インターフェースダイジェスト（公開署名・型レイアウト・`#[inline]`/ジェネリック MIR）** と **非インライン本体ダイジェスト** に分離（#6・#87 `DirtyReason`）。`DirtyReason::BodyOnly` 時は下流 A6/A10 を 0 件にし、変更された A9/A10 のみ再実行して A12 で再リンクする。 | #6（`RowKeyRange::new` 本体変更で下流 `alopex-sql` まで再コンパイル 5.03 秒）、#87（`DirtyReason` 型設計は `origin/worktree-issue-86-87-unify-instantiation-key` に実装済み）。 | 実 `alopex-core` → `alopex-sql` → `alopex-cli` で公開インターフェース不変判定が安全（誤スキップ 0）かつ下流再実行 0 を達成できるか。CP1 で実証。 |
+| **5. ThinLTO・A10 スケジューリング・A12 配置の同時最適化** | A0・A1・N1 を同時起動し（#83）、全クレートで A6 メタデータを先行完了させて下流を解放、A10（LLVM / ThinLTO）はクリティカルパス優先キューで実行（#59）。ThinLTO は [#15](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/15) に沿い `summary-merge` + モジュール別 `thin-backend` を Action Graph ノード化し、サマリー不変モジュールを CAS 再利用する。A12 は `ld.lld` で決定的順序リンク（#59・#69）。 | #15、#59、#66、#69、#83、#89、`llvm-internals-observed_ja.md` §5–6。 | ThinLTO モジュール別 CAS ヒット率と全体 makespan への寄与。CP3 で alopexDB 実測。 |
+| **6. ディスク容量の同時最小化（保持層と eviction）** | `laminaria-entity-model_ja.md` の原則（#67/#83/#84/#85）に従い、**状態保持は意味解析済み IR 層（A6/A7）に置き、LLVM IR や機械語の差分マージは行わない**。<br>• LAMINARIA が A6/A9 無効化と CAS を所有することで、クレートごとの rustc 標準 `incremental/`（`alopex-sql` だけで 162.9 MB）を廃止。<br>• `.o` / `.bc` は単一 CAS に 1 回だけ保持（rlib 間の多重コピー排除）。<br>• `rmeta` のゼロバイト 38.2%（#54）と不要 MIR を圧縮・排除し、#62/#67 `disk_tiering` で不要中間物を pull 駆動で退避。<br>• 最終バイナリ（514 MB、#62）の debuginfo 方針を明示管理。 | #14、#51、#54、#62、#67、#83、#84、#85。 | 同一リビジョンの alopexDB で `target/` + CAS + 最終バイナリの総容量がどれだけ縮むか。CP1〜CP3 で毎回全体容量を記録。 |
 
-順序は、番号の小さい issue を優先する方針に沿って、#3（共通 IR と provenance）の残りである CP1 から始め、#6・#7（増分と再利用）に当たる CP2、#67・#68 の資産を使う CP3 へ進む。
+---
 
-## 6. #68 §6 の未解決事項と、対応する checkpoint
+## 4. main へ統合する既存資産と、本線にしないもの
 
-| §6 の未解決事項 | 扱い |
-|---|---|
-| MIR の網羅が低い（Terminator 対応済み 2/14、Rvalue 対応済み 1/12） | CP1 で `alopex-core` が実際に使う variant から足す |
-| 分岐・ループ・所有権・境界チェックの lowering が別々の型と関数 | CP1 で 1 つの `CfgBody` に統合する |
-| レジスタ割り当てがなく、値を毎回スタックスロットへ読み書きする | CP5 |
-| 最適化層がなく、LLVM 最適化済みコードより実行時に約 2.7〜3.0 倍遅い | CP5。ビルド時間とディスクを優先するか、実行時性能をどこまで保つかは、alopexDB での結果で決める |
-| `get_elem` で命令列が一致しても実行時に約 1.15〜1.25 倍の差があり、原因を切り分けていない | CP5 で、同じ呼び出し方式にそろえて確かめる |
-| `Ownership::Shared { frozen }` は `UnsafeCell` の有無だけで、`unpin` 軸と単相化前の `Ty::is_freeze` は未検証 | CP1〜CP3 で、alopexDB が使う型について確かめる |
-| `rustc-driver-poc` が nightly 専用で、stable の crate と分かれている | CP0 の取り込み時に、nightly に統一するか依存構造を固定するかを、ビルドが通る構成で決めて記録する |
-| `mir_text` ではなく `rustc_middle::mir::Body` を扱う経路が必要 | #68 の `rustc_driver` 経路をそのまま使う |
-| `SemanticFacts` に所有権タグを載せ、CFG と所有権を同時に lower する統合（§5.15 時点の記述。§5.16 で H2+H5 の同時統合は支持と判定済み） | CP1 の統合の出発点にする |
-| 所有権タグを target 固有表現のどこまで残すか未設計 | CP3・CP5 で、重複排除と最適化に必要な範囲で決める |
-| `FnAbi` を独自に再実装するか `rustc_target` を再利用するか未検証 | CP1 で、クレートをまたぐ呼び出しに必要になる時点で決める |
-| H6（残り 6 target）は意図的に打ち切り。事前登録が遡及だった | Linux x86_64 の範囲では扱わない |
+- **統合するもの**：
+  1. `origin/worktree-issue-86-87-unify-instantiation-key`（`434b7af`）：#86 `InstantiationKey`・A7 ワークリスト、#87 `DirtyReason`（`crates/laminaria-ir/src/monomorphization.rs`・`invalidation.rs`・`monomorphization_invalidation_link.rs`）。
+  2. `origin/codex/issue67-real-artifact-comparison`（`837d9b6`）：`docs/01-foundations/joint-symbol-schedule-layout-design_ja.md`、`docs/02-research-areas/compiler/llvm-internals-observed_ja.md`、`removing-intermediate-representation_ja.md`、および `SharedSymbolGraph` / `disk_tiering` の状態管理知見（Tier 2 が必要になった場合のみ `rustc-driver-poc` を参照）。
+- **本線にしないもの**：
+  - #68 の LLVM なし独自機械語生成（`target_ir` 直接コード生成）。
+  - `origin/codex/product-persistent-ir` の AArch64 Darwin Mach-O 生成と固定 fixture 専用認識器。
 
-## 7. 参照した場所
+---
 
-- main `49611c1`、`origin/codex/issue67-real-artifact-comparison`（先端 `837d9b6`）、`origin/codex/product-persistent-ir`（先端 `61d8af2`）。
-- issue #3、#6、#14、#51、#52、#54、#58、#59、#60、#62、#64、#66、#67、#68、#83、#95。
-- alopexDB：hayabusa-dbook `/home/roomtv/works/alopex-db/alopex`（読み取りのみ）。
+## 5. 実装チェックポイント（すべての CP の合格条件は共有グラフ下の alopexDB 全体結果）
+
+どのチェックポイントも「個別コンポーネント単体の比較」や「工程 X だけの局所修正」にしない。**各 CP は #71/#74/#83 の共有グラフ（A0〜A12 / N1〜N9 / F1〜F6）上で alopexDB 実ワークスペース（`/home/roomtv/works/alopex-db/alopex`、Linux x86_64）をビルドし、ビルド全体時間と生成ファイルの総ディスク容量の同時改善＋既存テスト通過をもって合格とする。**
+
+| CP | 実装内容（#71/#74/#83 共有グラフへの実装） | 合格条件（alopexDB 全体での時間・ディスク・正しさ） |
+|---|---|---|
+| **CP1** | **#86/#87（`InstantiationKey` / `DirtyReason`）の統合 + 共有グラフ LLVM 受け渡しオーケストレータ（A0〜A12）による実 alopexDB ビルドと署名／本体分離増分パス**。<br>1. `alopex-db/alopex` 同一リビジョンで、現状の全体時間（clean・`RowKeyRange::new` 本体編集増分）と `target/` 全区分ディスク容量を 1 回記録。<br>2. `laminaria-ir` / `laminaria-plan` / `laminaria-run` / `laminaria-cli` に、#71/#74/#83 の共有グラフから実ワークスペースを駆動する LLVM 受け渡しオーケストレータ（`RUSTC_WRAPPER` + A6 署名／本体分離ハッシュ + `DirtyReason` + 単一 CAS + rustc `incremental/` 抑止）を実装し、`alopex-core` → `alopex-sql`（Nim 連鎖含む）→ `alopex-cli` を通す。 | 1. 実 alopexDB（`alopex-core`・`alopex-sql`・`alopex-cli`）のビルドとテストが通る。<br>2. `RowKeyRange::new` の本体のみ編集で `DirtyReason::BodyOnly` と判定され、下流 `alopex-sql`・`alopex-cli` の A6/A10 再実行が 0 件になり、増分全体時間が短縮される。<br>3. 共有グラフ + CAS 構成の総生成ディスク容量が、rustc `incremental/` を含む通常構成より実際に減少している。<br>4. 生データと集計をリポジトリ内の証拠ファイルに記録。 |
+| **CP2** | **A7 クレート横断 `InstantiationKey` 重複排除（LLVM 前段）+ #59 クリティカルパス連動の A10 スケジューリング**。<br>1. A9/A10 境界で `--emit=metadata,llvm-bc` を制御し、依存クローズ全体で重複する `InstantiationKey` を LLVM `opt`/`llc` 実行前に単一所有者へ集約・CAS 共有。<br>2. A0/A1/N1 同時起動・A6 メタデータ先行パイプライン・クリティカルパス優先の A10 バッチ／スレッド予算配分を `run_compiler_work_plan` に統合。 | 1. alopexDB 全体ビルドで、重複シンボル定義数・総 LLVM CPU/wall 時間・総生成ディスク容量（CAS + target）が CP1 からさらに同時削減される。<br>2. `codegen_to_LLVM_IR` の残存割合を測り、Tier 2（nightly `rustc_driver` + `CodegenBackend` ラッパー）昇格要否を観測データで判定・記録。 |
+| **CP3** | **A6 コンパクト公開メタデータ（#54）+ pull 駆動 CAS 階層化（#62/#67）+ 明示的 ThinLTO Action Graph（#15）**。<br>1. `rmeta` ゼロバイト除去・必要 MIR のみの保持と `disk_tiering` による不要中間物の自動退避。<br>2. ThinLTO `summary-merge` + モジュール別 `thin-backend` の CAS 再利用と、最終バイナリ（debuginfo 方針含む）の最適化を A12 まで一気通貫で統合。 | alopexDB ワークスペース全体の clean / 増分ビルド時間、総生成ディスク容量（target + CAS + 最終バイナリ）、テスト通過、および LLVM 最適化品質の維持を同一リビジョンで実証・記録。 |
+
+---
+
+## 6. 参照した一次資産
+
+- main `a0525ae`：`docs/02-research-areas/compiler/laminaria-entity-model_ja.md`（#71/#74/#76/#82/#83）、`backend-pipeline-whiteboxing_ja.md`、`llvm-rediscovery-research_ja.md`、`upstream-performance-optimization-research_ja.md`。
+- `origin/worktree-issue-86-87-unify-instantiation-key`（`434b7af`）：`crates/laminaria-ir/src/monomorphization.rs`、`invalidation.rs`、`monomorphization_invalidation_link.rs`。
+- `origin/codex/issue67-real-artifact-comparison`（`837d9b6`）：`docs/01-foundations/joint-symbol-schedule-layout-design_ja.md`、`docs/02-research-areas/compiler/llvm-internals-observed_ja.md`、`removing-intermediate-representation_ja.md`、`target-specific-ir-without-llvm_ja.md`（#68）、`experiments/unified-symbol-graph`、`experiments/rustc-driver-poc`。
+- GitHub issue：#5、#6、#12、#13、#14、#15、#17、#51、#52、#54、#58、#59、#60、#62、#64、#66、#67、#68、#69、#71、#73、#74、#76、#82、#83、#84、#85、#86、#87、#89、#92、#94、#95。
+- alopexDB 実リポジトリ：hayabusa-dbook `/home/roomtv/works/alopex-db/alopex`（HEAD `ff4148c2a`）。
