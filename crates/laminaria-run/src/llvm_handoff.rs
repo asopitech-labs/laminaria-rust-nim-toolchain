@@ -13,6 +13,8 @@ pub mod cargo;
 mod projection;
 #[cfg(target_os = "linux")]
 mod workspace;
+#[cfg(target_os = "linux")]
+pub use workspace::RustWorkspaceFeatures;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -28,8 +30,8 @@ use laminaria_ir::monomorphization::{
 use laminaria_ir::{
     llvm_ir_target::LoweredModule,
     rust_frontend::{
-        lower_rust_crates, lower_rust_graph, LoweredRustGraph, RustCrateSource,
-        RustDependencyNames, RustGraphModule, RustGraphUnit,
+        lower_rust_crates_configured, lower_rust_graph, LoweredRustGraph, RustConfiguration,
+        RustCrateSource, RustDependencyNames, RustGraphModule, RustGraphUnit,
     },
     types::{FnSignature, PublicInterface, TypeLayouts},
 };
@@ -878,17 +880,22 @@ pub enum LlvmSourceLanguage {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 enum LlvmBody {
-    Owned { owned_ir: LoweredModule },
+    Owned {
+        owned_ir: LoweredModule,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        features: BTreeSet<String>,
+    },
     Source(LlvmSource),
 }
 
 #[cfg(target_os = "linux")]
-fn encode_graph_module(module: RustGraphModule) -> io::Result<Vec<u8>> {
+fn encode_graph_module(module: RustGraphModule, features: BTreeSet<String>) -> io::Result<Vec<u8>> {
     // The graph can call an ordinary private helper from an A7 owner without
     // making the helper visible in the unit's Rust interface. All symbols
     // except main are qualified and reserved to this link closure.
     let exports = module.program.functions.keys().cloned().collect();
     Ok(serde_json::to_vec(&LlvmBody::Owned {
+        features,
         owned_ir: LoweredModule {
             program: module.program,
             exports,
@@ -907,6 +914,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         self.build_lowered_graph(
             graph,
             sources.iter().map(|unit| (unit.name, unit.dependencies)),
+            &BTreeMap::new(),
         )
     }
 
@@ -916,7 +924,17 @@ impl LlvmHandoff<LlvmIrBackend> {
         manifest: &Path,
         binary: &str,
     ) -> io::Result<BuildResult> {
-        let crates = workspace::load(manifest, binary)?;
+        self.build_rust_workspace_with_features(manifest, binary, &RustWorkspaceFeatures::default())
+    }
+
+    /// Compile with an explicit feature request for the selected package.
+    pub fn build_rust_workspace_with_features(
+        &mut self,
+        manifest: &Path,
+        binary: &str,
+        features: &RustWorkspaceFeatures,
+    ) -> io::Result<BuildResult> {
+        let crates = workspace::load(manifest, binary, features)?;
         let aliases = crates
             .iter()
             .map(|unit| {
@@ -929,15 +947,24 @@ impl LlvmHandoff<LlvmIrBackend> {
         let sources = crates
             .iter()
             .zip(&aliases)
-            .map(|(unit, dependencies)| RustCrateSource {
-                name: &unit.name,
-                root: &unit.root,
-                dependencies,
-                entry_point: unit.entry_point,
+            .map(|(unit, dependencies)| {
+                (
+                    RustCrateSource {
+                        name: &unit.name,
+                        root: &unit.root,
+                        dependencies,
+                        entry_point: unit.entry_point,
+                    },
+                    RustConfiguration {
+                        features: unit.features.clone(),
+                        ..RustConfiguration::for_target("linux")
+                    },
+                )
             })
             .collect::<Vec<_>>();
-        let graph = lower_rust_crates(&sources, &format!("{}-linux", std::env::consts::ARCH))
-            .map_err(llvm_diagnostics)?;
+        let graph =
+            lower_rust_crates_configured(&sources, &format!("{}-linux", std::env::consts::ARCH))
+                .map_err(llvm_diagnostics)?;
         let dependencies = aliases
             .iter()
             .map(|aliases| {
@@ -949,12 +976,17 @@ impl LlvmHandoff<LlvmIrBackend> {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+        let active = crates
+            .iter()
+            .map(|unit| (unit.name.as_str(), &unit.features))
+            .collect();
         self.build_lowered_graph(
             graph,
             sources
                 .iter()
                 .zip(&dependencies)
-                .map(|(unit, deps)| (unit.name, deps.as_slice())),
+                .map(|((unit, _), deps)| (unit.name, deps.as_slice())),
+            &active,
         )
     }
 
@@ -962,20 +994,30 @@ impl LlvmHandoff<LlvmIrBackend> {
         &mut self,
         graph: LoweredRustGraph,
         units: impl Iterator<Item = (&'a str, &'a [&'a str])>,
+        active: &BTreeMap<&str, &BTreeSet<String>>,
     ) -> io::Result<BuildResult> {
+        let features = |owner: &str| {
+            active
+                .get(owner)
+                .map(|set| (*set).clone())
+                .unwrap_or_default()
+        };
         let prepared = graph
             .units
             .into_iter()
-            .map(|(interface, module)| {
+            .zip(units)
+            .map(|((interface, module), (name, dependencies))| {
                 Ok((
+                    name,
+                    dependencies,
                     serde_json::to_vec(&interface)?,
-                    encode_graph_module(module)?,
+                    encode_graph_module(module, features(name))?,
                 ))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let units = units
-            .zip(&prepared)
-            .map(|((name, dependencies), (interface, body))| RustUnit {
+        let units = prepared
+            .iter()
+            .map(|(name, dependencies, interface, body)| RustUnit {
                 name,
                 dependencies,
                 interface,
@@ -985,7 +1027,11 @@ impl LlvmHandoff<LlvmIrBackend> {
         let prepared_instances = graph
             .instances
             .into_iter()
-            .map(|(key, module)| Ok((key, encode_graph_module(module)?)))
+            .map(|(key, module)| {
+                let (owner, _) = key.declaration_id.split_once("::").unwrap();
+                let body = encode_graph_module(module, features(owner))?;
+                Ok((key, body))
+            })
             .collect::<io::Result<Vec<_>>>()?;
         let instances = prepared_instances
             .iter()
@@ -1090,7 +1136,7 @@ impl LlvmIrBackend {
         use laminaria_ir::{nim_frontend, rust_frontend};
 
         let source = match serde_json::from_slice(body)? {
-            LlvmBody::Owned { owned_ir } => {
+            LlvmBody::Owned { owned_ir, .. } => {
                 if let Some(interface) = published {
                     checked_llvm_imports(&interface, &module_exports(&owned_ir)?)?;
                 }
@@ -1226,7 +1272,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"7";
+        const IR_OUTPUT_VERSION: &[u8] = b"8";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);
@@ -1266,7 +1312,7 @@ impl NativeBackend for LlvmIrBackend {
         for unit in units {
             let interface = decode_llvm_interface(unit.interface)?;
             match serde_json::from_slice(unit.body)? {
-                LlvmBody::Owned { owned_ir } => {
+                LlvmBody::Owned { owned_ir, .. } => {
                     let exports = module_exports(&owned_ir)?;
                     checked_llvm_imports(&interface, &exports)?;
                     extend_llvm_interface(&mut all_exports, exports)?;
@@ -1348,7 +1394,7 @@ fn llvm_invalid(message: impl Into<String>) -> io::Error {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub(crate) enum LlvmInterfaceWire {
-    Typed(PublicInterface),
+    Typed(Box<PublicInterface>),
     LegacyI32(BTreeMap<String, usize>),
 }
 
@@ -1356,7 +1402,7 @@ pub(crate) enum LlvmInterfaceWire {
 impl From<LlvmInterfaceWire> for PublicInterface {
     fn from(wire: LlvmInterfaceWire) -> Self {
         match wire {
-            LlvmInterfaceWire::Typed(interface) => interface,
+            LlvmInterfaceWire::Typed(interface) => *interface,
             LlvmInterfaceWire::LegacyI32(arities) => Self::legacy_i32(&arities),
         }
     }
@@ -1394,7 +1440,8 @@ fn extend_llvm_interface(into: &mut PublicInterface, interface: PublicInterface)
         if known
             && (into.layouts.structs.get(name) != layouts.structs.get(name)
                 || into.layouts.enums.get(name) != layouts.enums.get(name)
-                || into.layouts.private.contains(name) != layouts.private.contains(name))
+                || into.layouts.private.contains(name) != layouts.private.contains(name)
+                || into.layouts.derives.get(name) != layouts.derives.get(name))
         {
             return Err(llvm_invalid(format!("conflicting layouts for type {name}")));
         }
@@ -1402,6 +1449,7 @@ fn extend_llvm_interface(into: &mut PublicInterface, interface: PublicInterface)
     into.layouts.structs.extend(interface.layouts.structs);
     into.layouts.enums.extend(interface.layouts.enums);
     into.layouts.private.extend(interface.layouts.private);
+    into.layouts.derives.extend(interface.layouts.derives);
     Ok(())
 }
 

@@ -21,17 +21,22 @@ use crate::types::{
 };
 
 mod collections;
+mod control;
+mod derives;
 mod generics;
+mod macros;
 mod modules;
+mod preprocess;
 mod traits;
 mod values;
 
 pub use generics::{
-    lower_rust_crates, lower_rust_graph, LoweredRustGraph, RustCrateSource, RustGraphModule,
-    RustGraphUnit,
+    lower_rust_crates, lower_rust_crates_configured, lower_rust_graph, LoweredRustGraph,
+    RustCrateSource, RustGraphModule, RustGraphUnit,
 };
 use generics::{GenericGraph, Owner};
 use modules::{ModuleScopes, SourceTree};
+pub use preprocess::RustConfiguration;
 
 pub(crate) fn to_source_position(lc: LineColumn) -> SourcePosition {
     // `LineColumn::column` is 0-indexed (per proc_macro2's own docs); this
@@ -74,19 +79,7 @@ fn unsupported_shape(detail: impl Into<String>, span: Span) -> LoweringError {
     }
 }
 
-/// Pushes an [`unsupported`] error for every attribute in `attrs` that isn't
-/// `#[doc = ...]` (what a `///` comment desugars to, allowed through since
-/// it has no semantic effect). A review first added this check only for a
-/// function's own attributes (`item_fn.attrs`), but `cfg` and other
-/// attributes attach to far more positions than just item declarations --
-/// confirmed directly against rustc's own `StripUnconfigured::configure`,
-/// which `rustc_expand::expand`'s `flat_map_stmt`/`flat_map_param` invoke on
-/// individual statements and function parameters, not only whole items
-/// (issue #27's reference table). This subset does not implement `cfg` at
-/// all, so an unsupported attribute at *any* position it can appear at must
-/// be diagnosed the same way -- silently accepting one anywhere this
-/// helper isn't called would let it act on (or be ignored on) the tagged
-/// construct without ever being noticed.
+/// Semantic attributes are consumed by their owning frontend phase.
 fn reject_unsupported_attrs(attrs: &[syn::Attribute], errors: &mut Vec<LoweringError>) {
     for attr in attrs {
         if !attr.path().is_ident("doc") {
@@ -246,16 +239,14 @@ fn lower(
             span: to_provenance(source_file, error.span()).span,
         }])
     })?;
-    lower_file(
-        unit,
-        &SourceTree::flat(source_file, file),
-        requested,
-        imports,
-        dependency_names,
-        None,
-    )
-    .map(|(unit, _)| unit)
-    .map_err(diagnostics)
+    let configuration = RustConfiguration::for_target(std::env::consts::OS);
+    let dependencies = BTreeMap::new();
+    let mut preprocess = preprocess::Preprocessor::new(&configuration, &[], &dependencies);
+    preprocess.select_functions(requested);
+    let source = SourceTree::flat(source_file, file, &mut preprocess).map_err(diagnostics)?;
+    lower_file(unit, &source, requested, imports, dependency_names, None)
+        .map(|(unit, _)| unit)
+        .map_err(diagnostics)
 }
 
 fn lower_file<'g>(
@@ -584,6 +575,14 @@ fn lower_file<'g>(
                 referenced.visit_item_enum(item);
             }
         }
+        let attrs = match item {
+            TypeItem::Struct(item) => &item.attrs,
+            TypeItem::Enum(item) => &item.attrs,
+        };
+        let derived = derives::declarations(attrs)?;
+        if !derived.is_empty() {
+            layouts.derives.insert(id.to_owned(), derived);
+        }
         if names.published(item.visibility()) {
             public_types.push(ty.clone());
         } else {
@@ -627,6 +626,18 @@ fn lower_file<'g>(
             graph.include(&ty, &mut layouts, file_span)?;
         }
         graph.record_layouts(&layouts);
+    }
+    for ty in names.local_types.values() {
+        if let Some(derived) = layouts.derives.get(ty.named().unwrap()) {
+            for capability in derived {
+                if !layouts.supports(ty, *capability) {
+                    return Err(vec![unsupported_shape(
+                        format!("cannot derive {capability:?}: {ty:?} has an unsupported field or payload"),
+                        file_span,
+                    )]);
+                }
+            }
+        }
     }
     let mut functions = BTreeMap::new();
     for (name, function) in definitions {
@@ -1279,11 +1290,6 @@ fn lower_struct(
     item: &syn::ItemStruct,
     names: &Names,
 ) -> Result<Vec<StructField>, Vec<LoweringError>> {
-    let mut errors = Vec::new();
-    reject_unsupported_attrs(&item.attrs, &mut errors);
-    if !errors.is_empty() {
-        return Err(errors);
-    }
     if !item.generics.params.is_empty() || item.generics.where_clause.is_some() {
         return Err(vec![unsupported("generic struct", item.span())]);
     }
@@ -1319,7 +1325,9 @@ fn lower_enum(item: &syn::ItemEnum, names: &Names) -> Result<Vec<EnumVariant>, V
         }
     }
     let mut attrs = Attributes(Vec::new());
-    attrs.visit_item_enum(item);
+    for variant in &item.variants {
+        attrs.visit_variant(variant);
+    }
     if !attrs.0.is_empty() {
         return Err(attrs.0);
     }
@@ -1935,7 +1943,10 @@ fn lower_block(
                 });
             }
             SynStmt::Expr(
-                expr @ (SynExpr::Match(_) | SynExpr::Loop(_) | SynExpr::While(_)),
+                expr @ (SynExpr::Match(_)
+                | SynExpr::Loop(_)
+                | SynExpr::While(_)
+                | SynExpr::ForLoop(_)),
                 None,
             ) => {
                 let expected = (!matches!(expr, SynExpr::Loop(_))).then_some(&ValueType::Unit);
@@ -1959,10 +1970,14 @@ fn lower_block(
             }
         }
     }
-    let mut body = match tail {
+    let body = match tail {
         Some(tail) => tail,
         None => end.finish(ctx.prov(block.span()), block.span())?,
     };
+    Ok(finish_prefixes(body, prefixes, ctx))
+}
+
+fn finish_prefixes(mut body: Stmt, prefixes: Vec<Prefix>, ctx: &mut Ctx) -> Stmt {
     for prefix in prefixes.into_iter().rev() {
         body = match prefix {
             Prefix::Let {
@@ -2000,7 +2015,7 @@ fn lower_block(
             },
         };
     }
-    Ok(body)
+    body
 }
 
 struct Branches {
@@ -2229,6 +2244,7 @@ fn lower_expr_inner(
             expected,
             span,
         ),
+        SynExpr::ForLoop(expr) => control::for_loop(expr, ctx),
         SynExpr::Try(expr) => {
             let value = lower_expr(&expr.expr, ctx, None)?;
             let result = Expr::Try(Box::new(value), provenance);
@@ -2265,8 +2281,34 @@ fn lower_expr_inner(
                 "wrapping_add" | "wrapping_sub" | "wrapping_mul" => expected,
                 _ => None,
             };
-            let mut receiver = lower_expr(&call.receiver, ctx, receiver_hint)?;
+            let inferred_receiver = control::receiver_hint(call, expected, ctx)?;
+            let mut receiver = lower_expr(
+                &call.receiver,
+                ctx,
+                receiver_hint.or(inferred_receiver.as_ref()),
+            )?;
             let mut ty = ctx.type_of(&receiver, call.receiver.span())?;
+            if let Some(value) = control::combinator(call, &receiver, &ty, expected, ctx)? {
+                return Ok(value);
+            }
+            if method == "clone"
+                && call.args.is_empty()
+                && call.turbofish.is_none()
+                && !ty
+                    .referent()
+                    .named()
+                    .is_some_and(|id| ctx.names.methods.contains(&format!("{id}::clone")))
+            {
+                if matches!(ty, ValueType::Ref { .. })
+                    && ctx
+                        .types
+                        .layouts
+                        .supports(ty.referent(), crate::types::BuiltinTrait::Clone)
+                {
+                    receiver = Expr::Deref(Box::new(receiver), provenance.clone());
+                }
+                return derives::operation(CollectionOp::CloneValue, vec![receiver], ctx, span);
+            }
             loop {
                 if let Some(op) = collections::method(call, &receiver, &ty, ctx)? {
                     return Ok(op);
@@ -2377,6 +2419,9 @@ fn lower_expr_inner(
             }
         }
         SynExpr::Call(call) => {
+            if let Some(value) = control::closure_call(call, expected, ctx)? {
+                return Ok(value);
+            }
             let SynExpr::Path(path) = call.func.as_ref() else {
                 return Err(vec![unsupported("call to a non-identifier callee", span)]);
             };
@@ -2921,27 +2966,17 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// A `#[cfg(...)]`-style attribute could silently select between
-    /// different bodies depending on a build configuration this frontend
-    /// never inspects -- must be rejected, not ignored.
     #[test]
-    fn rejects_a_cfg_attribute() {
-        let source = "#[cfg(target_os = \"linux\")]\nfn f(x: i32) -> i32 { x }";
-        let result = lower_rust_source(&path(), source, &["f"]);
-        assert!(result.is_err());
+    fn evaluates_a_cfg_attribute_on_a_requested_item() {
+        let source = "#[cfg(all())]\nfn f(x: i32) -> i32 { x }";
+        assert!(lower_rust_source(&path(), source, &["f"]).is_ok());
     }
 
-    /// A review caught a real gap: only `file.items` (and their own
-    /// attributes) were ever inspected -- a file-level *inner* attribute
-    /// (`#![cfg(..)]`), which can change what the whole file means
-    /// (rustc's own `StripUnconfigured::configure` applies `cfg` at the
-    /// crate-root level too, per issue #27's reference table), was never
-    /// checked at all.
     #[test]
-    fn rejects_a_file_level_cfg_attribute() {
-        let source = "#![cfg(target_os = \"linux\")]\nfn f(x: i32) -> i32 { x }";
-        let result = lower_rust_source(&path(), source, &["f"]);
-        assert!(result.is_err(), "{result:?}");
+    fn filters_the_file_contents_using_an_inner_cfg_attribute() {
+        let source = "#![cfg(any())]\nfn f(x: i32) -> i32 { x }";
+        let diagnostics = lower_rust_source(&path(), source, &["f"]).unwrap_err();
+        assert!(diagnostics[0].message.contains("f"));
     }
 
     /// A plain file-level doc comment (`//!`) carries no semantic effect
@@ -2984,34 +3019,18 @@ mod tests {
         );
     }
 
-    /// A review caught that only `ItemFn.attrs` was ever checked -- `cfg`
-    /// and other attributes attach to a `let` statement too (verified
-    /// against rustc's own `flat_map_stmt`, issue #27's reference table),
-    /// and were silently accepted there before this fix.
     #[test]
-    fn rejects_a_cfg_attribute_on_a_let_statement() {
-        let source = "fn f(x: i32) -> i32 {\n  #[cfg(test)]\n  let y = x;\n  y\n}";
+    fn filters_cfg_on_a_let_statement() {
+        let source = "fn f(x: i32) -> i32 { #[cfg(test)] let y = missing(); x }";
         let result = lower_rust_source(&path(), source, &["f"]);
-        assert!(result.is_err(), "{result:?}");
+        assert!(result.is_ok(), "{result:?}");
     }
 
-    /// The same gap, on a function parameter (`flat_map_param` in rustc's
-    /// own `rustc_expand::expand`, issue #27's reference table) -- silently
-    /// accepted before this fix since only the function's own attributes
-    /// were checked, never a parameter's.
     #[test]
-    fn rejects_a_cfg_attribute_on_a_function_parameter() {
-        let source = "fn f(#[cfg(test)] x: i32) -> i32 { x }";
-        let result = lower_rust_source(&path(), source, &["f"]);
-        assert!(result.is_err(), "{result:?}");
-    }
-
-    /// The same gap, on an `if` used at a block's tail position.
-    #[test]
-    fn rejects_a_cfg_attribute_on_an_if_tail() {
-        let source = "fn f(x: i32) -> i32 {\n  #[cfg(test)]\n  if x != 0 { x } else { 0 }\n}";
-        let result = lower_rust_source(&path(), source, &["f"]);
-        assert!(result.is_err(), "{result:?}");
+    fn diagnoses_unavailable_value_after_filtering_a_cfg_tail() {
+        let source = "fn f(x: i32) -> i32 { #[cfg(test)] if x != 0 { x } else { 0 } }";
+        let diagnostics = lower_rust_source(&path(), source, &["f"]).unwrap_err();
+        assert!(diagnostics[0].message.contains("block has no value"));
     }
 
     /// A plain doc comment carries no semantic effect and must still be

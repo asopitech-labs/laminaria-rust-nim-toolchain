@@ -75,18 +75,18 @@ pub fn lower_rust_graph(
     units: &[RustGraphUnit<'_>],
     target: &str,
 ) -> Result<LoweredRustGraph, Vec<Diagnostic>> {
-    let units = units.iter().map(|unit| {
-        let file = syn::parse_file(unit.source).map_err(|error| {
-            vec![LoweringError::ParseError {
-                detail: error.to_string(),
-                span: to_provenance(unit.source_file, error.span()).span,
-            }]
-        })?;
-        Ok((
-            unit.name,
-            unit.dependencies.to_vec(),
-            SourceTree::flat(unit.source_file, file),
-        ))
+    let configuration = RustConfiguration::for_target(target);
+    let units = units.iter().map(|unit| GraphInput {
+        name: unit.name,
+        aliases: unit
+            .dependencies
+            .iter()
+            .map(|dependency| (*dependency, *dependency))
+            .collect(),
+        configuration: &configuration,
+        path: unit.source_file,
+        source: Some(unit.source),
+        entry_point: true,
     });
     lower_graph(units, target).map_err(diagnostics)
 }
@@ -95,20 +95,44 @@ pub fn lower_rust_crates(
     units: &[RustCrateSource<'_>],
     target: &str,
 ) -> Result<LoweredRustGraph, Vec<Diagnostic>> {
-    let units = units.iter().map(|unit| {
-        Ok((
-            unit.name,
-            unit.dependencies.iter().map(|(_, owner)| *owner).collect(),
-            SourceTree::read(unit.root, unit.dependencies, unit.entry_point)?,
-        ))
+    lower_crates(units.iter().map(|unit| (unit, None)), target)
+}
+
+/// Lower a disk crate graph using its resolved feature sets and target cfg.
+pub fn lower_rust_crates_configured(
+    units: &[(RustCrateSource<'_>, RustConfiguration)],
+    target: &str,
+) -> Result<LoweredRustGraph, Vec<Diagnostic>> {
+    lower_crates(units.iter().map(|(unit, cfg)| (unit, Some(cfg))), target)
+}
+
+fn lower_crates<'a>(
+    units: impl Iterator<Item = (&'a RustCrateSource<'a>, Option<&'a RustConfiguration>)>,
+    target: &str,
+) -> Result<LoweredRustGraph, Vec<Diagnostic>> {
+    let configuration = RustConfiguration::for_target(target);
+    let units = units.map(|(unit, config)| GraphInput {
+        name: unit.name,
+        aliases: unit.dependencies.to_vec(),
+        configuration: config.unwrap_or(&configuration),
+        path: unit.root,
+        source: None,
+        entry_point: unit.entry_point,
     });
     lower_graph(units, target).map_err(diagnostics)
 }
 
-type GraphInput<'a> = (&'a str, Vec<&'a str>, SourceTree);
+struct GraphInput<'a> {
+    name: &'a str,
+    aliases: Vec<(&'a str, &'a str)>,
+    configuration: &'a RustConfiguration,
+    path: &'a Path,
+    source: Option<&'a str>,
+    entry_point: bool,
+}
 
 fn lower_graph<'a>(
-    units: impl Iterator<Item = LoweringResult<GraphInput<'a>>>,
+    units: impl Iterator<Item = GraphInput<'a>>,
     target: &str,
 ) -> LoweringResult<LoweredRustGraph> {
     let graph = &GenericGraph {
@@ -118,8 +142,10 @@ fn lower_graph<'a>(
     let mut modules: Vec<(PublicInterface, RustGraphModule)> = Vec::new();
     let mut owners = BTreeMap::new();
     let mut positions = BTreeMap::new();
+    let mut exported_macros = BTreeMap::new();
     for unit in units {
-        let (name, dependencies, source) = unit?;
+        let name = unit.name;
+        let dependencies = unit.aliases.iter().map(|(_, owner)| *owner);
         if name.is_empty() || name.contains("::") || positions.contains_key(name) {
             return Err(vec![unsupported_shape(
                 format!("invalid or duplicate unit '{name}'"),
@@ -153,6 +179,22 @@ fn lower_graph<'a>(
                     .map_err(|error| vec![unsupported_shape(error, Span::call_site())])?;
             }
         }
+        let mut preprocess =
+            preprocess::Preprocessor::new(unit.configuration, &unit.aliases, &exported_macros);
+        let source = match unit.source {
+            Some(text) => {
+                let file = syn::parse_file(text).map_err(|error| {
+                    vec![LoweringError::ParseError {
+                        detail: error.to_string(),
+                        span: to_provenance(unit.path, error.span()).span,
+                    }]
+                })?;
+                SourceTree::flat(unit.path, file, &mut preprocess)?
+            }
+            None => SourceTree::read(unit.path, &unit.aliases, unit.entry_point, &mut preprocess)?,
+        };
+        let macros = preprocess.exports;
+        exported_macros.insert(name.to_owned(), macros);
         let (lowered, owner) =
             lower_file(name, &source, None, &imports, Some(&names), Some(graph))?;
         let module = project_module(lowered.program, &owner.signatures)?;
@@ -456,11 +498,7 @@ impl GenericGraph {
                 )]);
             }
             let params = parameters(&item.generics)?;
-            let mut errors = Vec::new();
-            reject_unsupported_attrs(&item.attrs, &mut errors);
-            if !errors.is_empty() {
-                return Err(errors);
-            }
+            let derives = derives::declarations(&item.attrs)?;
             let syn::Fields::Named(fields) = &item.fields else {
                 return Err(vec![unsupported(
                     "generic struct without named fields",
@@ -488,6 +526,7 @@ impl GenericGraph {
                 parameters: params.len(),
                 public: names.published(&item.vis),
                 fields,
+                derives,
             };
             if signature.public {
                 interface
@@ -651,6 +690,7 @@ impl GenericGraph {
             }
         }
         available.private.extend(layouts.private.iter().cloned());
+        available.derives.extend(layouts.derives.clone());
     }
 
     pub(super) fn apply(
@@ -747,6 +787,9 @@ impl GenericGraph {
             expanding.pop();
             let mut layouts = self.layouts.borrow_mut();
             layouts.structs.insert(name.clone(), fields);
+            if !signature.derives.is_empty() {
+                layouts.derives.insert(name.clone(), signature.derives);
+            }
             if !signature.public {
                 layouts.private.insert(name.clone());
             }

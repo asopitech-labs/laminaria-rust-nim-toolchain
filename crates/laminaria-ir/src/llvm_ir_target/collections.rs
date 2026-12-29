@@ -593,11 +593,11 @@ impl Function<'_> {
         let values = args
             .iter()
             .enumerate()
-            .map(|(index, arg)| {
-                self.value(arg, index != 0 || !matches!(op, Len | View { .. } | AsStr))
-            })
+            .map(|(index, arg)| self.value(arg, !op.reads_operand(index)))
             .collect::<Vec<_>>();
         match op {
+            CloneValue => self.clone_value(values[0].clone()),
+            Equal => self.equal_value(values[0].clone(), values[1].clone()),
             Array(elem) => self.aggregate(
                 ValueType::Array(Box::new(elem.clone()), values.len()),
                 &values,
@@ -644,5 +644,215 @@ impl Function<'_> {
             }
             Index => unreachable!("index handled as a place"),
         }
+    }
+}
+
+impl Function<'_> {
+    fn clone_value(&mut self, value: Operand) -> Operand {
+        if !self.layouts.needs_drop(&value.ty) {
+            return value;
+        }
+        match value.ty.clone() {
+            ValueType::Boxed(element) => {
+                self.nonnull(&value);
+                let original = self.load(Operand::new(
+                    ValueType::reference(*element, true),
+                    value.value,
+                ));
+                let cloned = self.clone_value(original);
+                self.box_new(cloned)
+            }
+            ValueType::Vec(_) | ValueType::String => {
+                let ty = value.ty.clone();
+                let (source, len) = self.storage(value);
+                let empty = Operand::new(source.ty.clone(), "null");
+                let (target, cap) = self.reserve(&empty, &usize_operand(0), &len);
+                self.clone_sequence(&source, &target, &len);
+                self.aggregate(ty, &[target, len, cap])
+            }
+            ValueType::Array(element, _) => {
+                let ty = value.ty.clone();
+                let (source, len) = self.storage(value);
+                let slot = self.allocate(&ty);
+                let target = self.array_data(&slot, &element);
+                self.clone_sequence(&source, &target, &len);
+                self.load(slot)
+            }
+            ty @ (ValueType::Struct(_) | ValueType::Tuple(_)) => {
+                let fields = self.aggregate_fields(&ty);
+                let fields = fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, ty)| {
+                        let field = self.extract(&value, index, ty);
+                        self.clone_value(field)
+                    })
+                    .collect::<Vec<_>>();
+                self.aggregate(ty, &fields)
+            }
+            ty => {
+                let slot = self.allocate(&ty);
+                let tag = self.extract(&value, 0, ValueType::I32);
+                self.each_variant(&ty, &tag, |function, index, fields| {
+                    let payload = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(field, ty)| {
+                            let operand = function.variant_field(&value, index, field, ty.clone());
+                            function.clone_value(operand)
+                        })
+                        .collect::<Vec<_>>();
+                    let cloned = function.variant(ty.clone(), index, &payload);
+                    function.store(&slot, &cloned);
+                });
+                self.load(slot)
+            }
+        }
+    }
+
+    fn clone_sequence(&mut self, source: &Operand, target: &Operand, len: &Operand) {
+        self.each(len, |function, index| {
+            let from = function.pointer_offset(source, &index);
+            let to = function.pointer_offset(target, &index);
+            let item = function.load(from);
+            let item = function.clone_value(item);
+            function.store(&to, &item);
+        });
+    }
+
+    fn equal_value(&mut self, left: Operand, right: Operand) -> Operand {
+        match left.ty.clone() {
+            ValueType::Unit => Operand::new(ValueType::Bool, "true"),
+            ValueType::Ref { .. } => {
+                let left = self.load(left);
+                let right = self.load(right);
+                self.equal_value(left, right)
+            }
+            ValueType::Boxed(element) => {
+                self.nonnull(&left);
+                self.nonnull(&right);
+                let ptr = ValueType::reference(*element, true);
+                let left = self.load(Operand::new(ptr.clone(), left.value));
+                let right = self.load(Operand::new(ptr, right.value));
+                self.equal_value(left, right)
+            }
+            ValueType::Array(..)
+            | ValueType::Vec(_)
+            | ValueType::String
+            | ValueType::Slice(..)
+            | ValueType::Str => {
+                let (left, len) = self.storage(left);
+                let (right, other_len) = self.storage(right);
+                let same_len = self.cmp("eq", &len, &other_len);
+                self.equal_when(same_len, |function, result| {
+                    function.each(&len, |function, index| {
+                        let left = function.pointer_offset(&left, &index);
+                        let right = function.pointer_offset(&right, &index);
+                        let left = function.load(left);
+                        let right = function.load(right);
+                        let equal = function.equal_value(left, right);
+                        let previous = function.load(result.clone());
+                        let equal = function.both(&previous, &equal);
+                        function.store(result, &equal);
+                    });
+                })
+            }
+            ty @ (ValueType::Struct(_) | ValueType::Tuple(_)) => {
+                let mut equal = Operand::new(ValueType::Bool, "true");
+                for (index, ty) in self.aggregate_fields(&ty).into_iter().enumerate() {
+                    let a = self.extract(&left, index, ty.clone());
+                    let b = self.extract(&right, index, ty);
+                    let field = self.equal_value(a, b);
+                    equal = self.both(&equal, &field);
+                }
+                equal
+            }
+            ty @ (ValueType::Enum(_) | ValueType::Option(_) | ValueType::Result(..)) => {
+                let tag = self.extract(&left, 0, ValueType::I32);
+                let other_tag = self.extract(&right, 0, ValueType::I32);
+                let same_tag = self.cmp("eq", &tag, &other_tag);
+                self.equal_when(same_tag, |function, result| {
+                    function.each_variant(&ty, &tag, |function, index, fields| {
+                        let mut equal = Operand::new(ValueType::Bool, "true");
+                        for (field, ty) in fields.iter().enumerate() {
+                            let a = function.variant_field(&left, index, field, ty.clone());
+                            let b = function.variant_field(&right, index, field, ty.clone());
+                            let item = function.equal_value(a, b);
+                            equal = function.both(&equal, &item);
+                        }
+                        function.store(result, &equal);
+                    });
+                })
+            }
+            _ => self.cmp("eq", &left, &right),
+        }
+    }
+
+    fn aggregate_fields(&self, ty: &ValueType) -> Vec<ValueType> {
+        match ty {
+            ValueType::Struct(name) => self.layouts.structs[name]
+                .iter()
+                .map(|field| field.ty.clone())
+                .collect(),
+            ValueType::Tuple(fields) => fields.clone(),
+            _ => unreachable!("validated aggregate"),
+        }
+    }
+
+    fn both(&mut self, a: &Operand, b: &Operand) -> Operand {
+        self.instruction(ValueType::Bool, format!("and {}, {}", a.typed(), b.value))
+    }
+
+    fn equal_when(
+        &mut self,
+        condition: Operand,
+        body: impl FnOnce(&mut Self, &Operand),
+    ) -> Operand {
+        let slot = self.slot(condition.clone());
+        let id = self.fresh();
+        let work = format!("equal_work{id}");
+        let done = format!("equal_done{id}");
+        self.branch_if(&condition, &work, &done);
+        self.label(&work);
+        body(self, &slot);
+        self.jump(&done);
+        self.label(&done);
+        self.load(slot)
+    }
+
+    fn variant_field(
+        &mut self,
+        value: &Operand,
+        index: usize,
+        field: usize,
+        ty: ValueType,
+    ) -> Operand {
+        self.instruction(
+            ty,
+            format!("extractvalue {}, {}, {field}", value.typed(), index + 1),
+        )
+    }
+
+    fn each_variant(
+        &mut self,
+        ty: &ValueType,
+        tag: &Operand,
+        mut body: impl FnMut(&mut Self, usize, &[ValueType]),
+    ) {
+        let id = self.fresh();
+        let invalid = format!("variant_invalid{id}");
+        let done = format!("variant_done{id}");
+        let variants = self.layouts.variants(ty).unwrap().into_owned();
+        writeln!(self.output, "  switch {}, label %{invalid} [", tag.typed()).unwrap();
+        for index in 0..variants.len() {
+            writeln!(self.output, "    i32 {index}, label %variant_{id}_{index}").unwrap();
+        }
+        writeln!(self.output, "  ]\n{invalid}:\n  unreachable").unwrap();
+        for (index, variant) in variants.iter().enumerate() {
+            self.label(&format!("variant_{id}_{index}"));
+            body(self, index, &variant.payload);
+            self.jump(&done);
+        }
+        self.label(&done);
     }
 }

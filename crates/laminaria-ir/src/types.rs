@@ -299,6 +299,17 @@ pub struct EnumVariant {
     pub payload: Vec<ValueType>,
 }
 
+/// Compiler-provided traits whose implementations are determined by layout.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum BuiltinTrait {
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+}
+
 /// Named layouts use the defining unit's identity. Field and variant order
 /// participate in the ABI. Private types can still have a by-value ABI.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -308,6 +319,8 @@ pub struct TypeLayouts {
     pub enums: BTreeMap<String, Vec<EnumVariant>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub private: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub derives: BTreeMap<String, BTreeSet<BuiltinTrait>>,
 }
 
 impl TypeLayouts {
@@ -328,6 +341,61 @@ impl TypeLayouts {
             }
             _ => return None,
         })
+    }
+
+    pub fn supports(&self, ty: &ValueType, capability: BuiltinTrait) -> bool {
+        self.supports_inner(ty, capability, &mut BTreeSet::new())
+    }
+
+    fn supports_inner<'a>(
+        &'a self,
+        ty: &'a ValueType,
+        capability: BuiltinTrait,
+        visiting: &mut BTreeSet<&'a str>,
+    ) -> bool {
+        use BuiltinTrait::{Clone, Copy, Eq, PartialEq};
+        match ty {
+            ValueType::Ref { target, mutable } => match capability {
+                Clone | Copy => !mutable,
+                PartialEq | Eq => self.supports_inner(target, capability, visiting),
+            },
+            ValueType::Slice(inner, mutable) => match capability {
+                Clone | Copy => !mutable,
+                PartialEq | Eq => self.supports_inner(inner, capability, visiting),
+            },
+            ValueType::String if capability == Copy => false,
+            ValueType::Boxed(_) | ValueType::Vec(_) if capability == Copy => false,
+            ValueType::Struct(name) | ValueType::Enum(name) => {
+                if !self
+                    .derives
+                    .get(name)
+                    .is_some_and(|set| set.contains(&capability))
+                    || !visiting.insert(name)
+                {
+                    return false;
+                }
+                let result = self
+                    .structs
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(|field| &field.ty)
+                    .chain(
+                        self.enums
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|variant| &variant.payload),
+                    )
+                    .all(|field| self.supports_inner(field, capability, visiting));
+                visiting.remove(name.as_str());
+                result
+            }
+            _ => ty
+                .structural_children()
+                .into_iter()
+                .all(|field| self.supports_inner(field, capability, visiting)),
+        }
     }
 
     /// Whether a value owns heap storage directly or through an aggregate.
@@ -396,6 +464,9 @@ impl TypeLayouts {
         };
         if available.private.contains(name) {
             self.private.insert(name.clone());
+        }
+        if let Some(derives) = available.derives.get(name) {
+            self.derives.insert(name.clone(), derives.clone());
         }
         for ty in children {
             self.include(ty, available)?;
@@ -479,6 +550,8 @@ pub struct GenericStructSignature {
     pub parameters: usize,
     pub public: bool,
     pub fields: Vec<(String, TypePattern, bool)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub derives: BTreeSet<BuiltinTrait>,
 }
 
 impl PublicInterface {
@@ -557,6 +630,20 @@ pub enum CollectionOp {
     StringNew,
     PushStr,
     Drop,
+    CloneValue,
+    Equal,
+}
+
+impl CollectionOp {
+    /// Which operands are read without transferring ownership.
+    pub(crate) fn reads_operand(&self, index: usize) -> bool {
+        matches!(self, Self::CloneValue | Self::Equal)
+            || (index == 0
+                && matches!(
+                    self,
+                    Self::Len | Self::View { .. } | Self::AsStr | Self::Index
+                ))
+    }
 }
 
 /// The owned expression grammar. Every variant carries the [`Provenance`]

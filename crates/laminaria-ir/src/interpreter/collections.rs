@@ -175,11 +175,11 @@ impl EvalState<'_> {
         let values = args
             .iter()
             .enumerate()
-            .map(|(index, expr)| {
-                self.value(expr, index != 0 || !matches!(op, Len | View { .. } | AsStr))
-            })
+            .map(|(index, expr)| self.value(expr, !op.reads_operand(index)))
             .collect::<Result<Vec<_>, _>>()?;
         let result = match (op, values.as_slice()) {
+            (CloneValue, [value]) => clone_value(value)?,
+            (Equal, [a, b]) => Value::Bool(equal_value(a, b)?),
             (Array(_), _) => Value::Array(values),
             (Repeat(0), [value]) => {
                 release(value)?;
@@ -252,5 +252,87 @@ impl EvalState<'_> {
             _ => return Err(EvalError::InvalidValue("invalid collection operation").into()),
         };
         Ok(result)
+    }
+}
+
+fn clone_value(value: &Value) -> Result<Value, EvalError> {
+    let children = |values: &[Value]| {
+        values
+            .iter()
+            .map(clone_value)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(match value {
+        Value::Struct(name, fields) => Value::Struct(
+            name.clone(),
+            fields
+                .iter()
+                .map(|(name, value)| Ok((name.clone(), clone_value(value)?)))
+                .collect::<Result<_, EvalError>>()?,
+        ),
+        Value::Enum(name, tag, fields) => Value::Enum(name.clone(), *tag, children(fields)?),
+        Value::Prelude(ty, tag, fields) => Value::Prelude(ty.clone(), *tag, children(fields)?),
+        Value::Array(values) => Value::Array(children(values)?),
+        Value::Tuple(values) => Value::Tuple(children(values)?),
+        Value::Boxed(owner) => Value::Boxed(Reference::root(slot(owner.with(clone_value)?))),
+        Value::Vec(element, sequence) => Value::Vec(
+            element.clone(),
+            Sequence(Reference::root(slot(sequence.0.with(clone_value)?))),
+        ),
+        Value::String(sequence) => Value::String(Sequence(Reference::root(slot(
+            sequence.0.with(clone_value)?,
+        )))),
+        Value::Released => return Err(EvalError::InvalidValue("clone of a released value")),
+        _ => value.clone(),
+    })
+}
+
+fn equal_values(a: &[Value], b: &[Value]) -> Result<bool, EvalError> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (left, right) in a.iter().zip(b) {
+        if !equal_value(left, right)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn equal_value(a: &Value, b: &Value) -> Result<bool, EvalError> {
+    match (a, b) {
+        (Value::Struct(_, a), Value::Struct(_, b)) => {
+            for (left, right) in a.values().zip(b.values()) {
+                if !equal_value(left, right)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Enum(_, tag, a), Value::Enum(_, other_tag, b))
+        | (Value::Prelude(_, tag, a), Value::Prelude(_, other_tag, b)) => {
+            if tag == other_tag {
+                equal_values(a, b)
+            } else {
+                Ok(false)
+            }
+        }
+        (Value::Ref(a), Value::Ref(b)) | (Value::Boxed(a), Value::Boxed(b)) => {
+            a.with(|a| b.with(|b| equal_value(a, b)))
+        }
+        (Value::Vec(_, Sequence(a)), Value::Vec(_, Sequence(b)))
+        | (Value::String(Sequence(a)), Value::String(Sequence(b))) => {
+            a.with(|a| b.with(|b| equal_value(a, b)))
+        }
+        (Value::Slice(a), Value::Slice(b)) | (Value::Str(a), Value::Str(b)) => {
+            equal_values(&a.copy()?, &b.copy()?)
+        }
+        (Value::Array(a), Value::Array(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
+            equal_values(a, b)
+        }
+        (Value::Released, _) | (_, Value::Released) => {
+            Err(EvalError::InvalidValue("comparison of a released value"))
+        }
+        _ => Ok(a == b),
     }
 }

@@ -2,6 +2,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::preprocess::Preprocessor;
 use super::*;
 
 pub(super) struct SourceTree {
@@ -33,8 +34,18 @@ pub(super) fn qualify(module: &str, item: &str) -> String {
 }
 
 impl SourceTree {
-    pub fn flat(path: &Path, file: syn::File) -> Self {
-        Self {
+    pub fn flat(
+        path: &Path,
+        mut file: syn::File,
+        preprocess: &mut Preprocessor,
+    ) -> Result<Self, Vec<LoweringError>> {
+        file.items = if preprocess.configured(&mut file.attrs) {
+            preprocess.items(file.items)
+        } else {
+            Vec::new()
+        };
+        preprocess.take_errors()?;
+        Ok(Self {
             root: path.to_owned(),
             files: vec![SourceModule {
                 name: String::new(),
@@ -43,13 +54,14 @@ impl SourceTree {
             }],
             scopes: None,
             entry_point: true,
-        }
+        })
     }
 
     pub fn read(
         path: &Path,
         dependencies: &[(&str, &str)],
         entry_point: bool,
+        preprocess: &mut Preprocessor,
     ) -> Result<Self, Vec<LoweringError>> {
         let mut scopes = ModuleScopes {
             dependencies: dependencies
@@ -66,7 +78,9 @@ impl SourceTree {
             read_file(path)?,
             &mut files,
             &mut scopes,
+            preprocess,
         )?;
+        preprocess.take_errors()?;
         Ok(Self {
             root: path.to_owned(),
             files,
@@ -96,93 +110,105 @@ fn read_module(
     mut file: syn::File,
     files: &mut Vec<SourceModule>,
     scopes: &mut ModuleScopes,
+    preprocess: &mut Preprocessor,
 ) -> Result<(), Vec<LoweringError>> {
+    if !preprocess.configured(&mut file.attrs) {
+        file.items.clear();
+    }
     let mut errors = Vec::new();
     reject_unsupported_attrs(&file.attrs, &mut errors);
     if !errors.is_empty() {
         return Err(errors);
     }
     let mut children = BTreeSet::new();
-    for item in std::mem::take(&mut file.items) {
-        let declaration = match &item {
-            Item::Mod(item) => Some((&item.ident, &item.vis)),
-            Item::Fn(item) => Some((&item.sig.ident, &item.vis)),
-            Item::Struct(item) => Some((&item.ident, &item.vis)),
-            Item::Enum(item) => Some((&item.ident, &item.vis)),
-            Item::Trait(item) => Some((&item.ident, &item.vis)),
-            _ => None,
-        };
-        if let Some((ident, visibility)) = declaration {
-            let id = qualify(&name, &ident.to_string());
-            scopes.access.insert(id, access(visibility, &name)?);
-        }
-        let Item::Mod(item) = item else {
-            file.items.push(item);
-            continue;
-        };
-        reject_unsupported_attrs(&item.attrs, &mut errors);
-        if !errors.is_empty() {
-            return Err(errors);
-        }
-        let child = item.ident.to_string();
-        if !children.insert(child.clone()) {
-            return Err(vec![unsupported_shape(
-                format!("duplicate module '{child}'"),
-                item.span(),
-            )]);
-        }
-        let module = qualify(&name, &child);
-        let child_directory = directory.join(child.strip_prefix("r#").unwrap_or(&child));
-        if let Some((_, items)) = item.content {
-            read_module(
-                module,
-                path,
-                &child_directory,
-                syn::File {
-                    shebang: None,
-                    attrs: item.attrs,
-                    items,
-                },
-                files,
-                scopes,
-            )?;
-        } else {
-            let sibling = child_directory.with_extension("rs");
-            let nested = child_directory.join("mod.rs");
-            let child_path = match (file_exists(&sibling)?, file_exists(&nested)?) {
-                (true, false) => sibling,
-                (false, true) => nested,
-                (true, true) => {
-                    return Err(module_error(
-                        path,
-                        format!(
-                            "ambiguous module '{module}' at {} and {}",
-                            sibling.display(),
-                            nested.display()
-                        ),
-                        item.span(),
-                    ));
-                }
-                (false, false) => {
-                    return Err(module_error(
-                        path,
-                        format!(
-                            "missing module '{module}' at {} or {}",
-                            sibling.display(),
-                            nested.display()
-                        ),
-                        item.span(),
-                    ));
-                }
+    for raw in std::mem::take(&mut file.items) {
+        let items = preprocess.item(raw);
+        preprocess.take_errors()?;
+        for item in items {
+            let declaration = match &item {
+                Item::Mod(item) => Some((&item.ident, &item.vis)),
+                Item::Fn(item) => Some((&item.sig.ident, &item.vis)),
+                Item::Struct(item) => Some((&item.ident, &item.vis)),
+                Item::Enum(item) => Some((&item.ident, &item.vis)),
+                Item::Trait(item) => Some((&item.ident, &item.vis)),
+                _ => None,
             };
-            read_module(
-                module,
-                &child_path,
-                &child_directory,
-                read_file(&child_path)?,
-                files,
-                scopes,
-            )?;
+            if let Some((ident, visibility)) = declaration {
+                let id = qualify(&name, &ident.to_string());
+                scopes.access.insert(id, access(visibility, &name)?);
+            }
+            let Item::Mod(item) = item else {
+                file.items.push(item);
+                continue;
+            };
+            reject_unsupported_attrs(&item.attrs, &mut errors);
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            let child = item.ident.to_string();
+            if !children.insert(child.clone()) {
+                return Err(vec![unsupported_shape(
+                    format!("duplicate module '{child}'"),
+                    item.span(),
+                )]);
+            }
+            let module = qualify(&name, &child);
+            let child_directory = directory.join(child.strip_prefix("r#").unwrap_or(&child));
+            let scope = preprocess.save_scope();
+            if let Some((_, items)) = item.content {
+                read_module(
+                    module,
+                    path,
+                    &child_directory,
+                    syn::File {
+                        shebang: None,
+                        attrs: item.attrs,
+                        items,
+                    },
+                    files,
+                    scopes,
+                    preprocess,
+                )?;
+            } else {
+                let sibling = child_directory.with_extension("rs");
+                let nested = child_directory.join("mod.rs");
+                let child_path = match (file_exists(&sibling)?, file_exists(&nested)?) {
+                    (true, false) => sibling,
+                    (false, true) => nested,
+                    (true, true) => {
+                        return Err(module_error(
+                            path,
+                            format!(
+                                "ambiguous module '{module}' at {} and {}",
+                                sibling.display(),
+                                nested.display()
+                            ),
+                            item.span(),
+                        ));
+                    }
+                    (false, false) => {
+                        return Err(module_error(
+                            path,
+                            format!(
+                                "missing module '{module}' at {} or {}",
+                                sibling.display(),
+                                nested.display()
+                            ),
+                            item.span(),
+                        ));
+                    }
+                };
+                read_module(
+                    module,
+                    &child_path,
+                    &child_directory,
+                    read_file(&child_path)?,
+                    files,
+                    scopes,
+                    preprocess,
+                )?;
+            }
+            preprocess.restore_scope(scope);
         }
     }
     files.push(SourceModule {

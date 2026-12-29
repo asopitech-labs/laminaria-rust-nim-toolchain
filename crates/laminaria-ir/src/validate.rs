@@ -465,9 +465,11 @@ impl TypeContext<'_> {
                 .is_some_and(ValueType::is_borrowed),
             Expr::Local(id, _) => self.returned_views.contains(id),
             Expr::Collection(CollectionOp::Bytes(..), _, _) => true,
-            Expr::Collection(CollectionOp::View { .. } | CollectionOp::AsStr, args, _) => {
-                self.view_origin(&args[0])
-            }
+            Expr::Collection(
+                CollectionOp::View { .. } | CollectionOp::AsStr | CollectionOp::CloneValue,
+                args,
+                _,
+            ) => self.view_origin(&args[0]),
             Expr::Borrow(place, ..) => self.borrowed_place_origin(place),
             Expr::Deref(..) | Expr::Field(..) | Expr::Collection(CollectionOp::Index, ..) => {
                 self.borrowed_place_origin(expr)
@@ -791,7 +793,7 @@ impl TypeContext<'_> {
             .iter()
             .enumerate()
             .map(|(index, arg)| {
-                if index == 0 && matches!(op, Len | View { .. } | AsStr | Index) {
+                if op.reads_operand(index) {
                     self.expr(arg)
                 } else {
                     self.consume(arg)
@@ -885,6 +887,21 @@ impl TypeContext<'_> {
                 _ => Err(self.invalid("invalid mutable collection operation")),
             },
             (Drop, [_]) => Ok(ValueType::Unit),
+            (CloneValue, [value])
+                if self
+                    .layouts
+                    .supports(value, crate::types::BuiltinTrait::Clone) =>
+            {
+                Ok(value.clone())
+            }
+            (Equal, [left, right])
+                if self
+                    .layouts
+                    .supports(left, crate::types::BuiltinTrait::PartialEq) =>
+            {
+                self.require(left, right.clone())?;
+                Ok(ValueType::Bool)
+            }
             _ => Err(self.invalid(format!("invalid collection operation {op:?} for {types:?}"))),
         }
     }

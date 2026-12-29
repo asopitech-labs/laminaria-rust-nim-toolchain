@@ -16,6 +16,8 @@ struct Manifest {
     bins: Vec<Target>,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
+    #[serde(default)]
+    features: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -60,6 +62,40 @@ struct DependencyFields {
     package: Option<String>,
     #[serde(default)]
     workspace: bool,
+    #[serde(default)]
+    features: BTreeSet<String>,
+    #[serde(rename = "default-features")]
+    default_features: Option<bool>,
+    #[serde(default)]
+    optional: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RustWorkspaceFeatures {
+    /// Enable the selected binary package's `default` feature, if defined.
+    pub default_features: bool,
+    /// Additional features of the selected binary package.
+    pub features: BTreeSet<String>,
+}
+
+impl Default for RustWorkspaceFeatures {
+    fn default() -> Self {
+        Self {
+            default_features: true,
+            features: BTreeSet::new(),
+        }
+    }
+}
+
+struct FeatureEdge {
+    path: PathBuf,
+    features: BTreeSet<String>,
+    default_features: bool,
+}
+
+struct FeatureRules {
+    local: BTreeMap<String, Vec<String>>,
+    edges: BTreeMap<String, FeatureEdge>,
 }
 
 pub(super) struct Crate {
@@ -67,6 +103,8 @@ pub(super) struct Crate {
     pub root: PathBuf,
     pub dependencies: BTreeMap<String, String>,
     pub entry_point: bool,
+    pub features: BTreeSet<String>,
+    manifest: PathBuf,
 }
 
 struct Loader {
@@ -75,9 +113,14 @@ struct Loader {
     crates: Vec<Crate>,
     libraries: BTreeMap<PathBuf, (String, String)>,
     active: BTreeSet<PathBuf>,
+    feature_rules: BTreeMap<PathBuf, FeatureRules>,
 }
 
-pub(super) fn load(manifest: &Path, binary: &str) -> io::Result<Vec<Crate>> {
+pub(super) fn load(
+    manifest: &Path,
+    binary: &str,
+    features: &RustWorkspaceFeatures,
+) -> io::Result<Vec<Crate>> {
     let path = manifest.canonicalize()?;
     let root = directory(&path).to_owned();
     let mut root_manifest = read(&path)?;
@@ -118,6 +161,7 @@ pub(super) fn load(manifest: &Path, binary: &str) -> io::Result<Vec<Crate>> {
         crates: Vec::new(),
         libraries: BTreeMap::new(),
         active: BTreeSet::new(),
+        feature_rules: BTreeMap::new(),
     };
     let mut dependencies = loader.dependencies(&manifest_path, &manifest)?;
     if let Some((lib_name, lib_source)) = library_source(&manifest_path, &manifest) {
@@ -138,7 +182,10 @@ pub(super) fn load(manifest: &Path, binary: &str) -> io::Result<Vec<Crate>> {
         root: source,
         dependencies,
         entry_point: true,
+        features: BTreeSet::new(),
+        manifest: manifest_path.clone(),
     });
+    loader.activate(&manifest_path, features)?;
     Ok(loader.crates)
 }
 
@@ -170,6 +217,8 @@ impl Loader {
             root,
             dependencies,
             entry_point: false,
+            features: BTreeSet::new(),
+            manifest: manifest_path.to_owned(),
         });
         self.libraries
             .insert(manifest_path.into(), (name.clone(), lib_name.clone()));
@@ -182,8 +231,9 @@ impl Loader {
         manifest: &Manifest,
     ) -> io::Result<BTreeMap<String, String>> {
         let mut dependencies = BTreeMap::new();
+        let mut edges = BTreeMap::new();
         for (key, dependency) in &manifest.dependencies {
-            let (dependency, base) = match dependency {
+            let (dependency, base, inherited_from_member) = match dependency {
                 Dependency::Detailed(fields) if fields.workspace => {
                     if fields.path.is_some() || fields.package.is_some() {
                         return Err(invalid(
@@ -197,18 +247,40 @@ impl Loader {
                             format!("workspace dependency '{key}' is undeclared"),
                         )
                     })?;
-                    (inherited, self.root.as_path())
+                    (inherited, self.root.as_path(), Some(fields))
                 }
-                _ => (dependency, directory(manifest_path)),
+                _ => (dependency, directory(manifest_path), None),
             };
-            let (dependency_path, expected) = match dependency {
+            let (dependency_path, expected, edge) = match dependency {
                 Dependency::Detailed(fields) if !fields.workspace => {
                     let path = fields.path.as_ref().ok_or_else(|| {
                         invalid(manifest_path, format!("dependency '{key}' requires a path"))
                     })?;
+                    if fields.optional
+                        || inherited_from_member.is_some_and(|member| member.optional)
+                    {
+                        return Err(invalid(manifest_path, format!(
+                            "optional path dependency '{key}' is outside the supported feature subset"
+                        )));
+                    }
+                    let dependency_path = base.join(path).join("Cargo.toml").canonicalize()?;
+                    let mut features = fields.features.clone();
+                    let mut default_features = fields.default_features.unwrap_or(true);
+                    if let Some(member) = inherited_from_member {
+                        features.extend(member.features.iter().cloned());
+                        // Inherited dependency features add to the workspace's
+                        // settings. A member cannot turn workspace defaults off.
+                        default_features |= member.default_features == Some(true);
+                    }
+                    let edge = FeatureEdge {
+                        path: dependency_path.clone(),
+                        features,
+                        default_features,
+                    };
                     (
-                        base.join(path).join("Cargo.toml").canonicalize()?,
+                        dependency_path,
                         fields.package.as_deref().unwrap_or(key),
+                        edge,
                     )
                 }
                 Dependency::Version(version) => {
@@ -224,6 +296,7 @@ impl Loader {
                     ))
                 }
             };
+            edges.insert(key.clone(), edge);
             let dependency = read(&dependency_path)?;
             if dependency
                 .package
@@ -253,7 +326,74 @@ impl Loader {
                 ));
             }
         }
+        self.feature_rules.insert(
+            manifest_path.to_owned(),
+            FeatureRules {
+                local: manifest.features.clone(),
+                edges,
+            },
+        );
         Ok(dependencies)
+    }
+
+    fn activate(&mut self, root: &Path, features: &RustWorkspaceFeatures) -> io::Result<()> {
+        let mut requested = BTreeMap::from([(root.to_owned(), features.features.clone())]);
+        if features.default_features && self.feature_rules[root].local.contains_key("default") {
+            requested.get_mut(root).unwrap().insert("default".into());
+        }
+        let mut resolved = BTreeMap::new();
+        // Libraries were emitted dependency-first. Visiting the reverse order
+        // merges every incoming feature request before closing a package.
+        for unit in self.crates.iter().rev() {
+            let path = &unit.manifest;
+            if resolved.contains_key(path) {
+                continue;
+            }
+            let rules = &self.feature_rules[path];
+            let mut pending = requested.remove(path).unwrap_or_default();
+            let mut active = BTreeSet::new();
+            for edge in rules.edges.values() {
+                let requests = requested.entry(edge.path.clone()).or_default();
+                requests.extend(edge.features.iter().cloned());
+                if edge.default_features
+                    && self.feature_rules[&edge.path].local.contains_key("default")
+                {
+                    requests.insert("default".into());
+                }
+            }
+            while let Some(name) = pending.pop_first() {
+                if !active.insert(name.clone()) {
+                    continue;
+                }
+                let members = rules
+                    .local
+                    .get(&name)
+                    .ok_or_else(|| invalid(path, format!("unknown feature '{name}'")))?;
+                for member in members {
+                    if let Some((dependency, feature)) = member.split_once('/') {
+                        let edge = rules.edges.get(dependency).ok_or_else(|| {
+                            invalid(
+                                path,
+                                format!(
+                            "feature '{name}' refers to undeclared dependency '{dependency}'"
+                        ),
+                            )
+                        })?;
+                        requested
+                            .entry(edge.path.clone())
+                            .or_default()
+                            .insert(feature.into());
+                    } else if !active.contains(member) {
+                        pending.insert(member.clone());
+                    }
+                }
+            }
+            resolved.insert(path.clone(), active);
+        }
+        for unit in &mut self.crates {
+            unit.features.clone_from(&resolved[&unit.manifest]);
+        }
+        Ok(())
     }
 }
 

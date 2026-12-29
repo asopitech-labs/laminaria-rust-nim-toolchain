@@ -94,7 +94,7 @@ pub(super) fn prelude_type<'p>(
 
 type Constructor<'a> = (Prelude, usize, Option<Vec<&'a Type>>);
 
-fn constructor_path<'p>(
+pub(super) fn constructor_path<'p>(
     path: &'p syn::Path,
     names: &Names,
 ) -> Result<Option<Constructor<'p>>, Vec<LoweringError>> {
@@ -293,6 +293,17 @@ pub(super) fn binary(
         let right = lower_expr(&expr.right, ctx, (!shift).then_some(&ty))?;
         (left, right)
     };
+    if let Some(op @ (IntOp::Eq | IntOp::Ne)) = op {
+        let left_type = ctx.type_of(&left, span)?;
+        if !left_type.is_integer() {
+            let equal = derives::operation(CollectionOp::Equal, vec![left, right], ctx, span)?;
+            return Ok(if op == IntOp::Ne {
+                Expr::BoolNot(Box::new(equal), provenance)
+            } else {
+                equal
+            });
+        }
+    }
     let (left, right, assignment) = if compound {
         ctx.place(&left, true, expr.left.span())?;
         let rhs = ctx.fresh_local();

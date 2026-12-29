@@ -12,7 +12,7 @@ use laminaria_ir::monomorphization::{InstantiationKey, InstantiationRequest};
 use laminaria_ir::types::PublicInterface;
 use laminaria_run::llvm_handoff::{
     BuildResult, LlvmHandoff, LlvmIrBackend, LlvmSource, LlvmSourceLanguage, PreparedInstantiation,
-    PreparedRustUnit, RustUnit,
+    PreparedRustUnit, RustUnit, RustWorkspaceFeatures,
 };
 
 struct Fixture {
@@ -2119,8 +2119,18 @@ fn evaluate_rust_workspace_fixture(
     fixture: &Fixture,
     units: &[(&str, &[&str], &str)],
 ) -> Result<i32, laminaria_ir::interpreter::EvalError> {
+    evaluate_configured_workspace_fixture(fixture, units, &[])
+}
+
+fn evaluate_configured_workspace_fixture(
+    fixture: &Fixture,
+    units: &[(&str, &[&str], &str)],
+    configurations: &[(&str, &[&str])],
+) -> Result<i32, laminaria_ir::interpreter::EvalError> {
     use laminaria_ir::interpreter::{eval_typed_function, Value};
-    use laminaria_ir::rust_frontend::{lower_rust_crates, RustCrateSource};
+    use laminaria_ir::rust_frontend::{
+        lower_rust_crates_configured, RustConfiguration, RustCrateSource,
+    };
     use laminaria_ir::types::Program;
 
     let paths = units
@@ -2137,14 +2147,31 @@ fn evaluate_rust_workspace_fixture(
     let sources = units
         .iter()
         .zip(paths.iter().zip(&dependencies))
-        .map(|((name, _, _), (root, dependencies))| RustCrateSource {
-            name,
-            root,
-            dependencies,
-            entry_point: *name == "app",
+        .map(|((name, _, _), (root, dependencies))| {
+            let features = configurations
+                .iter()
+                .find(|(unit, _)| unit == name)
+                .into_iter()
+                .flat_map(|(_, features)| features.iter())
+                .map(|feature| (*feature).to_owned())
+                .collect();
+            (
+                RustCrateSource {
+                    name,
+                    root,
+                    dependencies,
+                    entry_point: *name == "app",
+                },
+                RustConfiguration {
+                    features,
+                    ..RustConfiguration::for_target("linux")
+                },
+            )
         })
         .collect::<Vec<_>>();
-    let graph = lower_rust_crates(&sources, &format!("{}-linux", std::env::consts::ARCH)).unwrap();
+    let graph =
+        lower_rust_crates_configured(&sources, &format!("{}-linux", std::env::consts::ARCH))
+            .unwrap();
     let mut program = Program::default();
     for module in graph
         .units
@@ -2162,6 +2189,10 @@ fn evaluate_rust_workspace_fixture(
             .layouts
             .private
             .extend(module.program.layouts.private);
+        program
+            .layouts
+            .derives
+            .extend(module.program.layouts.derives);
     }
     let outcome = eval_typed_function(&program, "main", &[])?;
     let Value::I32(value) = outcome.value else {
@@ -2946,5 +2977,329 @@ fn llvm_ir_backend_collection_bounds_trap() {
             ),
             "{body}"
         );
+    }
+}
+
+#[test]
+fn llvm_ir_backend_step_23g_cfg_derives_macros_and_feature_invalidation() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_23g_cfg_derives_macros_and_feature_invalidation",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        #[cfg(test)] mod absent;
+        #[cfg(not(target_os = "linux"))] use missing::Item;
+        #[cfg(target_os = "linux")]
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct Score { pub raw: i32 }
+        #[derive(Clone, PartialEq, Eq)]
+        pub enum Packet { Empty, Item(Score) }
+
+        #[cfg(all(feature = "flavor", feature = "boost", not(test)))]
+        fn bonus() -> i32 { 10 }
+        #[cfg(all(feature = "flavor", feature = "extra", not(feature = "boost")))]
+        fn bonus() -> i32 { 20 }
+        #[cfg(any(feature = "bad", target_os = "windows"))]
+        impl Score { fn unsupported() { unknown!(); } }
+        #[cfg(all(target_os = "linux", not(feature = "bad")))]
+        impl Score { pub fn value(&self) -> i32 { self.raw } }
+
+        #[macro_export]
+        macro_rules! packet {
+            () => { $crate::Packet::Empty };
+            ($t:ty; $i:ident; $($x:expr),+) => {{
+                let $i: $t = 0 $(+ $x)*;
+                $crate::Packet::Item($crate::Score { raw: $i })
+            }};
+        }
+        macro_rules! add {
+            ($($x:expr),*) => { 0 $(+ $x)* };
+        }
+        macro_rules! sum_fn {
+            ($name:ident) => { pub fn $name() -> i32 { add!() + bonus() + bias() } };
+        }
+        sum_fn!(base);
+        fn bias() -> i32 { 1 }
+    "#;
+    let mid = r#"
+        use core::packet as from_core;
+        pub fn packet(value: i32) -> core::Packet { from_core!(i32; payload; value, 2) }
+        pub fn empty() -> core::Packet { core::packet!() }
+        pub fn base() -> i32 { core::base() }
+        pub fn payload(packet: core::Packet) -> i32 {
+            match packet {
+                core::Packet::Item(score) => score.value(),
+                core::Packet::Empty => 0,
+            }
+        }
+    "#;
+    let app = r#"
+        #[derive(Clone, PartialEq, Eq)]
+        struct Owner { values: Vec<Box<i32>>, label: String }
+        fn main() -> i32 {
+            #[cfg(test)] missing!();
+            #[cfg(all())] let value = mid::packet(
+                #[cfg(feature = "normal")] 3,
+                #[cfg(not(feature = "normal"))] 4,
+            );
+            #[cfg(any())] { return unknown; }
+            let mut data = Vec::new();
+            data.push(Box::new(8));
+            let original = Owner { values: data, label: String::from("λ") };
+            let mut cloned = original.clone();
+            if cloned != original { return 220; }
+            *cloned.values[0] = 9;
+            if original == cloned { return 221; }
+            if value.clone() != value { return 222; }
+            if value == mid::empty() { return 223; }
+            if value == mid::packet(0) { return 224; }
+            mid::payload(value.clone()) + mid::base() + *original.values[0]
+        }
+    "#;
+    let units: &[(&str, &[&str], &str)] = &[
+        ("core", &[], core),
+        ("mid", &["core"], mid),
+        ("app", &["mid"], app),
+    ];
+    write_rust_workspace_fixture(&fixture, units);
+    let root = &fixture.root;
+    write_workspace_file(
+        root,
+        "core/Cargo.toml",
+        r#"
+        [package]
+        name = "core"
+        [features]
+        default = ["bad"]
+        bad = []
+        boost = []
+        extra = []
+        flavor = []
+    "#,
+    );
+    write_workspace_file(
+        root,
+        "mid/Cargo.toml",
+        r#"
+        [package]
+        name = "mid"
+        [dependencies]
+        core = { path = "../core", default-features = false, features = ["flavor"] }
+        [features]
+        boost = ["core/boost"]
+        extra = ["core/extra"]
+    "#,
+    );
+    write_workspace_file(
+        root,
+        "app/Cargo.toml",
+        r#"
+        [package]
+        name = "app"
+        [dependencies]
+        mid = { path = "../mid" }
+        [features]
+        default = ["normal"]
+        normal = ["mid/boost"]
+        alternative = ["mid/extra"]
+    "#,
+    );
+    let manifest = root.join("Cargo.toml");
+    let normal: &[(&str, &[&str])] = &[
+        ("core", &["boost", "flavor"]),
+        ("mid", &["boost"]),
+        ("app", &["default", "normal"]),
+    ];
+    let alternative: &[(&str, &[&str])] = &[
+        ("core", &["extra", "flavor"]),
+        ("mid", &["extra"]),
+        ("app", &["alternative"]),
+    ];
+    let assert_output = |result: &BuildResult, cfg, expected| {
+        assert_eq!(
+            evaluate_configured_workspace_fixture(&fixture, units, cfg).unwrap(),
+            expected
+        );
+        assert_eq!(exit_code(&result.executable), expected);
+    };
+    let mut handoff = fixture.handoff();
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_output(&first, normal, 24);
+    fixture.assert_calls(3, 1);
+
+    let core = core.replace("fn bias() -> i32 { 1 }", "fn bias() -> i32 { 2 }");
+    write_workspace_file(root, "core/src/lib.rs", &core);
+    let body = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(body.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(body.llvm_invocations, 0);
+    assert!(body.relinked);
+    assert_output(&body, normal, 25);
+    fixture.assert_calls(1, 1);
+
+    let core = core.replace("let $i: $t = 0", "let $i: $t = 1");
+    write_workspace_file(root, "core/src/lib.rs", &core);
+    let expanded = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(expanded.rebuilt, [("mid".into(), DirtyReason::BodyOnly)]);
+    assert_output(&expanded, normal, 26);
+    fixture.assert_calls(1, 1);
+
+    let request = RustWorkspaceFeatures {
+        default_features: false,
+        features: ["alternative".into()].into(),
+    };
+    let switched = handoff
+        .build_rust_workspace_with_features(&manifest, "app", &request)
+        .unwrap();
+    assert_output(&switched, alternative, 37);
+    fixture.assert_calls(3, 1);
+    let reused = handoff
+        .build_rust_workspace_with_features(&manifest, "app", &request)
+        .unwrap();
+    assert_eq!(reused.executable, switched.executable);
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_step_23g_for_closure_combinators_share_one_a7_instance() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_23g_for_closure_combinators_share_one_a7_instance",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        #[cfg(all(feature = "accept_left", feature = "accept_right"))]
+        pub fn run<T>(item: T, slice: &[i32], seed: i32) -> (T, i32) {
+            let mut total = 0;
+            for i in 1..5 {
+                if i == 2 { continue; }
+                if i == 4 { break; }
+                total += i;
+            }
+            for i in 254u8..=255u8 { total += (i as i32) - 253; }
+            for i in 3..=2 { total += i + 130; }
+            for x in slice { total += *x; }
+            let mut values = Vec::new();
+            values.push(1);
+            values.push(2);
+            values.push(3);
+            for x in &values {
+                if *x == 1 { continue; }
+                if *x == 3 { break; }
+                total += *x;
+            }
+            let item = match Some(item).map(|x| x) { Some(x) => x, None => loop {} };
+            let mut calls = 0;
+            let some = Some(seed).unwrap_or({ calls += 1; 100 });
+            let none = None.unwrap_or_else(|| { calls += 2; 5 });
+            let eager = None.unwrap_or(4);
+            let inferred = Err(2).unwrap_or_else(|x| x + 2);
+            if eager != inferred { return (item, 130); }
+            let kept = Some(3).unwrap_or_else(|| { calls += 100; 50 });
+            let good: Result<i32, i32> = Ok(some);
+            let good = good.map(move |x| x + total).map_err(|x| x + 1);
+            let bad: Result<i32, i32> = Err(2);
+            let bad = bad.map(|x| { calls += 100; x })
+                .map_err(|x| x + none)
+                .unwrap_or_else(|err| err + kept);
+            let good = good.unwrap_or_else(|err| err + 90);
+            let direct = (move |x: i32| x + seed)(1);
+            (item, good + bad + calls + direct)
+        }
+    "#;
+    let left = r#"
+        pub fn score() -> i32 {
+            let (item, result) = core::run(2u64, &[3, 5], 3);
+            (item as i32) + result
+        }
+    "#;
+    let right = r#"
+        pub fn score() -> i32 {
+            let (item, result) = core::run::<u64>(4, &[4, 5], 4);
+            (item as i32) + result
+        }
+    "#;
+    let app = "fn main() -> i32 { left::score() + right::score() }";
+    let units: &[(&str, &[&str], &str)] = &[
+        ("core", &[], core),
+        ("left", &["core"], left),
+        ("right", &["core"], right),
+        ("app", &["left", "right"], app),
+    ];
+    write_rust_workspace_fixture(&fixture, units);
+    let root = &fixture.root;
+    write_workspace_file(
+        root,
+        "core/Cargo.toml",
+        r#"
+        [package]
+        name = "core"
+        [features]
+        accept_left = []
+        accept_right = []
+    "#,
+    );
+    for (name, feature) in [("left", "accept_left"), ("right", "accept_right")] {
+        write_workspace_file(
+            root,
+            &format!("{name}/Cargo.toml"),
+            &format!(
+                r#"
+            [package]
+            name = "{name}"
+            [dependencies]
+            core = {{ path = "../core", features = ["{feature}"] }}
+        "#
+            ),
+        );
+    }
+    let mut handoff = fixture.handoff();
+    let manifest = root.join("Cargo.toml");
+    let result = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    // The left and right totals before mapping are 17 and 18. Each
+    // contributes its seed, 10 from the error path, 3 eager/lazy effects,
+    // and its seed plus 1 from the immediate closure.
+    assert_eq!(
+        evaluate_configured_workspace_fixture(
+            &fixture,
+            units,
+            &[("core", &["accept_left", "accept_right"])],
+        )
+        .unwrap(),
+        83
+    );
+    assert_eq!(exit_code(&result.executable), 83);
+    assert_eq!(result.llvm_invocations, 1);
+    assert_eq!(result.instantiations.len(), 1);
+    let key = result.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "core::run");
+    assert_eq!(key.type_arguments, ["u64"]);
+    fixture.assert_calls(5, 1);
+
+    for (invalid, diagnostic) in [
+        ("fn main() -> i32 { unknown!() }", "undefined macro"),
+        (
+            "#[cfg(any(unix, unknown))] fn main() -> i32 { 1 }",
+            "unsupported cfg predicate",
+        ),
+        (
+            "#[cfg(not(unix, test))] fn main() -> i32 { 1 }",
+            "requires exactly one predicate",
+        ),
+        (
+            "fn main() -> i32 { #[cfg(feature = 42)] let x = 1; 0 }",
+            "expected string literal",
+        ),
+        (
+            "fn main() -> i32 { let value: Option<i32> = Some(1); value.map(|x: bool| x).unwrap_or(0) }",
+            "closure parameter type",
+        ),
+    ] {
+        write_workspace_file(&fixture.root, "app/src/main.rs", invalid);
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        fixture.assert_calls(0, 0);
     }
 }

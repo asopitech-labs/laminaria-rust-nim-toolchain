@@ -1,6 +1,6 @@
 # Declared source subsets
 
-## Rust LLVM units (Phase 2 Steps 2.3a–2.3f)
+## Rust LLVM units (Phase 2 Steps 2.3a–2.3g)
 
 `lower_named_rust_unit` lowers an ordinary Rust source unit to owned IR and
 its A6 public interface. `lower_rust_graph` also resolves generic definitions
@@ -8,10 +8,12 @@ and concrete uses across dependency-ordered source units. The LLVM handoff's
 `build_rust_graph` consumes that result and links the resulting objects on Linux.
 `build_rust_workspace(manifest, binary)` starts from a workspace or package
 manifest on disk and produces a native executable for the selected binary.
+`build_rust_workspace_with_features` accepts a feature request for that
+binary's package, including a switch for its default features.
 
 | Construct | Supported Rust source | Boundary |
 |---|---|---|
-| Disk manifests | Workspace members and path-only dependencies, including workspace inheritance and dependency aliases. Default and explicit library and binary targets, with custom names and root paths. | Literal members and single-component `*` patterns. Build presets, registry and git dependencies, feature resolution, and build scripts are outside this subset. |
+| Disk manifests | Workspace members and path-only dependencies, including workspace inheritance and dependency aliases. Default and explicit library and binary targets, with custom names and root paths. Local feature dependencies, `default`, `dependency/feature` forwarding, and path-edge `features` / `default-features` are resolved and unified per package. | Literal members and single-component `*` patterns. Optional dependencies, build presets, registry and git dependencies, and build scripts are outside the subset. |
 | Modules | Inline modules and `mod name;` / `pub mod name;` files. A module loads from `name.rs` or `name/mod.rs`, with child modules under `name/`. | The disk graph resolves `crate::`, `super::`, `self::`, and named imports in each lexical module. A6 exposes names reachable through public modules. `#[path]`, glob and grouped imports, and public re-exports are outside this subset. |
 | Scalar and unit values | `i32`, `i64`, `u8`, `u32`, `u64`, `usize`, `isize`, `bool`, and `()` in parameters, results, locals, and aggregate fields | Unsuffixed integers use a known type or default to `i32`. Pointer-sized integers use the LLVM lane's 64-bit Linux ABI. |
 | Integer operations | Integer comparisons, division, remainder, `&`, `\|`, `^`, `<<`, `>>`, integer `as` casts, and wrapping addition, subtraction, and multiplication | Division, remainder, comparison, and right shift follow operand signedness. Shift counts can use any supported integer type. Invalid division, remainder, and shift counts trap. Widening casts follow source signedness. |
@@ -28,7 +30,12 @@ manifest on disk and produces a native executable for the selected binary.
 | Heap owners | `Box::new`, dereference and field access, `Vec::new`, `push`, `pop`, `len`, `is_empty`, slice views and indexing, `String::new`, `String::from`, `push_str`, `as_str`, `as_bytes`, and `drop` | Values can move across calls and return by value. Scope exit or explicit `drop` releases owned storage. The LLVM lane uses libc allocation, copying, and deallocation. A bare `Vec::new` can infer its element from an expected type or a direct, type-resolvable `push` in the same block. Full move checking and borrow checking remain outside this subset. |
 | Generic functions and structs | Function bounds `T: Trait` and `where T: Trait`, unbounded named-field structs, explicit type arguments, and inference from arguments, fields, and result types | The source graph checks bounds before code generation. It owns each concrete function by its A7 key and shares the symbol across callers. Bound-method calls support direct parameter and local bindings, including borrows and dereferences. Const parameters, default arguments, user-defined generic enums, and polymorphic recursion are outside the subset. |
 | Expressions and control flow | Boolean negation, calls, returns, `let`, conditional branches, `while`, `loop`, `break`, `break value`, and `continue` | Unlabeled exits target the innermost loop. Only `loop` accepts a break value, and its breaks must agree on the result type. Value blocks support straight-line bindings and expressions. A unit `main` exits with status 0. |
-| Attributes and unsupported syntax | Documentation attributes are accepted. | Unsupported constructs produce diagnostics. Selective lowering can ignore unrelated items. |
+| Conditional compilation | `cfg(target_os = "...")`, `feature = "..."`, `test`, `unix`, `windows`, and nested `all`, `any`, and `not`. Applied to items, statements, fields, variants, match arms, and removable expressions in argument and element lists. | Workspace binaries evaluate `test` as false. The configured frontend can supply its own target and test configuration. Invalid and unsupported predicates are diagnosed before code generation. |
+| Built-in derives | `Clone`, `Copy`, `PartialEq`, and `Eq` on named-field structs and enums in the owned subset. `.clone()` recursively duplicates owned fields. `==` and `!=` compare fields and active enum payloads by value. `Debug` is accepted. | `Copy` requires `Clone`, and `Eq` requires `PartialEq`. A6 carries the declared capabilities. Heap-owning fields cannot be `Copy`. Recursive owned layouts and formatting via `Debug` are outside the subset. |
+| Declarative macros | `macro_rules!` with multiple arms, `expr`, `ty`, and `ident` captures, one level of `*` / `+` repetition, and item, statement, expression, and type expansions. Direct dependencies may expose `#[macro_export]` macros, including explicit imports and `$crate` paths. | Expansion is in the frontend. Procedural macros, full Rust name hygiene, nested repetitions, and macro re-exports are outside the subset. Undefined calls are diagnosed before code generation. |
+| For loops | Integer `start..end` and `start..=end`, slice views, and borrowed vectors and arrays. The loop provides integer values for ranges and element references for borrowed collections. | Bounds and iterable expressions are evaluated once. Unlabeled `break` and `continue` target the innermost loop. General iterator traits, consuming collection iteration, and labels are outside the subset. |
+| Closures and prelude combinators | Immediate closure calls, `Option::map`, `Option::unwrap_or`, `Option::unwrap_or_else`, `Result::map`, `Result::map_err`, and `Result::unwrap_or_else`. Inline closures may read or mutate captured bindings, and `move` captures bind before dispatch. | Closures lower in the enclosing function or A7 instance. Escaping closures, first-class closure types, and `?` inside closures are outside the subset. Use explicit prelude type arguments where constructor inference needs them. |
+| Other attributes | Documentation attributes are accepted. | Unsupported constructs produce diagnostics. Selective lowering can ignore unrelated items. |
 
 A6 records public type schemes, typed function signatures, and the layouts
 reachable through them. Private bodies and source positions are excluded from
@@ -38,7 +45,9 @@ interface changes. A generic body edit changes the concrete owner's IR while
 preserving the call symbol and interface. Editing a non-inline function or trait
 implementation body retains downstream objects and reuses any concrete generic
 caller whose IR and imported ABI are unchanged. A7 keys preserve array lengths,
-element types, and slice mutability when sharing concrete instances.
+element types, and slice mutability when sharing concrete instances. Resolved
+features contribute to each owning unit and instance's cache input. Changes to
+macro expansions follow the typed bodies that actually use them.
 
 ## Nim and scalar code generators
 

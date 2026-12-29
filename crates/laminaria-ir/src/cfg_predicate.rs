@@ -1,18 +1,7 @@
-//! Issue #48 (G1) Checkpoint A: a real, generic evaluator for the
-//! `#[cfg(...)]` predicates a foreign-function declaration can carry --
-//! `unix`, `feature = "..."`, and `all`/`any`/`not` combinations of
-//! those. This is what lets ingestion answer "is this FFI requirement
-//! actually active for the real target/feature configuration this
-//! build uses," rather than reporting every `extern` block a source
-//! file's syntax contains regardless of whether it is ever compiled.
+//! Shared parsing for the foreign-discovery and owned Rust cfg predicates.
 //!
-//! Deliberately small: this project's own fixtures only ever gate
-//! foreign declarations on `unix` and Cargo features, so this module
-//! supports exactly that subset plus the boolean combinators, not the
-//! full `cfg` grammar (`target_os`, `any`/`all` nesting is supported,
-//! `target_feature`, version-numbered `cfg_attr`, etc. are not). Never
-//! hard-codes a feature or target name -- the active set comes from the
-//! caller's own [`CfgContext`].
+//! Discovery evaluates its caller's identifiers and features. The owned
+//! frontend additionally checks an explicit vocabulary and target OS.
 
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
@@ -90,6 +79,37 @@ pub struct CfgContext {
 }
 
 impl CfgPredicate {
+    /// Evaluate the owned Rust frontend's declared vocabulary. Validate every
+    /// operand, including operands whose truth value cannot affect the result.
+    pub(crate) fn evaluate_rust(&self, ctx: &CfgContext, os: &str) -> Result<bool, String> {
+        match self {
+            Self::Ident(name) if matches!(name.as_str(), "unix" | "windows" | "test") => {
+                Ok(ctx.true_idents.contains(name))
+            }
+            Self::KeyValue(key, value) if key == "feature" => {
+                Ok(ctx.active_features.contains(value))
+            }
+            Self::KeyValue(key, value) if key == "target_os" => Ok(value == os),
+            Self::All(items) | Self::Any(items) => {
+                let all = matches!(self, Self::All(_));
+                let mut result = all;
+                for item in items {
+                    let value = item.evaluate_rust(ctx, os)?;
+                    result = if all {
+                        result && value
+                    } else {
+                        result || value
+                    };
+                }
+                Ok(result)
+            }
+            Self::Not(item) => Ok(!item.evaluate_rust(ctx, os)?),
+            Self::Ident(key) | Self::KeyValue(key, _) => {
+                Err(format!("unsupported cfg predicate '{key}'"))
+            }
+        }
+    }
+
     pub fn evaluate(&self, ctx: &CfgContext) -> bool {
         match self {
             CfgPredicate::Ident(name) => ctx.true_idents.contains(name),
