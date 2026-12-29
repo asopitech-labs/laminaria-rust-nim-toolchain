@@ -5,10 +5,13 @@ use std::fmt::Write;
 use std::io;
 
 use crate::types::{
-    Expr, FnId, FnSignature, IntOp, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt,
-    TypeLayouts, ValueType,
+    CollectionOp, Expr, FnId, FnSignature, IntOp, IntWidth, LocalId, MatchArm, MatchPattern,
+    Program, Stmt, TypeLayouts, ValueType,
 };
 use crate::validate::validate_module;
+
+mod collections;
+use collections::Runtime;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct LoweredModule {
@@ -82,6 +85,7 @@ impl LoweredModule {
             .unwrap();
         }
         let mut needs_trap = false;
+        let mut runtime = Runtime::default();
         for (name, fact) in &self.program.functions {
             let exported = self.exports.contains(name);
             let is_entry = name == "main" && exported;
@@ -102,13 +106,27 @@ impl LoweredModule {
             )
             .unwrap();
             let entry_start = output.len();
-            let mut addressed_params = BTreeSet::new();
+            let mut addressed_params: BTreeSet<_> = fact
+                .params
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, ty))| self.program.layouts.needs_drop(ty))
+                .map(|(index, _)| index)
+                .collect();
             let mut addressed_locals = BTreeSet::new();
             fact.body.walk_exprs(&mut |expr| {
-                if let Expr::Borrow(place, ..) | Expr::Assign(place, ..) = expr {
-                    let mut base = place.as_ref();
-                    while let Expr::Field(inner, ..) = base {
-                        base = inner;
+                let place = match expr {
+                    Expr::Borrow(place, ..) | Expr::Assign(place, ..) => Some(place.as_ref()),
+                    Expr::Collection(CollectionOp::Index, args, _) => args.first(),
+                    _ => None,
+                };
+                if let Some(mut base) = place {
+                    loop {
+                        base = match base {
+                            Expr::Field(inner, ..) => inner,
+                            Expr::Collection(CollectionOp::Index, args, _) => &args[0],
+                            _ => break,
+                        };
                     }
                     match base {
                         Expr::Param(index, _) => {
@@ -134,11 +152,17 @@ impl LoweredModule {
                 is_entry,
                 allocations: String::new(),
                 loops: Vec::new(),
+                cleanups: Vec::new(),
                 needs_trap: &mut needs_trap,
+                runtime: &mut runtime,
             };
             for index in addressed_params {
                 let arg = function.param(index);
+                let owned = self.program.layouts.needs_drop(&arg.ty);
                 let slot = function.slot(arg);
+                if owned {
+                    function.cleanups.push(slot.clone());
+                }
                 function.param_slots.insert(index, slot);
             }
             function.stmt(&fact.body, None);
@@ -152,6 +176,7 @@ impl LoweredModule {
         if needs_trap {
             output.push_str("\ndeclare void @llvm.trap()\n");
         }
+        runtime.declarations(&mut output);
         Ok(output)
     }
 }
@@ -197,7 +222,14 @@ fn llvm_type(ty: &ValueType) -> String {
         ValueType::Unit => "{}".into(),
         ValueType::Struct(name) => struct_type(name),
         ValueType::Enum(name) => enum_type(name),
-        ValueType::Ref { target, .. } => format!("{}*", llvm_type(target)),
+        ValueType::Ref { target, .. } | ValueType::Boxed(target) => {
+            format!("{}*", llvm_type(target))
+        }
+        ValueType::Array(inner, len) => format!("[{len} x {}]", llvm_type(inner)),
+        ValueType::Slice(inner, _) => format!("{{ {}*, i64 }}", llvm_type(inner)),
+        ValueType::Str => "{ i8*, i64 }".into(),
+        ValueType::Vec(inner) => format!("{{ {}*, i64, i64 }}", llvm_type(inner)),
+        ValueType::String => "{ i8*, i64, i64 }".into(),
         ValueType::Tuple(fields) => format!(
             "{{ {} }}",
             fields.iter().map(llvm_type).collect::<Vec<_>>().join(", ")
@@ -247,12 +279,18 @@ struct LoopTarget {
     head: String,
     exit: String,
     slot: Option<Operand>,
+    depth: usize,
+}
+
+struct LocalBinding {
+    value: Operand,
+    addressed: bool,
 }
 
 struct Function<'a> {
     output: &'a mut String,
     next: usize,
-    locals: BTreeMap<LocalId, Operand>,
+    locals: BTreeMap<LocalId, LocalBinding>,
     addressed_locals: BTreeSet<LocalId>,
     param_slots: BTreeMap<usize, Operand>,
     signature: &'a FnSignature,
@@ -262,7 +300,9 @@ struct Function<'a> {
     is_entry: bool,
     allocations: String,
     loops: Vec<LoopTarget>,
+    cleanups: Vec<Operand>,
     needs_trap: &'a mut bool,
+    runtime: &'a mut Runtime,
 }
 
 impl Function<'_> {
@@ -346,38 +386,72 @@ impl Function<'_> {
     fn place(&mut self, expr: &Expr) -> Operand {
         match expr {
             Expr::Param(index, _) => self.param_slots[index].clone(),
-            Expr::Local(id, _) => self.locals[id].clone(),
-            Expr::Deref(reference, _) => self.expr(reference),
+            Expr::Local(id, _) => self.locals[id].value.clone(),
+            Expr::Deref(reference, _) => self.deref_pointer(reference),
+            Expr::Collection(CollectionOp::Index, args, _) => {
+                self.index_pointer(&args[0], &args[1])
+            }
             Expr::Field(base, field, _) => {
                 let base = self.place(base);
                 self.field_pointer(base, field)
+            }
+            Expr::TupleField(base, index, _) => {
+                let base = self.place(base);
+                self.tuple_pointer(base, *index)
             }
             _ => unreachable!("validated place"),
         }
     }
 
-    fn bind(&mut self, local: LocalId, value: Operand) -> Option<Operand> {
-        let value = if self.addressed_locals.contains(&local) {
-            self.slot(value)
-        } else {
-            value
-        };
-        self.locals.insert(local, value)
+    fn bind(&mut self, local: LocalId, mut value: Operand) -> Option<LocalBinding> {
+        let owned = self.layouts.needs_drop(&value.ty);
+        let addressed = owned || self.addressed_locals.contains(&local);
+        if addressed {
+            value = self.slot(value);
+        }
+        if owned {
+            self.cleanups.push(value.clone());
+        }
+        self.locals.insert(local, LocalBinding { value, addressed })
     }
 
     fn expr(&mut self, expr: &Expr) -> Operand {
+        self.value(expr, true)
+    }
+
+    fn can_address(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Param(index, _) => self.param_slots.contains_key(index),
+            Expr::Local(id, _) => self.locals[id].addressed,
+            Expr::Deref(..) | Expr::Collection(CollectionOp::Index, ..) => true,
+            Expr::Field(base, ..) | Expr::TupleField(base, ..) => self.can_address(base),
+            _ => false,
+        }
+    }
+
+    fn value(&mut self, expr: &Expr, consume: bool) -> Operand {
+        let value = self.value_inner(expr, consume);
+        if !consume && !self.can_address(expr) && self.layouts.needs_drop(&value.ty) {
+            let slot = self.slot(value.clone());
+            self.cleanups.push(slot);
+        }
+        value
+    }
+
+    fn value_inner(&mut self, expr: &Expr, consume: bool) -> Operand {
         match expr {
             Expr::IntLit(value, width, _) => Operand::new((*width).into(), value.to_string()),
             Expr::BoolLit(value, _) => Operand::new(ValueType::Bool, value.to_string()),
             Expr::Unit(_) => Operand::unit(),
             Expr::Param(index, _) => match self.param_slots.get(index).cloned() {
-                Some(slot) => self.load(slot),
+                Some(slot) => self.read_slot(slot, consume),
                 None => self.param(*index),
             },
             Expr::Local(id, _) => {
-                let value = self.locals[id].clone();
-                if self.addressed_locals.contains(id) {
-                    self.load(value)
+                let local = &self.locals[id];
+                let value = local.value.clone();
+                if local.addressed {
+                    self.read_slot(value, consume)
                 } else {
                     value
                 }
@@ -387,13 +461,18 @@ impl Function<'_> {
                 slot.ty = ValueType::reference(slot.ty.referent().clone(), *mutable);
                 slot
             }
+            Expr::Collection(op, args, _) => self.collection(op, args, consume),
             Expr::Deref(inner, _) => {
-                let pointer = self.expr(inner);
-                self.load(pointer)
+                let pointer = self.deref_pointer(inner);
+                self.read_slot(pointer, consume)
             }
             Expr::Assign(place, value, _) => {
                 let value = self.expr(value);
                 let pointer = self.place(place);
+                if self.layouts.needs_drop(&value.ty) {
+                    let old = self.load(pointer.clone());
+                    self.drop_value(old);
+                }
                 self.store(&pointer, &value);
                 Operand::unit()
             }
@@ -441,14 +520,17 @@ impl Function<'_> {
                 tuple
             }
             Expr::TupleField(base, index, _) => {
+                if self.can_address(base) {
+                    let base = self.place(base);
+                    let pointer = self.tuple_pointer(base, *index);
+                    return self.read_slot(pointer, consume);
+                }
                 let base = self.expr(base);
                 let ValueType::Tuple(fields) = &base.ty else {
                     unreachable!("validated tuple");
                 };
-                self.instruction(
-                    fields[*index].clone(),
-                    format!("extractvalue {}, {index}", base.typed()),
-                )
+                let ty = fields[*index].clone();
+                self.extract_temporary(base, *index, ty)
             }
             Expr::Try(value, _) => self.try_expr(value),
             Expr::Loop {
@@ -488,14 +570,14 @@ impl Function<'_> {
             }
             Expr::Match(value, arms, _) => self.match_expr(value, arms),
             Expr::Field(base, field, _) => {
-                if let Expr::Deref(reference, _) = base.as_ref() {
-                    let pointer = self.expr(reference);
-                    let pointer = self.field_pointer(pointer, field);
-                    return self.load(pointer);
+                if self.can_address(base) {
+                    let base = self.place(base);
+                    let pointer = self.field_pointer(base, field);
+                    return self.read_slot(pointer, consume);
                 }
                 let base = self.expr(base);
                 let (index, ty) = self.field(&base.ty, field);
-                self.instruction(ty, format!("extractvalue {}, {index}", base.typed()))
+                self.extract_temporary(base, index, ty)
             }
             Expr::Call(FnId(name), args, _) => {
                 // Unit arguments occupy no ABI slots, but their expressions run
@@ -523,9 +605,12 @@ impl Function<'_> {
             Expr::Let {
                 local, value, body, ..
             } => {
+                let depth = self.cleanups.len();
                 let value = self.expr(value);
                 let previous = self.bind(*local, value);
                 let result = self.expr(body);
+                self.cleanup_to(depth);
+                self.cleanups.truncate(depth);
                 self.restore(*local, previous);
                 result
             }
@@ -662,6 +747,7 @@ impl Function<'_> {
             _ => Vec::new(),
         };
         let residual = self.variant(self.signature.result.clone(), 1, &payload);
+        self.cleanup_to(0);
         writeln!(self.output, "  ret {}\nsuccess{label}:", residual.typed()).unwrap();
         self.instruction(success, format!("extractvalue {}, 1, 0", value.typed()))
     }
@@ -673,7 +759,7 @@ impl Function<'_> {
         let slot = (result != &ValueType::Unit).then(|| self.allocate(result));
         writeln!(self.output, "  br label %{head}\n{head}:").unwrap();
         if let Some(condition) = condition {
-            let flag = self.expr(condition);
+            let flag = self.condition(condition);
             writeln!(
                 self.output,
                 "  br i1 {}, label %loop_body{label}, label %{exit}\nloop_body{label}:",
@@ -681,12 +767,14 @@ impl Function<'_> {
             )
             .unwrap();
         }
+        let depth = self.cleanups.len();
         self.loops.push(LoopTarget {
             head: head.clone(),
             exit: exit.clone(),
             slot: slot.clone(),
+            depth,
         });
-        self.stmt(body, Some(&head));
+        self.stmt(body, Some((&head, depth)));
         self.loops.pop();
         writeln!(self.output, "{exit}:").unwrap();
         slot.map_or_else(Operand::unit, |slot| self.load(slot))
@@ -720,21 +808,30 @@ impl Function<'_> {
         let mut results = Vec::new();
         for (i, arm) in arms.iter().enumerate() {
             writeln!(self.output, "arm{label}_{i}:").unwrap();
+            let depth = self.cleanups.len();
             let mut bound = Vec::new();
             if let MatchPattern::Variant { index, bindings } = &arm.pattern {
                 let payload = &variants[*index].payload;
                 let slot = index + 1;
                 for (field, (binding, ty)) in bindings.iter().zip(payload).enumerate() {
-                    if let Some(id) = binding {
+                    if binding.is_some() || self.layouts.needs_drop(ty) {
                         let operand = self.instruction(
                             ty.clone(),
                             format!("extractvalue {}, {slot}, {field}", value.typed()),
                         );
-                        bound.push((*id, self.bind(*id, operand)));
+                        if let Some(id) = binding {
+                            bound.push((*id, self.bind(*id, operand)));
+                        } else {
+                            self.drop_value(operand);
+                        }
                     }
                 }
+            } else {
+                self.drop_value(value.clone());
             }
             results.push(self.expr(&arm.body));
+            self.cleanup_to(depth);
+            self.cleanups.truncate(depth);
             for (id, old) in bound.into_iter().rev() {
                 self.restore(id, old);
             }
@@ -756,7 +853,7 @@ impl Function<'_> {
         self.instruction(ty.clone(), format!("phi {} {incoming}", llvm_type(&ty)))
     }
 
-    fn restore(&mut self, local: LocalId, previous: Option<Operand>) {
+    fn restore(&mut self, local: LocalId, previous: Option<LocalBinding>) {
         if let Some(value) = previous {
             self.locals.insert(local, value);
         } else {
@@ -764,8 +861,22 @@ impl Function<'_> {
         }
     }
 
-    fn branches(&mut self, cond: &Expr, then: &Stmt, els: &Stmt, continuation: Option<&str>) {
+    fn condition(&mut self, cond: &Expr) -> Operand {
+        let depth = self.cleanups.len();
         let flag = self.expr(cond);
+        self.cleanup_to(depth);
+        self.cleanups.truncate(depth);
+        flag
+    }
+
+    fn branches(
+        &mut self,
+        cond: &Expr,
+        then: &Stmt,
+        els: &Stmt,
+        continuation: Option<(&str, usize)>,
+    ) {
+        let flag = self.condition(cond);
         let label = self.fresh();
         writeln!(
             self.output,
@@ -778,44 +889,59 @@ impl Function<'_> {
         self.stmt(els, continuation);
     }
 
-    fn stmt(&mut self, stmt: &Stmt, continuation: Option<&str>) {
+    fn stmt(&mut self, stmt: &Stmt, continuation: Option<(&str, usize)>) {
         match stmt {
             Stmt::Return(value, _) => {
                 let value = self.expr(value);
+                self.cleanup_to(0);
                 if value.ty == ValueType::Unit {
                     self.return_unit();
                 } else {
                     writeln!(self.output, "  ret {}", value.typed()).unwrap();
                 }
             }
-            Stmt::ReturnUnit(_) => self.return_unit(),
+            Stmt::ReturnUnit(_) => {
+                self.cleanup_to(0);
+                self.return_unit();
+            }
             Stmt::Fallthrough(_) => {
-                let label = continuation.expect("validated branch continuation");
+                let (label, depth) = continuation.expect("validated branch continuation");
+                self.cleanup_to(depth);
                 writeln!(self.output, "  br label %{label}").unwrap();
             }
             Stmt::Break(value, _) => {
                 let value = self.expr(value);
                 let target = self.loops.last().expect("validated break");
                 let exit = target.exit.clone();
+                let depth = target.depth;
                 if let Some(slot) = target.slot.clone() {
                     self.store(&slot, &value);
                 }
+                self.cleanup_to(depth);
                 writeln!(self.output, "  br label %{exit}").unwrap();
             }
             Stmt::Continue(_) => {
                 let target = self.loops.last().expect("validated continue");
-                writeln!(self.output, "  br label %{}", target.head).unwrap();
+                let head = target.head.clone();
+                self.cleanup_to(target.depth);
+                writeln!(self.output, "  br label %{head}").unwrap();
             }
             Stmt::Eval { expr, body, .. } => {
-                self.expr(expr);
+                let depth = self.cleanups.len();
+                let value = self.expr(expr);
+                self.drop_value(value);
+                self.cleanup_to(depth);
+                self.cleanups.truncate(depth);
                 self.stmt(body, continuation);
             }
             Stmt::Let {
                 local, value, body, ..
             } => {
+                let depth = self.cleanups.len();
                 let value = self.expr(value);
                 let previous = self.bind(*local, value);
                 self.stmt(body, continuation);
+                self.cleanups.truncate(depth);
                 self.restore(*local, previous);
             }
             Stmt::If {
@@ -829,7 +955,7 @@ impl Function<'_> {
                 ..
             } => {
                 let label = format!("join{}", self.fresh());
-                self.branches(cond, then, els, Some(&label));
+                self.branches(cond, then, els, Some((&label, self.cleanups.len())));
                 writeln!(self.output, "{label}:").unwrap();
                 self.stmt(next, continuation);
             }

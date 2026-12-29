@@ -189,6 +189,12 @@ pub enum ValueType {
     Tuple(Vec<ValueType>),
     Option(Box<ValueType>),
     Result(Box<ValueType>, Box<ValueType>),
+    Array(Box<ValueType>, usize),
+    Slice(Box<ValueType>, bool),
+    Str,
+    Boxed(Box<ValueType>),
+    Vec(Box<ValueType>),
+    String,
 }
 
 impl ValueType {
@@ -204,6 +210,18 @@ impl ValueType {
             Self::Ref { target, .. } => target,
             _ => self,
         }
+    }
+
+    /// The element type of indexed storage (strings expose bytes via a view).
+    pub fn element(&self) -> Option<&Self> {
+        match self.referent() {
+            Self::Array(inner, _) | Self::Slice(inner, _) | Self::Vec(inner) => Some(inner),
+            _ => None,
+        }
+    }
+
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Ref { .. } | Self::Slice(..) | Self::Str)
     }
 
     pub fn named(&self) -> Option<&str> {
@@ -233,7 +251,11 @@ impl ValueType {
     pub fn structural_children(&self) -> Vec<&Self> {
         match self {
             Self::Tuple(fields) => fields.iter().collect(),
-            Self::Option(inner) => vec![inner],
+            Self::Option(inner)
+            | Self::Array(inner, _)
+            | Self::Slice(inner, _)
+            | Self::Boxed(inner)
+            | Self::Vec(inner) => vec![inner],
             Self::Result(ok, err) => vec![ok, err],
             _ => Vec::new(),
         }
@@ -306,6 +328,29 @@ impl TypeLayouts {
             }
             _ => return None,
         })
+    }
+
+    /// Whether a value owns heap storage directly or through an aggregate.
+    /// Borrowed data never contributes to the enclosing value's destructor.
+    pub fn needs_drop(&self, ty: &ValueType) -> bool {
+        match ty {
+            ValueType::Boxed(_) | ValueType::Vec(_) | ValueType::String => true,
+            ValueType::Struct(name) => self
+                .structs
+                .get(name)
+                .is_some_and(|fields| fields.iter().any(|field| self.needs_drop(&field.ty))),
+            ValueType::Enum(name) => self.enums.get(name).is_some_and(|variants| {
+                variants
+                    .iter()
+                    .flat_map(|variant| &variant.payload)
+                    .any(|field| self.needs_drop(field))
+            }),
+            ValueType::Slice(..) => false,
+            _ => ty
+                .structural_children()
+                .into_iter()
+                .any(|child| self.needs_drop(child)),
+        }
     }
 
     pub fn types(&self) -> impl Iterator<Item = ValueType> + '_ {
@@ -407,6 +452,10 @@ pub enum TypePattern {
     Tuple(Vec<TypePattern>),
     Option(Box<TypePattern>),
     Result(Box<TypePattern>, Box<TypePattern>),
+    Array(Box<TypePattern>, usize),
+    Slice(Box<TypePattern>, bool),
+    Boxed(Box<TypePattern>),
+    Vec(Box<TypePattern>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -484,6 +533,32 @@ pub struct MatchArm {
     pub body: Expr,
 }
 
+/// Typed operations on contiguous storage. View and index operands retain
+/// their storage identity. Slice bounds are half-open, with omitted bounds
+/// supplied by the storage itself.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CollectionOp {
+    Array(ValueType),
+    Repeat(usize),
+    ArrayRef(bool),
+    Bytes(Vec<u8>, bool),
+    Index,
+    View {
+        mutable: bool,
+        start: bool,
+        end: bool,
+    },
+    Len,
+    AsStr,
+    BoxNew,
+    VecNew(ValueType),
+    Push,
+    Pop,
+    StringNew,
+    PushStr,
+    Drop,
+}
+
 /// The owned expression grammar. Every variant carries the [`Provenance`]
 /// of the exact source construct it was lowered from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -536,6 +611,7 @@ pub enum Expr {
     TupleField(Box<Expr>, usize, #[serde(skip)] Provenance),
     PreludeVariant(ValueType, usize, Vec<Expr>, #[serde(skip)] Provenance),
     Try(Box<Expr>, #[serde(skip)] Provenance),
+    Collection(CollectionOp, Vec<Expr>, #[serde(skip)] Provenance),
     Loop {
         condition: Option<Box<Expr>>,
         body: Box<Stmt>,
@@ -576,6 +652,7 @@ impl Expr {
             }
             Self::Call(_, args, _)
             | Self::Variant(_, _, args, _)
+            | Self::Collection(_, args, _)
             | Self::Tuple(args, _)
             | Self::PreludeVariant(_, _, args, _) => {
                 for arg in args {
@@ -629,6 +706,7 @@ impl Expr {
             | Expr::Tuple(_, p)
             | Expr::TupleField(_, _, p)
             | Expr::PreludeVariant(_, _, _, p)
+            | Expr::Collection(_, _, p)
             | Expr::Try(_, p)
             | Expr::Loop { provenance: p, .. }
             | Expr::Let { provenance: p, .. } => p,
@@ -716,7 +794,10 @@ impl Stmt {
     pub fn has_memory_ops(&self) -> bool {
         let mut found = false;
         self.walk_exprs(&mut |expr| {
-            found |= matches!(expr, Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..))
+            found |= matches!(
+                expr,
+                Expr::Borrow(..) | Expr::Deref(..) | Expr::Assign(..) | Expr::Collection(..)
+            )
         });
         found
     }
@@ -820,6 +901,7 @@ pub fn max_local_id_in_expr(expr: &Expr) -> Option<u32> {
         Expr::Call(_, args, _)
         | Expr::Variant(_, _, args, _)
         | Expr::PreludeVariant(_, _, args, _)
+        | Expr::Collection(_, args, _)
         | Expr::Tuple(args, _) => args.iter().filter_map(max_local_id_in_expr).max(),
         Expr::Match(value, arms, _) => {
             let arm_max = arms

@@ -199,6 +199,7 @@ fn lower_expr(
             return Err(CodegenError::UnsupportedOperation("tuple"))
         }
         Expr::PreludeVariant(ty, ..) => return Err(CodegenError::UnsupportedType(ty.clone())),
+        Expr::Collection(..) => return Err(CodegenError::UnsupportedOperation("collection")),
         Expr::Try(..) => return Err(CodegenError::UnsupportedOperation("?")),
         Expr::Loop { .. } => return Err(CodegenError::UnsupportedOperation("loop")),
         Expr::Field(..) => return Err(CodegenError::UnsupportedFieldAccess),

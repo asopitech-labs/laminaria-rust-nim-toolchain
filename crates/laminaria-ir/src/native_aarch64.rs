@@ -240,6 +240,7 @@ impl FunctionCode {
             | Expr::TupleField(..)
             | Expr::PreludeVariant(..)
             | Expr::Try(..)
+            | Expr::Collection(..)
             | Expr::Loop { .. }
             | Expr::BoolLit(..)
             | Expr::BoolNot(..)
@@ -277,6 +278,7 @@ fn count_expr_slots(expr: &Expr) -> Option<usize> {
         | Expr::TupleField(..)
         | Expr::PreludeVariant(..)
         | Expr::Try(..)
+        | Expr::Collection(..)
         | Expr::Loop { .. }
         | Expr::BoolLit(..)
         | Expr::BoolNot(..)

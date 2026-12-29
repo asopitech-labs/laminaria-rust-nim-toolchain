@@ -367,6 +367,8 @@ fn concrete_signature(
 pub(super) fn type_parameter(ty: &Type, names: &Names) -> Option<String> {
     match ty {
         Type::Reference(reference) => type_parameter(&reference.elem, names),
+        Type::Slice(slice) => type_parameter(&slice.elem, names),
+        Type::Array(array) => type_parameter(&array.elem, names),
         Type::Path(ty) if ty.qself.is_none() => {
             let name = ty.path.get_ident()?.to_string();
             names.type_bounds.contains_key(&name).then_some(name)

@@ -1,6 +1,6 @@
 # Declared source subsets
 
-## Rust LLVM units (Phase 2 Steps 2.3a–2.3e)
+## Rust LLVM units (Phase 2 Steps 2.3a–2.3f)
 
 `lower_named_rust_unit` lowers an ordinary Rust source unit to owned IR and
 its A6 public interface. `lower_rust_graph` also resolves generic definitions
@@ -23,6 +23,9 @@ manifest on disk and produces a native executable for the selected binary.
 | Inherent `impl` | Associated functions, `Self`, and methods with `self`, `&self`, or `&mut self` on local named types | Public methods and associated functions enter A6 with their qualified signatures. Generic impl blocks are outside the subset. |
 | Traits | Receiver methods with `self`, `&self`, or `&mut self`. Concrete implementations for local named types can implement traits from a dependency. | A6 records trait signatures and implemented pairs. The frontend checks impl signatures and emits typed calls to concrete methods. Default methods, supertraits, associated items, generic methods, trait objects, and qualified trait calls are outside this subset. |
 | References and assignment | `&T` and `&mut T` parameters and locals, `&x`, `&mut x`, `*r`, field autodereference, and assignment to mutable bindings and places | References lower to typed LLVM pointers. Return and aggregate storage of references, nested references, reference rebinding, explicit lifetimes, and full Rust move and borrow checking are outside this slice. |
+| Fixed arrays | `[T; N]`, `[a, b, c]`, `[value; N]`, `a[i]`, `a[i] = value`, `a.len()`, and array borrows | Lengths are `usize` literals. Repeats evaluate their operand once. Repeating a heap-owning value more than once is diagnosed. |
+| Slices and strings | `&[T]`, `&mut [T]`, `&str`, UTF-8 and byte string literals, `len`, `is_empty`, `as_bytes`, indexed slice reads and mutable writes, and half-open subslices | Slice and string views carry an element pointer and a 64-bit length by value across units. Bounds failures trap. String lengths count UTF-8 bytes. String element access uses `as_bytes`. Results can forward input views or static literals. |
+| Heap owners | `Box::new`, dereference and field access, `Vec::new`, `push`, `pop`, `len`, `is_empty`, slice views and indexing, `String::new`, `String::from`, `push_str`, `as_str`, `as_bytes`, and `drop` | Values can move across calls and return by value. Scope exit or explicit `drop` releases owned storage. The LLVM lane uses libc allocation, copying, and deallocation. A bare `Vec::new` can infer its element from an expected type or a direct, type-resolvable `push` in the same block. Full move checking and borrow checking remain outside this subset. |
 | Generic functions and structs | Function bounds `T: Trait` and `where T: Trait`, unbounded named-field structs, explicit type arguments, and inference from arguments, fields, and result types | The source graph checks bounds before code generation. It owns each concrete function by its A7 key and shares the symbol across callers. Bound-method calls support direct parameter and local bindings, including borrows and dereferences. Const parameters, default arguments, user-defined generic enums, and polymorphic recursion are outside the subset. |
 | Expressions and control flow | Boolean negation, calls, returns, `let`, conditional branches, `while`, `loop`, `break`, `break value`, and `continue` | Unlabeled exits target the innermost loop. Only `loop` accepts a break value, and its breaks must agree on the result type. Value blocks support straight-line bindings and expressions. A unit `main` exits with status 0. |
 | Attributes and unsupported syntax | Documentation attributes are accepted. | Unsupported constructs produce diagnostics. Selective lowering can ignore unrelated items. |
@@ -34,7 +37,8 @@ change reaches further consumers when their intermediate unit's public
 interface changes. A generic body edit changes the concrete owner's IR while
 preserving the call symbol and interface. Editing a non-inline function or trait
 implementation body retains downstream objects and reuses any concrete generic
-caller whose IR and imported ABI are unchanged.
+caller whose IR and imported ABI are unchanged. A7 keys preserve array lengths,
+element types, and slice mutability when sharing concrete instances.
 
 ## Nim and scalar code generators
 

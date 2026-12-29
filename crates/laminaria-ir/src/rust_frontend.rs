@@ -15,11 +15,12 @@ use syn::{
 
 use crate::diagnostics::{Diagnostic, LoweringError};
 use crate::types::{
-    EnumVariant, Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, MatchArm, MatchPattern,
-    Program, Provenance, PublicInterface, SourceLanguage, SourcePosition, SourceSpan, Stmt,
-    StructField, ValueType,
+    CollectionOp, EnumVariant, Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, MatchArm,
+    MatchPattern, Program, Provenance, PublicInterface, SourceLanguage, SourcePosition, SourceSpan,
+    Stmt, StructField, ValueType,
 };
 
+mod collections;
 mod generics;
 mod modules;
 mod traits;
@@ -750,6 +751,7 @@ fn lower_fact(
             signatures: Cow::Borrowed(signatures),
             layouts: Cow::Borrowed(layouts),
             locals: BTreeMap::new(),
+            returned_views: BTreeSet::new(),
             loops: Vec::new(),
         },
     };
@@ -1356,6 +1358,9 @@ fn lower_enum(item: &syn::ItemEnum, names: &Names) -> Result<Vec<EnumVariant>, V
 }
 
 fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>> {
+    if let Some(ty) = collections::type_pattern(ty, names, |ty| lower_type(ty, names))? {
+        return Ok(ty.concrete());
+    }
     match ty {
         Type::Tuple(tuple) if tuple.elems.is_empty() => Ok(ValueType::Unit),
         Type::Tuple(tuple) if tuple.elems.len() >= 2 => tuple
@@ -1568,6 +1573,7 @@ impl Ctx<'_> {
             Expr::Param(index, _) => self.param_origins.get(index).map(String::as_str),
             Expr::Local(index, _) => self.local_origins.get(index).map(String::as_str),
             Expr::Borrow(inner, ..) | Expr::Deref(inner, _) => self.type_parameter(inner),
+            Expr::Collection(CollectionOp::Index, args, _) => self.type_parameter(&args[0]),
             _ => None,
         }
     }
@@ -1593,10 +1599,20 @@ impl Ctx<'_> {
             Expr::Local(id, _) => !mutable || self.mutable_locals.contains(id),
             Expr::Param(index, _) => !mutable || self.mutable_params.contains(index),
             Expr::Field(base, ..) => return self.place(base, mutable, span),
+            Expr::Collection(CollectionOp::Index, args, _) => {
+                match self.type_of(&args[0], span)? {
+                    ValueType::Ref {
+                        mutable: writable, ..
+                    }
+                    | ValueType::Slice(_, writable) => !mutable || writable,
+                    _ => return self.place(&args[0], mutable, span),
+                }
+            }
             Expr::Deref(reference, _) => match self.type_of(reference, span)? {
                 ValueType::Ref {
                     mutable: writable, ..
                 } => !mutable || writable,
+                ValueType::Boxed(_) => return self.place(reference, mutable, span),
                 _ => false,
             },
             _ => false,
@@ -1821,6 +1837,15 @@ fn lower_block(
                 if init.diverge.is_some() {
                     return Err(vec![unsupported("let-else", local.span())]);
                 }
+                let annotation = annotation.or_else(|| {
+                    collections::infer_vec_binding(
+                        pat,
+                        &init.expr,
+                        &block.stmts[index + 1..],
+                        expected,
+                        ctx,
+                    )
+                });
                 let value = lower_expr(&init.expr, ctx, annotation.as_ref())?;
                 let ty = ctx.type_of(&value, init.expr.span())?;
                 if let Some(annotation) = annotation {
@@ -2068,6 +2093,18 @@ fn lower_expr(
     ctx: &mut Ctx,
     expected: Option<&ValueType>,
 ) -> Result<Expr, Vec<LoweringError>> {
+    let value = lower_expr_inner(expr, ctx, expected)?;
+    if let Some(ValueType::Slice(element, mutable)) = expected {
+        return collections::coerce_slice(value, Some(element), *mutable, ctx, expr.span());
+    }
+    Ok(value)
+}
+
+fn lower_expr_inner(
+    expr: &SynExpr,
+    ctx: &mut Ctx,
+    expected: Option<&ValueType>,
+) -> Result<Expr, Vec<LoweringError>> {
     let span = expr.span();
     let provenance = ctx.prov(span);
     match expr {
@@ -2076,6 +2113,21 @@ fn lower_expr(
         SynExpr::Lit(lit) => match &lit.lit {
             Lit::Int(lit) => integer_literal(lit, false, expected, provenance, span),
             Lit::Bool(lit) => Ok(Expr::BoolLit(lit.value, provenance)),
+            Lit::Byte(lit) => Ok(Expr::IntLit(
+                i64::from(lit.value()),
+                IntWidth::U8,
+                provenance,
+            )),
+            Lit::Str(lit) => Ok(Expr::Collection(
+                CollectionOp::Bytes(lit.value().into_bytes(), false),
+                vec![],
+                provenance,
+            )),
+            Lit::ByteStr(lit) => Ok(Expr::Collection(
+                CollectionOp::Bytes(lit.value(), true),
+                vec![],
+                provenance,
+            )),
             _ => Err(vec![unsupported(
                 "literal outside the owned value subset",
                 span,
@@ -2111,16 +2163,39 @@ fn lower_expr(
             Box::new(lower_expr(&unary.expr, ctx, None)?),
             provenance,
         )),
+        SynExpr::Array(array) => collections::array(array, ctx, expected),
+        SynExpr::Repeat(repeat) => collections::repeat(repeat, ctx, expected),
+        SynExpr::Index(index) => collections::index(index, ctx),
         SynExpr::Reference(reference) => {
-            let place = lower_expr(
-                &reference.expr,
-                ctx,
-                expected.and_then(|ty| match ty {
-                    ValueType::Ref { target, .. } => Some(target.as_ref()),
-                    _ => None,
-                }),
-            )?;
+            if let Some(slice) = collections::range(reference, ctx)? {
+                return Ok(slice);
+            }
+            let array_hint;
+            let hint = match expected {
+                Some(ValueType::Ref { target, .. }) => Some(target.as_ref()),
+                Some(ValueType::Slice(inner, _))
+                    if matches!(
+                        reference.expr.as_ref(),
+                        SynExpr::Array(_) | SynExpr::Repeat(_)
+                    ) =>
+                {
+                    array_hint = ValueType::Array(inner.clone(), 0);
+                    Some(&array_hint)
+                }
+                _ => None,
+            };
+            let place = lower_expr(&reference.expr, ctx, hint)?;
             let mutable = reference.mutability.is_some();
+            if ctx.place(&place, false, span).is_err()
+                && matches!(ctx.type_of(&place, span)?, ValueType::Array(..))
+            {
+                // Array temporaries live in the enclosing frame.
+                return Ok(Expr::Collection(
+                    CollectionOp::ArrayRef(mutable),
+                    vec![place],
+                    provenance,
+                ));
+            }
             ctx.place(&place, mutable, span)?;
             Ok(Expr::Borrow(Box::new(place), mutable, provenance))
         }
@@ -2190,8 +2265,23 @@ fn lower_expr(
                 "wrapping_add" | "wrapping_sub" | "wrapping_mul" => expected,
                 _ => None,
             };
-            let receiver = lower_expr(&call.receiver, ctx, receiver_hint)?;
-            let ty = ctx.type_of(&receiver, call.receiver.span())?;
+            let mut receiver = lower_expr(&call.receiver, ctx, receiver_hint)?;
+            let mut ty = ctx.type_of(&receiver, call.receiver.span())?;
+            loop {
+                if let Some(op) = collections::method(call, &receiver, &ty, ctx)? {
+                    return Ok(op);
+                }
+                ty = match ty {
+                    ValueType::Boxed(inner) => *inner,
+                    ValueType::Ref { ref target, .. }
+                        if matches!(**target, ValueType::Boxed(_)) =>
+                    {
+                        target.as_ref().clone()
+                    }
+                    _ => break,
+                };
+                receiver = Expr::Deref(Box::new(receiver), provenance.clone());
+            }
             let type_parameter = ctx.type_parameter(&receiver).map(str::to_owned);
             let inherent = if type_parameter.is_none() {
                 ty.referent()
@@ -2294,6 +2384,11 @@ fn lower_expr(
                 return Err(vec![unsupported("call with a qualified self type", span)]);
             }
             if let Some(value) =
+                collections::constructor(&path.path, &call.args, ctx, expected, &provenance)?
+            {
+                return Ok(value);
+            }
+            if let Some(value) =
                 values::constructor(&path.path, Some(&call.args), ctx, expected, &provenance)?
             {
                 return Ok(value);
@@ -2368,9 +2463,10 @@ fn lower_expr(
         }
         SynExpr::Field(field) => {
             let mut base = lower_expr(&field.base, ctx, None)?;
-            let ty = ctx.type_of(&base, field.base.span())?;
-            if matches!(ty, ValueType::Ref { .. }) {
+            let mut ty = ctx.type_of(&base, field.base.span())?;
+            while let ValueType::Ref { target, .. } | ValueType::Boxed(target) = ty {
                 base = Expr::Deref(Box::new(base), provenance.clone());
+                ty = *target;
             }
             let field_name = match &field.member {
                 syn::Member::Unnamed(index) => {
@@ -2380,7 +2476,7 @@ fn lower_expr(
                 }
                 syn::Member::Named(ident) => ident.to_string(),
             };
-            let ValueType::Struct(name) = ty.referent() else {
+            let ValueType::Struct(name) = &ty else {
                 return Err(vec![unsupported_shape(
                     "field access requires a struct",
                     span,

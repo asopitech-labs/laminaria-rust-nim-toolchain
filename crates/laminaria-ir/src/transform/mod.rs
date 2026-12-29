@@ -100,6 +100,7 @@ fn unsupported_inline_node(expr: &Expr) -> bool {
             | Expr::Tuple(..)
             | Expr::TupleField(..)
             | Expr::PreludeVariant(..)
+            | Expr::Collection(..)
             | Expr::Try(..)
             | Expr::Loop { .. }
     )
@@ -151,6 +152,7 @@ fn alpha_rename_callee_body(
         | Expr::Tuple(..)
         | Expr::TupleField(..)
         | Expr::PreludeVariant(..)
+        | Expr::Collection(..)
         | Expr::Try(..)
         | Expr::Loop { .. } => {
             unreachable!("unsupported inline callee")
@@ -319,6 +321,7 @@ fn count_param_occurrences(expr: &Expr, target: usize) -> usize {
         | Expr::Tuple(..)
         | Expr::TupleField(..)
         | Expr::PreludeVariant(..)
+        | Expr::Collection(..)
         | Expr::Try(..)
         | Expr::Loop { .. } => {
             unreachable!("unsupported inline callee")
@@ -367,6 +370,7 @@ fn param_evaluation_order(expr: &Expr, out: &mut Vec<usize>) {
         | Expr::Tuple(..)
         | Expr::TupleField(..)
         | Expr::PreludeVariant(..)
+        | Expr::Collection(..)
         | Expr::Try(..)
         | Expr::Loop { .. } => {
             unreachable!("unsupported inline callee")
@@ -435,6 +439,7 @@ fn observed_event_order(expr: &Expr, out: &mut Vec<ObservedEvent>) {
         | Expr::Tuple(..)
         | Expr::TupleField(..)
         | Expr::PreludeVariant(..)
+        | Expr::Collection(..)
         | Expr::Try(..)
         | Expr::Loop { .. } => {
             unreachable!("unsupported inline callee")
@@ -491,6 +496,7 @@ fn substitute_params_verbatim(callee_body: &Expr, args: &[Expr]) -> Expr {
         | Expr::Tuple(..)
         | Expr::TupleField(..)
         | Expr::PreludeVariant(..)
+        | Expr::Collection(..)
         | Expr::Try(..)
         | Expr::Loop { .. } => {
             unreachable!("unsupported inline callee")
@@ -593,6 +599,7 @@ fn substitute_params_with_locals(
         | Expr::Tuple(..)
         | Expr::TupleField(..)
         | Expr::PreludeVariant(..)
+        | Expr::Collection(..)
         | Expr::Try(..)
         | Expr::Loop { .. } => {
             unreachable!("unsupported inline callee")
@@ -777,6 +784,13 @@ fn rewrite_calls_in_expr(
         Expr::TupleField(value, index, p) => Expr::TupleField(
             Box::new(rewrite_calls_in_expr(value, callee_name, replace)?),
             *index,
+            p.clone(),
+        ),
+        Expr::Collection(op, args, p) => Expr::Collection(
+            op.clone(),
+            args.iter()
+                .map(|arg| rewrite_calls_in_expr(arg, callee_name, replace))
+                .collect::<Result<_, _>>()?,
             p.clone(),
         ),
         Expr::PreludeVariant(ty, tag, args, p) => Expr::PreludeVariant(

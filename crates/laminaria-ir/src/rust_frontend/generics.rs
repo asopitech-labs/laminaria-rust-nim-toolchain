@@ -374,6 +374,9 @@ pub(super) fn pattern(
     names: &Names,
     params: &BTreeMap<String, usize>,
 ) -> LoweringResult<TypePattern> {
+    if let Some(shape) = collections::type_pattern(ty, names, |ty| pattern(ty, names, params))? {
+        return Ok(shape.pattern());
+    }
     if let Type::Tuple(tuple) = ty {
         if tuple.elems.len() >= 2 {
             return tuple
@@ -554,10 +557,12 @@ impl GenericGraph {
                 TypePattern::Concrete(ty) => layouts
                     .include(ty, all_layouts)
                     .map_err(|error| vec![unsupported_shape(error, span)])?,
-                TypePattern::Ref(inner, _) => {
-                    visit(inner, available, schemes, layouts, all_layouts, span)?
-                }
-                TypePattern::Option(inner) => {
+                TypePattern::Ref(inner, _)
+                | TypePattern::Array(inner, _)
+                | TypePattern::Slice(inner, _)
+                | TypePattern::Boxed(inner)
+                | TypePattern::Vec(inner)
+                | TypePattern::Option(inner) => {
                     visit(inner, available, schemes, layouts, all_layouts, span)?
                 }
                 TypePattern::Result(ok, err) => {
@@ -661,6 +666,20 @@ impl GenericGraph {
             TypePattern::Ref(inner, mutable) => Ok(self
                 .apply(inner, params, span, expanding)?
                 .map(|ty| ValueType::reference(ty, *mutable))),
+            TypePattern::Array(inner, _)
+            | TypePattern::Slice(inner, _)
+            | TypePattern::Boxed(inner)
+            | TypePattern::Vec(inner) => {
+                Ok(self.apply(inner, params, span, expanding)?.map(|ty| {
+                    let ty = Box::new(ty);
+                    match pattern {
+                        TypePattern::Array(_, n) => ValueType::Array(ty, *n),
+                        TypePattern::Slice(_, mutable) => ValueType::Slice(ty, *mutable),
+                        TypePattern::Boxed(_) => ValueType::Boxed(ty),
+                        _ => ValueType::Vec(ty),
+                    }
+                }))
+            }
             TypePattern::Option(inner) => Ok(self
                 .apply(inner, params, span, expanding)?
                 .map(|ty| ValueType::Option(Box::new(ty)))),
@@ -766,6 +785,18 @@ impl GenericGraph {
                     mutable: actual_mutable,
                 },
             ) if mutable == actual_mutable => self.infer(pattern, target, params, span)?,
+            (TypePattern::Array(inner, len), ValueType::Array(actual, n)) if len == n => {
+                self.infer(inner, actual, params, span)?
+            }
+            (TypePattern::Slice(inner, mutable), ValueType::Slice(actual, writable))
+                if mutable == writable =>
+            {
+                self.infer(inner, actual, params, span)?
+            }
+            (TypePattern::Boxed(inner), ValueType::Boxed(actual))
+            | (TypePattern::Vec(inner), ValueType::Vec(actual)) => {
+                self.infer(inner, actual, params, span)?
+            }
             (TypePattern::Option(inner), ValueType::Option(actual)) => {
                 self.infer(inner, actual, params, span)?
             }
@@ -862,6 +893,16 @@ fn type_id(ty: &ValueType) -> String {
             "({})",
             fields.iter().map(type_id).collect::<Vec<_>>().join(",")
         ),
+        ValueType::Array(inner, n) => format!("[{};{n}]", type_id(inner)),
+        ValueType::Slice(inner, mutable) => format!(
+            "&{}[{}]",
+            if *mutable { "mut " } else { "" },
+            type_id(inner)
+        ),
+        ValueType::Str => "&str".into(),
+        ValueType::Boxed(inner) => format!("Box<{}>", type_id(inner)),
+        ValueType::Vec(inner) => format!("Vec<{}>", type_id(inner)),
+        ValueType::String => "String".into(),
         ValueType::Option(inner) => format!("Option<{}>", type_id(inner)),
         ValueType::Result(ok, err) => format!("Result<{},{}>", type_id(ok), type_id(err)),
         _ => unreachable!("integer type"),
@@ -973,6 +1014,12 @@ fn infer_operands<'e>(
             ctx.load_layout(ty, expr.span())?;
         }
         let value = lower_expr(expr, ctx, known.as_ref())?;
+        let value = match pattern {
+            TypePattern::Slice(_, mutable) if known.is_none() => {
+                collections::coerce_slice(value, None, *mutable, ctx, expr.span())?
+            }
+            _ => value,
+        };
         let ty = ctx.type_of(&value, expr.span())?;
         graph.infer(pattern, &ty, params, expr.span())?;
         lowered.push((index, value));

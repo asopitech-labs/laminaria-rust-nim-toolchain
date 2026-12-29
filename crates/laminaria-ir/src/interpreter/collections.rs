@@ -1,0 +1,256 @@
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sequence(Reference);
+
+impl Sequence {
+    fn new(values: Vec<Value>) -> Self {
+        Self(Reference::root(slot(Value::Array(values))))
+    }
+
+    fn edit<T>(&self, edit: impl FnOnce(&mut Vec<Value>) -> T) -> Result<T, EvalError> {
+        self.0.with_mut(|value| match value {
+            Value::Array(values) => Ok(edit(values)),
+            _ => Err(EvalError::InvalidValue("invalid sequence")),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceValue {
+    storage: Reference,
+    start: usize,
+    len: usize,
+}
+
+impl SliceValue {
+    fn full(storage: Reference) -> Result<Self, EvalError> {
+        let len = storage.with(|value| match value {
+            Value::Array(values) => Ok(values.len()),
+            _ => Err(EvalError::InvalidValue("view requires contiguous storage")),
+        })?;
+        Ok(Self {
+            storage,
+            start: 0,
+            len,
+        })
+    }
+
+    fn bytes(bytes: &[u8]) -> Self {
+        let Sequence(mut storage) = Sequence::new(bytes.iter().copied().map(Value::U8).collect());
+        storage.mutable = false;
+        Self {
+            storage,
+            start: 0,
+            len: bytes.len(),
+        }
+    }
+
+    fn subview(mut self, start: usize, end: usize, mutable: bool) -> Result<Self, EvalError> {
+        if start > end || end > self.len {
+            return Err(EvalError::InvalidValue("slice range out of bounds"));
+        }
+        if mutable && !self.storage.mutable {
+            return Err(EvalError::InvalidValue("expected mutable slice storage"));
+        }
+        self.storage.mutable = mutable;
+        self.start += start;
+        self.len = end - start;
+        Ok(self)
+    }
+
+    fn at(&self, index: usize) -> Result<Reference, EvalError> {
+        if index >= self.len {
+            return Err(EvalError::InvalidValue("index out of bounds"));
+        }
+        let mut reference = self.storage.clone();
+        reference.fields.push(Projection::Index(self.start + index));
+        Ok(reference)
+    }
+
+    pub(super) fn matches(&self, inner: &ValueType, mutable: bool, program: &Program) -> bool {
+        self.storage.mutable == mutable
+            && self
+                .storage
+                .with(|value| match value {
+                    Value::Array(values) => Ok(values
+                        .get(self.start..self.start + self.len)
+                        .is_some_and(|values| {
+                            values.iter().all(|value| value.matches(inner, program))
+                        })),
+                    _ => Ok(false),
+                })
+                .unwrap_or(false)
+    }
+
+    fn copy(&self) -> Result<Vec<Value>, EvalError> {
+        self.storage.with(|value| match value {
+            Value::Array(values) => values
+                .get(self.start..self.start + self.len)
+                .map(<[Value]>::to_vec)
+                .ok_or(EvalError::InvalidValue("slice range out of bounds")),
+            _ => Err(EvalError::InvalidValue("invalid slice")),
+        })
+    }
+}
+
+fn view(value: Value) -> Result<SliceValue, EvalError> {
+    match value {
+        Value::Slice(slice) | Value::Str(slice) => Ok(slice),
+        Value::Vec(_, Sequence(storage)) | Value::String(Sequence(storage)) => {
+            SliceValue::full(storage)
+        }
+        Value::Array(values) => {
+            let mut storage = Reference::root(slot(Value::Array(values)));
+            storage.mutable = false;
+            SliceValue::full(storage)
+        }
+        Value::Ref(reference) => {
+            let sequence = reference.with(|value| {
+                Ok(match value {
+                    Value::Vec(_, seq) | Value::String(seq) => Some(seq.clone()),
+                    _ => None,
+                })
+            })?;
+            if let Some(Sequence(mut storage)) = sequence {
+                storage.mutable = reference.mutable;
+                SliceValue::full(storage)
+            } else {
+                SliceValue::full(reference)
+            }
+        }
+        _ => Err(EvalError::InvalidValue("expected contiguous storage")),
+    }
+}
+
+fn index(value: &Value) -> Result<usize, EvalError> {
+    if let Value::Usize(index) = value {
+        usize::try_from(*index).map_err(|_| EvalError::InvalidValue("index out of bounds"))
+    } else {
+        Err(EvalError::InvalidValue("index requires usize"))
+    }
+}
+
+pub(super) fn release(value: &Value) -> Result<(), EvalError> {
+    match value {
+        Value::Boxed(owner) | Value::Vec(_, Sequence(owner)) | Value::String(Sequence(owner)) => {
+            let inner = owner.with_mut(|value| Ok(std::mem::replace(value, Value::Released)))?;
+            release(&inner)?;
+        }
+        Value::Array(values)
+        | Value::Tuple(values)
+        | Value::Enum(_, _, values)
+        | Value::Prelude(_, _, values) => {
+            for value in values {
+                release(value)?;
+            }
+        }
+        Value::Struct(_, fields) => {
+            for value in fields.values() {
+                release(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+impl EvalState<'_> {
+    pub(super) fn index_place(&mut self, base: &Expr, at: &Expr) -> Result<Reference, Flow> {
+        let slice = view(self.value(base, false)?)?;
+        let at = index(&self.expr(at)?)?;
+        Ok(slice.at(at)?)
+    }
+
+    pub(super) fn collection(
+        &mut self,
+        op: &CollectionOp,
+        args: &[Expr],
+        consume: bool,
+    ) -> Result<Value, Flow> {
+        use CollectionOp::*;
+        if matches!(op, Index) {
+            return Ok(self.index_place(&args[0], &args[1])?.read_value(consume)?);
+        }
+        let values = args
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| {
+                self.value(expr, index != 0 || !matches!(op, Len | View { .. } | AsStr))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = match (op, values.as_slice()) {
+            (Array(_), _) => Value::Array(values),
+            (Repeat(0), [value]) => {
+                release(value)?;
+                Value::Array(Vec::new())
+            }
+            (Repeat(count), [value]) => Value::Array(vec![value.clone(); *count]),
+            (ArrayRef(mutable), [value]) => {
+                let mut reference = Reference::root(slot(value.clone()));
+                reference.mutable = *mutable;
+                Value::Ref(reference)
+            }
+            (Bytes(bytes, true), []) => Value::Ref(SliceValue::bytes(bytes).storage),
+            (Bytes(bytes, false), []) => Value::Str(SliceValue::bytes(bytes)),
+            (Len, [value]) => Value::Usize(view(value.clone())?.len as u64),
+            (
+                View {
+                    mutable,
+                    start,
+                    end,
+                },
+                [value, bounds @ ..],
+            ) => {
+                let slice = view(value.clone())?;
+                let lo = if *start { index(&bounds[0])? } else { 0 };
+                let hi = if *end {
+                    index(&bounds[usize::from(*start)])?
+                } else {
+                    slice.len
+                };
+                Value::Slice(slice.subview(lo, hi, *mutable)?)
+            }
+            (AsStr, [value]) => {
+                let mut slice = view(value.clone())?;
+                slice.storage.mutable = false;
+                Value::Str(slice)
+            }
+            (BoxNew, [value]) => Value::Boxed(Reference::root(slot(value.clone()))),
+            (VecNew(element), []) => Value::Vec(element.clone(), Sequence::new(vec![])),
+            (StringNew, []) => Value::String(Sequence::new(vec![])),
+            (Push, [Value::Ref(owner), value]) => {
+                let Value::Vec(_, vec) = owner.read()? else {
+                    return Err(EvalError::InvalidValue("push requires Vec").into());
+                };
+                vec.edit(|values| values.push(value.clone()))?;
+                Value::Unit
+            }
+            (Pop, [Value::Ref(owner)]) => {
+                let Value::Vec(ty, vec) = owner.read()? else {
+                    return Err(EvalError::InvalidValue("pop requires Vec").into());
+                };
+                let payload = vec.edit(Vec::pop)?;
+                Value::Prelude(
+                    ValueType::Option(Box::new(ty)),
+                    usize::from(payload.is_none()),
+                    payload.into_iter().collect(),
+                )
+            }
+            (PushStr, [Value::Ref(owner), Value::Str(slice)]) => {
+                let Value::String(string) = owner.read()? else {
+                    return Err(EvalError::InvalidValue("push_str requires String").into());
+                };
+                let bytes = slice.copy()?;
+                string.edit(|values| values.extend(bytes))?;
+                Value::Unit
+            }
+            (Drop, [value]) => {
+                release(value)?;
+                Value::Unit
+            }
+            _ => return Err(EvalError::InvalidValue("invalid collection operation").into()),
+        };
+        Ok(result)
+    }
+}

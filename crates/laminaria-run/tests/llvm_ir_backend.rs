@@ -2092,7 +2092,7 @@ fn write_workspace_file(root: &Path, path: &str, source: &str) {
     fs::write(file, source).unwrap();
 }
 
-fn write_phase_2_3e_workspace(fixture: &Fixture, units: &[(&str, &[&str], &str)]) {
+fn write_rust_workspace_fixture(fixture: &Fixture, units: &[(&str, &[&str], &str)]) {
     let mut workspace = String::from("[workspace]\nmembers = [");
     for (index, (unit, dependencies, source)) in units.iter().enumerate() {
         if index != 0 {
@@ -2111,7 +2111,14 @@ fn write_phase_2_3e_workspace(fixture: &Fixture, units: &[(&str, &[&str], &str)]
     write_workspace_file(&fixture.root, "Cargo.toml", &workspace);
 }
 
-fn interpret_phase_2_3e_workspace(fixture: &Fixture, units: &[(&str, &[&str], &str)]) -> i32 {
+fn interpret_rust_workspace_fixture(fixture: &Fixture, units: &[(&str, &[&str], &str)]) -> i32 {
+    evaluate_rust_workspace_fixture(fixture, units).unwrap()
+}
+
+fn evaluate_rust_workspace_fixture(
+    fixture: &Fixture,
+    units: &[(&str, &[&str], &str)],
+) -> Result<i32, laminaria_ir::interpreter::EvalError> {
     use laminaria_ir::interpreter::{eval_typed_function, Value};
     use laminaria_ir::rust_frontend::{lower_rust_crates, RustCrateSource};
     use laminaria_ir::types::Program;
@@ -2156,11 +2163,11 @@ fn interpret_phase_2_3e_workspace(fixture: &Fixture, units: &[(&str, &[&str], &s
             .private
             .extend(module.program.layouts.private);
     }
-    let outcome = eval_typed_function(&program, "main", &[]).unwrap();
+    let outcome = eval_typed_function(&program, "main", &[])?;
     let Value::I32(value) = outcome.value else {
         panic!("unexpected main result {:?}", outcome.value);
     };
-    value
+    Ok(value)
 }
 
 fn run_with_native_tools_only(test: &str) -> bool {
@@ -2243,13 +2250,13 @@ fn llvm_ir_backend_integer_casts_and_nested_loop_workspace() {
         }
     "#;
     let units: &[(&str, &[&str], &str)] = &[("core", &[], core), ("app", &["core"], app)];
-    write_phase_2_3e_workspace(&fixture, units);
+    write_rust_workspace_fixture(&fixture, units);
     let mut handoff = fixture.handoff();
     let manifest = fixture.root.join("Cargo.toml");
     let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
     // The loop sums 1 + 3 + 4 + 5. The truncated quotient contributes
     // 129 >> 1, the remainder and bias contribute one each, and early adds 3 + 4.
-    assert_eq!(interpret_phase_2_3e_workspace(&fixture, units), 86);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, units), 86);
     assert_eq!(exit_code(&first.executable), 86);
     fixture.assert_calls(2, 1);
 
@@ -2259,7 +2266,7 @@ fn llvm_ir_backend_integer_casts_and_nested_loop_workspace() {
     assert_eq!(rebuild.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
     assert_eq!(rebuild.llvm_invocations, 0);
     assert!(rebuild.relinked);
-    assert_eq!(interpret_phase_2_3e_workspace(&fixture, units), 88);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, units), 88);
     assert_eq!(exit_code(&rebuild.executable), 88);
     fixture.assert_calls(1, 1);
 
@@ -2333,7 +2340,7 @@ fn llvm_ir_backend_prelude_tuples_try_and_single_owner_workspace() {
         ("right", &["core"], right),
         ("app", &["left", "right"], app),
     ];
-    write_phase_2_3e_workspace(&fixture, units);
+    write_rust_workspace_fixture(&fixture, units);
     let mut handoff = fixture.handoff();
     let manifest = fixture.root.join("Cargo.toml");
     let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
@@ -2342,7 +2349,7 @@ fn llvm_ir_backend_prelude_tuples_try_and_single_owner_workspace() {
     let key = first.instantiations.keys().next().unwrap();
     assert_eq!(key.declaration_id, "core::checked_map");
     assert_eq!(key.type_arguments, ["(u64,u32)", "u8"]);
-    assert_eq!(interpret_phase_2_3e_workspace(&fixture, units), 69);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, units), 69);
     assert_eq!(exit_code(&first.executable), 69);
     fixture.assert_calls(5, 1);
     let reused = handoff.build_rust_workspace(&manifest, "app").unwrap();
@@ -2702,5 +2709,242 @@ fn compiler_work_plan_stops_llvm_invalidation_at_unchanged_middle_interface() {
         assert_eq!(exit_code(&output.executable), 41);
         assert!(output.relinked);
         fixture.assert_calls(expected.len(), 1);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_arrays_slices_and_strings_keep_downstream_objects() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_arrays_slices_and_strings_keep_downstream_objects",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        pub fn array(seed: u8) -> [u8; 4] { [seed, 2, 3, 4] }
+        pub fn tail(data: &[u8]) -> &[u8] { &data[1..] }
+        pub fn text() -> &str { "é\0x" }
+        pub fn score(data: &[u8], words: &mut [u64], text: &str) -> i32 {
+            let bytes = text.as_bytes();
+            let part = &mut words[1..];
+            part[0] = (data[0] as u64) + 4;
+            if text.is_empty() { return 250; }
+            (data.len() as i32) + (text.len() as i32) + (bytes[3] as i32)
+                + (bytes[2] as i32) + bias()
+        }
+        fn bias() -> i32 { 1 }
+    "#;
+    let mid = r#"
+        pub fn data() -> [u8; 4] { core::array(5) }
+        pub fn score(data: &[u8], words: &mut [u64], text: &str) -> i32 {
+            core::score(core::tail(data), words, text)
+        }
+        pub fn text() -> &str { core::text() }
+    "#;
+    let app = r#"
+        fn main() -> i32 {
+            let mut data = mid::data();
+            data[1] = 6;
+            let mut words = [2u64; 4];
+            let score = mid::score(&data, &mut words[1..3], mid::text());
+            let literal: &[u8] = b"AB";
+            let all: &mut [u64] = &mut words;
+            all[0] = 3;
+            let empty: &[u8] = &[];
+            if !empty.is_empty() { return 251; }
+            let first = all[0];
+            score + (words[2] as i32) + (first as i32)
+                + (data.len() as i32) + (literal[1] as i32)
+        }
+    "#;
+    let units: &[(&str, &[&str], &str)] = &[
+        ("core", &[], core),
+        ("mid", &["core"], mid),
+        ("app", &["mid"], app),
+    ];
+    write_rust_workspace_fixture(&fixture, units);
+    let mut handoff = fixture.handoff();
+    let manifest = fixture.root.join("Cargo.toml");
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    // 3 sliced bytes, 4 UTF-8 bytes, 'x' and NUL, bias, 10 and 3
+    // from the aliased array, 4 array elements, and 'B'.
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, units), 211);
+    assert_eq!(exit_code(&first.executable), 211);
+    fixture.assert_calls(3, 1);
+
+    let changed = core.replace("fn bias() -> i32 { 1 }", "fn bias() -> i32 { 3 }");
+    write_workspace_file(&fixture.root, "core/src/lib.rs", &changed);
+    let rebuilt = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(rebuilt.rebuilt, [("core".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(rebuilt.llvm_invocations, 0);
+    assert!(rebuilt.relinked);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, units), 213);
+    assert_eq!(exit_code(&rebuilt.executable), 213);
+    fixture.assert_calls(1, 1);
+
+    for (invalid, expected) in [
+        (
+            mid.replace("data: &[u8]", "data: &[u64]"),
+            "Slice(U64, false)",
+        ),
+        (
+            format!("{mid} pub fn escape() -> &[u8] {{ let local = [1u8]; &local }}"),
+            "a returned view must borrow an input or a static literal",
+        ),
+    ] {
+        write_workspace_file(&fixture.root, "mid/src/lib.rs", &invalid);
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_heap_owners_share_one_generic_instance() {
+    if run_with_native_tools_only("llvm_ir_backend_heap_owners_share_one_generic_instance") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        pub trait Score { fn score(&self) -> i64; }
+        pub struct Item { pub value: i64 }
+        impl Score for Item { fn score(&self) -> i64 { self.value } }
+        impl Item { pub fn score(&self) -> i64 { 99 } }
+        pub struct Bundle<T> { pub values: Vec<T>, pub boxed: Box<T>, pub text: String }
+        pub fn bytes(value: &String) -> &[u8] { value.as_bytes() }
+        pub fn build<T: Score>(
+            mut values: Vec<T>, boxed: Box<T>, item: T, items: &[T], mut text: String,
+        ) -> (Bundle<T>, i64) {
+            let item_score = item.score();
+            let mut score = items[0].score();
+            let was_empty = values.is_empty();
+            values.push(item);
+            if was_empty { score += 1; }
+            score += match values.pop() { Some(_) => item_score, None => 90 };
+            text.push_str("é");
+            text.push_str("!");
+            (Bundle { values: values, boxed: boxed, text: text }, score)
+        }
+    "#;
+    let left = r#"
+        pub fn run(seed: i64) -> i64 {
+            let mut values = Vec::new();
+            values.push(core::Item { value: 0i64 });
+            let mut i = 1i64;
+            while i < 9 {
+                values.push(core::Item { value: i });
+                i += 1;
+            }
+            let mut boxed = Box::new(core::Item { value: seed });
+            boxed.value = seed + 2;
+            let items = [core::Item { value: seed }];
+            let (mut result, score) = core::build(
+                values, boxed, core::Item { value: 7 }, &items, String::from("a"),
+            );
+            result.values.as_mut_slice()[0].value = 4;
+            let word = result.text.as_str();
+            let bytes = core::bytes(&result.text);
+            if bytes[1] != 195 { return 110; }
+            let sum = score + (result.values.len() as i64) + result.values.as_slice()[8].value
+                + result.values[0].value + (*result.boxed).value + (word.len() as i64)
+                + 1;
+            drop(result.values);
+            drop(result.boxed);
+            drop(result.text);
+            sum
+        }
+    "#;
+    let right = r#"
+        use core::Item;
+        pub fn run(seed: i64) -> i64 {
+            let mut values: Vec<Item> = Vec::new();
+            let mut text = String::new();
+            if !text.is_empty() { return 100; }
+            let mut nested = Vec::<Box<i64>>::new();
+            nested.push(Box::new(1));
+            nested.push(Box::new(2));
+            let popped = match nested.pop() { Some(boxed) => *boxed, None => 99 };
+            if popped != 2 { return 101; }
+            if *Box::new(9i64) != 9 { return 102; }
+            text.push_str("");
+            text.push_str("a");
+            let items = [Item { value: seed }];
+            let empty = match values.pop() { Some(_) => 100i64, None => 0 };
+            let (result, score) = core::build::<Item>(
+                values, Box::new(Item { value: seed }), Item { value: 7 },
+                &items[..], text,
+            );
+            let borrowed = &result.boxed;
+            empty + borrowed.value + score + (result.text.len() as i64)
+        }
+    "#;
+    let app = r#"fn main() -> i32 { (left::run(3) + right::run(4)) as i32 }"#;
+    let units: &[(&str, &[&str], &str)] = &[
+        ("core", &[], core),
+        ("left", &["core"], left),
+        ("right", &["core"], right),
+        ("app", &["left", "right"], app),
+    ];
+    write_rust_workspace_fixture(&fixture, units);
+    let mut handoff = fixture.handoff();
+    let result = handoff
+        .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+        .unwrap();
+    // Left: score 10, len 9, elements 8 and 4, box 5, string 4, byte check 1.
+    // Right: box 4, score 12 (starts empty), string 4.
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, units), 61);
+    assert_eq!(exit_code(&result.executable), 61);
+    assert_eq!(result.llvm_invocations, 1);
+    assert_eq!(result.instantiations.len(), 1);
+    let key = result.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "core::build");
+    assert_eq!(key.type_arguments, ["core::Item"]);
+    fixture.assert_calls(5, 1);
+}
+
+#[test]
+fn llvm_ir_backend_collection_bounds_trap() {
+    use std::os::unix::process::ExitStatusExt;
+
+    if run_with_native_tools_only("llvm_ir_backend_collection_bounds_trap") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = "
+        pub fn read(items: &[u8], at: usize) -> u8 { items[at] }
+        pub fn range(items: &[u8], lo: usize, hi: usize) -> usize { (&items[lo..hi]).len() }
+        pub fn write(items: &mut [u8], at: usize) { items[at] = 0; }
+    ";
+    let units: &[(&str, &[&str], &str)] = &[("core", &[], core), ("app", &["core"], "")];
+    write_rust_workspace_fixture(&fixture, units);
+    let mut handoff = fixture.handoff();
+    for body in [
+        "core::read(b\"xy\", 2) as i32",
+        "core::range(b\"xy\", 2, 1) as i32",
+        "core::range(b\"xy\", 0, 3) as i32",
+        "let mut values = [1u8; 2]; core::write(&mut values, 2); 0",
+        "let values = Vec::<u64>::new(); values[0] as i32",
+    ] {
+        write_workspace_file(
+            &fixture.root,
+            "app/src/main.rs",
+            &format!("fn main() -> i32 {{ {body} }}"),
+        );
+        let output = handoff
+            .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+            .unwrap();
+        let status = Command::new(output.executable).status().unwrap();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(status.signal(), Some(4), "{body}: {status}");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(status.signal(), Some(5), "{body}: {status}");
+        assert!(
+            matches!(
+                evaluate_rust_workspace_fixture(&fixture, units),
+                Err(laminaria_ir::interpreter::EvalError::InvalidValue(message))
+                    if message.contains("out of bounds")
+            ),
+            "{body}"
+        );
     }
 }

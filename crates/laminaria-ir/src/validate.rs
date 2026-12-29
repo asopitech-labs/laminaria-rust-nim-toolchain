@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt,
-    TypeLayouts, ValueType,
+    CollectionOp, Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, MatchArm, MatchPattern,
+    Program, Stmt, TypeLayouts, ValueType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,9 +190,7 @@ fn check_layouts(
     ) -> Result<(), ProgramValidationError> {
         let children = ty.structural_children();
         if matches!(ty, ValueType::Tuple(fields) if fields.len() < 2)
-            || children
-                .iter()
-                .any(|ty| matches!(ty, ValueType::Ref { .. }))
+            || children.iter().any(|ty| ty.is_borrowed())
         {
             return Err(ProgramValidationError::InvalidType {
                 function: format!("{ty:?}"),
@@ -226,7 +224,7 @@ fn check_layouts(
                     if !names.insert(&field.name) {
                         return Err(invalid("duplicate struct field"));
                     }
-                    if matches!(field.ty, ValueType::Ref { .. }) {
+                    if field.ty.is_borrowed() {
                         return Err(invalid("reference stored in a struct"));
                     }
                     visit(&field.ty, layouts, visiting, complete)?;
@@ -245,7 +243,7 @@ fn check_layouts(
                         return Err(invalid("duplicate enum variant"));
                     }
                     for ty in &variant.payload {
-                        if matches!(ty, ValueType::Ref { .. }) {
+                        if ty.is_borrowed() {
                             return Err(invalid("reference stored in an enum"));
                         }
                         visit(ty, layouts, visiting, complete)?;
@@ -320,6 +318,7 @@ fn validate_fn(
         signatures: std::borrow::Cow::Borrowed(signatures),
         layouts: std::borrow::Cow::Borrowed(layouts),
         locals: BTreeMap::new(),
+        returned_views: BTreeSet::new(),
         loops: Vec::new(),
     }
     .stmt(&fact.body, false)
@@ -331,6 +330,7 @@ pub(crate) struct TypeContext<'a> {
     pub signatures: std::borrow::Cow<'a, BTreeMap<String, FnSignature>>,
     pub layouts: std::borrow::Cow<'a, TypeLayouts>,
     pub locals: BTreeMap<LocalId, ValueType>,
+    pub returned_views: BTreeSet<LocalId>,
     pub loops: Vec<ValueType>,
 }
 
@@ -362,10 +362,19 @@ impl TypeContext<'_> {
         &mut self,
         id: LocalId,
         ty: ValueType,
+        persistent: bool,
         f: impl FnOnce(&mut Self) -> Result<T, ProgramValidationError>,
     ) -> Result<T, ProgramValidationError> {
         let previous = self.locals.insert(id, ty);
+        let previous_view = self.returned_views.remove(&id);
+        if persistent {
+            self.returned_views.insert(id);
+        }
         let result = f(self);
+        self.returned_views.remove(&id);
+        if previous_view {
+            self.returned_views.insert(id);
+        }
         if let Some(ty) = previous {
             self.locals.insert(id, ty);
         } else {
@@ -395,8 +404,11 @@ impl TypeContext<'_> {
             Stmt::Let {
                 local, value, body, ..
             } => {
-                let ty = self.expr(value)?;
-                self.with_local(*local, ty, |ctx| ctx.stmt(body, can_fall_through))
+                let ty = self.consume(value)?;
+                let persistent = ty.is_borrowed() && self.view_origin(value);
+                self.with_local(*local, ty, persistent, |ctx| {
+                    ctx.stmt(body, can_fall_through)
+                })
             }
             Stmt::If {
                 cond, then, els, ..
@@ -412,14 +424,20 @@ impl TypeContext<'_> {
                 self.stmt(next, can_fall_through)
             }
             Stmt::Eval { expr, body, .. } => {
-                self.expr(expr)?;
+                self.consume(expr)?;
                 self.stmt(body, can_fall_through)
             }
             Stmt::Fallthrough(_) if can_fall_through => Ok(()),
             Stmt::Fallthrough(_) => Err(self.invalid("fallthrough outside a conditional branch")),
             Stmt::Return(expr, _) => {
-                let ty = self.expr(expr)?;
-                self.require(&self.signature.result, ty)
+                let ty = self.consume(expr)?;
+                self.require(&self.signature.result, ty)?;
+                if self.signature.result.is_borrowed() && !self.view_origin(expr) {
+                    return Err(
+                        self.invalid("a returned view must borrow an input or a static literal")
+                    );
+                }
+                Ok(())
             }
             Stmt::ReturnUnit(_) => self.require(&self.signature.result, ValueType::Unit),
             Stmt::Break(value, _) => {
@@ -428,11 +446,90 @@ impl TypeContext<'_> {
                     .last()
                     .cloned()
                     .ok_or_else(|| self.invalid("break outside a loop"))?;
-                let actual = self.expr(value)?;
+                let actual = self.consume(value)?;
                 self.require(&expected, actual)
             }
             Stmt::Continue(_) if !self.loops.is_empty() => Ok(()),
             Stmt::Continue(_) => Err(self.invalid("continue outside a loop")),
+        }
+    }
+
+    /// A6 permits borrowed views as results. A view may outlive the frame
+    /// when it forwards borrowed input storage or refers to static bytes.
+    fn view_origin(&mut self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Param(index, _) => self
+                .signature
+                .params
+                .get(*index)
+                .is_some_and(ValueType::is_borrowed),
+            Expr::Local(id, _) => self.returned_views.contains(id),
+            Expr::Collection(CollectionOp::Bytes(..), _, _) => true,
+            Expr::Collection(CollectionOp::View { .. } | CollectionOp::AsStr, args, _) => {
+                self.view_origin(&args[0])
+            }
+            Expr::Borrow(place, ..) => self.borrowed_place_origin(place),
+            Expr::Deref(..) | Expr::Field(..) | Expr::Collection(CollectionOp::Index, ..) => {
+                self.borrowed_place_origin(expr)
+            }
+            Expr::Call(id, args, _) => {
+                let borrowed = self.signatures[&id.0]
+                    .params
+                    .iter()
+                    .map(ValueType::is_borrowed)
+                    .collect::<Vec<_>>();
+                args.iter()
+                    .zip(borrowed)
+                    .all(|(arg, borrowed)| !borrowed || self.view_origin(arg))
+            }
+            Expr::Match(_, arms, _) => arms.iter().all(|arm| self.view_origin(&arm.body)),
+            Expr::Let {
+                local, value, body, ..
+            } => {
+                let persistent = self.view_origin(value);
+                let previous = self.returned_views.remove(local);
+                if persistent {
+                    self.returned_views.insert(*local);
+                }
+                let result = self.view_origin(body);
+                self.returned_views.remove(local);
+                if previous {
+                    self.returned_views.insert(*local);
+                }
+                result
+            }
+            _ => false,
+        }
+    }
+
+    fn borrowed_place_origin(&mut self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Deref(reference, _) => self.view_origin(reference),
+            Expr::Field(base, ..) => self.borrowed_place_origin(base),
+            Expr::Collection(CollectionOp::Index, args, _) => self.view_origin(&args[0]),
+            _ => false,
+        }
+    }
+
+    fn consume(&mut self, expr: &Expr) -> Result<ValueType, ProgramValidationError> {
+        let ty = self.expr(expr)?;
+        if self.layouts.needs_drop(&ty) && !self.movable(expr)? {
+            return Err(
+                self.invalid("cannot move an owned element out of borrowed or indexed storage")
+            );
+        }
+        Ok(ty)
+    }
+
+    fn movable(&mut self, expr: &Expr) -> Result<bool, ProgramValidationError> {
+        match expr {
+            Expr::Field(base, ..) | Expr::TupleField(base, ..) => self.movable(base),
+            Expr::Deref(reference, _) => {
+                Ok(matches!(self.expr(reference)?, ValueType::Boxed(_))
+                    && self.movable(reference)?)
+            }
+            Expr::Collection(CollectionOp::Index, ..) => Ok(false),
+            _ => Ok(true),
         }
     }
 
@@ -450,9 +547,21 @@ impl TypeContext<'_> {
     fn check_place(&mut self, place: &Expr, write: bool) -> Result<(), ProgramValidationError> {
         match place {
             Expr::Local(..) | Expr::Param(..) => Ok(()),
+            Expr::Collection(CollectionOp::Index, args, _) if args.len() == 2 => {
+                match self.expr(&args[0])? {
+                    ValueType::Slice(_, mutable) | ValueType::Ref { mutable, .. }
+                        if !write || mutable =>
+                    {
+                        Ok(())
+                    }
+                    ValueType::Vec(_) => self.check_place(&args[0], write),
+                    _ => Err(self.invalid("index place requires compatible storage")),
+                }
+            }
             Expr::Field(base, ..) => self.check_place(base, write),
             Expr::Deref(reference, _) => match self.expr(reference)? {
                 ValueType::Ref { mutable, .. } if !write || mutable => Ok(()),
+                ValueType::Boxed(_) => self.check_place(reference, write),
                 _ => Err(self.invalid("place requires a compatible reference")),
             },
             _ => Err(self.invalid("expected an addressable place")),
@@ -514,6 +623,7 @@ impl TypeContext<'_> {
                     lhs
                 })
             }
+            Expr::Collection(op, args, _) => self.collection(op, args),
             Expr::Cast(value, width, _) => {
                 self.integer(value)?;
                 Ok((*width).into())
@@ -521,9 +631,9 @@ impl TypeContext<'_> {
             Expr::Tuple(fields, _) => {
                 let types = fields
                     .iter()
-                    .map(|field| self.expr(field))
+                    .map(|field| self.consume(field))
                     .collect::<Result<Vec<_>, _>>()?;
-                if types.len() < 2 || types.iter().any(|ty| matches!(ty, ValueType::Ref { .. })) {
+                if types.len() < 2 || types.iter().any(|ty| ty.is_borrowed()) {
                     return Err(self.invalid("invalid tuple arity or reference stored in a tuple"));
                 }
                 Ok(ValueType::Tuple(types))
@@ -536,7 +646,7 @@ impl TypeContext<'_> {
                 _ => Err(self.invalid("positional field access requires a tuple")),
             },
             Expr::Try(value, _) => {
-                let ty = self.expr(value)?;
+                let ty = self.consume(value)?;
                 ty.try_success(&self.signature.result)
                     .cloned()
                     .ok_or_else(|| {
@@ -577,16 +687,16 @@ impl TypeContext<'_> {
                 Ok(ValueType::reference(target, *mutable))
             }
             Expr::Deref(reference, _) => match self.expr(reference)? {
-                ValueType::Ref { target, .. } => Ok(*target),
+                ValueType::Ref { target, .. } | ValueType::Boxed(target) => Ok(*target),
                 _ => Err(self.invalid("dereference requires a reference")),
             },
             Expr::Assign(place, value, _) => {
                 self.check_place(place, true)?;
                 let expected = self.expr(place)?;
-                if matches!(expected, ValueType::Ref { .. }) {
+                if expected.is_borrowed() {
                     return Err(self.invalid("reference rebinding is outside the subset"));
                 }
-                let value = self.expr(value)?;
+                let value = self.consume(value)?;
                 self.require(&expected, value)?;
                 Ok(ValueType::Unit)
             }
@@ -606,7 +716,7 @@ impl TypeContext<'_> {
                     });
                 }
                 for (expected, arg) in signature.params.iter().zip(args) {
-                    let ty = self.expr(arg)?;
+                    let ty = self.consume(arg)?;
                     self.require(expected, ty)?;
                 }
                 Ok(signature.result.clone())
@@ -620,7 +730,7 @@ impl TypeContext<'_> {
                     .ok_or_else(|| self.invalid(format!("unknown struct {name}")))?;
                 let mut initialized = BTreeSet::new();
                 for (field, value) in fields {
-                    let ty = self.expr(value)?;
+                    let ty = self.consume(value)?;
                     let declared = layout
                         .iter()
                         .find(|item| item.name == *field)
@@ -664,9 +774,118 @@ impl TypeContext<'_> {
             Expr::Let {
                 local, value, body, ..
             } => {
-                let ty = self.expr(value)?;
-                self.with_local(*local, ty, |ctx| ctx.expr(body))
+                let ty = self.consume(value)?;
+                let persistent = ty.is_borrowed() && self.view_origin(value);
+                self.with_local(*local, ty, persistent, |ctx| ctx.consume(body))
             }
+        }
+    }
+
+    fn collection(
+        &mut self,
+        op: &CollectionOp,
+        args: &[Expr],
+    ) -> Result<ValueType, ProgramValidationError> {
+        use CollectionOp::*;
+        let types = args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                if index == 0 && matches!(op, Len | View { .. } | AsStr | Index) {
+                    self.expr(arg)
+                } else {
+                    self.consume(arg)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let byte_slice = |mutable| ValueType::Slice(Box::new(ValueType::U8), mutable);
+        let storable = |ty: &ValueType| !ty.is_borrowed();
+        let usize_type = ValueType::Usize;
+        match (op, types.as_slice()) {
+            (Array(element), values) if storable(element) => {
+                for value in values {
+                    self.require(element, value.clone())?;
+                }
+                Ok(ValueType::Array(Box::new(element.clone()), values.len()))
+            }
+            (Repeat(count), [element])
+                if storable(element) && (*count <= 1 || !self.layouts.needs_drop(element)) =>
+            {
+                Ok(ValueType::Array(Box::new(element.clone()), *count))
+            }
+            (ArrayRef(mutable), [ty @ ValueType::Array(..)]) => {
+                Ok(ValueType::reference(ty.clone(), *mutable))
+            }
+            (Bytes(bytes, true), []) => Ok(ValueType::reference(
+                ValueType::Array(Box::new(ValueType::U8), bytes.len()),
+                false,
+            )),
+            (Bytes(bytes, false), []) if std::str::from_utf8(bytes).is_ok() => Ok(ValueType::Str),
+            (Index, [base, ValueType::Usize]) => base
+                .element()
+                .cloned()
+                .ok_or_else(|| self.invalid("index requires an array, slice, or Vec")),
+            (
+                View {
+                    mutable,
+                    start,
+                    end,
+                },
+                [base, bounds @ ..],
+            ) if bounds.len() == usize::from(*start) + usize::from(*end)
+                && bounds.iter().all(|ty| *ty == usize_type) =>
+            {
+                let element = match base {
+                    ValueType::Slice(inner, writable) if !mutable || *writable => (**inner).clone(),
+                    ValueType::Ref {
+                        target,
+                        mutable: writable,
+                    } if !mutable || *writable => match target.as_ref() {
+                        ValueType::Array(inner, _) | ValueType::Vec(inner) => (**inner).clone(),
+                        ValueType::String if !mutable && !start && !end => {
+                            return Ok(byte_slice(false))
+                        }
+                        _ => return Err(self.invalid("view requires contiguous storage")),
+                    },
+                    ValueType::Vec(inner) if !mutable && !start && !end => (**inner).clone(),
+                    ValueType::Str | ValueType::String if !mutable && !start && !end => {
+                        return Ok(byte_slice(false));
+                    }
+                    _ => return Err(self.invalid("view requires compatible storage")),
+                };
+                Ok(ValueType::Slice(Box::new(element), *mutable))
+            }
+            (Len, [ty])
+                if ty.element().is_some()
+                    || matches!(ty.referent(), ValueType::Str | ValueType::String) =>
+            {
+                Ok(usize_type)
+            }
+            (AsStr, [ty]) if matches!(ty.referent(), ValueType::String) => Ok(ValueType::Str),
+            (BoxNew, [element]) if storable(element) => {
+                Ok(ValueType::Boxed(Box::new(element.clone())))
+            }
+            (VecNew(element), []) if storable(element) => {
+                Ok(ValueType::Vec(Box::new(element.clone())))
+            }
+            (StringNew, []) => Ok(ValueType::String),
+            (
+                Push | Pop | PushStr,
+                [ValueType::Ref {
+                    target,
+                    mutable: true,
+                }, rest @ ..],
+            ) => match (op, target.as_ref(), rest) {
+                (Push, ValueType::Vec(inner), [value]) => {
+                    self.require(inner, value.clone())?;
+                    Ok(ValueType::Unit)
+                }
+                (Pop, ValueType::Vec(inner), []) => Ok(ValueType::Option(inner.clone())),
+                (PushStr, ValueType::String, [ValueType::Str]) => Ok(ValueType::Unit),
+                _ => Err(self.invalid("invalid mutable collection operation")),
+            },
+            (Drop, [_]) => Ok(ValueType::Unit),
+            _ => Err(self.invalid(format!("invalid collection operation {op:?} for {types:?}"))),
         }
     }
 
@@ -685,10 +904,10 @@ impl TypeContext<'_> {
             return Err(self.invalid(format!("wrong payload arity for {ty:?}::{}", variant.name)));
         }
         for (expected, arg) in variant.payload.iter().zip(args) {
-            if matches!(expected, ValueType::Ref { .. }) {
+            if expected.is_borrowed() {
                 return Err(self.invalid("reference stored in an enum"));
             }
-            let actual = self.expr(arg)?;
+            let actual = self.consume(arg)?;
             self.require(expected, actual)?;
         }
         Ok(ty)
@@ -699,7 +918,7 @@ impl TypeContext<'_> {
         value: &Expr,
         arms: &[MatchArm],
     ) -> Result<ValueType, ProgramValidationError> {
-        let ty = self.expr(value)?;
+        let ty = self.consume(value)?;
         let name = ty.named().map_or_else(|| format!("{ty:?}"), str::to_owned);
         let variants = self
             .layouts
@@ -740,7 +959,7 @@ impl TypeContext<'_> {
                     }
                 }
             }
-            let arm_type = self.expr(&arm.body);
+            let arm_type = self.consume(&arm.body);
             for (id, old) in bound.into_iter().rev() {
                 if let Some(old) = old {
                     self.locals.insert(id, old);

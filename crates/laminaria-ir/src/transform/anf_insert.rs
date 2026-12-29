@@ -32,7 +32,9 @@ pub fn anf_insert(
         .functions
         .get(callee_name)
         .ok_or_else(|| TransformError::UnknownCallee(callee_name.to_string()))?;
+    let signature = callee_fact.signature();
     let raw_callee_body = as_simple_return_expr(callee_fact)
+        .filter(|_| !signature.types().any(|ty| program.layouts.needs_drop(ty)))
         .ok_or_else(|| TransformError::UnsupportedCalleeShape {
             callee: callee_name.to_string(),
         })?

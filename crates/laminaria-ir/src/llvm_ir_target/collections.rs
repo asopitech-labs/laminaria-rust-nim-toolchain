@@ -1,0 +1,648 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Runtime {
+    literals: BTreeMap<Vec<u8>, usize>,
+    malloc: bool,
+    realloc: bool,
+    free: bool,
+    memcpy: bool,
+}
+
+impl Runtime {
+    pub(super) fn declarations(self, out: &mut String) {
+        for (bytes, index) in self.literals {
+            write!(
+                out,
+                "@.bytes.{index} = private unnamed_addr constant [{} x i8] c\"",
+                bytes.len()
+            )
+            .unwrap();
+            for byte in bytes {
+                write!(out, "\\{byte:02X}").unwrap();
+            }
+            out.push_str("\"\n");
+        }
+        for (used, declaration) in [
+            (self.malloc, "declare noalias i8* @malloc(i64)"),
+            (self.realloc, "declare noalias i8* @realloc(i8*, i64)"),
+            (self.free, "declare void @free(i8*)"),
+            (self.memcpy, "declare i8* @memcpy(i8*, i8*, i64)"),
+        ] {
+            if used {
+                writeln!(out, "{declaration}").unwrap();
+            }
+        }
+    }
+}
+
+fn usize_operand(value: usize) -> Operand {
+    Operand::new(ValueType::Usize, value.to_string())
+}
+
+fn byte_pointer() -> ValueType {
+    ValueType::reference(ValueType::U8, true)
+}
+
+impl Function<'_> {
+    fn extract(&mut self, value: &Operand, index: usize, ty: ValueType) -> Operand {
+        self.instruction(ty, format!("extractvalue {}, {index}", value.typed()))
+    }
+
+    fn aggregate(&mut self, ty: ValueType, fields: &[Operand]) -> Operand {
+        let mut agg = Operand::new(ty, "zeroinitializer");
+        for (i, value) in fields.iter().enumerate() {
+            agg = self.instruction(
+                agg.ty.clone(),
+                format!("insertvalue {}, {}, {i}", agg.typed(), value.typed()),
+            );
+        }
+        agg
+    }
+
+    pub(super) fn tuple_pointer(&mut self, base: Operand, index: usize) -> Operand {
+        let ValueType::Tuple(fields) = base.ty.referent() else {
+            unreachable!("validated tuple");
+        };
+        self.instruction(
+            ValueType::reference(fields[index].clone(), true),
+            format!(
+                "getelementptr {}, {}, i32 0, i32 {index}",
+                llvm_type(base.ty.referent()),
+                base.typed(),
+            ),
+        )
+    }
+
+    pub(super) fn read_slot(&mut self, slot: Operand, consume: bool) -> Operand {
+        let value = self.load(slot.clone());
+        if consume && self.layouts.needs_drop(&value.ty) {
+            self.store(&slot, &Operand::new(value.ty.clone(), "zeroinitializer"));
+        }
+        value
+    }
+
+    pub(super) fn extract_temporary(
+        &mut self,
+        base: Operand,
+        index: usize,
+        ty: ValueType,
+    ) -> Operand {
+        let field = self.extract(&base, index, ty.clone());
+        if self.layouts.needs_drop(&base.ty) {
+            let rest = if self.layouts.needs_drop(&ty) {
+                self.instruction(
+                    base.ty.clone(),
+                    format!(
+                        "insertvalue {}, {} zeroinitializer, {index}",
+                        base.typed(),
+                        llvm_type(&ty),
+                    ),
+                )
+            } else {
+                base
+            };
+            self.drop_value(rest);
+        }
+        field
+    }
+
+    pub(super) fn cleanup_to(&mut self, depth: usize) {
+        for index in (depth..self.cleanups.len()).rev() {
+            let slot = self.cleanups[index].clone();
+            let value = self.load(slot);
+            self.drop_value(value);
+        }
+    }
+
+    pub(super) fn drop_value(&mut self, value: Operand) {
+        if !self.layouts.needs_drop(&value.ty) {
+            return;
+        }
+        match &value.ty {
+            ValueType::Boxed(elem) => {
+                let ptr = Operand::new(ValueType::reference((**elem).clone(), true), &value.value);
+                if self.layouts.needs_drop(elem) {
+                    let id = self.fresh();
+                    let active = format!("drop_box{id}");
+                    let done = format!("drop_box_done{id}");
+                    let nonnull =
+                        self.instruction(ValueType::Bool, format!("icmp ne {}, null", ptr.typed()));
+                    self.branch_if(&nonnull, &active, &done);
+                    self.label(&active);
+                    let inner = self.load(ptr.clone());
+                    self.drop_value(inner);
+                    self.jump(&done);
+                    self.label(&done);
+                }
+                self.free(ptr);
+            }
+            ValueType::Vec(elem) => {
+                let (ptr, len) = self.storage(value.clone());
+                if self.layouts.needs_drop(elem) {
+                    self.each(&len, |function, index| {
+                        let item = function.pointer_offset(&ptr, &index);
+                        let item = function.load(item);
+                        function.drop_value(item);
+                    });
+                }
+                self.free(ptr);
+            }
+            ValueType::String => {
+                let (ptr, _) = self.storage(value);
+                self.free(ptr);
+            }
+            ValueType::Array(elem, len) => {
+                let (ptr, _) = self.storage(value.clone());
+                if self.layouts.needs_drop(elem) {
+                    self.each(&usize_operand(*len), |function, index| {
+                        let item = function.pointer_offset(&ptr, &index);
+                        let item = function.load(item);
+                        function.drop_value(item);
+                    });
+                }
+            }
+            ValueType::Struct(name) => {
+                for (index, field) in self.layouts.structs[name].iter().enumerate() {
+                    if self.layouts.needs_drop(&field.ty) {
+                        let field = self.extract(&value, index, field.ty.clone());
+                        self.drop_value(field);
+                    }
+                }
+            }
+            ValueType::Tuple(fields) => {
+                for (index, ty) in fields.iter().enumerate() {
+                    if self.layouts.needs_drop(ty) {
+                        let field = self.extract(&value, index, ty.clone());
+                        self.drop_value(field);
+                    }
+                }
+            }
+            ValueType::Enum(_) | ValueType::Option(_) | ValueType::Result(..) => {
+                let variants = self.layouts.variants(&value.ty).unwrap();
+                // Constructors zero the inactive payload slots, and moved
+                // owned fields are zeroed too. A zero slot owns no allocation.
+                for (slot, variant) in variants.iter().enumerate() {
+                    for (index, ty) in variant.payload.iter().enumerate() {
+                        if self.layouts.needs_drop(ty) {
+                            let payload = self.instruction(
+                                ty.clone(),
+                                format!("extractvalue {}, {}, {index}", value.typed(), slot + 1,),
+                            );
+                            self.drop_value(payload);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("type has a heap destructor"),
+        }
+    }
+
+    fn free(&mut self, ptr: Operand) {
+        self.runtime.free = true;
+        let raw = self.pointer_cast(ptr, byte_pointer());
+        writeln!(self.output, "  call void @free({})", raw.typed()).unwrap();
+    }
+
+    fn pointer_cast(&mut self, ptr: Operand, ty: ValueType) -> Operand {
+        if llvm_type(&ptr.ty) == llvm_type(&ty) {
+            Operand::new(ty, ptr.value)
+        } else {
+            self.instruction(
+                ty.clone(),
+                format!("bitcast {} to {}", ptr.typed(), llvm_type(&ty)),
+            )
+        }
+    }
+
+    fn pointer_offset(&mut self, ptr: &Operand, offset: &Operand) -> Operand {
+        self.instruction(
+            ptr.ty.clone(),
+            format!(
+                "getelementptr {}, {}, {}",
+                llvm_type(ptr.ty.referent()),
+                ptr.typed(),
+                offset.typed()
+            ),
+        )
+    }
+
+    pub(super) fn deref_pointer(&mut self, expr: &Expr) -> Operand {
+        let value = self.value(expr, false);
+        if let ValueType::Boxed(inner) = &value.ty {
+            self.nonnull(&value);
+            Operand::new(ValueType::reference((**inner).clone(), true), value.value)
+        } else {
+            value
+        }
+    }
+
+    fn nonnull(&mut self, ptr: &Operand) {
+        let missing = self.instruction(ValueType::Bool, format!("icmp eq {}, null", ptr.typed()));
+        self.guard(missing);
+    }
+
+    fn sub(&mut self, a: &Operand, b: &Operand) -> Operand {
+        self.instruction(ValueType::Usize, format!("sub {}, {}", a.typed(), b.value))
+    }
+
+    fn cmp(&mut self, pred: &str, a: &Operand, b: &Operand) -> Operand {
+        self.instruction(
+            ValueType::Bool,
+            format!("icmp {pred} {}, {}", a.typed(), b.value),
+        )
+    }
+
+    fn branch_if(&mut self, condition: &Operand, yes: &str, no: &str) {
+        writeln!(
+            self.output,
+            "  br {}, label %{yes}, label %{no}",
+            condition.typed()
+        )
+        .unwrap();
+    }
+
+    fn jump(&mut self, to: &str) {
+        writeln!(self.output, "  br label %{to}",).unwrap();
+    }
+
+    fn label(&mut self, name: &str) {
+        writeln!(self.output, "{name}:").unwrap();
+    }
+
+    fn array_data(&mut self, ptr: &Operand, elem: &ValueType) -> Operand {
+        let arr = ptr.ty.referent();
+        self.instruction(
+            ValueType::reference(elem.clone(), true),
+            format!(
+                "getelementptr {}, {}, i64 0, i64 0",
+                llvm_type(arr),
+                ptr.typed()
+            ),
+        )
+    }
+
+    fn storage(&mut self, value: Operand) -> (Operand, Operand) {
+        if let ValueType::Array(elem, len) = value.ty.referent() {
+            let (elem, len) = ((**elem).clone(), *len);
+            let ptr = if matches!(value.ty, ValueType::Ref { .. }) {
+                value
+            } else {
+                self.slot(value)
+            };
+            return (self.array_data(&ptr, &elem), usize_operand(len));
+        }
+        let value = if matches!(value.ty, ValueType::Ref { .. }) {
+            self.load(value)
+        } else {
+            value
+        };
+        let elem = value.ty.element().cloned().unwrap_or(ValueType::U8);
+        let ptr = self.extract(&value, 0, ValueType::reference(elem, true));
+        let len = self.extract(&value, 1, ValueType::Usize);
+        (ptr, len)
+    }
+
+    pub(super) fn index_pointer(&mut self, base: &Expr, index: &Expr) -> Operand {
+        let value = self.value(base, false);
+        let (data, len) = self.storage(value);
+        let index = self.expr(index);
+        let outside = self.cmp("uge", &index, &len);
+        self.guard(outside);
+        self.pointer_offset(&data, &index)
+    }
+
+    fn bytes(&mut self, bytes: &[u8], array: bool) -> Operand {
+        let next = self.runtime.literals.len();
+        let index = self.runtime.literals.entry(bytes.to_vec()).or_insert(next);
+        let arr = ValueType::Array(Box::new(ValueType::U8), bytes.len());
+        let ptr = Operand::new(ValueType::reference(arr, false), format!("@.bytes.{index}"));
+        if array {
+            return ptr;
+        }
+        let data = self.array_data(&ptr, &ValueType::U8);
+        self.aggregate(ValueType::Str, &[data, usize_operand(bytes.len())])
+    }
+
+    fn repeat(&mut self, value: Operand, count: usize) -> Operand {
+        let ty = ValueType::Array(Box::new(value.ty.clone()), count);
+        if count == 0 {
+            self.drop_value(value);
+            return Operand::new(ty, "zeroinitializer");
+        }
+        let slot = self.allocate(&ty);
+        let ptr = self.array_data(&slot, &value.ty);
+        self.each(&usize_operand(count), |function, index| {
+            let item = function.pointer_offset(&ptr, &index);
+            function.store(&item, &value);
+        });
+        self.load(slot)
+    }
+
+    fn each(&mut self, len: &Operand, mut body: impl FnMut(&mut Self, Operand)) {
+        let id = self.fresh();
+        let start = format!("each_start{id}");
+        let head = format!("each_head{id}");
+        let work = format!("each_work{id}");
+        let next = format!("each_next{id}");
+        let done = format!("each_done{id}");
+        self.jump(&start);
+        self.label(&start);
+        self.jump(&head);
+        self.label(&head);
+        let index = self.instruction(
+            ValueType::Usize,
+            format!("phi i64 [0, %{start}], [%each_inc{id}, %{next}]"),
+        );
+        let more = self.cmp("ult", &index, len);
+        self.branch_if(&more, &work, &done);
+        self.label(&work);
+        body(self, index.clone());
+        self.jump(&next);
+        self.label(&next);
+        writeln!(self.output, "  %each_inc{id} = add {}, 1", index.typed()).unwrap();
+        self.jump(&head);
+        self.label(&done);
+    }
+
+    fn view(
+        &mut self,
+        original: Operand,
+        start: Option<Operand>,
+        end: Option<Operand>,
+        mutable: bool,
+    ) -> Operand {
+        let (data, len) = self.storage(original);
+        let elem = data.ty.referent().clone();
+        let has_range = start.is_some() || end.is_some();
+        let start = start.unwrap_or_else(|| usize_operand(0));
+        let end = end.unwrap_or_else(|| len.clone());
+        let (data, len) = if has_range {
+            let inverted = self.cmp("ugt", &start, &end);
+            let outside = self.cmp("ugt", &end, &len);
+            let invalid = self.instruction(
+                ValueType::Bool,
+                format!("or {}, {}", inverted.typed(), outside.value),
+            );
+            self.guard(invalid);
+            (self.pointer_offset(&data, &start), self.sub(&end, &start))
+        } else {
+            (data, len)
+        };
+        self.aggregate(ValueType::Slice(Box::new(elem), mutable), &[data, len])
+    }
+
+    fn allocation_size(&mut self, ty: &ValueType) -> Operand {
+        let size = self.instruction(
+            ValueType::Usize,
+            format!(
+                "ptrtoint {0}* getelementptr ({0}, {0}* null, i64 1) to i64",
+                llvm_type(ty),
+            ),
+        );
+        let zero = self.cmp("eq", &size, &usize_operand(0));
+        self.instruction(
+            ValueType::Usize,
+            format!("select {}, i64 1, {}", zero.typed(), size.typed()),
+        )
+    }
+
+    fn box_new(&mut self, value: Operand) -> Operand {
+        self.runtime.malloc = true;
+        let size = self.allocation_size(&value.ty);
+        let raw = self.instruction(
+            byte_pointer(),
+            format!("call i8* @malloc({})", size.typed()),
+        );
+        self.nonnull(&raw);
+        let ptr = self.pointer_cast(raw, ValueType::reference(value.ty.clone(), true));
+        self.store(&ptr, &value);
+        Operand::new(ValueType::Boxed(Box::new(value.ty)), ptr.value)
+    }
+
+    fn reserve(
+        &mut self,
+        ptr: &Operand,
+        capacity: &Operand,
+        needed: &Operand,
+    ) -> (Operand, Operand) {
+        self.runtime.realloc = true;
+        let id = self.fresh();
+        let kept = format!("reserve_kept{id}");
+        let grow = format!("reserve_grow{id}");
+        let grown = format!("reserve_grown{id}");
+        let join = format!("reserve_join{id}");
+        let need_growth = self.cmp("ugt", needed, capacity);
+        self.branch_if(&need_growth, &grow, &kept);
+        self.label(&kept);
+        self.jump(&join);
+        self.label(&grow);
+        // Existing capacities are <= isize::MAX, so doubling is representable
+        // in u64. Check the selected capacity in bytes before calling libc.
+        let twice = self.instruction(ValueType::Usize, format!("shl {}, 1", capacity.typed()));
+        let more = self.cmp("ugt", &twice, needed);
+        let new_cap = self.instruction(
+            ValueType::Usize,
+            format!(
+                "select {}, {}, {}",
+                more.typed(),
+                twice.typed(),
+                needed.typed()
+            ),
+        );
+        let size = self.allocation_size(ptr.ty.referent());
+        let limit = self.instruction(
+            ValueType::Usize,
+            format!("udiv i64 {}, {}", i64::MAX, size.value),
+        );
+        let overflow = self.cmp("ugt", &new_cap, &limit);
+        self.guard(overflow);
+        let bytes = self.instruction(
+            ValueType::Usize,
+            format!("mul {}, {}", new_cap.typed(), size.value),
+        );
+        let raw = self.pointer_cast(ptr.clone(), byte_pointer());
+        let raw = self.instruction(
+            byte_pointer(),
+            format!("call i8* @realloc({}, {})", raw.typed(), bytes.typed()),
+        );
+        self.nonnull(&raw);
+        let new_ptr = self.pointer_cast(raw, ptr.ty.clone());
+        self.jump(&grown);
+        self.label(&grown);
+        self.jump(&join);
+        self.label(&join);
+        (
+            self.instruction(
+                ptr.ty.clone(),
+                format!(
+                    "phi {} [{}, %{kept}], [{}, %{grown}]",
+                    llvm_type(&ptr.ty),
+                    ptr.value,
+                    new_ptr.value
+                ),
+            ),
+            self.instruction(
+                ValueType::Usize,
+                format!(
+                    "phi i64 [{}, %{kept}], [{}, %{grown}]",
+                    capacity.value, new_cap.value
+                ),
+            ),
+        )
+    }
+
+    fn push(&mut self, owner: Operand, value: Operand, string: bool) {
+        let state = self.load(owner.clone());
+        let element = if string {
+            ValueType::U8
+        } else {
+            value.ty.clone()
+        };
+        let old_ptr = self.extract(&state, 0, ValueType::reference(element, true));
+        let size = self.extract(&state, 1, ValueType::Usize);
+        let cap = self.extract(&state, 2, ValueType::Usize);
+        let additional = if string {
+            self.extract(&value, 1, ValueType::Usize)
+        } else {
+            usize_operand(1)
+        };
+        let needed = self.instruction(
+            ValueType::Usize,
+            format!("add {}, {}", size.typed(), additional.value),
+        );
+        let overflow = self.cmp("ult", &needed, &size);
+        self.guard(overflow);
+        let (ptr, cap) = self.reserve(&old_ptr, &cap, &needed);
+        let place = self.pointer_offset(&ptr, &size);
+        if string {
+            self.runtime.memcpy = true;
+            let source = self.extract(&value, 0, byte_pointer());
+            let id = self.fresh();
+            let copy = format!("copy{id}");
+            let done = format!("copy_done{id}");
+            let nonempty = self.cmp("ne", &additional, &usize_operand(0));
+            self.branch_if(&nonempty, &copy, &done);
+            self.label(&copy);
+            writeln!(
+                self.output,
+                "  call i8* @memcpy({}, {}, {})",
+                place.typed(),
+                source.typed(),
+                additional.typed()
+            )
+            .unwrap();
+            self.jump(&done);
+            self.label(&done);
+        } else {
+            self.store(&place, &value);
+        }
+        let state = self.aggregate(state.ty, &[ptr, needed, cap]);
+        self.store(&owner, &state);
+    }
+
+    fn pop(&mut self, owner: Operand) -> Operand {
+        let state = self.load(owner.clone());
+        let elem = state.ty.element().unwrap().clone();
+        let option = ValueType::Option(Box::new(elem.clone()));
+        let len = self.extract(&state, 1, ValueType::Usize);
+        let empty = self.cmp("eq", &len, &usize_operand(0));
+        let id = self.fresh();
+        let none = format!("pop_none{id}");
+        let some = format!("pop_some{id}");
+        let join = format!("pop_join{id}");
+        self.branch_if(&empty, &none, &some);
+        self.label(&none);
+        let absent = self.variant(option.clone(), 1, &[]);
+        self.jump(&join);
+        self.label(&some);
+        let len = self.sub(&len, &usize_operand(1));
+        let updated = self.instruction(
+            state.ty.clone(),
+            format!("insertvalue {}, {}, 1", state.typed(), len.typed()),
+        );
+        self.store(&owner, &updated);
+        let ptr = self.extract(&state, 0, ValueType::reference(elem, true));
+        let item = self.pointer_offset(&ptr, &len);
+        let item = self.load(item);
+        let present = self.variant(option.clone(), 0, &[item]);
+        self.jump(&join);
+        self.label(&join);
+        self.instruction(
+            option.clone(),
+            format!(
+                "phi {} [{}, %{none}], [{}, %{some}]",
+                llvm_type(&option),
+                absent.value,
+                present.value
+            ),
+        )
+    }
+
+    pub(super) fn collection(
+        &mut self,
+        op: &CollectionOp,
+        args: &[Expr],
+        consume: bool,
+    ) -> Operand {
+        use CollectionOp::*;
+        if matches!(op, Index) {
+            let ptr = self.index_pointer(&args[0], &args[1]);
+            return self.read_slot(ptr, consume);
+        }
+        let values = args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                self.value(arg, index != 0 || !matches!(op, Len | View { .. } | AsStr))
+            })
+            .collect::<Vec<_>>();
+        match op {
+            Array(elem) => self.aggregate(
+                ValueType::Array(Box::new(elem.clone()), values.len()),
+                &values,
+            ),
+            Repeat(n) => self.repeat(values[0].clone(), *n),
+            ArrayRef(mutable) => {
+                let mut pointer = self.slot(values[0].clone());
+                if self.layouts.needs_drop(&values[0].ty) {
+                    self.cleanups.push(pointer.clone());
+                }
+                pointer.ty = ValueType::reference(values[0].ty.clone(), *mutable);
+                pointer
+            }
+            Bytes(value, array) => self.bytes(value, *array),
+            Len => match values[0].ty.referent() {
+                ValueType::Array(_, len) => usize_operand(*len),
+                _ => self.storage(values[0].clone()).1,
+            },
+            View {
+                mutable,
+                start,
+                end,
+            } => self.view(
+                values[0].clone(),
+                start.then(|| values[1].clone()),
+                end.then(|| values[1 + usize::from(*start)].clone()),
+                *mutable,
+            ),
+            AsStr => {
+                let (ptr, len) = self.storage(values[0].clone());
+                self.aggregate(ValueType::Str, &[ptr, len])
+            }
+            BoxNew => self.box_new(values[0].clone()),
+            VecNew(elem) => Operand::new(ValueType::Vec(Box::new(elem.clone())), "zeroinitializer"),
+            StringNew => Operand::new(ValueType::String, "zeroinitializer"),
+            Push | PushStr => {
+                self.push(values[0].clone(), values[1].clone(), matches!(op, PushStr));
+                Operand::unit()
+            }
+            Pop => self.pop(values[0].clone()),
+            Drop => {
+                self.drop_value(values[0].clone());
+                Operand::unit()
+            }
+            Index => unreachable!("index handled as a place"),
+        }
+    }
+}

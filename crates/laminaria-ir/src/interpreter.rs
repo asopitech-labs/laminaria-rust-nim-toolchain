@@ -13,7 +13,8 @@
 use std::collections::BTreeMap;
 
 use crate::types::{
-    Expr, FnId, IntOp, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt, ValueType,
+    CollectionOp, Expr, FnId, IntOp, IntWidth, LocalId, MatchArm, MatchPattern, Program, Stmt,
+    ValueType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +62,9 @@ pub fn observed_calls(effects: &[CallEvent], observed_fn_name: &str) -> Vec<i64>
         .collect()
 }
 
+mod collections;
+pub use collections::{Sequence, SliceValue};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     I32(i32),
@@ -77,6 +81,13 @@ pub enum Value {
     Struct(String, BTreeMap<String, Value>),
     Enum(String, usize, Vec<Value>),
     Ref(Reference),
+    Array(Vec<Value>),
+    Slice(SliceValue),
+    Str(SliceValue),
+    Boxed(Reference),
+    Vec(ValueType, Sequence),
+    String(Sequence),
+    Released,
 }
 
 type Slot = std::rc::Rc<std::cell::RefCell<Value>>;
@@ -89,8 +100,15 @@ fn slot(value: Value) -> Slot {
 #[derive(Debug, Clone)]
 pub struct Reference {
     root: Slot,
-    fields: Vec<String>,
+    fields: Vec<Projection>,
     mutable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Projection {
+    Field(String),
+    Index(usize),
+    Tuple(usize),
 }
 
 impl PartialEq for Reference {
@@ -112,38 +130,71 @@ impl Reference {
         }
     }
 
-    fn read(&self) -> Result<Value, EvalError> {
+    fn with<T>(&self, read: impl FnOnce(&Value) -> Result<T, EvalError>) -> Result<T, EvalError> {
         let root = self.root.borrow();
         let mut value = &*root;
         for field in &self.fields {
-            value = match value {
-                Value::Struct(_, fields) => fields.get(field),
+            value = match (value, field) {
+                (Value::Struct(_, fields), Projection::Field(field)) => fields.get(field),
+                (Value::Array(values), Projection::Index(index))
+                | (Value::Tuple(values), Projection::Tuple(index)) => values.get(*index),
                 _ => None,
             }
-            .ok_or(EvalError::InvalidValue("unknown field"))?;
+            .ok_or(EvalError::InvalidValue("invalid storage projection"))?;
         }
-        Ok(value.clone())
+        if matches!(value, Value::Released) {
+            return Err(EvalError::InvalidValue("value was released"));
+        }
+        read(value)
     }
 
-    fn write(&self, value: Value) -> Result<(), EvalError> {
+    fn read(&self) -> Result<Value, EvalError> {
+        self.with(|value| Ok(value.clone()))
+    }
+
+    fn read_value(&self, consume: bool) -> Result<Value, EvalError> {
+        if consume && self.with(|value| Ok(value.owns_heap()))? {
+            self.with_mut(|value| Ok(std::mem::replace(value, Value::Released)))
+        } else {
+            self.read()
+        }
+    }
+
+    fn with_mut<T>(
+        &self,
+        write: impl FnOnce(&mut Value) -> Result<T, EvalError>,
+    ) -> Result<T, EvalError> {
         if !self.mutable {
             return Err(EvalError::InvalidValue("write through shared reference"));
         }
         let mut root = self.root.borrow_mut();
         let mut place = &mut *root;
         for field in &self.fields {
-            place = match place {
-                Value::Struct(_, fields) => fields.get_mut(field),
+            place = match (place, field) {
+                (Value::Struct(_, fields), Projection::Field(field)) => fields.get_mut(field),
+                (Value::Array(values), Projection::Index(index))
+                | (Value::Tuple(values), Projection::Tuple(index)) => values.get_mut(*index),
                 _ => None,
             }
-            .ok_or(EvalError::InvalidValue("unknown field"))?;
+            .ok_or(EvalError::InvalidValue("invalid storage projection"))?;
         }
-        *place = value;
-        Ok(())
+        write(place)
     }
 }
 
 impl Value {
+    fn owns_heap(&self) -> bool {
+        match self {
+            Self::Boxed(_) | Self::Vec(..) | Self::String(_) => true,
+            Self::Array(values)
+            | Self::Tuple(values)
+            | Self::Enum(_, _, values)
+            | Self::Prelude(_, _, values) => values.iter().any(Self::owns_heap),
+            Self::Struct(_, fields) => fields.values().any(Self::owns_heap),
+            _ => false,
+        }
+    }
+
     fn from_integer(width: IntWidth, value: i128) -> Self {
         match width {
             IntWidth::I32 => Self::I32(value as i32),
@@ -204,6 +255,18 @@ impl Value {
                         })
                 })
             }
+            (Self::Array(values), ValueType::Array(inner, len)) => {
+                values.len() == *len && values.iter().all(|value| value.matches(inner, program))
+            }
+            (Self::Slice(slice), ValueType::Slice(inner, mutable)) => {
+                slice.matches(inner, *mutable, program)
+            }
+            (Self::Str(slice), ValueType::Str) => slice.matches(&ValueType::U8, false, program),
+            (Self::Vec(actual, _), ValueType::Vec(inner)) => actual == inner.as_ref(),
+            (Self::String(_), ValueType::String) => true,
+            (Self::Boxed(reference), ValueType::Boxed(inner)) => reference
+                .with(|value| Ok(value.matches(inner, program)))
+                .unwrap_or(false),
             (Self::Tuple(values), ValueType::Tuple(types)) => {
                 Self::matches_fields(values, types, program)
             }
@@ -388,6 +451,9 @@ fn eval_call(
         }
         Ok(()) => return Err(EvalError::InvalidValue("function fell through")),
     };
+    for param in state.params.iter().rev() {
+        collections::release(&param.borrow())?;
+    }
     if !value.matches(&fact.return_type, program) {
         return Err(EvalError::InvalidValue(
             "return value does not match the declared type",
@@ -405,11 +471,11 @@ impl EvalState<'_> {
     ) -> Result<T, Flow> {
         let previous = self.locals.insert(local, slot(value));
         let result = eval(self);
+        let current = self.locals.remove(&local).expect("active local");
         if let Some(previous) = previous {
             self.locals.insert(local, previous);
-        } else {
-            self.locals.remove(&local);
         }
+        collections::release(&current.borrow())?;
         result
     }
 
@@ -443,7 +509,7 @@ impl EvalState<'_> {
                 self.stmt(next)
             }
             Stmt::Eval { expr, body, .. } => {
-                self.expr(expr)?;
+                collections::release(&self.expr(expr)?)?;
                 self.stmt(body)
             }
             Stmt::Fallthrough(_) => Ok(()),
@@ -466,20 +532,21 @@ impl EvalState<'_> {
                 MatchPattern::Variant { index, .. } => *index == tag,
             })
             .ok_or(EvalError::InvalidValue("non-exhaustive match"))?;
-        let bound = arm
-            .pattern
-            .bindings()
-            .iter()
-            .zip(values)
-            .filter_map(|(id, value)| id.map(|id| (id, self.locals.insert(id, slot(value)))))
-            .collect::<Vec<_>>();
+        let mut bound = Vec::new();
+        for (index, value) in values.into_iter().enumerate() {
+            if let Some(Some(id)) = arm.pattern.bindings().get(index) {
+                bound.push((*id, self.locals.insert(*id, slot(value))));
+            } else {
+                collections::release(&value)?;
+            }
+        }
         let result = self.expr(&arm.body);
         for (id, old) in bound.into_iter().rev() {
+            let current = self.locals.remove(&id).expect("active match binding");
             if let Some(old) = old {
                 self.locals.insert(id, old);
-            } else {
-                self.locals.remove(&id);
             }
+            collections::release(&current.borrow())?;
         }
         result
     }
@@ -498,25 +565,52 @@ impl EvalState<'_> {
                 .cloned()
                 .map(Reference::root)
                 .ok_or_else(|| EvalError::UnboundLocal(*id).into()),
-            Expr::Deref(expr, _) => match self.expr(expr)? {
-                Value::Ref(reference) => Ok(reference),
+            Expr::Deref(expr, _) => match self.value(expr, false)? {
+                Value::Ref(reference) | Value::Boxed(reference) => Ok(reference),
                 _ => Err(EvalError::InvalidValue("dereference requires a reference").into()),
             },
             Expr::Field(base, field, _) => {
                 let mut place = self.place(base)?;
-                place.fields.push(field.clone());
+                place.fields.push(Projection::Field(field.clone()));
                 Ok(place)
             }
+            Expr::TupleField(base, index, _) => {
+                let mut place = self.place(base)?;
+                place.fields.push(Projection::Tuple(*index));
+                Ok(place)
+            }
+            Expr::Collection(CollectionOp::Index, args, _) => self.index_place(&args[0], &args[1]),
             _ => Err(EvalError::InvalidValue("expected an addressable place").into()),
         }
     }
 
     fn expr(&mut self, expr: &Expr) -> Result<Value, Flow> {
+        self.value(expr, true)
+    }
+
+    fn can_address(expr: &Expr) -> bool {
         match expr {
+            Expr::Param(..)
+            | Expr::Local(..)
+            | Expr::Deref(..)
+            | Expr::Collection(CollectionOp::Index, ..) => true,
+            Expr::Field(base, ..) | Expr::TupleField(base, ..) => Self::can_address(base),
+            _ => false,
+        }
+    }
+
+    fn value(&mut self, expr: &Expr, consume: bool) -> Result<Value, Flow> {
+        match expr {
+            Expr::Collection(op, args, _) => self.collection(op, args, consume),
             Expr::IntLit(value, width, _) => Ok(Value::from_integer(*width, i128::from(*value))),
             Expr::BoolLit(value, _) => Ok(Value::Bool(*value)),
             Expr::Unit(_) => Ok(Value::Unit),
-            Expr::Param(..) | Expr::Local(..) | Expr::Deref(..) => Ok(self.place(expr)?.read()?),
+            Expr::Param(..) | Expr::Local(..) | Expr::Deref(..) => {
+                Ok(self.place(expr)?.read_value(consume)?)
+            }
+            Expr::Field(..) | Expr::TupleField(..) if Self::can_address(expr) => {
+                Ok(self.place(expr)?.read_value(consume)?)
+            }
             Expr::Borrow(place, mutable, _) => {
                 let mut reference = self.place(place)?;
                 if *mutable && !reference.mutable {
@@ -529,7 +623,11 @@ impl EvalState<'_> {
             }
             Expr::Assign(place, value, _) => {
                 let value = self.expr(value)?;
-                self.place(place)?.write(value)?;
+                self.place(place)?.with_mut(|old| {
+                    collections::release(old)?;
+                    *old = value;
+                    Ok(())
+                })?;
                 Ok(Value::Unit)
             }
             Expr::WrappingAdd(a, b, _)
