@@ -30,3 +30,7 @@ sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+quote = "1"
+syn = { version = "2", features = ["full", "visit", "visit-mut"] }

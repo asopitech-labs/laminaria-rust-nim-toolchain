@@ -5,14 +5,23 @@
 //!
 //! Backends compile independent objects and link those objects directly. This
 //! boundary requires an object ABI that survives body-only edits. The graph
-//! does not extract projections from Rust source or reuse rustc crate metadata.
-use std::collections::BTreeMap;
+//! accepts prepared units directly. The Linux Cargo adapter extracts projections
+//! and maintains the compiler metadata view separately from native link inputs.
+#[cfg(target_os = "linux")]
+pub mod cargo;
+#[cfg(target_os = "linux")]
+mod projection;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use laminaria_ir::invalidation::DirtyReason;
+use laminaria_ir::monomorphization::{
+    InstantiationKey, InstantiationRequest, MonomorphizationWorklist,
+};
 use sha2::{Digest, Sha256};
 
 /// One unit of the graph, with its direct dependencies named in input order.
@@ -29,9 +38,47 @@ pub struct RustUnit<'a> {
 pub trait NativeBackend {
     fn compile(&mut self, unit: &RustUnit<'_>, interfaces: &[&[u8]]) -> io::Result<Vec<u8>>;
     fn link(&mut self, objects: &[PathBuf]) -> io::Result<Vec<u8>>;
+
+    fn link_inputs_changed(&self) -> bool {
+        false
+    }
+
+    fn compile_dirty(
+        &mut self,
+        unit: &RustUnit<'_>,
+        interfaces: &[&[u8]],
+        _reason: &DirtyReason,
+    ) -> io::Result<Vec<u8>> {
+        self.compile(unit, interfaces)
+    }
+
+    fn compile_instantiation(
+        &mut self,
+        _key: &InstantiationKey,
+        _body: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "backend does not emit instantiations",
+        ))
+    }
 }
 
 type Fingerprint = [u8; 32];
+type InstantiationVersion = (InstantiationKey, Fingerprint);
+
+/// A9 input for one concrete instantiation. The source includes all codegen
+/// inputs and exports the A11 symbol referenced by the prepared callers.
+pub struct PreparedInstantiation<'a> {
+    pub key: &'a InstantiationKey,
+    pub body: &'a [u8],
+}
+
+#[derive(Clone, Debug)]
+pub struct InstantiationArtifacts {
+    pub bitcode: PathBuf,
+    pub object: PathBuf,
+}
 
 #[derive(Clone)]
 struct UnitState {
@@ -46,6 +93,8 @@ pub struct BuildResult {
     pub rebuilt: Vec<(String, DirtyReason)>,
     pub executable: PathBuf,
     pub relinked: bool,
+    pub llvm_invocations: usize,
+    pub instantiations: BTreeMap<InstantiationKey, InstantiationArtifacts>,
 }
 
 pub struct LlvmHandoff<B> {
@@ -53,6 +102,9 @@ pub struct LlvmHandoff<B> {
     cas: PathBuf,
     units: BTreeMap<String, UnitState>,
     linked: Option<(Vec<PathBuf>, PathBuf)>,
+    cas_entries: BTreeSet<PathBuf>,
+    instantiations: BTreeMap<InstantiationVersion, InstantiationArtifacts>,
+    live_instantiations: BTreeMap<InstantiationKey, InstantiationArtifacts>,
 }
 
 impl<B: NativeBackend> LlvmHandoff<B> {
@@ -62,12 +114,67 @@ impl<B: NativeBackend> LlvmHandoff<B> {
             cas,
             units: BTreeMap::new(),
             linked: None,
+            cas_entries: BTreeSet::new(),
+            instantiations: BTreeMap::new(),
+            live_instantiations: BTreeMap::new(),
         }
+    }
+
+    /// Entries referenced by the last successfully linked graph.
+    pub fn live_cas_entries(&self) -> BTreeSet<PathBuf> {
+        self.units
+            .values()
+            .map(|unit| unit.object.clone())
+            .chain(
+                self.live_instantiations
+                    .values()
+                    .flat_map(|artifacts| [artifacts.bitcode.clone(), artifacts.object.clone()]),
+            )
+            .chain(self.linked.iter().map(|(_, executable)| executable.clone()))
+            .collect()
+    }
+
+    /// Remove stale entries known to this session. The caller must reserve
+    /// this CAS directory for this handoff while using eviction.
+    pub fn evict_stale_cas(&mut self) -> io::Result<Vec<PathBuf>> {
+        let live = self.live_cas_entries();
+        let stale = self
+            .cas_entries
+            .difference(&live)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut removed = Vec::new();
+        for path in stale {
+            match fs::remove_file(&path) {
+                Ok(()) => removed.push(path.clone()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            self.cas_entries.remove(&path);
+            self.instantiations
+                .retain(|_, artifacts| artifacts.bitcode != path && artifacts.object != path);
+        }
+        Ok(removed)
+    }
+
+    fn publish(&mut self, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
+        let path = publish(&self.cas, bytes, executable)?;
+        self.cas_entries.insert(path.clone());
+        Ok(path)
     }
 
     /// Consumes the requested link closure in dependency order. All graph
     /// references are checked before the backend is invoked.
     pub fn build(&mut self, units: &[RustUnit<'_>]) -> io::Result<BuildResult> {
+        self.build_with_instantiations(units, &[], &[])
+    }
+
+    pub fn build_with_instantiations(
+        &mut self,
+        units: &[RustUnit<'_>],
+        requests: &[InstantiationRequest],
+        definitions: &[PreparedInstantiation<'_>],
+    ) -> io::Result<BuildResult> {
         let mut positions = BTreeMap::new();
         for (index, unit) in units.iter().enumerate() {
             if unit
@@ -81,6 +188,60 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                     format!("duplicate unit or unavailable dependency: {}", unit.name),
                 ));
             }
+        }
+
+        let mut sources = BTreeMap::new();
+        for definition in definitions {
+            if sources.insert(definition.key, definition.body).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "multiple owners of one instantiation",
+                ));
+            }
+        }
+        let mut worklist = MonomorphizationWorklist::new();
+        for request in requests {
+            if !sources.contains_key(&request.key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "instantiation request has no prepared owner",
+                ));
+            }
+            worklist.admit(request.clone());
+        }
+        let mut llvm_invocations = 0;
+        let mut live_instantiations = BTreeMap::new();
+        while let Some(request) = worklist.pop_pending() {
+            let body = sources[&request.key];
+            let version = (request.key.clone(), Sha256::digest(body).into());
+            let artifacts = match self.instantiations.get(&version) {
+                Some(artifacts) if artifacts.bitcode.is_file() && artifacts.object.is_file() => {
+                    artifacts.clone()
+                }
+                _ => {
+                    // Eviction drops the cached version. A later request for an
+                    // evicted digest may generate it again.
+                    let (bitcode, object) =
+                        self.backend.compile_instantiation(&request.key, body)?;
+                    llvm_invocations += 1;
+                    if !bitcode.starts_with(b"BC\xc0\xde")
+                        && !bitcode.starts_with(b"\xde\xc0\x17\x0b")
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid LLVM bitcode magic",
+                        ));
+                    }
+                    let artifacts = InstantiationArtifacts {
+                        bitcode: self.publish(&bitcode, false)?,
+                        object: self.publish(&object, false)?,
+                    };
+                    self.instantiations.insert(version, artifacts.clone());
+                    artifacts
+                }
+            };
+            worklist.mark_visited(&request.key);
+            live_instantiations.insert(request.key, artifacts);
         }
 
         // Commit the new graph state only after A12 succeeds.
@@ -111,9 +272,9 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                     .iter()
                     .map(|name| units[positions[name]].interface)
                     .collect::<Vec<_>>();
-                let bytes = self.backend.compile(unit, &dependencies)?;
+                let bytes = self.backend.compile_dirty(unit, &dependencies, &reason)?;
                 rebuilt.push((unit.name.to_owned(), reason));
-                publish(&self.cas, &bytes, false)?
+                self.publish(&bytes, false)?
             } else {
                 self.units[unit.name].object.clone()
             };
@@ -127,22 +288,34 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                 },
             );
         }
+        objects.extend(
+            live_instantiations
+                .values()
+                .map(|artifacts| artifacts.object.clone()),
+        );
 
         let (executable, relinked) = match &self.linked {
-            Some((previous, output)) if *previous == objects && output.is_file() => {
+            Some((previous, output))
+                if *previous == objects
+                    && output.is_file()
+                    && !self.backend.link_inputs_changed() =>
+            {
                 (output.clone(), false)
             }
-            _ => (
-                publish(&self.cas, &self.backend.link(&objects)?, true)?,
-                true,
-            ),
+            _ => {
+                let bytes = self.backend.link(&objects)?;
+                (self.publish(&bytes, true)?, true)
+            }
         };
         self.linked = Some((objects, executable.clone()));
         self.units = next;
+        self.live_instantiations = live_instantiations.clone();
         Ok(BuildResult {
             rebuilt,
             executable,
             relinked,
+            llvm_invocations,
+            instantiations: live_instantiations,
         })
     }
 }
@@ -249,6 +422,45 @@ impl NativeBackend for RustcNativeBackend {
                 .arg(&output),
         )?;
         fs::read(output)
+    }
+
+    fn compile_instantiation(
+        &mut self,
+        key: &InstantiationKey,
+        body: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let mut identity = Sha256::new();
+        add_field(&mut identity, key.declaration_id.as_bytes());
+        add_field(&mut identity, key.abi_target.as_bytes());
+        for values in [
+            &key.type_arguments,
+            &key.const_generic_values,
+            &key.enabled_features,
+        ] {
+            add_field(&mut identity, &(values.len() as u64).to_le_bytes());
+            for value in values {
+                add_field(&mut identity, value.as_bytes());
+            }
+        }
+        let scratch = Scratch::new(&self.scratch)?;
+        fs::write(scratch.0.join("instance.rs"), body)?;
+        run_command(
+            std::process::Command::new(&self.rustc)
+                .current_dir(&scratch.0)
+                .args([
+                    "--crate-type=lib",
+                    "--edition=2021",
+                    "--emit=llvm-bc,obj",
+                    "-Ccodegen-units=1",
+                    "-Cpanic=abort",
+                ])
+                .arg(format!("-Cmetadata={:x}", identity.finalize()))
+                .arg("instance.rs"),
+        )?;
+        Ok((
+            fs::read(scratch.0.join("instance.bc"))?,
+            fs::read(scratch.0.join("instance.o"))?,
+        ))
     }
 }
 
