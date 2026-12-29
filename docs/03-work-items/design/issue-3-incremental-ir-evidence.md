@@ -1,6 +1,6 @@
 # Issue #3 — 制御編集後の共通 IR と再ビルド
 
-**判定は再定式化。** Linux x86_64 の閉じた入力なし `i32` の経路では、同じ終了値を出す既定の Cargo + rustc ビルドより短時間で、生成物とキャッシュも小さかった。内容同一の touch では、Cargo が起動した rustc に相当するコンパイラ処理を省けた。本体変更時に残した呼び出し元の検証結果が、実プロジェクトの再コンパイルを減らすという仮説には証拠が足りない。
+**判定は再定式化。** この実験で確認できたのは、依存のない小さな閉じた `i32` fixture で、制御編集に応じて共通 IR と検証結果を保持・再生成できること。実行して照合したのは終了値に限る。Cargo は通常の `main` と関数をコンパイル・リンクし、デバッグ情報を含む約 4.5 MB の実行ファイルを生成する。LAMINARIA は入口をビルド時に評価し、`generate_elf_x86_64_exit_object` で評価済みの値を返して終了する freestanding ELF を生成する。対象関数の実行時コードは出力しない。成果物の契約が異なるため、時間・容量の差から LAMINARIA の性能上の優位は判定できない。
 
 ## CP0 — 既存資産と比較対象を確定
 
@@ -26,9 +26,11 @@
 
 Rust は Cargo と LAMINARIA の全試行で生成ファイルを実行した。Nim は同じ4遷移を別に確認し、終了値と実行集合を一致させた。呼び出し元を更新せず引数を増やす負例では arity を理由に拒否し、ELF を生成しなかった。 [collector](issue-3-incremental-ir-evidence/collect.py) · [raw samples](issue-3-incremental-ir-evidence/raw.json)
 
-## CP2 — Cargo + rustc と同一条件の比較
+## CP2 — 終了値を揃えた二つのビルド経路の計測
 
 hayabusa-dbook、Linux x86_64、`environment_class=container`。イメージは `laminaria-bootstrap` の `sha256:c3f9ea9945dd289b261696cb466b76a766cae634f189d4bc7f3550324830073d`。Cargo/rustc 1.98.1、LLVM 22.1.8、Nim 2.2.10、GNU ld 2.40。OS ページキャッシュは制御していない。対象は同じソース・終了値・target・依存なしの既定 feature。Cargo は dev profile の通常の増分ビルド。LAMINARIA の生成物は freestanding ELF で、Cargo のデバッグ情報や標準 runtime を含まない。
+
+計測区間は、Cargo 側では Cargo + rustc + LLVM + linker による end-to-end の `cargo build`、LAMINARIA 側ではビルド要求から source lowering・検証・ビルド時評価・ELF 出力とリンクを経て応答するまでのパイプライン全体。依存のない fixture のため、実ワークスペースの依存解決や build script を含む負荷は扱っていない。増分 touch の 0.16 ms 対 88.50 ms、書き込み 0 B 対 4,653,056 B は、この二つの経路での観測値であり、成果物を揃えた高速化や実プロジェクトでの効果の証拠には使えない。
 
 各行は8組。組の中で Cargo と LAMINARIA の先後を交互にした。各ルートは独立した出力先を用い、clean は空状態、incremental は編集前の出力を確認してから同じ編集を適用した。LAMINARIA の clean は resident builder の起動を含む。incremental は起動済みの builder に要求して結果を受け取るまで。Cargo は通常どおり毎回起動する。ソース編集・種ビルド・生成ファイルの実行・出力先の調査は測定区間外。両ルートともビルドツール本体のインストールやコンパイルは区間外。
 
@@ -57,14 +59,19 @@ hayabusa-dbook、Linux x86_64、`environment_class=container`。イメージは 
 
 - 保持できた fact は、関数の宣言と呼び出しを照合するシグネチャ、位置参照で表す引数、provenance 付き本体、及び前回の検証結果。呼び出し元を再検証する条件から、呼び出し先の本体の内容を外せた。編集後の実行結果は入口を再評価して反映する。
 - 最終 ELF には評価済みの終了値が入り、呼び出し列と source span は評価・検証時だけ参照する。resident builder が終了すると IR と検証結果も失われる。コンパイラをまたぐ永続キーとして今回の診断用ハッシュを使う契約はない。
-- touch の効果は、内容が同じ単位のコンパイラ起動を省ける証拠として採用する。clean と実変更後の大きな時間・容量差には、ビルド時評価、freestanding runtime、デバッグ情報なし、増分キャッシュのメモリ保持も寄与する。明示検証の再利用単独の差として扱える粒度には達していない。
-- 次に必要な fact は、公開する関数のシグネチャに依存する呼び出し元と、関数の実装に依存する codegen・リンク・インライン化の区別。依存先の本体変更がある2クレートで、同じ実行時契約とシンボルを維持し、Cargo が再実行した下流処理のうち、実際に省ける区間を測る。
+- no-op と内容同一の touch では IR・検証結果・ELF を保持した。本体変更時は呼び出し元の明示検証結果を保持し、シグネチャ変更時は両関数を再検証した。この採否は fixture の機能面に限る。実プロジェクトで同等の成果物を作る際に省ける工程や容量は未判定。
 
 ## CP4 — Alopex への適用境界
 
 #6 コメント2で使った `alopex-core` → `alopex-sql` に対し、参照チェックアウト `06cd95941857ea44e657de57289bcff41a3645e2` の `crates/alopex-core/src/row_key_range.rs` から `new` を要求した。Nim planner を経た Rust lowering が `unsupported shape: requested function 'new' is not declared in this file` を返し、実行ファイルは生成されなかった。`RowKeyRange::new` は `impl` の関連関数で、`Option<u64>` と `Result<Self, RowKeyRangeError>` を扱う。今回の入口は単一ファイルのトップレベル関数と固定幅 `i32` のみを扱い、公開メタデータを下流クレートに供給できない。
 
-#6/#7/#12 の性能比較は Alopex へ拡張しなかった。互換な LAMINARIA 成果物を生成できず、Cargo だけを再計測しても比較にならない。#6 コメント2の 5.03 秒は当時の下流再コンパイルの観測として引き継ぐ。次は、2つの局所クレートで実行時呼び出しを残したまま、上流シグネチャが変わる場合だけ下流検査をやり直せる境界を作る。 [#6](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/6)
+### 次の観測候補 — AlopexDB の実ビルド全体
+
+#6 コメント2の `alopex-core::RowKeyRange::new` の等価な本体編集を起点にする。当時は `alopex-core` と下流の `alopex-sql` が再コンパイルされ、増分ビルドに 5.03 秒を要した。#14/#59 の LLVM・リンク・外部依存を含むクリティカルパスの観測と、#54/#62/#71/#83 のメタデータ・実行ファイル・中間成果物・キャッシュの容量記録を使い、候補が変え得る工程を絞る。既存系列は履歴証拠として引き継ぎ、新しい候補と同じ revision・構成で比較するために必要な対照だけを取る。 [#6](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/6) · [#14](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/14) · [#59](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/59)
+
+現行 frontend の拒否は、共通 IR 経路だけではこの編集を含む実ワークスペースの互換成果物を供給できないことを示す。未統合の `product-persistent-ir` と既存の owned native 経路は、対応範囲内のコード生成・保持・リンクの資産として評価する。`issue67-real-artifact-comparison` の変更クレートと下流を rustc で再ビルドする試作は、既存 Cargo/rustc/LLVM に依存解決・解析・生成を明示的に委譲しながら、再実行範囲や中間成果物の扱いを変更する候補にできる。各候補について、実際に担当した工程と委譲先を記録し、AlopexDB の依存閉包・公開インターフェース・実行時挙動・対象プロファイルの成果物契約を満たせるかを先に確かめる。方式の選択はその観測に従う。
+
+比較は同じ AlopexDB ワークロードの clean と同じ本体編集後の通常の増分を対象にする。開始から成果物完成までの wall time と、依存解決・build script・rustc frontend・codegen/LLVM・リンクの実行範囲を記録する。ディスクは `target/` 全体と候補が別の場所に生成するファイルを含め、中間成果物・キャッシュ・最終成果物の書き込み量と保持量を数える。この境界で同等性と効果を確認できた候補を評価する。
 
 ## 再現
 
