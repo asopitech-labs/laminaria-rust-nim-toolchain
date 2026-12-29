@@ -2127,11 +2127,17 @@ fn evaluate_configured_workspace_fixture(
     units: &[(&str, &[&str], &str)],
     configurations: &[(&str, &[&str])],
 ) -> Result<i32, laminaria_ir::interpreter::EvalError> {
-    use laminaria_ir::interpreter::{eval_typed_function, Value};
+    evaluate_lowered_workspace(lower_workspace_fixture(fixture, units, configurations))
+}
+
+fn lower_workspace_fixture(
+    fixture: &Fixture,
+    units: &[(&str, &[&str], &str)],
+    configurations: &[(&str, &[&str])],
+) -> laminaria_ir::rust_frontend::LoweredRustGraph {
     use laminaria_ir::rust_frontend::{
         lower_rust_crates_configured, RustConfiguration, RustCrateSource,
     };
-    use laminaria_ir::types::Program;
 
     let paths = units
         .iter()
@@ -2169,9 +2175,15 @@ fn evaluate_configured_workspace_fixture(
             )
         })
         .collect::<Vec<_>>();
-    let graph =
-        lower_rust_crates_configured(&sources, &format!("{}-linux", std::env::consts::ARCH))
-            .unwrap();
+    lower_rust_crates_configured(&sources, &format!("{}-linux", std::env::consts::ARCH)).unwrap()
+}
+
+fn evaluate_lowered_workspace(
+    graph: laminaria_ir::rust_frontend::LoweredRustGraph,
+) -> Result<i32, laminaria_ir::interpreter::EvalError> {
+    use laminaria_ir::interpreter::{eval_typed_function, Value};
+    use laminaria_ir::types::Program;
+
     let mut program = Program::default();
     for module in graph
         .units
@@ -4433,4 +4445,449 @@ fn llvm_ir_backend_step_24c_rejects_wrong_key_and_read_guard_write_before_codege
         assert!(error.contains(diagnostic), "{error}");
         fixture.assert_calls(0, 0);
     }
+}
+
+#[test]
+fn llvm_ir_backend_step_25a_locked_registry_graph_and_body_only_relink() {
+    use laminaria_ir::rust_frontend::{
+        lower_rust_crates_configured, RustConfiguration, RustCrateSource,
+    };
+
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_25a_locked_registry_graph_and_body_only_relink",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let external = Fixture::new();
+    let vendor = external.root.join("vendor");
+    let registry = external.root.join("registry-src");
+    let roots = [vendor.clone(), registry.clone()];
+    let workspace = "[workspace]\nmembers = ['app', 'engine']\n[workspace.dependencies]\ncodec = { version = '0.2.0', default-features = false }";
+    let app = "fn main() -> i32 { engine::run() }";
+    let engine = "pub fn run() -> i32 { codec::score(5) }";
+    let codec = r#"
+        #[cfg(feature = "fast")]
+        pub fn score(x: i32) -> i32 { checksum::score(x) + next_checksum::score(x) }
+    "#;
+    let checksum = "pub fn score(x: i32) -> i32 { x + 10 }";
+    let next_checksum = "pub fn score(x: i32) -> i32 { x * 2 }";
+    let lockfile = r#"
+version = 4
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["engine"]
+[[package]]
+name = "engine"
+version = "0.1.0"
+dependencies = ["codec"]
+[[package]]
+name = "codec"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["checksum 0.1.0", "checksum 0.2.0"]
+[[package]]
+name = "checksum"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "checksum"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+    for (file, content) in [
+        ("Cargo.toml", workspace),
+        ("Cargo.lock", lockfile),
+        ("app/Cargo.toml", "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\nengine = { path = '../engine' }"),
+        ("engine/Cargo.toml", "[package]\nname = 'engine'\nversion = '0.1.0'\n[dependencies]\ncodec = { workspace = true, features = ['fast'] }"),
+        ("app/src/main.rs", app),
+        ("engine/src/lib.rs", engine),
+    ] {
+        write_workspace_file(&fixture.root, file, content);
+    }
+    let codec_manifest = "[package]\nname = 'codec'\nversion = '0.2.0'\n[features]\nfast = []\n[dependencies]\nchecksum = '0.1.0'\nnext_checksum = { package = 'checksum', version = '0.2.0' }";
+    for (dir, manifest, source) in [
+        (vendor.join("codec-0.2.0"), codec_manifest, codec),
+        (
+            registry.join("checksum-0.1.0"),
+            "[package]\nname = 'checksum'\nversion = '0.1.0'",
+            checksum,
+        ),
+        (
+            vendor.join("checksum"),
+            "[package]\nname = 'checksum'\nversion = '0.2.0'",
+            next_checksum,
+        ),
+    ] {
+        write_workspace_file(&dir, "Cargo.toml", manifest);
+        write_workspace_file(&dir, "src/lib.rs", source);
+    }
+
+    let interpret = || {
+        let sources = [
+            (
+                "checksum@0.1.0",
+                registry.join("checksum-0.1.0/src/lib.rs"),
+                &[][..],
+            ),
+            (
+                "checksum@0.2.0",
+                vendor.join("checksum/src/lib.rs"),
+                &[][..],
+            ),
+            (
+                "codec@0.2.0",
+                vendor.join("codec-0.2.0/src/lib.rs"),
+                &[
+                    ("checksum", "checksum@0.1.0"),
+                    ("next_checksum", "checksum@0.2.0"),
+                ][..],
+            ),
+            (
+                "engine",
+                fixture.root.join("engine/src/lib.rs"),
+                &[("codec", "codec@0.2.0")][..],
+            ),
+            (
+                "app",
+                fixture.root.join("app/src/main.rs"),
+                &[("engine", "engine")][..],
+            ),
+        ];
+        let inputs: Vec<_> = sources
+            .iter()
+            .map(|(name, root, dependencies)| {
+                let mut configuration = RustConfiguration::for_target("linux");
+                if *name == "codec@0.2.0" {
+                    configuration.features.insert("fast".into());
+                }
+                (
+                    RustCrateSource {
+                        name,
+                        root,
+                        dependencies,
+                        entry_point: *name == "app",
+                    },
+                    configuration,
+                )
+            })
+            .collect();
+        let graph =
+            lower_rust_crates_configured(&inputs, &format!("{}-linux", std::env::consts::ARCH))
+                .unwrap();
+        evaluate_lowered_workspace(graph).unwrap()
+    };
+    let manifest = fixture.root.join("Cargo.toml");
+    let features = RustWorkspaceFeatures::default();
+    let mut handoff = fixture.handoff();
+    let mut build =
+        || handoff.build_rust_workspace_with_source_roots(&manifest, "app", &features, &roots);
+    let first = build().unwrap();
+    assert_eq!(interpret(), 25);
+    assert_eq!(exit_code(&first.executable), 25);
+    assert_eq!(first.rebuilt.len(), 5);
+    fixture.assert_calls(5, 1);
+
+    let checksum_path = registry.join("checksum-0.1.0/src/lib.rs");
+    fs::write(&checksum_path, "pub fn score(x: i32) -> i32 { x + 12 }").unwrap();
+    let rebuilt = build().unwrap();
+    assert_eq!(
+        rebuilt.rebuilt,
+        [("checksum@0.1.0".into(), DirtyReason::BodyOnly)]
+    );
+    assert!(rebuilt.relinked);
+    assert_eq!(rebuilt.llvm_invocations, 0);
+    assert_eq!(interpret(), 27);
+    assert_eq!(exit_code(&rebuilt.executable), 27);
+    fixture.assert_calls(1, 1);
+
+    fs::remove_file(&checksum_path).unwrap();
+    assert!(build()
+        .unwrap_err()
+        .to_string()
+        .contains("existing crate source"));
+    fixture.assert_calls(0, 0);
+    fs::write(&checksum_path, checksum).unwrap();
+    let checksum_manifest = registry.join("checksum-0.1.0/Cargo.toml");
+    let contents = fs::read_to_string(&checksum_manifest).unwrap();
+    fs::remove_file(&checksum_manifest).unwrap();
+    assert!(build()
+        .unwrap_err()
+        .to_string()
+        .contains("missing local crate source for locked package 'checksum@0.1.0'"));
+    fixture.assert_calls(0, 0);
+    fs::write(&checksum_manifest, contents).unwrap();
+
+    let lock = fixture.root.join("Cargo.lock");
+    for (bad, diagnostic) in [
+        (
+            lockfile.replace("\"checksum 0.1.0\", ", ""),
+            "unique registry dependency 'checksum'",
+        ),
+        (
+            lockfile.replace("checksum 0.1.0", "checksum 0.9.0"),
+            "unique registry dependency 'checksum'",
+        ),
+        (
+            lockfile.replace("checksum 0.2.0\"]", "checksum 0.1.0\"]"),
+            "duplicate Cargo.lock edge",
+        ),
+    ] {
+        fs::write(&lock, bad).unwrap();
+        let error = build().unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+    write_workspace_file(
+        &registry.join("checksum-0.1.0"),
+        "Cargo.toml",
+        "[package]\nname = 'checksum'\nversion = '0.1.0'\n[dependencies]\ncodec = '0.2.0'",
+    );
+    fs::write(&lock, lockfile.replace("version = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n", "version = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\"codec\"]\n")).unwrap();
+    let error = build().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cycle in path dependencies or locked registry dependencies"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+    fs::remove_file(&lock).unwrap();
+    assert!(build()
+        .unwrap_err()
+        .to_string()
+        .contains("cannot read Cargo.lock"));
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_step_25a_fused_iterators_numeric_methods_and_shared_instance() {
+    use laminaria_ir::types::{CollectionOp, Expr};
+
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_25a_fused_iterators_numeric_methods_and_shared_instance",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let core = r#"
+        pub trait Score { fn score(&self) -> u32; }
+        pub struct Digit(pub u32);
+        impl Score for Digit { fn score(&self) -> u32 { self.0 } }
+
+        pub fn fused<T: Score>(items: &[T], seed: u32) -> Vec<u32> {
+            let offset = u32::from_le_bytes(seed.to_le_bytes());
+            let bits = f32::from_bits(0x80000000u32).to_bits();
+            let maximal = u32::from_be_bytes([255u8; 4]);
+            let over = match maximal.checked_add(1) {
+                None => 1u32,
+                Some(_) => 100,
+            };
+            items.iter().enumerate()
+                .filter(|&(i, _)| i % 2 == 0)
+                .map(|(i, digit)| digit.score().saturating_sub(offset) + i as u32 + over + (bits >> 31))
+                .collect::<Vec<_>>()
+        }
+
+        pub fn extras() -> u32 {
+            let fixed = [2u32, 3, 4, 5];
+            let mut seen = 0u32;
+            let any = fixed.iter().any(|n| { seen += 1; *n == 3 });
+            let mut tested = 0u32;
+            let all = (0u32..4).all(|n| { tested += 1; n < 1 });
+            let handful: Vec<u32> = fixed.into_iter()
+                .filter(|&n| n > 2)
+                .enumerate()
+                .filter(|(i, n)| *i < 2 && *n != 3)
+                .map(|(i, n)| i as u32 + n)
+                .collect();
+            let total: u32 = handful.iter().filter(|&&x| x > 1).sum();
+            let empty = (5i32..2).count();
+            let count = (254u8..=255u8).into_iter().map(|n| n as u32).filter(|n| *n > 1).count();
+            let boxes: Vec<Box<i32>> = [Box::new(4), Box::new(9)].into_iter().collect();
+            let short = boxes.into_iter().any(|item| *item == 4);
+            if any && !all && short {
+                total + seen + tested + count as u32 + empty as u32
+            } else { 200 }
+        }
+    "#;
+    let left = r#"
+        use core::Digit;
+        pub fn run() -> u32 {
+            let items = [Digit(2), Digit(3), Digit(4), Digit(5)];
+            let filtered = core::fused(&items, 1);
+            filtered.into_iter().sum::<u32>() + core::extras()
+        }
+    "#;
+    let right = r#"
+        use core::Digit;
+        pub fn run() -> u32 {
+            let items = [Digit(7), Digit(9)];
+            let filtered = core::fused::<Digit>(&items, 4);
+            filtered.iter().sum()
+        }
+    "#;
+    let units = [
+        ("core", &[][..], core),
+        ("left", &["core"][..], left),
+        ("right", &["core"][..], right),
+        (
+            "app",
+            &["left", "right"][..],
+            "fn main() -> i32 { (left::run() + right::run()) as i32 }",
+        ),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let built = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    let graph = lower_workspace_fixture(&fixture, &units, &[]);
+    let instance = graph.instances.values().next().unwrap();
+    let mut loops = 0;
+    let mut vectors = 0;
+    for function in instance.program.functions.values() {
+        function.body.walk_exprs(&mut |expr| match expr {
+            Expr::Loop { .. } => loops += 1,
+            Expr::Collection(CollectionOp::VecNew(_), _, _) => vectors += 1,
+            _ => {}
+        });
+    }
+    assert_eq!((loops, vectors), (1, 1));
+    let interpreted = evaluate_lowered_workspace(graph).unwrap();
+    assert_eq!(interpreted, 26);
+    assert_eq!(exit_code(&built.executable), interpreted);
+    assert_eq!(built.llvm_invocations, 1);
+    assert_eq!(built.instantiations.len(), 1);
+    let key = built.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "core::fused");
+    assert_eq!(key.type_arguments, ["core::Digit"]);
+    fixture.assert_calls(5, 1);
+
+    for (bad, expected) in [
+        ("[0u8; 2]", "expected Array(U8, 4), got Array(U8, 2)"),
+        ("[0u16; 4]", "expected Array(U8, 4), got Array(U16, 4)"),
+    ] {
+        write_workspace_file(
+            &fixture.root,
+            "core/src/lib.rs",
+            &core.replace("seed.to_le_bytes()", bad),
+        );
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_step_25a_numeric_widths_and_bit_patterns() {
+    use std::fmt::Write as _;
+
+    if run_with_native_tools_only("llvm_ir_backend_step_25a_numeric_widths_and_bit_patterns") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut numeric = String::new();
+    let mut calls = Vec::new();
+    for (ty, bits, signed) in [
+        ("i8", 8, true),
+        ("u8", 8, false),
+        ("i16", 16, true),
+        ("u16", 16, false),
+        ("i32", 32, true),
+        ("u32", 32, false),
+        ("i64", 64, true),
+        ("u64", 64, false),
+        ("i128", 128, true),
+        ("u128", 128, false),
+        ("isize", 64, true),
+        ("usize", 64, false),
+    ] {
+        let highest = u128::MAX >> (128 - bits + u32::from(signed));
+        let lowest = if signed { -1i128 << (bits - 1) } else { 0 };
+        let high_bit = if signed {
+            lowest.to_string()
+        } else {
+            (1u128 << (bits - 1)).to_string()
+        };
+        let neg_two = if signed {
+            "-2".into()
+        } else {
+            (highest - 1).to_string()
+        };
+        let count = bits + 1;
+        let len = bits / 8;
+        let little_last = len - 1;
+        let le = (1..=len)
+            .map(|n| format!("{n}u8"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let be = (1..=len)
+            .rev()
+            .map(|n| format!("{n}u8"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let word = (1..=len)
+            .rev()
+            .fold(0u128, |value, byte| (value << 8) | u128::from(byte));
+        writeln!(
+            numeric,
+            r#"
+            pub fn check_{ty}(hi: {ty}, lo: {ty}, word: {ty}, one: {ty}, two: {ty}) -> i32 {{
+                let le = word.to_le_bytes();
+                let be = word.to_be_bytes();
+                let add = hi.checked_add(one).is_none();
+                let sub = lo.checked_sub(one).is_none();
+                let mul = hi.checked_mul(two).is_none();
+                let ok = one.checked_mul(two).unwrap() == two
+                    && hi.checked_sub(one).unwrap() == hi - one
+                    && lo.checked_add(one).unwrap() == lo + one;
+                if le[0] == 1 && le[{little_last}] == {len}
+                    && be[0] == {len} && be[{little_last}] == 1
+                    && {ty}::from_le_bytes([{le}]) == word
+                    && {ty}::from_be_bytes([{be}]) == word
+                    && {ty}::from_le_bytes(le) == {ty}::from_be_bytes(be)
+                    && add && sub && mul && ok
+                    && hi.saturating_add(one) == hi && lo.saturating_sub(one) == lo
+                    && hi.saturating_sub(one) == hi - one && lo.saturating_add(one) == lo + one
+                    && hi.wrapping_add(one) == lo && lo.wrapping_sub(one) == hi
+                    && hi.wrapping_mul(two) == {neg_two}
+                    && one.rotate_right({count}) == {high_bit}
+                    && one.rotate_right({count}).rotate_left({count}) == one
+                {{ 1 }} else {{ 0 }}
+            }}
+        "#
+        )
+        .unwrap();
+        calls.push(format!(
+            "numeric::check_{ty}({highest}, {lowest}, {word}, 1, 2)"
+        ));
+    }
+    numeric.push_str(
+        r#"
+        pub fn float_bits(single: u32, double: u64) -> i32 {
+            let f = f32::from_bits(single);
+            let d = f64::from_bits(double);
+            if f != f && d != d && f.to_bits() == single && d.to_bits() == double
+                && (-0.0f32).to_bits() == 0x80000000
+                && (-0.0f64).to_bits() == 0x8000000000000000
+            { 1 } else { 0 }
+        }
+    "#,
+    );
+    calls.push("numeric::float_bits(0x7fc12345, 0xfff8123456789abc)".into());
+    let app = format!("fn main() -> i32 {{ {} }}", calls.join(" + "));
+    let units = [
+        ("numeric", &[][..], numeric.as_str()),
+        ("app", &["numeric"][..], app.as_str()),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let built = fixture
+        .handoff()
+        .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+        .unwrap();
+    let interpreted = interpret_rust_workspace_fixture(&fixture, &units);
+    assert_eq!(interpreted, 13);
+    assert_eq!(exit_code(&built.executable), interpreted);
+    fixture.assert_calls(2, 1);
 }

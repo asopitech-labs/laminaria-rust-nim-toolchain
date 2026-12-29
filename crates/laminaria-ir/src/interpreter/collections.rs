@@ -179,8 +179,10 @@ impl EvalState<'_> {
         consume: bool,
     ) -> Result<Value, Flow> {
         use CollectionOp::*;
-        if matches!(op, Index) {
-            return Ok(self.index_place(&args[0], &args[1])?.read_value(consume)?);
+        if matches!(op, Index | TakeIndex) {
+            return Ok(self
+                .index_place(&args[0], &args[1])?
+                .read_value(consume || *op == TakeIndex)?);
         }
         let values = args
             .iter()
@@ -201,6 +203,7 @@ impl EvalState<'_> {
                 return self.dyn_operation(library, values);
             }
             (Library(op), _) => return Ok(self.library(op, values)?),
+            (Numeric(op), _) => return Ok(super::numeric::evaluate(*op, &values)?),
             (CloneValue, [value]) => clone_value(value)?,
             (Equal, [a, b]) => Value::Bool(equal_value(a, b)?),
             (Array(_), _) => Value::Array(values),

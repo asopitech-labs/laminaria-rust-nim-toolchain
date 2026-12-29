@@ -64,6 +64,7 @@ pub fn observed_calls(effects: &[CallEvent], observed_fn_name: &str) -> Vec<i64>
 
 mod collections;
 mod library;
+mod numeric;
 pub use collections::{Sequence, SliceValue};
 pub use library::{SharedValue, TableValue};
 mod objects;

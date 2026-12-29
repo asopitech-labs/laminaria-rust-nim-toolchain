@@ -1,0 +1,136 @@
+use super::*;
+
+#[derive(Deserialize)]
+pub(super) struct Lock {
+    package: Vec<LockedPackage>,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub(super) struct LockedPackage {
+    name: String,
+    pub(super) version: String,
+    source: Option<String>,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+impl LockedPackage {
+    pub(super) fn identity(&self) -> String {
+        format!("{}@{}", self.name, self.version)
+    }
+}
+
+impl Lock {
+    pub(super) fn read(path: &Path) -> io::Result<Self> {
+        let input = fs::read_to_string(path)
+            .map_err(|error| invalid(path, format!("cannot read Cargo.lock: {error}")))?;
+        let mut lock: Self = toml::from_str(&input).map_err(|error| invalid(path, error))?;
+        lock.path = path.into();
+        let mut identities = BTreeSet::new();
+        for package in &lock.package {
+            if package.name.is_empty()
+                || !package
+                    .name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+                || Version::parse(&package.version).is_err()
+                || !identities.insert((&package.name, &package.version, &package.source))
+            {
+                return Err(invalid(
+                    path,
+                    format!(
+                        "invalid or duplicate locked package '{}'",
+                        package.identity()
+                    ),
+                ));
+            }
+            let unique: BTreeSet<_> = package.dependencies.iter().collect();
+            if unique.len() != package.dependencies.len() {
+                return Err(invalid(
+                    path,
+                    format!("duplicate Cargo.lock edge from '{}'", package.identity()),
+                ));
+            }
+        }
+        Ok(lock)
+    }
+
+    pub(super) fn owner<'a>(
+        &'a self,
+        manifest: &Path,
+        name: &str,
+        version: Option<&str>,
+        registry: Option<&'a LockedPackage>,
+    ) -> io::Result<&'a LockedPackage> {
+        if let Some(package) = registry {
+            return Ok(package);
+        }
+        let mut found = self.package.iter().filter(|package| {
+            package.name == name
+                && package.source.is_none()
+                && version.map_or(true, |version| package.version == version)
+        });
+        let unique = found.next().filter(|_| found.next().is_none());
+        unique.ok_or_else(|| {
+            invalid(
+                manifest,
+                format!("Cargo.lock does not identify a unique package '{name}'"),
+            )
+        })
+    }
+
+    pub(super) fn dependency(
+        &self,
+        owner: &LockedPackage,
+        name: &str,
+        requirement: &VersionReq,
+    ) -> io::Result<&LockedPackage> {
+        let error = || {
+            invalid(&self.path, format!(
+                "Cargo.lock does not identify a unique registry dependency '{name}' matching '{requirement}' for '{}'",
+                owner.identity()
+            ))
+        };
+        let mut selected = None;
+        for edge in &owner.dependencies {
+            let mut parts = edge.split(' ');
+            if parts.next() != Some(name) {
+                continue;
+            }
+            let version = parts.next();
+            let source = match parts.next() {
+                Some(source) => Some(
+                    source
+                        .strip_prefix('(')
+                        .and_then(|s| s.strip_suffix(')'))
+                        .ok_or_else(error)?,
+                ),
+                None => None,
+            };
+            if parts.next().is_some() {
+                return Err(error());
+            }
+            let mut candidates = self.package.iter().filter(|p| {
+                p.name == name
+                    && version.map_or(true, |v| v == p.version)
+                    && source.map_or(true, |s| Some(s) == p.source.as_deref())
+            });
+            let package = candidates
+                .next()
+                .filter(|_| candidates.next().is_none())
+                .ok_or_else(error)?;
+            if package
+                .source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("registry+") || s.starts_with("sparse+"))
+                && requirement.matches(&Version::parse(&package.version).map_err(|_| error())?)
+                && selected.replace(package).is_some()
+            {
+                return Err(error());
+            }
+        }
+        selected.ok_or_else(error)
+    }
+}

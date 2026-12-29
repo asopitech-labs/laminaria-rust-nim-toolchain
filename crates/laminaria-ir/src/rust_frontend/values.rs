@@ -247,6 +247,19 @@ pub(super) fn binary(
     let span = expr.span();
     let provenance = ctx.prov(span);
     let op = match expr.op {
+        BinOp::And(_) | BinOp::Or(_) => {
+            let ty = ValueType::Bool;
+            let left = lower_expr(&expr.left, ctx, Some(&ty))?;
+            let right = lower_expr(&expr.right, ctx, Some(&ty))?;
+            ctx.require_type(&ty, &left, expr.left.span())?;
+            ctx.require_type(&ty, &right, expr.right.span())?;
+            let (yes, no) = if matches!(expr.op, BinOp::And(_)) {
+                (right, Expr::BoolLit(false, provenance.clone()))
+            } else {
+                (Expr::BoolLit(true, provenance.clone()), right)
+            };
+            return Ok(patterns::choose(left, yes, no, provenance));
+        }
         BinOp::Div(_) | BinOp::DivAssign(_) => Some(IntOp::Div),
         BinOp::Rem(_) | BinOp::RemAssign(_) => Some(IntOp::Rem),
         BinOp::Eq(_) => Some(IntOp::Eq),

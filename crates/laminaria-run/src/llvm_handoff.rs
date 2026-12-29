@@ -918,7 +918,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         )
     }
 
-    /// Select a binary from a path-only manifest and compile its source closure.
+    /// Select a binary from a workspace manifest and compile its source closure.
     pub fn build_rust_workspace(
         &mut self,
         manifest: &Path,
@@ -934,7 +934,19 @@ impl LlvmHandoff<LlvmIrBackend> {
         binary: &str,
         features: &RustWorkspaceFeatures,
     ) -> io::Result<BuildResult> {
-        let crates = workspace::load(manifest, binary, features)?;
+        self.build_rust_workspace_with_source_roots(manifest, binary, features, &[])
+    }
+
+    /// Resolve registry dependencies from Cargo.lock and the given local roots.
+    /// Each root can contain versioned registry directories or vendor directories.
+    pub fn build_rust_workspace_with_source_roots(
+        &mut self,
+        manifest: &Path,
+        binary: &str,
+        features: &RustWorkspaceFeatures,
+        source_roots: &[PathBuf],
+    ) -> io::Result<BuildResult> {
+        let crates = workspace::load(manifest, binary, features, source_roots)?;
         let aliases = crates
             .iter()
             .map(|unit| {
@@ -1295,7 +1307,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"12";
+        const IR_OUTPUT_VERSION: &[u8] = b"13";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);

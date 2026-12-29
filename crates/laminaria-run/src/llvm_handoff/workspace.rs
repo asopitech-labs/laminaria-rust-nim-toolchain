@@ -1,14 +1,15 @@
-//! Resolve the path-only manifest subset before the source graph is lowered.
-//! Deserialize only fields used by binary discovery, path edges, and feature
-//! selection. Package metadata (including workspace inheritance) and tables
-//! for non-build targets need no resolution to construct this graph.
+//! Resolve manifests and locked local registry sources before lowering the graph.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use semver::{Version, VersionReq};
 use serde::Deserialize;
+
+mod lock;
+use lock::{Lock, LockedPackage};
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -31,15 +32,39 @@ struct Workspace {
     exclude: Vec<String>,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
+    package: Option<WorkspacePackage>,
+}
+
+#[derive(Deserialize)]
+struct WorkspacePackage {
+    version: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Package {
     name: String,
+    version: Option<PackageVersion>,
     #[serde(default = "enabled")]
     autobins: bool,
     #[serde(default = "enabled")]
     autolib: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PackageVersion {
+    Explicit(String),
+    Inherited { workspace: bool },
+}
+
+impl Package {
+    fn version<'a>(&'a self, workspace: Option<&'a WorkspacePackage>) -> Option<&'a str> {
+        match &self.version {
+            Some(PackageVersion::Explicit(version)) => Some(version),
+            Some(PackageVersion::Inherited { workspace: true }) => workspace?.version.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 fn enabled() -> bool {
@@ -59,10 +84,13 @@ enum Dependency {
     Version(String),
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct DependencyFields {
     path: Option<PathBuf>,
+    version: Option<String>,
     package: Option<String>,
+    git: Option<String>,
+    registry: Option<String>,
     #[serde(default)]
     workspace: bool,
     #[serde(default)]
@@ -113,6 +141,9 @@ pub(super) struct Crate {
 struct Loader {
     root: PathBuf,
     workspace: Workspace,
+    lock: Option<Lock>,
+    registry_sources: BTreeMap<PathBuf, LockedPackage>,
+    source_roots: Vec<PathBuf>,
     crates: Vec<Crate>,
     libraries: BTreeMap<PathBuf, (String, String)>,
     active: BTreeSet<PathBuf>,
@@ -123,6 +154,7 @@ pub(super) fn load(
     manifest: &Path,
     binary: &str,
     features: &RustWorkspaceFeatures,
+    source_roots: &[PathBuf],
 ) -> io::Result<Vec<Crate>> {
     let path = manifest.canonicalize()?;
     let root = directory(&path).to_owned();
@@ -161,11 +193,15 @@ pub(super) fn load(
     let mut loader = Loader {
         root,
         workspace,
+        lock: None,
+        registry_sources: BTreeMap::new(),
+        source_roots: source_roots.to_vec(),
         crates: Vec::new(),
         libraries: BTreeMap::new(),
         active: BTreeSet::new(),
         feature_rules: BTreeMap::new(),
     };
+    require_source(&manifest_path, &source)?;
     let mut dependencies = loader.dependencies(&manifest_path, &manifest)?;
     if let Some((lib_name, lib_source)) = library_source(&manifest_path, &manifest) {
         let (id, alias) = loader.library(&manifest_path, &manifest, lib_name, lib_source)?;
@@ -204,9 +240,16 @@ impl Loader {
             return Ok(found.clone());
         }
         if !self.active.insert(manifest_path.to_owned()) {
-            return Err(invalid(manifest_path, "cycle in path dependencies"));
+            return Err(invalid(
+                manifest_path,
+                "cycle in path dependencies or locked registry dependencies",
+            ));
         }
-        let name = identifier(&manifest.package.as_ref().unwrap().name);
+        require_source(manifest_path, &root)?;
+        let name = self.registry_sources.get(manifest_path).map_or_else(
+            || identifier(&manifest.package.as_ref().unwrap().name),
+            LockedPackage::identity,
+        );
         let dependencies = self.dependencies(manifest_path, manifest)?;
         self.active.remove(manifest_path);
         if self.crates.iter().any(|unit| unit.name == name) {
@@ -238,10 +281,15 @@ impl Loader {
         for (key, dependency) in &manifest.dependencies {
             let (dependency, base, inherited_from_member) = match dependency {
                 Dependency::Detailed(fields) if fields.workspace => {
-                    if fields.path.is_some() || fields.package.is_some() {
+                    if fields.path.is_some()
+                        || fields.version.is_some()
+                        || fields.package.is_some()
+                        || fields.git.is_some()
+                        || fields.registry.is_some()
+                    {
                         return Err(invalid(
                             manifest_path,
-                            format!("workspace dependency '{key}' overrides path or package"),
+                            format!("workspace dependency '{key}' overrides its source"),
                         ));
                     }
                     let inherited = self.workspace.dependencies.get(key).ok_or_else(|| {
@@ -254,58 +302,82 @@ impl Loader {
                 }
                 _ => (dependency, directory(manifest_path), None),
             };
-            let (dependency_path, expected, edge) = match dependency {
-                Dependency::Detailed(fields) if !fields.workspace => {
-                    let path = fields.path.as_ref().ok_or_else(|| {
-                        invalid(manifest_path, format!("dependency '{key}' requires a path"))
-                    })?;
-                    if fields.optional
-                        || inherited_from_member.is_some_and(|member| member.optional)
-                    {
-                        return Err(invalid(manifest_path, format!(
-                            "optional path dependency '{key}' is outside the supported feature subset"
-                        )));
-                    }
-                    let dependency_path = base.join(path).join("Cargo.toml").canonicalize()?;
-                    let mut features = fields.features.clone();
-                    let mut default_features = fields.default_features.unwrap_or(true);
-                    if let Some(member) = inherited_from_member {
-                        features.extend(member.features.iter().cloned());
-                        // Inherited dependency features add to the workspace's
-                        // settings. A member cannot turn workspace defaults off.
-                        default_features |= member.default_features == Some(true);
-                    }
-                    let edge = FeatureEdge {
-                        path: dependency_path.clone(),
-                        features,
-                        default_features,
-                    };
-                    (
-                        dependency_path,
-                        fields.package.as_deref().unwrap_or(key),
-                        edge,
-                    )
-                }
+            let version_only;
+            let fields = match dependency {
+                Dependency::Detailed(fields) if !fields.workspace => fields,
                 Dependency::Version(version) => {
-                    return Err(invalid(
-                        manifest_path,
-                        format!("dependency '{key}' ({version}) requires a path"),
-                    ));
+                    version_only = DependencyFields {
+                        version: Some(version.clone()),
+                        ..DependencyFields::default()
+                    };
+                    &version_only
                 }
                 _ => {
                     return Err(invalid(
                         manifest_path,
                         format!("recursive workspace dependency '{key}'"),
-                    ))
+                    ));
                 }
             };
-            edges.insert(key.clone(), edge);
+            if fields.optional || inherited_from_member.is_some_and(|member| member.optional) {
+                return Err(invalid(
+                    manifest_path,
+                    format!("optional dependency '{key}' is outside the supported feature subset"),
+                ));
+            }
+            if fields.git.is_some() || fields.registry.is_some() {
+                return Err(invalid(
+                    manifest_path,
+                    format!(
+                        "dependency '{key}' requires a path or a locked default registry package"
+                    ),
+                ));
+            }
+            let mut features = fields.features.clone();
+            let mut default_features = fields.default_features.unwrap_or(true);
+            if let Some(member) = inherited_from_member {
+                features.extend(member.features.iter().cloned());
+                default_features |= member.default_features == Some(true);
+            }
+            let expected = fields.package.as_deref().unwrap_or(key).to_owned();
+            let dependency_path = if let Some(path) = &fields.path {
+                let path = base.join(path).join("Cargo.toml");
+                let path = path.canonicalize().map_err(|error| {
+                    invalid(
+                        manifest_path,
+                        format!("dependency '{key}' cannot read {}: {error}", path.display()),
+                    )
+                })?;
+                if self.registry_sources.contains_key(&path) {
+                    return Err(invalid(
+                        &path,
+                        "crate source is used as both a path and registry dependency",
+                    ));
+                }
+                path
+            } else {
+                let version = fields.version.clone().ok_or_else(|| {
+                    invalid(
+                        manifest_path,
+                        format!("dependency '{key}' requires a path or version"),
+                    )
+                })?;
+                self.registry_dependency(manifest_path, manifest, &expected, &version)?
+            };
+            edges.insert(
+                key.clone(),
+                FeatureEdge {
+                    path: dependency_path.clone(),
+                    features,
+                    default_features,
+                },
+            );
             let dependency = read(&dependency_path)?;
             if dependency
                 .package
                 .as_ref()
                 .map(|package| package.name.as_str())
-                != Some(expected)
+                != Some(expected.as_str())
             {
                 return Err(invalid(
                     &dependency_path,
@@ -316,10 +388,10 @@ impl Loader {
                 library_source(&dependency_path, &dependency).ok_or_else(|| {
                     invalid(
                         &dependency_path,
-                        format!("dependency '{key}' requires a library target"),
+                        format!("dependency '{key}' requires a library target with an existing crate source"),
                     )
                 })?;
-            let renamed = key != expected;
+            let renamed = key != &expected;
             let (id, lib_name) = self.library(&dependency_path, &dependency, lib_name, root)?;
             let alias = if renamed { identifier(key) } else { lib_name };
             if dependencies.insert(alias.clone(), id).is_some() {
@@ -337,6 +409,88 @@ impl Loader {
             },
         );
         Ok(dependencies)
+    }
+
+    fn registry_dependency(
+        &mut self,
+        manifest_path: &Path,
+        manifest: &Manifest,
+        name: &str,
+        requirement: &str,
+    ) -> io::Result<PathBuf> {
+        let required = VersionReq::parse(requirement).map_err(|error| {
+            invalid(
+                manifest_path,
+                format!("invalid version requirement for '{name}': {error}"),
+            )
+        })?;
+        if self.lock.is_none() {
+            self.lock = Some(Lock::read(&self.root.join("Cargo.lock"))?);
+        }
+        let lock = self.lock.as_ref().unwrap();
+        let package = manifest.package.as_ref().unwrap();
+        let owner = lock.owner(
+            manifest_path,
+            &package.name,
+            package.version(self.workspace.package.as_ref()),
+            self.registry_sources.get(manifest_path),
+        )?;
+        let locked = lock.dependency(owner, name, &required)?.clone();
+        let identity = locked.identity();
+        let mut matches = BTreeSet::new();
+        for root in &self.source_roots {
+            let versioned = root
+                .join(format!("{name}-{}", locked.version))
+                .join("Cargo.toml");
+            let unversioned = root.join(name).join("Cargo.toml");
+            for (path, must_match) in [(versioned, true), (unversioned, false)] {
+                if !path.is_file() {
+                    continue;
+                }
+                let candidate = read(&path)?;
+                let matching = candidate.package.as_ref().is_some_and(|package| {
+                    package.name == name && package.version(None) == Some(locked.version.as_str())
+                });
+                if matching {
+                    matches.insert(path.canonicalize()?);
+                } else if must_match {
+                    return Err(invalid(
+                        &path,
+                        format!("manifest does not match locked package '{identity}'"),
+                    ));
+                }
+            }
+        }
+        let mut matches = matches.into_iter();
+        let path = matches.next().ok_or_else(|| {
+            invalid(
+                manifest_path,
+                format!("missing local crate source for locked package '{identity}'"),
+            )
+        })?;
+        if matches.next().is_some() {
+            return Err(invalid(
+                manifest_path,
+                format!("duplicate local crate sources for '{identity}'"),
+            ));
+        }
+        if self.libraries.contains_key(&path) && !self.registry_sources.contains_key(&path) {
+            return Err(invalid(
+                &path,
+                "crate source is used as both a path and registry dependency",
+            ));
+        }
+        if self
+            .registry_sources
+            .insert(path.clone(), locked.clone())
+            .is_some_and(|old| old != locked)
+        {
+            return Err(invalid(
+                &path,
+                format!("conflicting locked package identities for '{identity}'"),
+            ));
+        }
+        Ok(path)
     }
 
     fn activate(&mut self, root: &Path, features: &RustWorkspaceFeatures) -> io::Result<()> {
@@ -397,6 +551,17 @@ impl Loader {
             unit.features.clone_from(&resolved[&unit.manifest]);
         }
         Ok(())
+    }
+}
+
+fn require_source(manifest: &Path, source: &Path) -> io::Result<()> {
+    if source.is_file() {
+        Ok(())
+    } else {
+        Err(invalid(
+            manifest,
+            format!("missing crate source {}", source.display()),
+        ))
     }
 }
 

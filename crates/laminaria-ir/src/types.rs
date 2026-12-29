@@ -1112,6 +1112,7 @@ pub enum CollectionOp {
     Bytes(Vec<u8>, bool),
     StaticRef(String, ConstantValue),
     Index,
+    TakeIndex,
     View {
         mutable: bool,
         start: bool,
@@ -1129,6 +1130,51 @@ pub enum CollectionOp {
     CloneValue,
     Equal,
     Library(LibraryOp),
+    Numeric(NumericOp),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NumericOp {
+    FromBytes(IntWidth, bool),
+    ToBytes(IntWidth, bool),
+    Checked(IntWidth, Arithmetic),
+    Saturating(IntWidth, bool),
+    Rotate(IntWidth, bool),
+    FloatBits { wide: bool, from_bits: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Arithmetic {
+    Add,
+    Sub,
+    Mul,
+}
+
+impl NumericOp {
+    pub(crate) fn signature(self) -> (Vec<ValueType>, ValueType) {
+        let bytes = |width: IntWidth| {
+            ValueType::Array(Box::new(ValueType::U8), (width.bits() / 8) as usize)
+        };
+        match self {
+            Self::FromBytes(width, _) => (vec![bytes(width)], width.into()),
+            Self::ToBytes(width, _) => (vec![width.into()], bytes(width)),
+            Self::Checked(w, _) => (vec![w.into(), w.into()], ValueType::option(w.into())),
+            Self::Saturating(w, _) => (vec![w.into(), w.into()], w.into()),
+            Self::Rotate(w, _) => (vec![w.into(), ValueType::U32], w.into()),
+            Self::FloatBits { wide, from_bits } => {
+                let (float, bits) = if wide {
+                    (ValueType::F64, ValueType::U64)
+                } else {
+                    (ValueType::F32, ValueType::U32)
+                };
+                if from_bits {
+                    (vec![bits], float)
+                } else {
+                    (vec![float], bits)
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1227,6 +1273,7 @@ impl CollectionOp {
                     | Self::View { .. }
                     | Self::AsStr
                     | Self::Index
+                    | Self::TakeIndex
                     | Self::Library(LibraryOp::DynBorrow(_) | LibraryOp::DynCall { .. })
                     | Self::Library(LibraryOp::Io(
                         IoOp::PathView

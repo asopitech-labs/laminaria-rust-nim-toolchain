@@ -13,6 +13,7 @@ use crate::validate::validate_module;
 mod collections;
 mod filesystem;
 mod library;
+mod numeric;
 mod objects;
 use collections::Runtime;
 
@@ -126,7 +127,7 @@ impl LoweredModule {
                 if let Some(mut base) = place {
                     loop {
                         base = match base {
-                            Expr::Field(inner, ..) => inner,
+                            Expr::Field(inner, ..) | Expr::TupleField(inner, ..) => inner,
                             Expr::Collection(CollectionOp::Index, args, _) => &args[0],
                             _ => break,
                         };

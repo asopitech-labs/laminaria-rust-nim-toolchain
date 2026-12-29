@@ -56,7 +56,7 @@ impl Shape<TypePattern> {
     }
 }
 
-fn builtin(path: &syn::Path, names: &Names) -> Option<String> {
+pub(super) fn builtin(path: &syn::Path, names: &Names) -> Option<String> {
     let mut base = path.clone();
     base.segments.last_mut()?.arguments = syn::PathArguments::None;
     let name = path_name(&base).ok()?;

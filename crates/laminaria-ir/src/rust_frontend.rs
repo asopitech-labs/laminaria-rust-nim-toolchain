@@ -28,9 +28,11 @@ mod declarations;
 mod derives;
 mod generics;
 mod io;
+mod iterators;
 mod library;
 mod macros;
 mod modules;
+mod numeric;
 mod objects;
 mod patterns;
 mod preprocess;
@@ -936,6 +938,37 @@ fn lower_fact(
                 _ => None,
             })
             .collect(),
+        param_element_origins: function
+            .sig
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, arg)| {
+                let FnArg::Typed(arg) = arg else { return None };
+                let ty = match arg.ty.as_ref() {
+                    Type::Reference(reference) => reference.elem.as_ref(),
+                    ty => ty,
+                };
+                let element = match ty {
+                    Type::Array(array) => array.elem.as_ref(),
+                    Type::Slice(slice) => slice.elem.as_ref(),
+                    Type::Path(path)
+                        if collections::builtin(&path.path, names).as_deref() == Some("Vec") =>
+                    {
+                        let args = &path.path.segments.last()?.arguments;
+                        let syn::PathArguments::AngleBracketed(args) = args else {
+                            return None;
+                        };
+                        let syn::GenericArgument::Type(ty) = args.args.first()? else {
+                            return None;
+                        };
+                        ty
+                    }
+                    _ => return None,
+                };
+                Some((index, traits::type_parameter(element, names)?))
+            })
+            .collect(),
         local_origins: BTreeMap::new(),
         mutable_params: function
             .sig
@@ -1743,6 +1776,7 @@ struct Ctx<'a, 'g> {
     locals: BTreeMap<String, LocalId>,
     next_local: u32,
     param_origins: BTreeMap<usize, String>,
+    param_element_origins: BTreeMap<usize, String>,
     local_origins: BTreeMap<LocalId, String>,
     mutable_params: BTreeSet<usize>,
     mutable_locals: BTreeSet<LocalId>,
@@ -1818,6 +1852,17 @@ impl Ctx<'_, '_> {
             Expr::Local(index, _) => self.local_origins.get(index).map(String::as_str),
             Expr::Borrow(inner, ..) | Expr::Deref(inner, _) => self.type_parameter(inner),
             Expr::Collection(CollectionOp::Index, args, _) => self.type_parameter(&args[0]),
+            _ => None,
+        }
+    }
+
+    fn element_type_parameter(&self, expr: &Expr) -> Option<&str> {
+        match expr {
+            Expr::Param(index, _) => self.param_element_origins.get(index).map(String::as_str),
+            Expr::Borrow(base, ..) | Expr::Deref(base, _) => self.element_type_parameter(base),
+            Expr::Collection(CollectionOp::View { .. }, args, _) => {
+                self.element_type_parameter(&args[0])
+            }
             _ => None,
         }
     }
@@ -2727,11 +2772,11 @@ fn lower_expr_inner(
             span,
         ),
         SynExpr::MethodCall(call) => {
+            if let Some(value) = iterators::lower(call, expected, ctx)? {
+                return Ok(value);
+            }
             let method = call.method.to_string();
-            let receiver_hint = match method.as_str() {
-                "wrapping_add" | "wrapping_sub" | "wrapping_mul" => expected,
-                _ => None,
-            };
+            let receiver_hint = numeric::receiver_hint(&method, expected);
             let inferred_receiver = control::receiver_hint(call, expected, ctx)?;
             let mut receiver = lower_expr(
                 &call.receiver,
@@ -2884,26 +2929,10 @@ fn lower_expr_inner(
                     span,
                 )]);
             }
-            if !matches!(
-                method.as_str(),
-                "wrapping_add" | "wrapping_sub" | "wrapping_mul"
-            ) {
-                return Err(vec![unsupported(format!("method call '{method}'"), span)]);
+            if let Some(value) = numeric::method(call, &receiver, &ty, ctx)? {
+                return Ok(value);
             }
-            if !ty.is_integer() || call.args.len() != 1 || call.turbofish.is_some() {
-                return Err(vec![unsupported_shape(
-                    format!("'{method}' requires an integer receiver, one argument and no type parameters"),
-                    span,
-                )]);
-            }
-            let receiver = Box::new(receiver);
-            let arg = Box::new(lower_expr(&call.args[0], ctx, Some(&ty))?);
-            match method.as_str() {
-                "wrapping_add" => Ok(Expr::WrappingAdd(receiver, arg, provenance)),
-                "wrapping_sub" => Ok(Expr::WrappingSub(receiver, arg, provenance)),
-                "wrapping_mul" => Ok(Expr::WrappingMul(receiver, arg, provenance)),
-                _ => unreachable!(),
-            }
+            Err(vec![unsupported(format!("method call '{method}'"), span)])
         }
         SynExpr::Call(call) => {
             if let Some(value) = control::closure_call(call, expected, ctx)? {
@@ -2914,6 +2943,9 @@ fn lower_expr_inner(
             };
             if path.qself.is_some() {
                 return Err(vec![unsupported("call with a qualified self type", span)]);
+            }
+            if let Some(value) = numeric::call(&path.path, &call.args, ctx)? {
+                return Ok(value);
             }
             if let Some(value) = io::call(&path.path, &call.args, ctx)? {
                 return Ok(value);
@@ -3730,8 +3762,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_method_call_other_than_wrapping_ops() {
-        let source = "fn f(x: i32) -> i32 { x.checked_add(1).unwrap() }";
+    fn rejects_an_unknown_numeric_method() {
+        let source = "fn f(x: i32) -> i32 { x.checked_div(1).unwrap() }";
         assert!(lower_rust_source(&path(), source, &["f"]).is_err());
     }
 

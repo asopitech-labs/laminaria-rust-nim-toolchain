@@ -3,11 +3,11 @@ use crate::types::IntOp;
 
 type Result<T> = std::result::Result<T, Vec<LoweringError>>;
 
-fn local(id: LocalId, p: &Provenance) -> Expr {
+pub(super) fn local(id: LocalId, p: &Provenance) -> Expr {
     Expr::Local(id, p.clone())
 }
 
-fn bind(local: LocalId, value: Expr, body: Expr, p: &Provenance) -> Expr {
+pub(super) fn bind(local: LocalId, value: Expr, body: Expr, p: &Provenance) -> Expr {
     Expr::Let {
         local,
         value: Box::new(value),
@@ -16,12 +16,127 @@ fn bind(local: LocalId, value: Expr, body: Expr, p: &Provenance) -> Expr {
     }
 }
 
-fn evaluate(expr: Expr, body: Stmt, p: &Provenance) -> Stmt {
+pub(super) fn evaluate(expr: Expr, body: Stmt, p: &Provenance) -> Stmt {
     Stmt::Eval {
         expr,
         body: Box::new(body),
         provenance: p.clone(),
     }
+}
+
+pub(super) struct Cursor {
+    pub(super) item: LocalId,
+    cursor: LocalId,
+    end: LocalId,
+    more: Option<LocalId>,
+    width: IntWidth,
+}
+
+impl Cursor {
+    pub(super) fn new(
+        initial: Expr,
+        bound: Expr,
+        width: IntWidth,
+        inclusive: bool,
+        bindings: &mut Vec<(LocalId, Expr)>,
+        ctx: &mut Ctx,
+        p: &Provenance,
+    ) -> Self {
+        let cursor = Self {
+            item: ctx.fresh_local(),
+            cursor: ctx.fresh_local(),
+            end: ctx.fresh_local(),
+            more: inclusive.then(|| ctx.fresh_local()),
+            width,
+        };
+        bindings.extend([(cursor.cursor, initial), (cursor.end, bound)]);
+        if let Some(more) = cursor.more {
+            bindings.push((more, cursor.compare(IntOp::Le, cursor.cursor, p)));
+        }
+        cursor
+    }
+
+    fn compare(&self, op: IntOp, at: LocalId, p: &Provenance) -> Expr {
+        Expr::IntBinary(
+            op,
+            Box::new(local(at, p)),
+            Box::new(local(self.end, p)),
+            p.clone(),
+        )
+    }
+
+    pub(super) fn lower(self, mut body: Stmt, p: &Provenance) -> Expr {
+        let one = if self.width.bits() == 128 {
+            Expr::WideIntLit(crate::types::WideInteger::new(1), self.width, p.clone())
+        } else {
+            Expr::IntLit(1, self.width, p.clone())
+        };
+        let next = Expr::WrappingAdd(Box::new(local(self.item, p)), Box::new(one), p.clone());
+        // Advance before the body so filtering and continue paths advance once.
+        // An inclusive upper endpoint can wrap, so remember completion separately.
+        body = evaluate(
+            Expr::Assign(Box::new(local(self.cursor, p)), Box::new(next), p.clone()),
+            body,
+            p,
+        );
+        if let Some(more) = self.more {
+            body = evaluate(
+                Expr::Assign(
+                    Box::new(local(more, p)),
+                    Box::new(self.compare(IntOp::Lt, self.item, p)),
+                    p.clone(),
+                ),
+                body,
+                p,
+            );
+        }
+        let condition = self.more.map_or_else(
+            || self.compare(IntOp::Lt, self.cursor, p),
+            |id| local(id, p),
+        );
+        Expr::Loop {
+            condition: Some(Box::new(condition)),
+            body: Box::new(Stmt::Let {
+                local: self.item,
+                value: local(self.cursor, p),
+                body: Box::new(body),
+                provenance: p.clone(),
+            }),
+            result: ValueType::Unit,
+            provenance: p.clone(),
+        }
+    }
+}
+
+pub(super) fn range_bounds(
+    range: &syn::ExprRange,
+    ctx: &mut Ctx,
+) -> Result<(Expr, Expr, IntWidth, bool)> {
+    let span = range.span();
+    let (Some(start), Some(stop)) = (&range.start, &range.end) else {
+        return Err(vec![unsupported("open-ended integer range", span)]);
+    };
+    let (first, last) =
+        if generics::unsuffixed_integer(start) && !generics::unsuffixed_integer(stop) {
+            let last = lower_expr(stop, ctx, None)?;
+            let ty = ctx.type_of(&last, stop.span())?;
+            (lower_expr(start, ctx, Some(&ty))?, last)
+        } else {
+            let first = lower_expr(start, ctx, None)?;
+            let ty = ctx.type_of(&first, start.span())?;
+            (first, lower_expr(stop, ctx, Some(&ty))?)
+        };
+    let ty = ctx.type_of(&first, start.span())?;
+    ctx.require_type(&ty, &last, stop.span())?;
+    let width = ty
+        .integer()
+        .ok_or_else(|| vec![unsupported("non-integer range", span)])?;
+    Ok((
+        first,
+        last,
+        width,
+        matches!(range.limits, syn::RangeLimits::Closed(_)),
+    ))
 }
 
 pub(super) fn for_loop(expr: &syn::ExprForLoop, ctx: &mut Ctx) -> Result<Expr> {
@@ -30,39 +145,13 @@ pub(super) fn for_loop(expr: &syn::ExprForLoop, ctx: &mut Ctx) -> Result<Expr> {
     if expr.label.is_some() {
         return Err(vec![unsupported("labeled for loop", span)]);
     }
-    let cursor = ctx.fresh_local();
-    let end = ctx.fresh_local();
-    let iteration = ctx.fresh_local();
     let mut bindings = Vec::new();
-    let (initial, bound, width, inclusive, item, item_ty, origin) = match ungroup(&expr.expr) {
+    let (cursor, item, item_ty, origin) = match ungroup(&expr.expr) {
         SynExpr::Range(range) => {
-            let (Some(start), Some(stop)) = (&range.start, &range.end) else {
-                return Err(vec![unsupported("open-ended for range", span)]);
-            };
-            let (first, last) =
-                if generics::unsuffixed_integer(start) && !generics::unsuffixed_integer(stop) {
-                    let last = lower_expr(stop, ctx, None)?;
-                    let ty = ctx.type_of(&last, stop.span())?;
-                    (lower_expr(start, ctx, Some(&ty))?, last)
-                } else {
-                    let first = lower_expr(start, ctx, None)?;
-                    let ty = ctx.type_of(&first, start.span())?;
-                    (first, lower_expr(stop, ctx, Some(&ty))?)
-                };
-            let ty = ctx.type_of(&first, start.span())?;
-            ctx.require_type(&ty, &last, stop.span())?;
-            let width = ty
-                .integer()
-                .ok_or_else(|| vec![unsupported("non-integer for range", span)])?;
-            (
-                first,
-                last,
-                width,
-                matches!(range.limits, syn::RangeLimits::Closed(_)),
-                local(iteration, &p),
-                ty,
-                None,
-            )
+            let (initial, bound, width, inclusive) = range_bounds(range, ctx)?;
+            let cursor = Cursor::new(initial, bound, width, inclusive, &mut bindings, ctx, &p);
+            let item = local(cursor.item, &p);
+            (cursor, item, width.into(), None)
         }
         iterable => {
             let value = lower_expr(iterable, ctx, None)?;
@@ -82,37 +171,19 @@ pub(super) fn for_loop(expr: &syn::ExprForLoop, ctx: &mut Ctx) -> Result<Expr> {
             let origin = ctx.type_parameter(&value).map(str::to_owned);
             let base = ctx.fresh_local();
             bindings.push((base, value));
+            let cursor = collection_cursor(base, &mut bindings, ctx, &p);
             let item = Expr::Collection(
                 CollectionOp::Index,
-                vec![local(base, &p), local(iteration, &p)],
+                vec![local(base, &p), local(cursor.item, &p)],
                 p.clone(),
             );
             (
-                Expr::IntLit(0, IntWidth::Usize, p.clone()),
-                Expr::Collection(CollectionOp::Len, vec![local(base, &p)], p.clone()),
-                IntWidth::Usize,
-                false,
+                cursor,
                 Expr::Borrow(Box::new(item), mutable, p.clone()),
                 ValueType::reference(element, mutable),
                 origin,
             )
         }
-    };
-    bindings.extend([(cursor, initial), (end, bound)]);
-    let cmp = |op, at| {
-        Expr::IntBinary(
-            op,
-            Box::new(local(at, &p)),
-            Box::new(local(end, &p)),
-            p.clone(),
-        )
-    };
-    let more = if inclusive {
-        let id = ctx.fresh_local();
-        bindings.push((id, cmp(IntOp::Le, cursor)));
-        Some(id)
-    } else {
-        None
     };
     let mut prefixes = Vec::new();
     lower_binding(
@@ -131,48 +202,32 @@ pub(super) fn for_loop(expr: &syn::ExprForLoop, ctx: &mut Ctx) -> Result<Expr> {
     let body = lower_block(&expr.body, ctx, BlockEnd::Branch);
     ctx.loops.pop();
     let body = finish_prefixes(body?, prefixes, ctx);
-    // Advance before the user body so all continue paths advance exactly once.
-    // Inclusive ranges remember their endpoint independently of wrapping.
-    let next = Expr::WrappingAdd(
-        Box::new(local(iteration, &p)),
-        Box::new(Expr::IntLit(1, width, p.clone())),
-        p.clone(),
-    );
-    let mut body = evaluate(
-        Expr::Assign(Box::new(local(cursor, &p)), Box::new(next), p.clone()),
-        body,
-        &p,
-    );
-    if let Some(more) = more {
-        body = evaluate(
-            Expr::Assign(
-                Box::new(local(more, &p)),
-                Box::new(cmp(IntOp::Lt, iteration)),
-                p.clone(),
-            ),
-            body,
-            &p,
-        );
-    }
-    let condition = more.map_or_else(|| cmp(IntOp::Lt, cursor), |id| local(id, &p));
-    let loop_expr = Expr::Loop {
-        condition: Some(Box::new(condition)),
-        body: Box::new(Stmt::Let {
-            local: iteration,
-            value: local(cursor, &p),
-            body: Box::new(body),
-            provenance: p.clone(),
-        }),
-        result: ValueType::Unit,
-        provenance: p.clone(),
-    };
     Ok(bindings
         .into_iter()
         .rev()
-        .fold(loop_expr, |body, (id, value)| bind(id, value, body, &p)))
+        .fold(cursor.lower(body, &p), |body, (id, value)| {
+            bind(id, value, body, &p)
+        }))
 }
 
-fn ungroup(mut expr: &SynExpr) -> &SynExpr {
+pub(super) fn collection_cursor(
+    base: LocalId,
+    bindings: &mut Vec<(LocalId, Expr)>,
+    ctx: &mut Ctx,
+    p: &Provenance,
+) -> Cursor {
+    Cursor::new(
+        Expr::IntLit(0, IntWidth::Usize, p.clone()),
+        Expr::Collection(CollectionOp::Len, vec![local(base, p)], p.clone()),
+        IntWidth::Usize,
+        false,
+        bindings,
+        ctx,
+        p,
+    )
+}
+
+pub(super) fn ungroup(mut expr: &SynExpr) -> &SynExpr {
     loop {
         expr = match expr {
             SynExpr::Paren(expr) => &expr.expr,
@@ -182,7 +237,7 @@ fn ungroup(mut expr: &SynExpr) -> &SynExpr {
     }
 }
 
-fn closure(expr: &SynExpr) -> Option<&syn::ExprClosure> {
+pub(super) fn closure(expr: &SynExpr) -> Option<&syn::ExprClosure> {
     match ungroup(expr) {
         SynExpr::Closure(closure) => Some(closure),
         _ => None,
@@ -261,13 +316,13 @@ impl<'ast> Visit<'ast> for CaptureUses {
     }
 }
 
-struct ClosureBody {
-    captures: Vec<(LocalId, Expr)>,
-    body: Expr,
-    ty: ValueType,
+pub(super) struct ClosureBody {
+    pub(super) captures: Vec<(LocalId, Expr)>,
+    pub(super) body: Expr,
+    pub(super) ty: ValueType,
 }
 
-fn lower_closure(
+pub(super) fn lower_closure(
     closure: &syn::ExprClosure,
     params: &[(LocalId, ValueType)],
     expected: Option<&ValueType>,
@@ -329,7 +384,7 @@ fn lower_closure(
             captures.push((id, source));
         }
     }
-    let mut input_ids = Vec::new();
+    let mut inputs = Vec::new();
     let mut seen = BTreeSet::new();
     for (input, (id, ty)) in closure.inputs.iter().zip(params) {
         let pat = if let Pat::Type(typed) = input {
@@ -345,21 +400,8 @@ fn lower_closure(
             input
         };
         ctx.types.locals.insert(*id, ty.clone());
-        input_ids.push(*id);
-        if !matches!(pat, Pat::Wild(_)) {
-            let name = binding_name(pat)?;
-            if !seen.insert(name.clone()) {
-                return Err(vec![unsupported_shape(
-                    format!("duplicate closure parameter '{name}'"),
-                    input.span(),
-                )]);
-            }
-            let old = ctx.locals.insert(name.clone(), *id);
-            scope.push((name, *id, old));
-            if mutable_binding(pat) {
-                ctx.mutable_locals.insert(*id);
-            }
-        }
+        let origin = ctx.local_origins.get(id).cloned();
+        closure_pattern(pat, local(*id, &p), ty, origin, &mut inputs, &mut seen, ctx)?;
     }
     let outer_loops = std::mem::take(&mut ctx.loops);
     let body = lower_expr(&closure.body, ctx, result_hint);
@@ -369,13 +411,90 @@ fn lower_closure(
     if let Some(expected) = result_hint {
         ctx.require_type(expected, &body, span)?;
     }
+    let body = finish_prefixes(Stmt::Return(body, p), inputs, ctx);
+    let body = value_block(body, ctx, span)?;
     for (name, id, old) in scope.into_iter().rev() {
         ctx.restore_local(name, id, old);
     }
-    for id in input_ids {
-        ctx.types.locals.remove(&id);
+    for (id, _) in params {
+        ctx.types.locals.remove(id);
     }
     Ok(ClosureBody { captures, body, ty })
+}
+
+fn closure_pattern(
+    pat: &Pat,
+    value: Expr,
+    ty: &ValueType,
+    origin: Option<String>,
+    prefixes: &mut Vec<Prefix>,
+    seen: &mut BTreeSet<String>,
+    ctx: &mut Ctx,
+) -> Result<()> {
+    let p = ctx.prov(pat.span());
+    match (pat, ty) {
+        (Pat::Wild(_), _) => Ok(()),
+        (Pat::Paren(pat), _) => closure_pattern(&pat.pat, value, ty, origin, prefixes, seen, ctx),
+        (Pat::Reference(pat), ValueType::Ref { target, mutable })
+            if pat.mutability.is_some() == *mutable =>
+        {
+            closure_pattern(
+                &pat.pat,
+                Expr::Deref(Box::new(value), p),
+                target,
+                origin,
+                prefixes,
+                seen,
+                ctx,
+            )
+        }
+        (Pat::Tuple(pat), ValueType::Tuple(fields)) => {
+            if fields.len() != pat.elems.len() {
+                return Err(vec![unsupported_shape(
+                    "closure tuple pattern arity mismatch",
+                    pat.span(),
+                )]);
+            }
+            for (index, (pat, ty)) in pat.elems.iter().zip(fields).enumerate() {
+                let field = Expr::TupleField(Box::new(value.clone()), index, p.clone());
+                closure_pattern(pat, field, ty, None, prefixes, seen, ctx)?;
+            }
+            Ok(())
+        }
+        (Pat::Tuple(pat), ValueType::Ref { target, .. })
+            if matches!(target.as_ref(), ValueType::Tuple(_)) =>
+        {
+            let ValueType::Tuple(fields) = target.as_ref() else {
+                unreachable!()
+            };
+            if fields.len() != pat.elems.len() {
+                return Err(vec![unsupported_shape(
+                    "closure tuple pattern arity mismatch",
+                    pat.span(),
+                )]);
+            }
+            let base = Expr::Deref(Box::new(value), p.clone());
+            for (index, (pat, ty)) in pat.elems.iter().zip(fields).enumerate() {
+                let field = Expr::TupleField(Box::new(base.clone()), index, p.clone());
+                if matches!(pat, Pat::Reference(_)) {
+                    closure_pattern(pat, field, ty, None, prefixes, seen, ctx)?;
+                } else {
+                    let borrowed = Expr::Borrow(Box::new(field), false, p.clone());
+                    closure_pattern(
+                        pat,
+                        borrowed,
+                        &ValueType::reference(ty.clone(), false),
+                        None,
+                        prefixes,
+                        seen,
+                        ctx,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        _ => lower_binding(pat, value, ty.clone(), origin, prefixes, seen, ctx),
+    }
 }
 
 pub(super) fn closure_call(

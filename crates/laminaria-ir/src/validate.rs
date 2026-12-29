@@ -611,7 +611,7 @@ impl TypeContext<'_> {
                     _ => Err(self.invalid("index place requires compatible storage")),
                 }
             }
-            Expr::Field(base, ..) => self.check_place(base, write),
+            Expr::Field(base, ..) | Expr::TupleField(base, ..) => self.check_place(base, write),
             Expr::Deref(reference, _) => match self.expr(reference)? {
                 ValueType::Ref { mutable, .. } if !write || mutable => Ok(()),
                 ValueType::Boxed(_) => self.check_place(reference, write),
@@ -732,8 +732,8 @@ impl TypeContext<'_> {
                     .iter()
                     .map(|field| self.consume(field))
                     .collect::<Result<Vec<_>, _>>()?;
-                if types.len() < 2 || types.iter().any(|ty| ty.is_borrowed()) {
-                    return Err(self.invalid("invalid tuple arity or reference stored in a tuple"));
+                if types.len() < 2 {
+                    return Err(self.invalid("invalid tuple arity"));
                 }
                 Ok(ValueType::Tuple(types))
             }
@@ -795,9 +795,6 @@ impl TypeContext<'_> {
             Expr::Borrow(place, mutable, _) => {
                 self.check_place(place, *mutable)?;
                 let target = self.expr(place)?;
-                if matches!(target, ValueType::Ref { .. }) {
-                    return Err(self.invalid("nested references are outside the subset"));
-                }
                 Ok(ValueType::reference(target, *mutable))
             }
             Expr::Deref(reference, _) => match self.expr(reference)? {
@@ -939,6 +936,15 @@ impl TypeContext<'_> {
             )),
             (Bytes(bytes, false), []) if std::str::from_utf8(bytes).is_ok() => Ok(ValueType::Str),
             (StaticRef(_, value), []) => Ok(ValueType::reference(value.ty(), false)),
+            (
+                TakeIndex,
+                [ValueType::Ref {
+                    target,
+                    mutable: true,
+                }, ValueType::Usize],
+            ) if matches!(target.as_ref(), ValueType::Array(..) | ValueType::Vec(_)) => {
+                Ok(target.element().unwrap().clone())
+            }
             (Index, [base, ValueType::Usize]) => base
                 .element()
                 .cloned()
@@ -1022,6 +1028,15 @@ impl TypeContext<'_> {
                 Ok(ValueType::Bool)
             }
             (Library(op), types) => self.library(op, types),
+            (Numeric(op), types) => {
+                let (params, result) = op.signature();
+                if params != types {
+                    return Err(self.invalid(format!(
+                        "invalid numeric operation {op:?}: expected {params:?}, got {types:?}"
+                    )));
+                }
+                Ok(result)
+            }
             _ => Err(self.invalid(format!("invalid collection operation {op:?} for {types:?}"))),
         }
     }

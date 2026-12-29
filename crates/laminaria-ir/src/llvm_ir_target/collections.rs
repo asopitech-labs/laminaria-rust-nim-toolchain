@@ -5,6 +5,7 @@ use crate::types::ConstantValue;
 pub(super) struct Runtime {
     pub(super) vtables: super::objects::Vtables,
     pub(super) fs: bool,
+    pub(super) intrinsics: BTreeSet<String>,
     literals: BTreeMap<Vec<u8>, usize>,
     statics: BTreeMap<String, ConstantValue>,
     malloc: bool,
@@ -18,6 +19,9 @@ impl Runtime {
     pub(super) fn declarations(self, out: &mut String) {
         if self.fs {
             out.push_str(super::filesystem::DECLARATIONS);
+        }
+        for intrinsic in &self.intrinsics {
+            writeln!(out, "declare {intrinsic}").unwrap();
         }
         for (bytes, index) in &self.literals {
             write!(
@@ -643,9 +647,9 @@ impl Function<'_> {
         consume: bool,
     ) -> Operand {
         use CollectionOp::*;
-        if matches!(op, Index) {
+        if matches!(op, Index | TakeIndex) {
             let ptr = self.index_pointer(&args[0], &args[1]);
-            return self.read_slot(ptr, consume);
+            return self.read_slot(ptr, consume || *op == TakeIndex);
         }
         let values = args
             .iter()
@@ -715,7 +719,8 @@ impl Function<'_> {
                 Operand::unit()
             }
             Library(op) => self.library(op, values),
-            Index => unreachable!("index handled as a place"),
+            Numeric(op) => self.numeric(*op, &values),
+            Index | TakeIndex => unreachable!("index handled as a place"),
         }
     }
 }
