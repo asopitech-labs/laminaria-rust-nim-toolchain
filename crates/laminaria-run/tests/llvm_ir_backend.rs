@@ -290,3 +290,236 @@ fn llvm_ir_backend_links_rust_and_nim() {
     assert_eq!(exit_code(&result.executable), 42);
     fixture.assert_calls(3, 1);
 }
+
+#[test]
+fn llvm_ir_backend_preserves_user_libc_names_at_o2() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let provider = serde_json::to_vec(&LlvmSource {
+        language: LlvmSourceLanguage::Rust,
+        source: "
+            fn abs(x: i32) -> i32 { x.wrapping_add(3) }
+            fn isdigit(x: i32) -> i32 { x.wrapping_add(3) }
+            fn ffs(x: i32) -> i32 { x.wrapping_add(3) }
+            fn toascii(x: i32) -> i32 { x.wrapping_add(300) }
+            fn local_abs() -> i32 { abs(5) }
+        "
+        .into(),
+        definitions: ["abs", "isdigit", "ffs", "toascii", "local_abs"]
+            .map(String::from)
+            .into(),
+        instantiation_imports: BTreeMap::new(),
+    })
+    .unwrap();
+    let app = rust(
+        "fn main() -> i32 {
+            if abs(5).wrapping_sub(8) != 0 { 1 }
+            else { if isdigit(5).wrapping_sub(8) != 0 { 2 }
+            else { if ffs(5).wrapping_sub(8) != 0 { 3 }
+            else { if toascii(5).wrapping_sub(305) != 0 { 4 }
+            else { local_abs() } } } }
+        }",
+        "main",
+    );
+    let result = handoff
+        .build(&[
+            unit(
+                "provider",
+                &[],
+                br#"{"abs":1,"isdigit":1,"ffs":1,"toascii":1,"local_abs":0}"#,
+                &provider,
+            ),
+            unit("app", &["provider"], br#"{"main":0}"#, &app),
+        ])
+        .unwrap();
+    assert_eq!(exit_code(&result.executable), 8);
+    fixture.assert_calls(2, 1);
+}
+
+#[test]
+fn llvm_ir_backend_rejects_stale_instance_caller_signature() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let key = instance_key();
+    let request = [InstantiationRequest {
+        key: key.clone(),
+        requesting_declaration: "main".into(),
+    }];
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>, arity, call, instance: &[u8]| {
+        let app = source(
+            LlvmSourceLanguage::Rust,
+            call,
+            "main",
+            [("instance".into(), arity)].into(),
+        );
+        handoff.build_with_instantiations(
+            &[unit("app", &[], br#"{"main":0}"#, &app)],
+            &request,
+            &[PreparedInstantiation {
+                key: &key,
+                body: instance,
+            }],
+        )
+    };
+    let old = rust("fn instance(x: i32) -> i32 { x }", "instance");
+    let new = rust("fn instance(x: i32, y: i32) -> i32 { y }", "instance");
+    let call = "fn main() -> i32 { instance(5) }";
+    let first = build(&mut handoff, 1, call, &old).unwrap();
+    assert_eq!(exit_code(&first.executable), 5);
+    fixture.assert_calls(2, 1);
+
+    let error = build(&mut handoff, 1, call, &new).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("signature mismatch for instance"));
+    fixture.assert_calls(0, 0);
+    let clean = Fixture::new();
+    let error = build(&mut clean.handoff(), 1, call, &new).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("signature mismatch for instance"));
+    clean.assert_calls(0, 0);
+
+    let updated = build(
+        &mut handoff,
+        2,
+        "fn main() -> i32 { instance(5, 17) }",
+        &new,
+    )
+    .unwrap();
+    assert_eq!(
+        updated.rebuilt,
+        [("app".into(), DirtyReason::InterfaceChanged)]
+    );
+    assert_eq!(updated.llvm_invocations, 1);
+    assert_eq!(exit_code(&updated.executable), 17);
+    fixture.assert_calls(2, 1);
+}
+
+#[test]
+fn llvm_ir_backend_rejects_stale_instance_upstream_signature() {
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let key = instance_key();
+    let requests = [InstantiationRequest {
+        key: key.clone(),
+        requesting_declaration: "main".into(),
+    }];
+    let app = source(
+        LlvmSourceLanguage::Rust,
+        "fn main() -> i32 { instance(5) }",
+        "main",
+        [("instance".into(), 1)].into(),
+    );
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>, api: &[u8], base, arity, instance| {
+        let base = rust(base, "base");
+        let instance = source(
+            LlvmSourceLanguage::Rust,
+            instance,
+            "instance",
+            [("base".into(), arity)].into(),
+        );
+        handoff.build_with_instantiations(
+            &[
+                unit("base", &[], api, &base),
+                unit("app", &[], br#"{"main":0}"#, &app),
+            ],
+            &requests,
+            &[PreparedInstantiation {
+                key: &key,
+                body: &instance,
+            }],
+        )
+    };
+    let call = "fn instance(x: i32) -> i32 { base(x) }";
+    let first = build(
+        &mut handoff,
+        br#"{"base":1}"#,
+        "fn base(x: i32) -> i32 { x }",
+        1,
+        call,
+    )
+    .unwrap();
+    assert_eq!(exit_code(&first.executable), 5);
+    fixture.assert_calls(3, 1);
+
+    let body = build(
+        &mut handoff,
+        br#"{"base":1}"#,
+        "fn base(x: i32) -> i32 { x.wrapping_add(1) }",
+        1,
+        call,
+    )
+    .unwrap();
+    assert_eq!(body.rebuilt, [("base".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(body.llvm_invocations, 0);
+    assert!(body.relinked);
+    assert_eq!(exit_code(&body.executable), 6);
+    fixture.assert_calls(1, 1);
+
+    let new = "fn base(x: i32, y: i32) -> i32 { y }";
+    let error = build(&mut handoff, br#"{"base":2}"#, new, 1, call).unwrap_err();
+    assert!(error.to_string().contains("signature mismatch for base"));
+    fixture.assert_calls(0, 0);
+    let clean = Fixture::new();
+    let error = build(&mut clean.handoff(), br#"{"base":2}"#, new, 1, call).unwrap_err();
+    assert!(error.to_string().contains("signature mismatch for base"));
+    clean.assert_calls(0, 0);
+
+    let updated = build(
+        &mut handoff,
+        br#"{"base":2}"#,
+        new,
+        2,
+        "fn instance(x: i32) -> i32 { base(x, 19) }",
+    )
+    .unwrap();
+    assert_eq!(
+        updated.rebuilt,
+        [("base".into(), DirtyReason::InterfaceChanged)]
+    );
+    assert_eq!(updated.llvm_invocations, 1);
+    assert_eq!(exit_code(&updated.executable), 19);
+    fixture.assert_calls(2, 1);
+}
+
+fn instance_key() -> InstantiationKey {
+    InstantiationKey {
+        declaration_id: "instance".into(),
+        type_arguments: vec!["i32".into()],
+        const_generic_values: vec![],
+        abi_target: "linux-native".into(),
+        enabled_features: vec![],
+    }
+}
+
+#[test]
+fn llvm_ir_backend_publishes_same_executable_concurrently() {
+    let fixture = Fixture::new();
+    let first = fixture.handoff();
+    let second = LlvmHandoff::new(
+        LlvmIrBackend {
+            llvm_bin: fixture.root.join("bin"),
+            scratch: fixture.root.join("scratch"),
+        },
+        fixture.root.join("cas"),
+    );
+    let start = std::sync::Barrier::new(2);
+    let build = |mut handoff: LlvmHandoff<LlvmIrBackend>| {
+        let app = rust("fn main() -> i32 { 23 }", "main");
+        start.wait();
+        let linked = handoff
+            .build(&[unit("app", &[], br#"{"main":0}"#, &app)])
+            .unwrap();
+        assert_eq!(exit_code(&linked.executable), 23);
+        linked.executable
+    };
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(|| build(first));
+        let path = build(second);
+        assert_eq!(thread.join().unwrap(), path);
+    });
+    assert!(fs::read_dir(fixture.root.join("cas"))
+        .unwrap()
+        .all(|entry| entry.unwrap().file_type().unwrap().is_file()));
+}

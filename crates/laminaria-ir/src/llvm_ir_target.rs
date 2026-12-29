@@ -41,7 +41,12 @@ impl LoweredModule {
         let mut output = String::from("source_filename = \"laminaria\"\n");
         for (name, arity) in &self.imports {
             let params = (0..*arity).map(|_| "i32").collect::<Vec<_>>().join(", ");
-            writeln!(output, "declare i32 {}({params})", symbol(name)).unwrap();
+            writeln!(
+                output,
+                "declare i32 {}({params}) nobuiltin",
+                symbol(name, true)
+            )
+            .unwrap();
         }
         for (name, fact) in &self.program.functions {
             let params = (0..fact.params.len())
@@ -55,14 +60,15 @@ impl LoweredModule {
             };
             writeln!(
                 output,
-                "\ndefine {linkage}i32 {}({params}) {{\nentry:",
-                symbol(name)
+                "\ndefine {linkage}i32 {}({params}) nobuiltin {{\nentry:",
+                symbol(name, self.exports.contains(name))
             )
             .unwrap();
             Function {
                 output: &mut output,
                 next: 0,
                 locals: BTreeMap::new(),
+                entry: self.exports.contains("main") || self.imports.contains_key("main"),
             }
             .stmt(&fact.body);
             output.push_str("}\n");
@@ -75,9 +81,12 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn symbol(name: &str) -> String {
+fn symbol(name: &str, external: bool) -> String {
+    if name == "main" && external {
+        return "@\"main\"".into();
+    }
     // Quoted LLVM identifiers can encode any byte using two hex digits.
-    let mut quoted = String::from("@\"");
+    let mut quoted = String::from("@\"laminaria.");
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$') {
             quoted.push(char::from(byte));
@@ -92,6 +101,7 @@ fn symbol(name: &str) -> String {
 struct Function<'a> {
     output: &'a mut String,
     next: usize,
+    entry: bool,
     locals: BTreeMap<LocalId, String>,
 }
 
@@ -135,7 +145,10 @@ impl Function<'_> {
                     .map(|arg| format!("i32 {}", self.expr(arg)))
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.instruction(format!("call i32 {}({args})", symbol(name)))
+                self.instruction(format!(
+                    "call i32 {}({args}) nobuiltin",
+                    symbol(name, self.entry)
+                ))
             }
             Expr::Let {
                 local, value, body, ..
@@ -213,7 +226,7 @@ mod tests {
         }
         .emit_llvm_ir()
         .unwrap();
-        assert!(provider.contains("define i32 @\"step\"(i32 %arg0)"));
+        assert!(provider.contains("define i32 @\"laminaria.step\"(i32 %arg0) nobuiltin"));
         assert!(provider.contains("add i32 %arg0, 3"));
         assert!(!provider.contains("declare"));
 
@@ -232,9 +245,9 @@ mod tests {
         };
         let ir = consumer.emit_llvm_ir().unwrap();
         for expected in [
-            "declare i32 @\"step\"(i32)",
-            "define i32 @\"main\"()",
-            "call i32 @\"step\"(i32 2)",
+            "declare i32 @\"laminaria.step\"(i32) nobuiltin",
+            "define i32 @\"main\"() nobuiltin",
+            "call i32 @\"laminaria.step\"(i32 2) nobuiltin",
             "br i1",
             "mul i32",
             "sub i32",

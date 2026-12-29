@@ -52,6 +52,16 @@ pub trait NativeBackend {
         self.compile(unit, interfaces)
     }
 
+    /// Validate cross-unit signatures before any cached object is selected.
+    /// Return additional interface inputs for units and instances respectively.
+    fn abi_inputs(
+        &self,
+        _units: &[RustUnit<'_>],
+        _instances: &BTreeMap<&InstantiationKey, &[u8]>,
+    ) -> io::Result<AbiInputs> {
+        Ok(AbiInputs::default())
+    }
+
     fn compile_instantiation(
         &mut self,
         _key: &InstantiationKey,
@@ -62,6 +72,13 @@ pub trait NativeBackend {
             "backend does not emit instantiations",
         ))
     }
+}
+
+/// Backend-provided ABI projections folded into the handoff's cache keys.
+#[derive(Default)]
+pub struct AbiInputs {
+    pub units: BTreeMap<String, Vec<u8>>,
+    pub instances: BTreeMap<InstantiationKey, Vec<u8>>,
 }
 
 type Fingerprint = [u8; 32];
@@ -209,11 +226,21 @@ impl<B: NativeBackend> LlvmHandoff<B> {
             }
             worklist.admit(request.clone());
         }
+        let active_sources = requests
+            .iter()
+            .map(|request| (&request.key, sources[&request.key]))
+            .collect();
+        let abi = self.backend.abi_inputs(units, &active_sources)?;
         let mut llvm_invocations = 0;
         let mut live_instantiations = BTreeMap::new();
         while let Some(request) = worklist.pop_pending() {
             let body = sources[&request.key];
-            let version = (request.key.clone(), Sha256::digest(body).into());
+            let mut digest = Sha256::new();
+            add_field(&mut digest, body);
+            if let Some(input) = abi.instances.get(&request.key) {
+                add_field(&mut digest, input);
+            }
+            let version = (request.key.clone(), digest.finalize().into());
             let artifacts = match self.instantiations.get(&version) {
                 Some(artifacts) if artifacts.bitcode.is_file() && artifacts.object.is_file() => {
                     artifacts.clone()
@@ -252,6 +279,9 @@ impl<B: NativeBackend> LlvmHandoff<B> {
             let body = Sha256::digest(unit.body).into();
             let mut interface = Sha256::new();
             add_field(&mut interface, unit.interface);
+            if let Some(input) = abi.units.get(unit.name) {
+                add_field(&mut interface, input);
+            }
             for name in unit.dependencies {
                 add_field(&mut interface, name.as_bytes());
                 add_field(&mut interface, &next[*name].interface);
@@ -337,6 +367,12 @@ fn publish(cas: &Path, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
         return Ok(path);
     }
     fs::create_dir_all(cas)?;
+    #[cfg(target_os = "linux")]
+    if executable {
+        publish_linux_executable(cas, &path, bytes)?;
+        return Ok(path);
+    }
+
     let temporary = loop {
         let path = cas.join(format!(
             ".stage-{}-{}",
@@ -361,6 +397,9 @@ fn publish(cas: &Path, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o755))?;
         }
+        if executable {
+            file.sync_all()?;
+        }
         drop(file);
         match fs::hard_link(&staged, &path) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_file() => Ok(()),
@@ -372,6 +411,36 @@ fn publish(cas: &Path, bytes: &[u8], executable: bool) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Keep the writable executable descriptor in a dedicated child. Even a
+/// close-on-exec descriptor in this process could survive in a sibling fork
+/// until that child execs, making the published inode temporarily busy.
+#[cfg(target_os = "linux")]
+fn publish_linux_executable(cas: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let scratch = Scratch::new(cas)?;
+    let staged = scratch.0.join("executable");
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "exec /bin/cat > \"$1\"", "laminaria-stage"])
+        .arg(&staged)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = writer.stdin.take().expect("piped stdin").write_all(bytes);
+    let status = writer.wait()?;
+    written?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "executable staging failed ({status})"
+        )));
+    }
+    let file = fs::File::open(&staged)?;
+    file.set_permissions(fs::Permissions::from_mode(0o755))?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(staged, path)
+}
+
 /// Source and selected definitions for one A9 unit. Serialize this as the
 /// unit body. The interface is serialized separately as a map from exported
 /// names to their i32 parameter counts.
@@ -381,7 +450,8 @@ pub struct LlvmSource {
     pub language: LlvmSourceLanguage,
     pub source: String,
     pub definitions: Vec<String>,
-    /// Signatures selected by A7 for the concrete symbols used in this body.
+    /// Separately owned signatures selected for this body. In normal units
+    /// these name A7 instances. Instance bodies may also import unit exports.
     #[serde(default)]
     pub instantiation_imports: BTreeMap<String, usize>,
 }
@@ -495,6 +565,48 @@ impl LlvmIrBackend {
 
 #[cfg(target_os = "linux")]
 impl NativeBackend for LlvmIrBackend {
+    fn abi_inputs(
+        &self,
+        units: &[RustUnit<'_>],
+        instances: &BTreeMap<&InstantiationKey, &[u8]>,
+    ) -> io::Result<AbiInputs> {
+        let mut instance_exports = BTreeMap::new();
+        let mut instance_imports = BTreeMap::new();
+        for (&key, &body) in instances {
+            let module = Self::lower(body, None, &[])?;
+            for name in &module.exports {
+                insert_llvm_export(
+                    &mut instance_exports,
+                    name.clone(),
+                    module.program.functions[name].params.len(),
+                )?;
+            }
+            instance_imports.insert(key, module.imports);
+        }
+
+        let mut all_exports = instance_exports.clone();
+        let mut inputs = AbiInputs::default();
+        for unit in units {
+            for (name, arity) in serde_json::from_slice::<BTreeMap<String, usize>>(unit.interface)?
+            {
+                insert_llvm_export(&mut all_exports, name, arity)?;
+            }
+            let source: LlvmSource = serde_json::from_slice(unit.body)?;
+            if !source.instantiation_imports.is_empty() {
+                inputs.units.insert(
+                    unit.name.to_owned(),
+                    checked_llvm_imports(&source.instantiation_imports, &instance_exports)?,
+                );
+            }
+        }
+        for (key, imports) in instance_imports {
+            inputs
+                .instances
+                .insert(key.clone(), checked_llvm_imports(&imports, &all_exports)?);
+        }
+        Ok(inputs)
+    }
+
     fn compile(&mut self, unit: &RustUnit<'_>, interfaces: &[&[u8]]) -> io::Result<Vec<u8>> {
         let exports = serde_json::from_slice(unit.interface)?;
         let scratch = self.codegen(Self::lower(unit.body, Some(exports), interfaces)?)?;
@@ -528,6 +640,46 @@ impl NativeBackend for LlvmIrBackend {
         )?;
         fs::read(output)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn insert_llvm_export(
+    exports: &mut BTreeMap<String, usize>,
+    name: String,
+    arity: usize,
+) -> io::Result<()> {
+    if exports.contains_key(&name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("multiple export owners for {name}"),
+        ));
+    }
+    exports.insert(name, arity);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn checked_llvm_imports(
+    imports: &BTreeMap<String, usize>,
+    exports: &BTreeMap<String, usize>,
+) -> io::Result<Vec<u8>> {
+    let mut signatures = BTreeMap::new();
+    for (name, declared) in imports {
+        let actual = exports.get(name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("no definition for imported symbol {name}"),
+            )
+        })?;
+        if declared != actual {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("signature mismatch for {name}: declared {declared}, defined {actual}"),
+            ));
+        }
+        signatures.insert(name, actual);
+    }
+    Ok(serde_json::to_vec(&signatures)?)
 }
 
 /// Linux native adapter for prepared Rust source units with an explicit
