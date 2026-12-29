@@ -1,5 +1,11 @@
 # Repository development rules
 
+## Core invariant: no Cargo, no `rustc`, keep LLVM (2026-12-29)
+
+- **Do not use Cargo or `rustc` (including `rustc` CLI, `rustc_driver`, and `RUSTC_WRAPPER`)** in LAMINARIA's build pipeline. This project exists because the Cargo + `rustc` combination is structurally broken for whole-build speed and disk efficiency.
+- **LAMINARIA owns** the frontends (A1–A6), shared typed dependency graph, cross-crate single-owner monomorphization (A7 `InstantiationKey`), owned common IR, incremental invalidation (`DirtyReason`), CAS storage, and handoff boundary (A9).
+- **LLVM remains the code generator and optimizer (A10)**, with **`ld.lld` as the single convergence linker (A12)**. Do not replace LLVM with ad-hoc hand-rolled machine code generation; the core engineering problem is how LAMINARIA's own IR and shared graph hand work to LLVM.
+
 ## Goal-driven work instructions
 
 The canonical instruction-authoring rules are
