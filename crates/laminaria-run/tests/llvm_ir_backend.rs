@@ -5892,3 +5892,283 @@ fn llvm_ir_backend_step_25d_rejects_unknown_macros_and_undeclared_cfg_values() {
     );
     fixture.assert_calls(0, 0);
 }
+
+#[test]
+fn llvm_ir_backend_step_25e_shared_const_instances_and_unsafe_body_only_relink() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_25e_shared_const_instances_and_unsafe_body_only_relink",
+    ) {
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let rendered = fixture.root.join("rendered");
+    let manifest = fixture.root.join("Cargo.toml");
+    let engine = r#"
+        use core::ffi::{c_char, c_int, c_void};
+        use core::ptr::{self, copy_nonoverlapping};
+        use std::slice;
+
+        pub const fn width(seed: usize) -> usize {
+            let bits = (seed ^ 3) & (!0usize & 7);
+            if bits >= 2 { (bits + 1) * 6 / 3 - 2 } else { 3 }
+        }
+        pub const COUNT: usize = width(1);
+
+        pub struct FixedBuf<T, const N: usize> { data: [T; N] }
+        impl<T: Copy, const N: usize> FixedBuf<T, N> {
+            pub fn filled(value: T) -> Self { Self { data: [value; N] } }
+            pub fn len(&self) -> usize { N }
+        }
+
+        pub fn transfer<T: Copy, const N: usize>(input: &[T; N], fill: T) -> FixedBuf<T, N> {
+            let mut result = FixedBuf::<T, N>::filled(fill);
+            unsafe { copy_nonoverlapping(input.as_ptr(), result.data.as_mut_ptr(), N); }
+            result
+        }
+
+        pub fn sum_array<const N: usize>(xs: &[u64; N]) -> u64 {
+            let mut sum = 0u64;
+            let mut index = 0usize;
+            while index < N {
+                sum += xs[index];
+                index += 1;
+            }
+            sum
+        }
+
+        extern "C" {
+            fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> c_int;
+            #[link_name = "strlen"]
+            fn c_length(s: *const c_char) -> usize;
+        }
+
+        unsafe fn read_at(ptr: *const u64, n: isize) -> u64 { ptr.offset(n).read() }
+        unsafe fn read_view<'a>(ptr: *const u64, len: usize) -> &'a [u64] {
+            core::slice::from_raw_parts(ptr, len)
+        }
+
+        pub fn exercise(mut result: FixedBuf<u64, COUNT>) -> u64 {
+            let mut empty: Vec<u64> = Vec::new();
+            if empty.as_ptr().is_null() || empty.as_mut_ptr().is_null() { return 204; }
+            let null: *const u64 = ptr::null();
+            let mutable_null = std::ptr::null_mut::<u64>();
+            if !null.is_null() || !mutable_null.is_null() { return 200; }
+            let mut scalar = 5u64;
+            let local = &mut scalar as *mut u64;
+            let n = result.len();
+            unsafe {
+                local.write(6);
+                let start = result.data.as_mut_ptr();
+                let shared = &scalar as *const u64;
+                let second = start.add(2).sub(1);
+                second.write(second.read() + *shared);
+                *start = read_at(start.cast_const(), 0) + 1;
+                let last = *start + 4;
+                let view = slice::from_raw_parts_mut(start, n);
+                view[3] = last;
+                let read = read_view(result.data.as_ptr(), n);
+                let byte = read.as_ptr().cast::<u8>().add(1).read();
+                if byte != 0 { return 203; }
+                let spelling = b"four\0";
+                let other = b"five\0";
+                let compared = memcmp(spelling.as_ptr().cast::<c_void>(), other.as_ptr().cast::<c_void>(), 1);
+                if compared != 0 { return 201; }
+                let same = memcmp(read.as_ptr().cast::<c_void>(), read.as_ptr().cast::<c_void>(), n * 8);
+                let ordered = memcmp(spelling.as_ptr().add(1).cast::<c_void>(), other.as_ptr().add(1).cast::<c_void>(), 1);
+                if same != 0 || ordered != 6 { return 202; }
+                sum_array(&result.data) + read[2] + c_length(spelling.as_ptr().cast::<c_char>()) as u64 + *shared
+            }
+        }
+        #[inline(never)]
+        pub fn bonus() -> i32 { 4 }
+    "#;
+    let left = r#"
+        pub fn run() -> u64 {
+            let data = [1u64, 2, 3, 4];
+            let value: engine::FixedBuf<u64, { engine::width(1) }> = engine::transfer(&data, 0);
+            engine::exercise(value)
+        }
+    "#;
+    let right = r#"
+        pub fn run() -> u64 {
+            let data = [2u64, 3, 4, 5];
+            engine::exercise(engine::transfer::<u64, 4>(&data, 0))
+        }
+    "#;
+    let app = r#"
+        fn main() -> i32 {
+            let own = engine::exercise(engine::transfer::<u64, { 2 + 2 }>(&[3, 4, 5, 6], 0));
+            let short = engine::sum_array(&[1, 2, 3]);
+            let checked: [u64; engine::width(2)] = [1, 2, 3];
+            if short != engine::sum_array::<{ engine::width(2) }>(&checked) { return 211; }
+            let folded: [u64; engine::width(1)] = [3u64; engine::COUNT];
+            let result = left::run() + right::run() + own + short + folded[0] + engine::width(1) as u64;
+            let text = format!("{}", result);
+            if std::fs::write("OUTPUT", text.as_bytes()).is_err() { return 210; }
+            engine::bonus()
+        }
+    "#.replace("OUTPUT", rendered.to_str().unwrap());
+    let units = [
+        ("engine", &[][..], engine),
+        ("left", &["engine"][..], left),
+        ("right", &["engine"][..], right),
+        ("app", &["left", "right", "engine"][..], app.as_str()),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let mut handoff = fixture.handoff();
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>| {
+        handoff.build_rust_workspace(&manifest, "app").unwrap()
+    };
+    let verify_output = |result: &BuildResult, expected| {
+        let interpreted = interpret_rust_workspace_fixture(&fixture, &units);
+        assert_eq!(interpreted, expected);
+        let interpreted_bytes = fs::read(&rendered).unwrap();
+        fs::remove_file(&rendered).unwrap();
+        assert_eq!(exit_code(&result.executable), interpreted);
+        assert_eq!(fs::read(&rendered).unwrap(), interpreted_bytes);
+        assert_eq!(interpreted_bytes, b"124");
+        fs::remove_file(&rendered).unwrap();
+    };
+
+    let first = build(&mut handoff);
+    verify_output(&first, 4);
+    let graph = lower_workspace_fixture(&fixture, &units, &[]);
+    let key = graph
+        .instances
+        .keys()
+        .find(|key| key.declaration_id == "engine::transfer")
+        .unwrap();
+    assert_eq!(key.type_arguments, ["u64"]);
+    assert_eq!(key.const_generic_values, ["4"]);
+    let callers = graph
+        .requests
+        .iter()
+        .filter(|request| request.key == *key)
+        .map(|request| request.requesting_declaration.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(callers, ["left::run", "main", "right::run"]);
+    assert_eq!(graph.instances[key].program.functions.len(), 1);
+    assert_eq!(
+        first
+            .instantiations
+            .keys()
+            .filter(|key| key.declaration_id == "engine::transfer")
+            .count(),
+        1
+    );
+    assert_eq!(first.llvm_invocations, 5);
+    assert_eq!(
+        first
+            .instantiations
+            .keys()
+            .filter(|key| key.declaration_id == "engine::sum_array")
+            .map(|key| key.const_generic_values.as_slice())
+            .collect::<Vec<_>>(),
+        [&["3".to_owned()][..], &["4".to_owned()][..]],
+    );
+    fixture.assert_calls(9, 1);
+
+    let changed = engine.replace("bonus() -> i32 { 4 }", "bonus() -> i32 { 5 }");
+    write_workspace_file(&fixture.root, "engine/src/lib.rs", &changed);
+    let second = build(&mut handoff);
+    assert_eq!(second.rebuilt, [("engine".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(second.llvm_invocations, 0);
+    assert!(second.relinked);
+    verify_output(&second, 5);
+    fixture.assert_calls(1, 1);
+}
+
+#[test]
+fn llvm_ir_backend_step_25e_rejects_unsafe_operations_before_codegen() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_25e_rejects_unsafe_operations_before_codegen",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = r#"
+        pub unsafe fn imported() -> i32 { 7 }
+        extern "C" { pub fn strlen(s: *const u8) -> usize; }
+    "#;
+    let owner = PreparedRustUnit::new("engine", engine, &[]).unwrap();
+    for (source, operation) in [
+        (
+            "fn main() -> i32 { engine::imported() }",
+            "call to unsafe function",
+        ),
+        (
+            r#"fn main() -> i32 { engine::strlen(b"x\0".as_ptr()) as i32 }"#,
+            "call to extern",
+        ),
+    ] {
+        let error = PreparedRustUnit::new("app", source, &[("engine", owner.interface())])
+            .err()
+            .expect("unsafe call must be rejected while preparing the source unit");
+        assert!(error.to_string().contains(operation), "{error}");
+    }
+    let app = r#"
+        use core::ptr;
+        use std::slice;
+        extern "C" { fn strlen(s: *const u8) -> usize; }
+        unsafe fn local() -> i32 { 3 }
+        unsafe fn generic<const N: usize>() -> usize { N }
+        fn main() {
+            let value = 1u8;
+            let p = &value as *const u8;
+            let mut target = 0u8;
+            let q = &mut target as *mut u8;
+            unsafe { let _ = *p; }
+            OPERATION
+        }
+    "#;
+    let units = [("engine", &[][..], engine), ("app", &["engine"][..], app)];
+    write_rust_workspace_fixture(&fixture, &units);
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    for (operation, diagnostic) in [
+        ("let _ = *p;", "raw pointer dereference"),
+        ("*q = 1;", "raw pointer dereference"),
+        ("let _ = p.read();", "raw pointer read"),
+        ("q.write(1);", "raw pointer write"),
+        ("local();", "call to unsafe function"),
+        ("engine::imported();", "call to unsafe function"),
+        ("generic::<1>();", "call to unsafe function"),
+        ("strlen(p);", "call to extern"),
+        ("engine::strlen(p);", "call to extern"),
+        (
+            "ptr::copy_nonoverlapping(p, q, 1);",
+            "ptr::copy_nonoverlapping",
+        ),
+        (
+            "let _ = slice::from_raw_parts(p, 1);",
+            "slice::from_raw_parts",
+        ),
+        (
+            "let _ = slice::from_raw_parts_mut(q, 1);",
+            "slice::from_raw_parts_mut",
+        ),
+    ] {
+        write_workspace_file(
+            &fixture.root,
+            "app/src/main.rs",
+            &app.replace("OPERATION", operation),
+        );
+        let error = handoff
+            .build_rust_workspace(&manifest, "app")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(diagnostic) && error.contains("requires an unsafe context"),
+            "{operation}: {error}"
+        );
+        fixture.assert_calls(0, 0);
+    }
+    let source = r#"fn main() -> i32 { unsafe { engine::strlen(b"ok\0".as_ptr()) as i32 } }"#;
+    let app = PreparedRustUnit::new("app", source, &[("engine", owner.interface())]).unwrap();
+    let result = handoff
+        .build(&[owner.as_unit(&[]), app.as_unit(&["engine"])])
+        .unwrap();
+    assert_eq!(exit_code(&result.executable), 2);
+    fixture.assert_calls(2, 1);
+}

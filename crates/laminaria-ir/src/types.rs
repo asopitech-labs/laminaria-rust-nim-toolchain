@@ -212,6 +212,7 @@ pub enum ValueType {
         target: Box<ValueType>,
         mutable: bool,
     },
+    RawPtr(Box<ValueType>, bool),
     U8,
     U32,
     U64,
@@ -365,6 +366,7 @@ impl ValueType {
     pub(crate) fn deref_target(&self) -> Option<(&Self, bool)> {
         match self {
             Self::Ref { target, mutable } => Some((target, *mutable)),
+            Self::RawPtr(inner, mutable) => Some((inner, *mutable)),
             Self::Boxed(inner) => Some((inner, true)),
             Self::Shared(kind, inner) => Some((inner, kind.deref_mutability()?)),
             _ => None,
@@ -385,11 +387,22 @@ impl ValueType {
         matches!(self, Self::F32 | Self::F64)
     }
 
+    pub(crate) fn c_abi_scalar(&self) -> bool {
+        self.is_integer() || self.is_float() || matches!(self, Self::Bool | Self::RawPtr(..))
+    }
+
     pub(crate) fn casts_to(&self, target: &Self) -> bool {
         let numeric = |ty: &Self| ty.is_integer() || ty.is_float();
         (numeric(self) && numeric(target))
             || (matches!(self, Self::Char | Self::Bool) && target.is_integer())
             || (*self == Self::U8 && *target == Self::Char)
+            || match (self, target) {
+                (Self::RawPtr(..), Self::RawPtr(..)) => true,
+                (Self::Ref { target, mutable }, Self::RawPtr(inner, writable)) => {
+                    target == inner && (!writable || *mutable)
+                }
+                _ => false,
+            }
     }
 
     pub fn reference(target: Self, mutable: bool) -> Self {
@@ -458,6 +471,7 @@ impl ValueType {
         match self {
             Self::Tuple(fields) => fields.iter().collect(),
             Self::Option(inner)
+            | Self::RawPtr(inner, _)
             | Self::Array(inner, _)
             | Self::Slice(inner, _)
             | Self::Boxed(inner)
@@ -596,6 +610,7 @@ impl TypeLayouts {
                 Clone | Copy => !mutable,
                 _ => self.supports_inner(target, capability, visiting),
             },
+            ValueType::RawPtr(..) => matches!(capability, Copy | Clone),
             ValueType::Slice(inner, mutable) => match capability {
                 Clone | Copy => !mutable,
                 _ => self.supports_inner(inner, capability, visiting),
@@ -672,6 +687,9 @@ impl TypeLayouts {
                             .flat_map(|variant| &variant.payload),
                     )
                     .any(|ty| visit(layouts, ty, seen));
+            }
+            if matches!(ty, ValueType::RawPtr(..)) {
+                return false;
             }
             ty.structural_children()
                 .into_iter()
@@ -788,6 +806,10 @@ impl FnSignature {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublicInterface {
     pub functions: BTreeMap<String, FnSignature>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsafe_functions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub foreign_functions: BTreeMap<String, ForeignFunction>,
     /// Qualified Rust spellings map to the original declaration, including
     /// re-exports. These rows grant lookup access independently of ABI rows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -896,6 +918,9 @@ pub struct TypeAlias {
 pub enum TypePattern {
     Concrete(ValueType),
     Parameter(usize),
+    Const(ConstScalar),
+    ConstArray(Box<TypePattern>, Box<TypePattern>),
+    RawPtr(Box<TypePattern>, bool),
     Projection {
         receiver: Box<TypePattern>,
         trait_id: String,
@@ -918,6 +943,14 @@ impl TypePattern {
     pub(crate) fn substitute(&self, args: &[Self]) -> Self {
         match self {
             Self::Parameter(index) => args[*index].clone(),
+            Self::Const(value) => Self::Const(value.clone()),
+            Self::ConstArray(inner, length) => Self::ConstArray(
+                Box::new(inner.substitute(args)),
+                Box::new(length.substitute(args)),
+            ),
+            Self::RawPtr(inner, mutable) => {
+                Self::RawPtr(Box::new(inner.substitute(args)), *mutable)
+            }
             Self::Projection {
                 receiver,
                 trait_id,
@@ -955,9 +988,67 @@ impl TypePattern {
     }
 }
 
+/// Scalar values that participate in generic argument identity.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ConstScalar {
+    Integer(IntWidth, u64, u64),
+    Bool(bool),
+    Char(char),
+}
+
+impl ConstScalar {
+    pub(crate) fn constant(&self) -> ConstantValue {
+        match *self {
+            Self::Integer(width, low, high) if width.bits() == 128 => {
+                ConstantValue::WideInteger(WideInteger(low, high), width)
+            }
+            Self::Integer(width, low, _) => ConstantValue::Integer(low as i64, width),
+            Self::Bool(value) => ConstantValue::Bool(value),
+            Self::Char(value) => ConstantValue::Char(value),
+        }
+    }
+
+    pub(crate) fn from_constant(value: ConstantValue) -> Option<Self> {
+        Some(match value {
+            ConstantValue::Integer(bits, width) => Self::Integer(width, bits as u64, 0),
+            ConstantValue::WideInteger(WideInteger(low, high), width) => {
+                Self::Integer(width, low, high)
+            }
+            ConstantValue::Bool(value) => Self::Bool(value),
+            ConstantValue::Char(value) => Self::Char(value),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn identity(&self) -> String {
+        match self.constant() {
+            ConstantValue::Integer(bits, width) if !width.signed() => (bits as u64).to_string(),
+            ConstantValue::Integer(bits, _) => bits.to_string(),
+            ConstantValue::WideInteger(bits, width) if width.signed() => {
+                (bits.bits() as i128).to_string()
+            }
+            ConstantValue::WideInteger(bits, _) => bits.bits().to_string(),
+            ConstantValue::Bool(value) => value.to_string(),
+            ConstantValue::Char(value) => format!("{value:?}"),
+            _ => unreachable!("const scalar"),
+        }
+    }
+
+    pub(crate) fn length(&self) -> Option<usize> {
+        match *self {
+            Self::Integer(IntWidth::Usize, bits, 0) => usize::try_from(bits).ok(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenericFunctionSignature {
     pub parameters: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsafe_call: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub const_parameters: Vec<(usize, ValueType)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bounds: Vec<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1008,6 +1099,8 @@ pub struct TraitImplItems {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenericStructSignature {
     pub parameters: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub const_parameters: Vec<(usize, ValueType)>,
     pub public: bool,
     pub fields: Vec<(String, TypePattern, bool)>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -1198,7 +1291,34 @@ pub enum TableOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PointerOp {
+    Null(ValueType),
+    Data { mutable: bool, element: ValueType },
+    IsNull,
+    Offset(PointerOffset),
+    Read,
+    Write,
+    CopyNonoverlapping,
+    Slice(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PointerOffset {
+    Add,
+    Sub,
+    Offset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForeignFunction {
+    pub symbol: String,
+    pub signature: FnSignature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LibraryOp {
+    Pointer(PointerOp),
+    ForeignCall(ForeignFunction),
     TableNew(ValueType),
     Table(TableOp),
     SharedNew(SharedKind),
@@ -1313,7 +1433,11 @@ impl CollectionOp {
                     | Self::AsStr
                     | Self::Index
                     | Self::TakeIndex
-                    | Self::Library(LibraryOp::DynBorrow(_) | LibraryOp::DynCall { .. })
+                    | Self::Library(
+                        LibraryOp::DynBorrow(_)
+                            | LibraryOp::DynCall { .. }
+                            | LibraryOp::Pointer(PointerOp::Data { .. })
+                    )
                     | Self::Library(LibraryOp::Io(
                         IoOp::PathView
                             | IoOp::PathToStr

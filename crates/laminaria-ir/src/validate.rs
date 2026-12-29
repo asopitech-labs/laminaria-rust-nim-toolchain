@@ -207,8 +207,10 @@ fn check_layouts(
                 detail: "invalid tuple arity or reference stored in an aggregate".into(),
             });
         }
-        for child in children {
-            visit(child, layouts, visiting, complete)?;
+        if !matches!(ty, ValueType::RawPtr(..)) {
+            for child in children {
+                visit(child, layouts, visiting, complete)?;
+            }
         }
         let Some(name) = ty.named() else {
             return Ok(());
@@ -466,7 +468,13 @@ impl TypeContext<'_> {
                 .get(*index)
                 .is_some_and(|ty| self.layouts.contains_borrow(ty)),
             Expr::Local(id, _) => self.returned_views.contains(id),
-            Expr::Collection(CollectionOp::Bytes(..) | CollectionOp::StaticRef(..), _, _) => true,
+            Expr::Collection(
+                CollectionOp::Bytes(..)
+                | CollectionOp::StaticRef(..)
+                | CollectionOp::Library(LibraryOp::Pointer(crate::types::PointerOp::Slice(_))),
+                _,
+                _,
+            ) => true,
             Expr::Collection(
                 CollectionOp::View { .. }
                 | CollectionOp::AsStr
@@ -558,7 +566,10 @@ impl TypeContext<'_> {
 
     fn borrowed_place_origin(&mut self, expr: &Expr) -> bool {
         match expr {
-            Expr::Deref(reference, _) => self.view_origin(reference),
+            Expr::Deref(reference, _) => {
+                matches!(self.expr(reference), Ok(ValueType::RawPtr(..)))
+                    || self.view_origin(reference)
+            }
             Expr::Field(base, ..) => self.borrowed_place_origin(base),
             Expr::Collection(CollectionOp::Index, args, _) => self.view_origin(&args[0]),
             _ => false,
@@ -614,7 +625,11 @@ impl TypeContext<'_> {
             }
             Expr::Field(base, ..) | Expr::TupleField(base, ..) => self.check_place(base, write),
             Expr::Deref(reference, _) => match self.expr(reference)? {
-                ValueType::Ref { mutable, .. } if !write || mutable => Ok(()),
+                ValueType::Ref { mutable, .. } | ValueType::RawPtr(_, mutable)
+                    if !write || mutable =>
+                {
+                    Ok(())
+                }
                 ValueType::Boxed(_) => self.check_place(reference, write),
                 ValueType::Shared(kind, _)
                     if kind
@@ -1042,6 +1057,77 @@ impl TypeContext<'_> {
         }
     }
 
+    fn pointer(
+        &self,
+        op: &crate::types::PointerOp,
+        types: &[ValueType],
+    ) -> Result<ValueType, ProgramValidationError> {
+        use crate::types::{PointerOffset, PointerOp::*};
+        let plain =
+            |ty: &ValueType| !self.layouts.needs_drop(ty) && !self.layouts.contains_borrow(ty);
+        match (op, types) {
+            (Null(ty @ ValueType::RawPtr(..)), []) => Ok(ty.clone()),
+            (
+                Data {
+                    mutable,
+                    element: declared,
+                },
+                [ty],
+            ) => {
+                let element = match ty {
+                    ValueType::Ref {
+                        target,
+                        mutable: writable,
+                    } if !mutable || *writable => match target.as_ref() {
+                        ValueType::Array(inner, _) | ValueType::Vec(inner) => {
+                            Some((**inner).clone())
+                        }
+                        ValueType::String | ValueType::Str if !mutable => Some(ValueType::U8),
+                        _ => None,
+                    },
+                    ValueType::Slice(inner, writable) if !mutable || *writable => {
+                        Some((**inner).clone())
+                    }
+                    ValueType::Array(inner, _) | ValueType::Vec(inner) if !mutable => {
+                        Some((**inner).clone())
+                    }
+                    ValueType::Str | ValueType::String if !mutable => Some(ValueType::U8),
+                    _ => None,
+                };
+                if let Some(element) = element.filter(|element| element == declared) {
+                    return Ok(ValueType::RawPtr(Box::new(element), *mutable));
+                }
+                Err(self.invalid("pointer extraction requires compatible contiguous storage"))
+            }
+            (IsNull, [ValueType::RawPtr(..)]) => Ok(ValueType::Bool),
+            (
+                Offset(PointerOffset::Add | PointerOffset::Sub),
+                [ty @ ValueType::RawPtr(..), ValueType::Usize],
+            )
+            | (Offset(PointerOffset::Offset), [ty @ ValueType::RawPtr(..), ValueType::Isize]) => {
+                Ok(ty.clone())
+            }
+            (Read, [ValueType::RawPtr(inner, _)]) if plain(inner) => Ok((**inner).clone()),
+            (Write, [ValueType::RawPtr(inner, true), value])
+                if inner.as_ref() == value && plain(inner) =>
+            {
+                Ok(ValueType::Unit)
+            }
+            (
+                CopyNonoverlapping,
+                [ValueType::RawPtr(src, _), ValueType::RawPtr(dst, true), ValueType::Usize],
+            ) if src == dst && plain(src) => Ok(ValueType::Unit),
+            (Slice(mutable), [ValueType::RawPtr(inner, writable), ValueType::Usize])
+                if !mutable || *writable =>
+            {
+                Ok(ValueType::Slice(inner.clone(), *mutable))
+            }
+            _ => Err(self.invalid(format!(
+                "invalid raw pointer operation {op:?} for {types:?}"
+            ))),
+        }
+    }
+
     fn library(
         &self,
         op: &LibraryOp,
@@ -1056,6 +1142,16 @@ impl TypeContext<'_> {
             ))
         };
         match (op, types) {
+            (Pointer(op), types) => self.pointer(op, types),
+            (ForeignCall(function), types)
+                if !function.symbol.is_empty()
+                    && function.signature.params == types
+                    && types.iter().all(ValueType::c_abi_scalar)
+                    && (function.signature.result == ValueType::Unit
+                        || function.signature.result.c_abi_scalar()) =>
+            {
+                Ok(function.signature.result.clone())
+            }
             (TableNew(ty @ ValueType::Table(kind, key, value)), [])
                 if storable(key)
                     && storable(value)

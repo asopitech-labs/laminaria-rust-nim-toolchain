@@ -393,6 +393,8 @@ impl Traits {
                             name.clone(),
                             GenericFunctionSignature {
                                 parameters: 1,
+                                unsafe_call: method.sig.unsafety.is_some(),
+                                const_parameters: Vec::new(),
                                 bounds: Vec::new(),
                                 associated_bounds: Vec::new(),
                                 inputs,
@@ -610,8 +612,14 @@ impl Traits {
             match member {
                 syn::ImplItem::Fn(method) => {
                     let name = method.sig.ident.to_string();
-                    let expected =
-                        concrete_signature(graph, &declaration.methods[&name], ty, method.span())?;
+                    let scheme = &declaration.methods[&name];
+                    if scheme.unsafe_call != method.sig.unsafety.is_some() {
+                        return Err(error(
+                            format!("safety mismatch for trait method '{id}::{name}'"),
+                            method.span(),
+                        ));
+                    }
+                    let expected = concrete_signature(graph, scheme, ty, method.span())?;
                     let (_, actual) = lower_fn_signature(&impl_function(method), &scope)?;
                     if actual != expected {
                         return Err(error(format!("signature mismatch for trait method '{id}::{name}': expected {expected:?}, found {actual:?}"), method.span()));
@@ -876,7 +884,7 @@ impl Traits {
         ty: &ValueType,
         method: &str,
         span: Span,
-    ) -> Result<Option<(String, FnSignature)>> {
+    ) -> Result<Option<(String, FnSignature, bool)>> {
         let Some(type_id) = ty.named() else {
             return Ok(None);
         };
@@ -896,6 +904,7 @@ impl Traits {
         Ok(Some((
             method_symbol(type_id, &id, method),
             concrete_signature(names.graph.unwrap(), &scheme, ty, span)?,
+            scheme.unsafe_call,
         )))
     }
 }
@@ -916,7 +925,12 @@ fn apply(
     span: Span,
 ) -> Result<ValueType> {
     graph
-        .apply(pattern, &[Some(ty.clone())], span, &mut Vec::new())
+        .apply(
+            pattern,
+            &[Some(generics::Argument::Type(ty.clone()))],
+            span,
+            &mut Vec::new(),
+        )
         .map(Option::unwrap)
 }
 
@@ -1028,7 +1042,10 @@ pub(super) fn concrete_projection(
     };
     names.graph.unwrap().apply(
         &projection,
-        &params.into_values().map(Some).collect::<Vec<_>>(),
+        &params
+            .into_values()
+            .map(|ty| Some(generics::Argument::Type(ty)))
+            .collect::<Vec<_>>(),
         path.span(),
         &mut Vec::new(),
     )

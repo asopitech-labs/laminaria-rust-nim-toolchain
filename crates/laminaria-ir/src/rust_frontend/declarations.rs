@@ -11,6 +11,7 @@ struct Constant {
     visibility: syn::Visibility,
     ty: Box<Type>,
     expr: Box<SynExpr>,
+    attrs: Vec<syn::Attribute>,
 }
 
 struct InherentConstant {
@@ -27,6 +28,7 @@ struct Evaluated {
 }
 
 pub(super) struct Declarations {
+    pub(super) const_functions: BTreeMap<String, (Location, ItemFn)>,
     inherent: RefCell<BTreeMap<String, InherentConstant>>,
     constants: BTreeMap<String, Constant>,
     aliases: BTreeMap<String, (Location, syn::ItemType)>,
@@ -37,6 +39,7 @@ pub(super) struct Declarations {
 impl Declarations {
     pub fn new(imports: &PublicInterface) -> Self {
         Self {
+            const_functions: BTreeMap::new(),
             inherent: RefCell::default(),
             constants: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -72,6 +75,7 @@ impl Declarations {
                     visibility: visibility.clone(),
                     ty: ty.clone(),
                     expr: expr.clone(),
+                    attrs: Vec::new(),
                 },
             )
             .is_some()
@@ -82,6 +86,20 @@ impl Declarations {
             )]);
         }
         Ok(())
+    }
+
+    pub fn selected_constant(&mut self, location: &Location, item: &syn::ItemConst) {
+        let name = owned_name(&location.module, &item.ident.to_string());
+        self.constants.insert(
+            name,
+            Constant {
+                location: location.clone(),
+                visibility: item.vis.clone(),
+                ty: item.ty.clone(),
+                expr: item.expr.clone(),
+                attrs: item.attrs.clone(),
+            },
+        );
     }
 
     pub fn inherent(&self, ty: &ValueType, names: &Names, item: &syn::ImplItemConst) -> Result<()> {
@@ -210,9 +228,11 @@ impl Declarations {
             return Ok(None);
         };
         let value = self.resolve(id, span, || {
+            check_attrs(&item.attrs)?;
             let mut names = names.clone();
             names.module.clone_from(&item.location.module);
             names.type_args.clear();
+            names.const_args.clear();
             names.self_type = None;
             let ty = lower_type(&item.ty, &names)?;
             let value = evaluate(&item.expr, &names, Some(&ty))?;
@@ -245,8 +265,12 @@ impl Declarations {
             let mut names = names.clone();
             names.module.clone_from(&location.module);
             names.type_args.clear();
+            names.const_args.clear();
             names.self_type = None;
             names.resolving_alias = Some(id.into());
+            if item.generics.const_params().next().is_some() {
+                return Err(vec![unsupported("const generic type alias", item.span())]);
+            }
             let params = generics::parameters(&item.generics)?;
             let target = generics::pattern(&item.ty, &names, &params)?;
             Ok(TypeAlias {
@@ -368,7 +392,10 @@ pub(super) fn alias_pattern(
     generics::check_arity(&id, args.len(), alias.parameters, path.span())?;
     let args = args
         .into_iter()
-        .map(|arg| generics::pattern(arg, names, params))
+        .map(|arg| match arg {
+            syn::GenericArgument::Type(ty) => generics::pattern(ty, names, params),
+            _ => Err(vec![unsupported("non-type alias argument", arg.span())]),
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(alias.target.substitute(&args)))
 }
@@ -402,11 +429,17 @@ pub(super) fn array_length(expr: &SynExpr, names: &Names) -> Result<usize> {
 }
 
 fn lookup(path: &str, names: &Names, span: Span) -> Result<Option<ConstantValue>> {
+    if let Some(value) = names.const_args.get(path) {
+        return Ok(Some(value.clone()));
+    }
     let id = path_id(names, path, span)?;
     names.declarations.value(&id, names, span)
 }
 
 pub(super) fn expression(path: &str, ctx: &Ctx, span: Span) -> Result<Option<Expr>> {
+    if let Some(value) = ctx.names.const_args.get(path) {
+        return Ok(Some(constant_expr(value.clone(), ctx.prov(span))));
+    }
     let Ok(id) = path_id(ctx.names, path, span) else {
         return Ok(None);
     };
@@ -595,6 +628,8 @@ pub(super) fn evaluate(
             })
         }
         SynExpr::Binary(binary) => binary_value(binary, names, hint),
+        SynExpr::Call(call) => const_call(call, names),
+        SynExpr::Const(block) => const_block(&block.block, names, hint),
         SynExpr::Block(block) if block.label.is_none() => const_block(&block.block, names, hint),
         SynExpr::If(branch) => match evaluate(&branch.cond, names, Some(&ValueType::Bool))? {
             Bool(true) => const_block(&branch.then_branch, names, hint),
@@ -636,14 +671,104 @@ pub(super) fn evaluate(
     }
 }
 
-fn const_block(block: &Block, names: &Names, hint: Option<&ValueType>) -> Result<ConstantValue> {
-    match block.stmts.as_slice() {
-        [SynStmt::Expr(expr, None)] => evaluate(expr, names, hint),
-        _ => Err(vec![unsupported(
-            "constant block with statements",
-            block.span(),
-        )]),
+fn const_call(call: &syn::ExprCall, names: &Names) -> Result<ConstantValue> {
+    let span = call.span();
+    let unknown = || {
+        vec![unsupported_shape(
+            "constant evaluation requires a supported const fn",
+            span,
+        )]
+    };
+    if names.const_depth >= 128 {
+        return Err(vec![unsupported_shape(
+            "const fn evaluation exceeded its recursion limit",
+            span,
+        )]);
     }
+    let SynExpr::Path(path) = call.func.as_ref() else {
+        return Err(unknown());
+    };
+    if path.qself.is_some() {
+        return Err(unknown());
+    }
+    let spelling = path_name(&path.path)?;
+    let id = names
+        .function(&spelling, span)?
+        .or_else(|| names.local_const_function(&spelling))
+        .ok_or_else(unknown)?;
+    let local = names.local_key(&id);
+    let (source, key) = if names.unit.is_empty() || local != id {
+        (names.clone(), local)
+    } else {
+        let (unit, key) = id.split_once("::").ok_or_else(unknown)?;
+        let scopes = names.definition_scopes.upgrade().ok_or_else(unknown)?;
+        let source = scopes.borrow().get(unit).cloned().ok_or_else(unknown)?;
+        (source, key)
+    };
+    let (location, function) = source
+        .declarations
+        .const_functions
+        .get(key)
+        .ok_or_else(unknown)?;
+    if function.sig.unsafety.is_some() || !function.sig.generics.params.is_empty() {
+        return Err(unknown());
+    }
+    let mut scope = source.in_definition(&source.unit, &location.module);
+    scope.const_depth = names.const_depth + 1;
+    let (params, signature) = lower_fn_signature(function, &scope)?;
+    generics::check_arity(&spelling, call.args.len(), params.len(), span)?;
+    for ((name, ty), argument) in params.into_iter().zip(signature.params).zip(&call.args) {
+        let value = evaluate(argument, names, Some(&ty))?;
+        require_type(&value, &ty, argument.span())?;
+        scope.const_args.insert(name, value);
+    }
+    let value = const_block(&function.block, &scope, Some(&signature.result))?;
+    require_type(&value, &signature.result, span)?;
+    Ok(value)
+}
+
+fn const_block(block: &Block, names: &Names, hint: Option<&ValueType>) -> Result<ConstantValue> {
+    let mut scope = names.clone();
+    for (index, stmt) in block.stmts.iter().enumerate() {
+        match stmt {
+            SynStmt::Local(local) => {
+                let (pat, ty) = match &local.pat {
+                    Pat::Type(typed) => (typed.pat.as_ref(), Some(lower_type(&typed.ty, &scope)?)),
+                    pat => (pat, None),
+                };
+                let name = binding_name(pat)?;
+                let init = local
+                    .init
+                    .as_ref()
+                    .filter(|init| init.diverge.is_none())
+                    .ok_or_else(|| {
+                        vec![unsupported(
+                            "constant binding without an initializer",
+                            local.span(),
+                        )]
+                    })?;
+                let value = evaluate(&init.expr, &scope, ty.as_ref())?;
+                if let Some(ty) = &ty {
+                    require_type(&value, ty, local.span())?;
+                }
+                scope.const_args.insert(name, value);
+            }
+            SynStmt::Expr(SynExpr::Return(ret), _) if index + 1 == block.stmts.len() => {
+                if let Some(value) = &ret.expr {
+                    return evaluate(value, &scope, hint);
+                }
+                break;
+            }
+            SynStmt::Expr(expr, None) if index + 1 == block.stmts.len() => {
+                return evaluate(expr, &scope, hint);
+            }
+            _ => break,
+        }
+    }
+    Err(vec![unsupported(
+        "constant block without a supported result expression",
+        block.span(),
+    )])
 }
 
 fn literal_int(

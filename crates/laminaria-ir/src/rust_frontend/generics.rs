@@ -4,7 +4,24 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::monomorphization::{InstantiationKey, InstantiationRequest, MonomorphizationWorklist};
-use crate::types::{GenericFunctionSignature, GenericStructSignature, TypeLayouts, TypePattern};
+use crate::types::{
+    ConstScalar, GenericFunctionSignature, GenericStructSignature, TypeLayouts, TypePattern,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Argument {
+    Type(ValueType),
+    Const(ConstScalar),
+}
+
+impl Argument {
+    fn identity(&self) -> String {
+        match self {
+            Self::Type(ty) => type_id(ty),
+            Self::Const(value) => value.identity(),
+        }
+    }
+}
 
 type LoweringResult<T> = Result<T, Vec<LoweringError>>;
 type ExprList = syn::punctuated::Punctuated<SynExpr, syn::Token![,]>;
@@ -57,15 +74,27 @@ pub(super) struct GenericGraph {
     functions: RefCell<BTreeMap<String, GenericFunctionSignature>>,
     structs: RefCell<BTreeMap<String, GenericStructSignature>>,
     layouts: RefCell<TypeLayouts>,
-    applications: RefCell<BTreeMap<String, (String, Vec<ValueType>)>>,
+    applications: RefCell<BTreeMap<String, (String, Vec<Argument>)>>,
+    struct_const_parameters: RefCell<BTreeMap<String, Vec<(usize, ValueType)>>>,
+    methods: RefCell<BTreeMap<String, GenericMethod>>,
     instantiations: RefCell<Instantiations>,
     target: String,
+}
+
+#[derive(Clone)]
+struct GenericMethod {
+    owner: String,
+    receiver: Type,
+    access: modules::Access,
+    has_self: bool,
+    impl_parameters: usize,
+    pattern: Option<TypePattern>,
 }
 
 #[derive(Default)]
 struct Instantiations {
     worklist: MonomorphizationWorklist,
-    types: BTreeMap<InstantiationKey, Vec<ValueType>>,
+    arguments: BTreeMap<InstantiationKey, Vec<Argument>>,
     current: Option<InstantiationKey>,
     parents: BTreeMap<InstantiationKey, InstantiationKey>,
 }
@@ -173,6 +202,12 @@ fn lower_graph<'a>(
             let (interface, _): &(PublicInterface, _) = &modules[index];
             names.add_dependency(dependency, interface);
             imports.functions.extend(interface.functions.clone());
+            imports
+                .unsafe_functions
+                .extend(interface.unsafe_functions.clone());
+            imports
+                .foreign_functions
+                .extend(interface.foreign_functions.clone());
             imports.methods.extend(interface.methods.clone());
             imports.exports.extend(interface.exports.clone());
             imports
@@ -252,25 +287,28 @@ fn lower_graph<'a>(
         let arguments = {
             let mut state = graph.instantiations.borrow_mut();
             state.current = Some(key.clone());
-            state.types[&key].clone()
+            state.arguments[&key].clone()
         };
         let parameters = self::parameters(&function.sig.generics)?;
         let schemes = graph.functions.borrow();
         let bounds = &schemes[&key.declaration_id].bounds;
-        names.type_bounds = parameters
-            .iter()
-            .map(|(name, index)| {
-                (
-                    name.clone(),
-                    bounds.get(*index).cloned().unwrap_or_default(),
-                )
-            })
-            .collect();
-        names.type_args = parameters
-            .into_iter()
-            .map(|(name, index)| (name, arguments[index].clone()))
-            .collect();
+        for (name, index) in parameters {
+            match &arguments[index] {
+                Argument::Type(ty) => {
+                    names
+                        .type_bounds
+                        .insert(name.clone(), bounds.get(index).cloned().unwrap_or_default());
+                    names.type_args.insert(name, ty.clone());
+                }
+                Argument::Const(value) => {
+                    names.const_args.insert(name, value.constant());
+                }
+            }
+        }
         drop(schemes);
+        if let Some(method) = graph.methods.borrow().get(&key.declaration_id) {
+            names.self_type = Some(lower_type(&method.receiver, &names)?);
+        }
         function.sig.generics = syn::Generics::default();
         let (params, signature) = lower_fn_signature(&function, &names)?;
         let symbol = instance_symbol(&key);
@@ -341,7 +379,25 @@ fn project_module(
             }
             Expr::Struct(id, ..) => types.push(ValueType::Struct(id.clone())),
             Expr::Variant(id, ..) => types.push(ValueType::Enum(id.clone())),
-            Expr::PreludeVariant(ty, ..) | Expr::Loop { result: ty, .. } => types.push(ty.clone()),
+            Expr::PreludeVariant(ty, ..) | Expr::Loop { result: ty, .. } | Expr::Cast(_, ty, _) => {
+                types.push(ty.clone())
+            }
+            Expr::Collection(
+                CollectionOp::Library(crate::types::LibraryOp::ForeignCall(function)),
+                _,
+                _,
+            ) => {
+                types.extend(function.signature.types().cloned());
+            }
+            Expr::Collection(
+                CollectionOp::Library(crate::types::LibraryOp::Pointer(
+                    crate::types::PointerOp::Null(ty),
+                )),
+                _,
+                _,
+            ) => {
+                types.push(ty.clone());
+            }
             Expr::Collection(
                 CollectionOp::Library(crate::types::LibraryOp::DynUpcast { methods, .. }),
                 _,
@@ -414,24 +470,27 @@ pub(super) fn resolve<'a>(
 pub(super) fn parameters(generics: &syn::Generics) -> LoweringResult<BTreeMap<String, usize>> {
     let mut params = BTreeMap::new();
     for (index, param) in generics.params.iter().enumerate() {
-        let syn::GenericParam::Type(param) = param else {
-            return Err(vec![unsupported(
-                "generic lifetime or const parameter",
-                param.span(),
-            )]);
+        let (ident, attrs, has_default) = match param {
+            syn::GenericParam::Type(param) => (&param.ident, &param.attrs, param.default.is_some()),
+            syn::GenericParam::Const(param) => {
+                (&param.ident, &param.attrs, param.default.is_some())
+            }
+            syn::GenericParam::Lifetime(_) => {
+                return Err(vec![unsupported(
+                    "generic lifetime parameter",
+                    param.span(),
+                )])
+            }
         };
         let mut errors = Vec::new();
-        reject_unsupported_attrs(&param.attrs, &mut errors);
+        reject_unsupported_attrs(attrs, &mut errors);
         if !errors.is_empty() {
             return Err(errors);
         }
-        if param.default.is_some() {
-            return Err(vec![unsupported(
-                "generic default type arguments",
-                param.span(),
-            )]);
+        if has_default {
+            return Err(vec![unsupported("generic default arguments", param.span())]);
         }
-        if params.insert(param.ident.to_string(), index).is_some() {
+        if params.insert(ident.to_string(), index).is_some() {
             return Err(vec![unsupported_shape(
                 "duplicate generic parameter",
                 param.span(),
@@ -441,17 +500,120 @@ pub(super) fn parameters(generics: &syn::Generics) -> LoweringResult<BTreeMap<St
     Ok(params)
 }
 
-/// Inspect a path without discarding arguments on qualifiers. Only the final
-/// segment can carry arguments in the supported generic function/struct syntax.
-pub(super) fn split_path(path: &syn::Path) -> LoweringResult<(String, Option<Vec<&Type>>)> {
+fn const_parameters(
+    generics: &syn::Generics,
+    names: &Names,
+) -> LoweringResult<BTreeMap<String, (usize, ValueType)>> {
+    generics
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(index, param)| {
+            let syn::GenericParam::Const(param) = param else {
+                return None;
+            };
+            Some((|| {
+                let ty = lower_type(&param.ty, names)?;
+                if !ty.is_integer() && !matches!(ty, ValueType::Bool | ValueType::Char) {
+                    return Err(vec![unsupported(
+                        "const generic parameter type",
+                        param.ty.span(),
+                    )]);
+                }
+                Ok((param.ident.to_string(), (index, ty)))
+            })())
+        })
+        .collect()
+}
+
+fn by_index(params: &BTreeMap<String, (usize, ValueType)>) -> Vec<(usize, ValueType)> {
+    let mut parameters = params.values().cloned().collect::<Vec<_>>();
+    parameters.sort_by_key(|(index, _)| *index);
+    parameters
+}
+
+fn parameter_type(parameters: &[(usize, ValueType)], index: usize) -> Option<&ValueType> {
+    parameters
+        .iter()
+        .find_map(|(position, ty)| (*position == index).then_some(ty))
+}
+
+/// Only the final segment carries an application for a free function or type.
+pub(super) fn split_path(
+    path: &syn::Path,
+) -> LoweringResult<(String, Option<Vec<&syn::GenericArgument>>)> {
     let mut base = path.clone();
-    let last = base.segments.last_mut().unwrap();
-    let arguments = std::mem::take(&mut last.arguments);
-    let args = match &arguments {
+    base.segments.last_mut().unwrap().arguments = syn::PathArguments::None;
+    let args = match &path.segments.last().unwrap().arguments {
         syn::PathArguments::None => None,
-        _ => Some(type_arguments(&path.segments.last().unwrap().arguments)?),
+        syn::PathArguments::AngleBracketed(args) => Some(args.args.iter().collect()),
+        other => {
+            return Err(vec![unsupported(
+                "expected angle-bracketed generic arguments",
+                other.span(),
+            )])
+        }
     };
     Ok((path_name(&base)?, args))
+}
+
+fn const_syntax(arg: &syn::GenericArgument) -> LoweringResult<Cow<'_, SynExpr>> {
+    match arg {
+        syn::GenericArgument::Const(expr) => Ok(Cow::Borrowed(expr)),
+        // syn follows Rust's ambiguous grammar for an unbraced identifier.
+        syn::GenericArgument::Type(Type::Path(path)) if path.qself.is_none() => {
+            Ok(Cow::Owned(SynExpr::Path(syn::ExprPath {
+                attrs: vec![],
+                qself: None,
+                path: path.path.clone(),
+            })))
+        }
+        _ => Err(vec![unsupported(
+            "expected a const generic argument",
+            arg.span(),
+        )]),
+    }
+}
+
+fn scalar(expr: &SynExpr, names: &Names, ty: &ValueType) -> LoweringResult<ConstScalar> {
+    let value = declarations::evaluate(expr, names, Some(ty))?;
+    declarations::require_type(&value, ty, expr.span())?;
+    ConstScalar::from_constant(value)
+        .ok_or_else(|| vec![unsupported("const generic value", expr.span())])
+}
+
+fn const_pattern(expr: &SynExpr, names: &Names, ty: &ValueType) -> LoweringResult<TypePattern> {
+    let direct = match expr {
+        SynExpr::Block(block) if block.label.is_none() => match block.block.stmts.as_slice() {
+            [SynStmt::Expr(expr, None)] => expr,
+            _ => expr,
+        },
+        SynExpr::Paren(paren) => &*paren.expr,
+        _ => expr,
+    };
+    if let SynExpr::Path(path) = direct {
+        if let Some((index, parameter_ty)) = path
+            .path
+            .get_ident()
+            .and_then(|name| names.const_parameters.get(&name.to_string()))
+        {
+            if parameter_ty != ty {
+                return Err(vec![unsupported_shape(
+                    format!("const parameter has type {parameter_ty:?}, expected {ty:?}"),
+                    expr.span(),
+                )]);
+            }
+            return Ok(TypePattern::Parameter(*index));
+        }
+    }
+    scalar(expr, names, ty).map(TypePattern::Const)
+}
+
+fn type_syntax(arg: &syn::GenericArgument) -> LoweringResult<&Type> {
+    match arg {
+        syn::GenericArgument::Type(ty) => Ok(ty),
+        _ => Err(vec![unsupported("expected a type argument", arg.span())]),
+    }
 }
 
 pub(super) fn type_arguments(arguments: &syn::PathArguments) -> LoweringResult<Vec<&Type>> {
@@ -492,6 +654,28 @@ pub(super) fn pattern(
     if let Some(ty) = objects::type_of(ty, names)? {
         return Ok(TypePattern::Concrete(ty));
     }
+    if let Type::Array(array) = ty {
+        let inner = Box::new(pattern(&array.elem, names, params)?);
+        let length = const_pattern(&array.len, names, &ValueType::Usize)?;
+        return match length {
+            TypePattern::Const(value) => Ok(TypePattern::Array(
+                inner,
+                value.length().ok_or_else(|| {
+                    vec![unsupported_shape(
+                        "array length exceeds host size",
+                        array.len.span(),
+                    )]
+                })?,
+            )),
+            pattern => Ok(TypePattern::ConstArray(inner, Box::new(pattern))),
+        };
+    }
+    if let Type::Ptr(pointer) = ty {
+        return Ok(TypePattern::RawPtr(
+            Box::new(pattern(&pointer.elem, names, params)?),
+            pointer.mutability.is_some(),
+        ));
+    }
     if let Some(shape) = collections::type_pattern(ty, names, |ty| pattern(ty, names, params))? {
         return Ok(shape.pattern());
     }
@@ -519,7 +703,18 @@ pub(super) fn pattern(
         }
         if path.qself.is_none() {
             let (base, args) = split_path(&path.path)?;
+            if base == "Self" && args.is_none() {
+                if let Some(receiver) = &names.symbolic_self {
+                    return Ok(receiver.clone());
+                }
+            }
             if let Some(index) = params.get(&base).filter(|_| args.is_none()) {
+                if names.const_parameters.contains_key(&base) {
+                    return Err(vec![unsupported(
+                        "const parameter in type position",
+                        ty.span(),
+                    )]);
+                }
                 return Ok(TypePattern::Parameter(*index));
             }
             if let Some(alias) = declarations::alias_pattern(&path.path, names, params)? {
@@ -541,7 +736,18 @@ pub(super) fn pattern(
                     .ok_or_else(|| vec![unsupported_shape("missing type arguments", ty.span())])?;
                 let args = args
                     .into_iter()
-                    .map(|arg| pattern(arg, names, params))
+                    .enumerate()
+                    .map(|(index, arg)| {
+                        let ty = names.graph.and_then(|graph| {
+                            parameter_type(graph.struct_const_parameters.borrow().get(id)?, index)
+                                .cloned()
+                        });
+                        if let Some(ty) = ty {
+                            const_pattern(const_syntax(arg)?.as_ref(), names, &ty)
+                        } else {
+                            pattern(type_syntax(arg)?, names, params)
+                        }
+                    })
                     .collect::<Result<_, _>>()?;
                 return Ok(TypePattern::Struct(id.clone(), args));
             }
@@ -551,6 +757,86 @@ pub(super) fn pattern(
 }
 
 impl GenericGraph {
+    pub(super) fn collect_impl(
+        &self,
+        names: &Names,
+        item: &syn::ItemImpl,
+        location: &Location,
+        functions: &mut BTreeMap<String, ItemFn>,
+        locations: &mut BTreeMap<String, Location>,
+    ) -> LoweringResult<()> {
+        let Type::Path(receiver) = item.self_ty.as_ref() else {
+            return Err(vec![unsupported(
+                "generic impl receiver",
+                item.self_ty.span(),
+            )]);
+        };
+        let (base, _) = split_path(&receiver.path)?;
+        let resolved = names.scoped_path(&base, receiver.span())?;
+        let owner = names
+            .resolve(&names.generic_types, &resolved, receiver.span())?
+            .filter(|id| names.generic_types.get(names.local_key(id)) == Some(*id))
+            .ok_or_else(|| {
+                vec![unsupported(
+                    "generic impl requires a local generic struct",
+                    receiver.span(),
+                )]
+            })?;
+        if item.unsafety.is_some() || item.defaultness.is_some() || item.trait_.is_some() {
+            return Err(vec![unsupported(
+                "generic trait, unsafe, or default impl",
+                item.span(),
+            )]);
+        }
+        for member in &item.items {
+            let syn::ImplItem::Fn(method) = member else {
+                return Err(vec![unsupported(
+                    "non-method member of a generic impl",
+                    member.span(),
+                )]);
+            };
+            if method.defaultness.is_some() {
+                return Err(vec![unsupported(
+                    "default method of a generic impl",
+                    member.span(),
+                )]);
+            }
+            let mut function = traits::impl_function(method);
+            let member_generics = std::mem::take(&mut function.sig.generics);
+            function.sig.generics = item.generics.clone();
+            function.sig.generics.params.extend(member_generics.params);
+            if let Some(clause) = member_generics.where_clause {
+                function
+                    .sig
+                    .generics
+                    .make_where_clause()
+                    .predicates
+                    .extend(clause.predicates);
+            }
+            let id = format!("{owner}::{}", method.sig.ident);
+            let key = names.local_key(&id).to_owned();
+            if functions.insert(key.clone(), function).is_some() {
+                return Err(vec![unsupported_shape(
+                    format!("duplicate generic method '{id}'"),
+                    method.span(),
+                )]);
+            }
+            locations.insert(key, location.clone());
+            self.methods.borrow_mut().insert(
+                id,
+                GenericMethod {
+                    owner: owner.clone(),
+                    receiver: (*item.self_ty).clone(),
+                    access: modules::access(&method.vis, &location.module)?,
+                    has_self: method.sig.receiver().is_some(),
+                    impl_parameters: item.generics.params.len(),
+                    pattern: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn declare(
         &self,
@@ -563,6 +849,13 @@ impl GenericGraph {
         interface: &mut PublicInterface,
     ) -> LoweringResult<()> {
         let mut names = names.clone();
+        for (name, item) in structs {
+            names.module.clone_from(&locations[name].module);
+            let consts = const_parameters(&item.generics, &names)?;
+            self.struct_const_parameters
+                .borrow_mut()
+                .insert(names.generic_types[name].clone(), by_index(&consts));
+        }
         for (name, item) in structs {
             names.module.clone_from(&locations[name].module);
             if item.generics.where_clause.is_some()
@@ -580,6 +873,7 @@ impl GenericGraph {
                 )]);
             }
             let params = parameters(&item.generics)?;
+            names.const_parameters = const_parameters(&item.generics, &names)?;
             let derives = derives::generic_declarations(item)?;
             let syn::Fields::Named(fields) = &item.fields else {
                 return Err(vec![unsupported(
@@ -606,6 +900,7 @@ impl GenericGraph {
             let id = names.generic_types[name].clone();
             let signature = GenericStructSignature {
                 parameters: params.len(),
+                const_parameters: by_index(&names.const_parameters),
                 public: names.published(name, &item.vis),
                 fields,
                 derives,
@@ -620,6 +915,15 @@ impl GenericGraph {
         for (name, item) in functions {
             names.module.clone_from(&locations[name].module);
             let params = parameters(&item.sig.generics)?;
+            names.const_parameters = const_parameters(&item.sig.generics, &names)?;
+            let id = names.generic_functions[name].clone();
+            names.symbolic_self = if let Some(method) = self.methods.borrow_mut().get_mut(&id) {
+                let pattern = pattern(&method.receiver, &names, &params)?;
+                method.pattern = Some(pattern.clone());
+                Some(pattern)
+            } else {
+                None
+            };
             if name == "main" || ordinary_functions.contains_key(name) {
                 return Err(vec![unsupported_shape(
                     format!("invalid generic declaration '{name}'"),
@@ -638,6 +942,11 @@ impl GenericGraph {
                         binding_name(&arg.pat)?;
                         pattern(&arg.ty, &names, &params)
                     }
+                    FnArg::Receiver(arg)
+                        if names.symbolic_self.is_some() && arg.colon_token.is_none() =>
+                    {
+                        pattern(&arg.ty, &names, &params)
+                    }
                     _ => Err(vec![unsupported("generic receiver", arg.span())]),
                 })
                 .collect::<Result<_, _>>()?;
@@ -647,13 +956,15 @@ impl GenericGraph {
             };
             let signature = GenericFunctionSignature {
                 parameters: params.len(),
+                unsafe_call: item.sig.unsafety.is_some(),
+                const_parameters: by_index(&names.const_parameters),
                 bounds,
                 associated_bounds,
                 inputs,
                 result,
             };
-            let id = names.generic_functions[name].clone();
-            if names.published(name, &item.vis) {
+            let generic_method = self.methods.borrow().contains_key(&id);
+            if names.published(name, &item.vis) && !generic_method {
                 interface
                     .generic_functions
                     .insert(id.clone(), signature.clone());
@@ -686,6 +997,8 @@ impl GenericGraph {
                 }
                 | TypePattern::Ref(inner, _)
                 | TypePattern::Array(inner, _)
+                | TypePattern::ConstArray(inner, _)
+                | TypePattern::RawPtr(inner, _)
                 | TypePattern::Slice(inner, _)
                 | TypePattern::Boxed(inner)
                 | TypePattern::Vec(inner)
@@ -715,7 +1028,7 @@ impl GenericGraph {
                         visit(arg, available, schemes, layouts, all_layouts, span)?;
                     }
                 }
-                TypePattern::Parameter(_) => {}
+                TypePattern::Parameter(_) | TypePattern::Const(_) => {}
             }
             Ok(())
         }
@@ -809,12 +1122,37 @@ impl GenericGraph {
     pub(super) fn apply(
         &self,
         pattern: &TypePattern,
-        params: &[Option<ValueType>],
+        params: &[Option<Argument>],
         span: Span,
         expanding: &mut Vec<String>,
     ) -> LoweringResult<Option<ValueType>> {
         match pattern {
-            TypePattern::Parameter(index) => Ok(params[*index].clone()),
+            TypePattern::Parameter(index) => match params.get(*index).cloned().flatten() {
+                Some(Argument::Type(ty)) => Ok(Some(ty)),
+                None => Ok(None),
+                Some(Argument::Const(_)) => {
+                    Err(vec![unsupported("const argument in type position", span)])
+                }
+            },
+            TypePattern::Const(_) => {
+                Err(vec![unsupported("const argument in type position", span)])
+            }
+            TypePattern::ConstArray(inner, length) => {
+                let Some(Argument::Const(length)) =
+                    self.apply_argument(length, params, span, expanding)?
+                else {
+                    return Ok(None);
+                };
+                let length = length
+                    .length()
+                    .ok_or_else(|| vec![unsupported_shape("array length must fit usize", span)])?;
+                Ok(self
+                    .apply(inner, params, span, expanding)?
+                    .map(|ty| ValueType::Array(Box::new(ty), length)))
+            }
+            TypePattern::RawPtr(inner, mutable) => Ok(self
+                .apply(inner, params, span, expanding)?
+                .map(|ty| ValueType::RawPtr(Box::new(ty), *mutable))),
             TypePattern::Projection {
                 receiver,
                 trait_id,
@@ -857,26 +1195,61 @@ impl GenericGraph {
                     _ => ValueType::Result(Box::new(ok), Box::new(err)),
                 }))
             }
-            TypePattern::Struct(_, args) | TypePattern::Tuple(args) => {
+            TypePattern::Struct(id, args) => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.apply_argument(arg, params, span, expanding))
+                    .collect::<Result<Option<Vec<_>>, _>>()?;
+                args.map(|args| self.structure(id, &args, span, expanding))
+                    .transpose()
+            }
+            TypePattern::Tuple(args) => {
                 let types = args
                     .iter()
                     .map(|arg| self.apply(arg, params, span, expanding))
                     .collect::<Result<Option<Vec<_>>, _>>()?;
-                match (pattern, types) {
-                    (_, None) => Ok(None),
-                    (TypePattern::Struct(id, _), Some(types)) => {
-                        self.structure(id, &types, span, expanding).map(Some)
-                    }
-                    (_, Some(types)) => Ok(Some(ValueType::Tuple(types))),
-                }
+                Ok(types.map(ValueType::Tuple))
             }
+        }
+    }
+
+    fn array_element_hint(
+        &self,
+        pattern: &TypePattern,
+        params: &[Option<Argument>],
+        span: Span,
+    ) -> LoweringResult<Option<ValueType>> {
+        match pattern {
+            TypePattern::Ref(inner, mutable) => Ok(self
+                .array_element_hint(inner, params, span)?
+                .map(|ty| ValueType::reference(ty, *mutable))),
+            TypePattern::ConstArray(inner, _) => Ok(self
+                .apply(inner, params, span, &mut Vec::new())?
+                .map(|ty| ValueType::Array(Box::new(ty), 0))),
+            _ => Ok(None),
+        }
+    }
+
+    fn apply_argument(
+        &self,
+        pattern: &TypePattern,
+        params: &[Option<Argument>],
+        span: Span,
+        expanding: &mut Vec<String>,
+    ) -> LoweringResult<Option<Argument>> {
+        match pattern {
+            TypePattern::Parameter(index) => Ok(params[*index].clone()),
+            TypePattern::Const(value) => Ok(Some(Argument::Const(value.clone()))),
+            _ => Ok(self
+                .apply(pattern, params, span, expanding)?
+                .map(Argument::Type)),
         }
     }
 
     fn structure(
         &self,
         id: &str,
-        args: &[ValueType],
+        args: &[Argument],
         span: Span,
         expanding: &mut Vec<String>,
     ) -> LoweringResult<ValueType> {
@@ -889,7 +1262,10 @@ impl GenericGraph {
         check_arity(id, args.len(), signature.parameters, span)?;
         let name = format!(
             "{id}<{}>",
-            args.iter().map(type_id).collect::<Vec<_>>().join(",")
+            args.iter()
+                .map(Argument::identity)
+                .collect::<Vec<_>>()
+                .join(",")
         );
         if !self.layouts.borrow().structs.contains_key(&name) {
             if expanding.iter().any(|parent| parent == id) {
@@ -931,22 +1307,23 @@ impl GenericGraph {
         &self,
         pattern: &TypePattern,
         actual: &ValueType,
-        params: &mut [Option<ValueType>],
+        params: &mut [Option<Argument>],
         span: Span,
     ) -> LoweringResult<()> {
         match (pattern, actual) {
-            (TypePattern::Parameter(index), actual) => match &mut params[*index] {
-                slot @ None => {
-                    *slot = Some(actual.clone());
-                }
-                Some(known) if known == actual => {}
-                Some(known) => {
-                    return Err(vec![unsupported_shape(
-                        format!("conflicting generic argument types: {known:?} and {actual:?}"),
-                        span,
-                    )])
-                }
-            },
+            (TypePattern::Parameter(index), actual) => {
+                infer_argument(&mut params[*index], Argument::Type(actual.clone()), span)?;
+            }
+            (TypePattern::ConstArray(inner, length), ValueType::Array(actual, n)) => {
+                let value = ConstScalar::Integer(IntWidth::Usize, *n as u64, 0);
+                self.infer_const(length, &value, params, span)?;
+                self.infer(inner, actual, params, span)?;
+            }
+            (TypePattern::RawPtr(inner, mutable), ValueType::RawPtr(actual, writable))
+                if mutable == writable =>
+            {
+                self.infer(inner, actual, params, span)?;
+            }
             (TypePattern::Concrete(expected), actual) if expected == actual => {}
             (TypePattern::Projection { .. }, actual) => {
                 if self
@@ -1009,8 +1386,15 @@ impl GenericGraph {
                 if owner != id || patterns.len() != types.len() {
                     return Err(type_mismatch(pattern, actual, span));
                 }
+                let types = types.clone();
+                drop(applications);
                 for (pattern, actual) in patterns.iter().zip(types) {
-                    self.infer(pattern, actual, params, span)?;
+                    match actual {
+                        Argument::Type(ty) => self.infer(pattern, &ty, params, span)?,
+                        Argument::Const(value) => {
+                            self.infer_const(pattern, &value, params, span)?
+                        }
+                    }
                 }
             }
             _ => return Err(type_mismatch(pattern, actual, span)),
@@ -1018,16 +1402,58 @@ impl GenericGraph {
         Ok(())
     }
 
+    fn infer_const(
+        &self,
+        pattern: &TypePattern,
+        value: &ConstScalar,
+        params: &mut [Option<Argument>],
+        span: Span,
+    ) -> LoweringResult<()> {
+        match pattern {
+            TypePattern::Parameter(index) => {
+                infer_argument(&mut params[*index], Argument::Const(value.clone()), span)
+            }
+            TypePattern::Const(expected) if expected == value => Ok(()),
+            _ => Err(vec![unsupported_shape(
+                format!(
+                    "const argument {} does not match the declared value",
+                    value.identity()
+                ),
+                span,
+            )]),
+        }
+    }
+
     fn request(
         &self,
         id: &str,
-        types: Vec<ValueType>,
+        arguments: Vec<Argument>,
         caller: &str,
         span: Span,
     ) -> LoweringResult<String> {
         let schemes = self.functions.borrow();
         let signature = &schemes[id];
-        for (ty, bounds) in types.iter().zip(&signature.bounds) {
+        for (index, (argument, bounds)) in arguments.iter().zip(&signature.bounds).enumerate() {
+            if let Argument::Const(value) = argument {
+                if parameter_type(&signature.const_parameters, index)
+                    == Some(&value.constant().ty())
+                {
+                    continue;
+                }
+                return Err(vec![unsupported_shape(
+                    "inferred const argument has the wrong type",
+                    span,
+                )]);
+            }
+            let Argument::Type(ty) = argument else {
+                unreachable!()
+            };
+            if parameter_type(&signature.const_parameters, index).is_some() {
+                return Err(vec![unsupported_shape(
+                    "expected an inferred const argument",
+                    span,
+                )]);
+            }
             let mut user_bounds = BTreeSet::new();
             for bound in bounds {
                 if let Some(capability) = library::bound(bound) {
@@ -1044,12 +1470,15 @@ impl GenericGraph {
             self.traits.check_bounds(ty, &user_bounds, span)?;
         }
         for bound in &signature.associated_bounds {
-            let actual =
-                self.traits
-                    .project(&types[bound.parameter], &bound.trait_id, &bound.item, span)?;
-            let arguments = types.iter().cloned().map(Some).collect::<Vec<_>>();
+            let Argument::Type(ty) = &arguments[bound.parameter] else {
+                return Err(vec![unsupported("trait bound on a const parameter", span)]);
+            };
+            let actual = self
+                .traits
+                .project(ty, &bound.trait_id, &bound.item, span)?;
+            let known = arguments.iter().cloned().map(Some).collect::<Vec<_>>();
             let expected = self
-                .apply(&bound.expected, &arguments, span, &mut Vec::new())?
+                .apply(&bound.expected, &known, span, &mut Vec::new())?
                 .unwrap();
             if actual != expected {
                 return Err(vec![unsupported_shape(
@@ -1059,8 +1488,20 @@ impl GenericGraph {
         }
         let key = InstantiationKey {
             declaration_id: id.into(),
-            type_arguments: types.iter().map(type_id).collect(),
-            const_generic_values: Vec::new(),
+            type_arguments: arguments
+                .iter()
+                .filter_map(|arg| match arg {
+                    Argument::Type(ty) => Some(type_id(ty)),
+                    Argument::Const(_) => None,
+                })
+                .collect(),
+            const_generic_values: arguments
+                .iter()
+                .filter_map(|arg| match arg {
+                    Argument::Const(value) => Some(value.identity()),
+                    Argument::Type(_) => None,
+                })
+                .collect(),
             abi_target: self.target.clone(),
             enabled_features: Vec::new(),
         };
@@ -1075,11 +1516,11 @@ impl GenericGraph {
             }
             ancestor = state.parents.get(parent);
         }
-        if !state.types.contains_key(&key) {
+        if !state.arguments.contains_key(&key) {
             if let Some(parent) = state.current.clone() {
                 state.parents.insert(key.clone(), parent);
             }
-            state.types.insert(key.clone(), types);
+            state.arguments.insert(key.clone(), arguments);
         }
         let request = InstantiationRequest {
             key: key.clone(),
@@ -1088,6 +1529,24 @@ impl GenericGraph {
         state.worklist.admit(request);
         Ok(instance_symbol(&key))
     }
+}
+
+fn infer_argument(slot: &mut Option<Argument>, actual: Argument, span: Span) -> LoweringResult<()> {
+    match slot {
+        None => *slot = Some(actual),
+        Some(known) if *known == actual => {}
+        Some(known) => {
+            return Err(vec![unsupported_shape(
+                format!(
+                    "conflicting generic arguments: {} and {}",
+                    known.identity(),
+                    actual.identity()
+                ),
+                span,
+            )])
+        }
+    }
+    Ok(())
 }
 
 fn type_mismatch(pattern: &TypePattern, actual: &ValueType, span: Span) -> Vec<LoweringError> {
@@ -1116,6 +1575,11 @@ pub(super) fn type_id(ty: &ValueType) -> String {
             fields.iter().map(type_id).collect::<Vec<_>>().join(",")
         ),
         ValueType::Array(inner, n) => format!("[{};{n}]", type_id(inner)),
+        ValueType::RawPtr(inner, mutable) => format!(
+            "*{} {}",
+            if *mutable { "mut" } else { "const" },
+            type_id(inner)
+        ),
         ValueType::Slice(inner, mutable) => format!(
             "&{}[{}]",
             if *mutable { "mut " } else { "" },
@@ -1150,7 +1614,13 @@ pub(super) fn type_id(ty: &ValueType) -> String {
 }
 
 fn instance_symbol(key: &InstantiationKey) -> String {
-    format!("{}::<{}>", key.declaration_id, key.type_arguments.join(","))
+    let arguments = key
+        .type_arguments
+        .iter()
+        .chain(&key.const_generic_values)
+        .cloned()
+        .collect::<Vec<_>>();
+    format!("{}::<{}>", key.declaration_id, arguments.join(","))
 }
 
 pub(super) fn check_arity(
@@ -1191,40 +1661,63 @@ pub(super) fn concrete_type_path(
             path.span(),
         )]
     })?;
-    let args = args
-        .iter()
-        .map(|arg| lower_type(arg, names))
-        .collect::<Result<Vec<_>, _>>()?;
+    let scheme = graph.structs.borrow().get(id).cloned();
+    let Some(scheme) = scheme else {
+        return Err(vec![unsupported_shape(
+            format!("generic struct '{id}' is not ready for concrete application"),
+            path.span(),
+        )]);
+    };
+    let args = finish_args(
+        initial_args(
+            Some(args),
+            scheme.parameters,
+            &scheme.const_parameters,
+            id,
+            names,
+            path.span(),
+        )?,
+        id,
+        path.span(),
+    )?;
     graph
         .structure(id, &args, path.span(), &mut Vec::new())
         .map(Some)
 }
 
 fn initial_args(
-    args: Option<Vec<&Type>>,
+    args: Option<Vec<&syn::GenericArgument>>,
     arity: usize,
+    const_parameters: &[(usize, ValueType)],
     name: &str,
-    ctx: &Ctx,
+    names: &Names,
     span: Span,
-) -> LoweringResult<Vec<Option<ValueType>>> {
+) -> LoweringResult<Vec<Option<Argument>>> {
     if let Some(args) = args {
         check_arity(name, args.len(), arity, span)?;
         args.into_iter()
-            .map(|arg| lower_type(arg, ctx.names).map(Some))
+            .enumerate()
+            .map(|(index, arg)| {
+                if matches!(arg, syn::GenericArgument::Type(Type::Infer(_))) {
+                    return Ok(None);
+                }
+                if let Some(ty) = parameter_type(const_parameters, index) {
+                    scalar(const_syntax(arg)?.as_ref(), names, ty)
+                        .map(|value| Some(Argument::Const(value)))
+                } else {
+                    lower_type(type_syntax(arg)?, names).map(|ty| Some(Argument::Type(ty)))
+                }
+            })
             .collect()
     } else {
         Ok(vec![None; arity])
     }
 }
 
-fn finish_args(
-    args: Vec<Option<ValueType>>,
-    id: &str,
-    span: Span,
-) -> LoweringResult<Vec<ValueType>> {
+fn finish_args(args: Vec<Option<Argument>>, id: &str, span: Span) -> LoweringResult<Vec<Argument>> {
     args.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| {
         vec![unsupported_shape(
-            format!("cannot infer all type arguments for '{id}'"),
+            format!("cannot infer all generic arguments for '{id}'"),
             span,
         )]
     })
@@ -1261,7 +1754,7 @@ pub(super) fn unsuffixed_integer(expr: &SynExpr) -> bool {
 fn infer_operands<'e>(
     graph: &GenericGraph,
     operands: impl Iterator<Item = (&'e SynExpr, &'e TypePattern)>,
-    params: &mut [Option<ValueType>],
+    params: &mut [Option<Argument>],
     ctx: &mut Ctx,
 ) -> LoweringResult<Vec<Expr>> {
     let mut operands = operands.enumerate().collect::<Vec<_>>();
@@ -1272,7 +1765,12 @@ fn infer_operands<'e>(
         if let Some(ty) = &known {
             ctx.load_layout(ty, expr.span())?;
         }
-        let value = lower_expr(expr, ctx, known.as_ref())?;
+        let hint = if known.is_none() {
+            graph.array_element_hint(pattern, params, expr.span())?
+        } else {
+            None
+        };
+        let value = lower_expr(expr, ctx, known.as_ref().or(hint.as_ref()))?;
         let value = match pattern {
             TypePattern::Slice(_, mutable) if known.is_none() => {
                 collections::coerce_slice(value, None, *mutable, ctx, expr.span())?
@@ -1315,8 +1813,18 @@ pub(super) fn call(
         return Ok(None);
     };
     let signature = graph.functions.borrow()[id].clone();
+    if signature.unsafe_call {
+        ctx.require_unsafe(&format!("call to unsafe function '{id}'"), span)?;
+    }
     check_arity(id, operands.len(), signature.inputs.len(), span)?;
-    let mut args = initial_args(explicit, signature.parameters, id, ctx, span)?;
+    let mut args = initial_args(
+        explicit,
+        signature.parameters,
+        &signature.const_parameters,
+        id,
+        ctx.names,
+        span,
+    )?;
     if let Some(expected) = expected {
         graph.infer(&signature.result, expected, &mut args, span)?;
     }
@@ -1326,6 +1834,21 @@ pub(super) fn call(
         &mut args,
         ctx,
     )?;
+    let call = finish_call(graph, id, &signature, args, inputs, ctx, provenance, span)?;
+    Ok(Some(call))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_call(
+    graph: &GenericGraph,
+    id: &str,
+    signature: &GenericFunctionSignature,
+    args: Vec<Option<Argument>>,
+    inputs: Vec<Expr>,
+    ctx: &mut Ctx,
+    provenance: &Provenance,
+    span: Span,
+) -> LoweringResult<Expr> {
     let types = finish_args(args.clone(), id, span)?;
     let mut concrete = |pattern| {
         let ty = graph.apply(pattern, &args, span, &mut Vec::new())?.unwrap();
@@ -1345,7 +1868,234 @@ pub(super) fn call(
         .signatures
         .to_mut()
         .insert(symbol.clone(), signature);
-    Ok(Some(Expr::Call(FnId(symbol), inputs, provenance.clone())))
+    Ok(Expr::Call(FnId(symbol), inputs, provenance.clone()))
+}
+
+enum MethodReceiver {
+    Value(Expr, ValueType),
+    Type(Option<ValueType>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn method_call(
+    graph: &GenericGraph,
+    id: &str,
+    method: &GenericMethod,
+    receiver: MethodReceiver,
+    explicit: Option<Vec<&syn::GenericArgument>>,
+    operands: &ExprList,
+    expected: Option<&ValueType>,
+    ctx: &mut Ctx,
+    span: Span,
+) -> LoweringResult<Expr> {
+    let owner = method.owner.split_once("::").map_or("", |(owner, _)| owner);
+    let accessible = if owner == ctx.names.unit {
+        method.access.allows(&ctx.names.module)
+    } else {
+        matches!(method.access, modules::Access::Public)
+    };
+    if !accessible {
+        return Err(vec![unsupported_shape(
+            format!("private generic method '{id}'"),
+            span,
+        )]);
+    }
+    let signature = graph.functions.borrow()[id].clone();
+    if signature.unsafe_call {
+        ctx.require_unsafe(&format!("call to unsafe function '{id}'"), span)?;
+    }
+    let mut args = vec![None; signature.parameters];
+    let receiver_ty = match &receiver {
+        MethodReceiver::Value(_, ty) => Some(ty.referent()),
+        MethodReceiver::Type(ty) => ty.as_ref(),
+    };
+    if let Some(ty) = receiver_ty {
+        graph.infer(method.pattern.as_ref().unwrap(), ty, &mut args, span)?;
+    }
+    if let Some(explicit) = explicit {
+        let consts = signature
+            .const_parameters
+            .iter()
+            .filter_map(|(i, ty)| {
+                i.checked_sub(method.impl_parameters)
+                    .map(|index| (index, ty.clone()))
+            })
+            .collect::<Vec<_>>();
+        let types = initial_args(
+            Some(explicit),
+            signature.parameters - method.impl_parameters,
+            &consts,
+            id,
+            ctx.names,
+            span,
+        )?;
+        args[method.impl_parameters..].clone_from_slice(&types);
+    }
+    if let Some(expected) = expected {
+        graph.infer(&signature.result, expected, &mut args, span)?;
+    }
+    let provenance = ctx.prov(span);
+    let (first, temporary) = if let MethodReceiver::Value(value, ty) = receiver {
+        let scheme = &signature.inputs[0];
+        let mut temporary = None;
+        let value = match (scheme, &ty) {
+            (
+                TypePattern::Ref(_, mutable),
+                ValueType::Ref {
+                    mutable: actual, ..
+                },
+            ) if mutable != actual => {
+                let place = Expr::Deref(Box::new(value), provenance.clone());
+                ctx.place(&place, *mutable, span)?;
+                Expr::Borrow(Box::new(place), *mutable, provenance.clone())
+            }
+            (TypePattern::Ref(_, mutable), _) if !matches!(ty, ValueType::Ref { .. }) => {
+                let place = if !mutable && ctx.place(&value, false, span).is_err() {
+                    let id = ctx.fresh_local();
+                    ctx.types.locals.insert(id, ty.clone());
+                    temporary = Some((id, value));
+                    Expr::Local(id, provenance.clone())
+                } else {
+                    ctx.place(&value, *mutable, span)?;
+                    value
+                };
+                Expr::Borrow(Box::new(place), *mutable, provenance.clone())
+            }
+            (_, ValueType::Ref { .. }) if !matches!(scheme, TypePattern::Ref(..)) => {
+                Expr::Deref(Box::new(value), provenance.clone())
+            }
+            _ => value,
+        };
+        (Some(value), temporary)
+    } else {
+        (None, None)
+    };
+    let inputs = &signature.inputs[usize::from(first.is_some())..];
+    check_arity(id, operands.len(), inputs.len(), span)?;
+    let arguments = infer_operands(graph, operands.iter().zip(inputs), &mut args, ctx)?;
+    let inputs = first.into_iter().chain(arguments).collect();
+    let call = finish_call(graph, id, &signature, args, inputs, ctx, &provenance, span)?;
+    if let Some((local, value)) = temporary {
+        ctx.types.locals.remove(&local);
+        Ok(Expr::Let {
+            local,
+            value: Box::new(value),
+            body: Box::new(call),
+            provenance,
+        })
+    } else {
+        Ok(call)
+    }
+}
+
+pub(super) fn method(
+    call: &syn::ExprMethodCall,
+    receiver: &Expr,
+    ty: &ValueType,
+    expected: Option<&ValueType>,
+    ctx: &mut Ctx,
+) -> LoweringResult<Option<Expr>> {
+    let Some(graph) = ctx.names.graph else {
+        return Ok(None);
+    };
+    let Some(name) = ty.referent().named() else {
+        return Ok(None);
+    };
+    let Some((owner, _)) = graph.applications.borrow().get(name).cloned() else {
+        return Ok(None);
+    };
+    let id = format!("{owner}::{}", call.method);
+    let Some(method) = graph
+        .methods
+        .borrow()
+        .get(&id)
+        .filter(|m| m.has_self)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    method_call(
+        graph,
+        &id,
+        &method,
+        MethodReceiver::Value(receiver.clone(), ty.clone()),
+        call.turbofish
+            .as_ref()
+            .map(|args| args.args.iter().collect()),
+        &call.args,
+        expected,
+        ctx,
+        call.span(),
+    )
+    .map(Some)
+}
+
+pub(super) fn associated_call(
+    path: &syn::Path,
+    operands: &ExprList,
+    expected: Option<&ValueType>,
+    ctx: &mut Ctx,
+    span: Span,
+) -> LoweringResult<Option<Expr>> {
+    let Some(graph) = ctx.names.graph else {
+        return Ok(None);
+    };
+    if path.segments.len() < 2 {
+        return Ok(None);
+    }
+    let mut receiver = path.clone();
+    let member = receiver.segments.pop().unwrap().into_value();
+    receiver.segments.pop_punct();
+    let (base, applied) = split_path(&receiver)?;
+    let (owner, concrete) = if base == "Self" {
+        let Some(ty) = &ctx.names.self_type else {
+            return Ok(None);
+        };
+        let Some((owner, _)) = ty
+            .named()
+            .and_then(|name| graph.applications.borrow().get(name).cloned())
+        else {
+            return Ok(None);
+        };
+        (owner, Some(ty.clone()))
+    } else {
+        let Ok(resolved) = ctx.names.scoped_path(&base, span) else {
+            return Ok(None);
+        };
+        let Some(owner) = ctx
+            .names
+            .resolve(&ctx.names.generic_types, &resolved, span)?
+        else {
+            return Ok(None);
+        };
+        let concrete = if applied.is_some() {
+            concrete_type_path(&receiver, ctx.names)?
+        } else {
+            None
+        };
+        (owner.clone(), concrete)
+    };
+    let id = format!("{owner}::{}", member.ident);
+    let Some(method) = graph.methods.borrow().get(&id).cloned() else {
+        return Ok(None);
+    };
+    let explicit = match &member.arguments {
+        syn::PathArguments::None => None,
+        syn::PathArguments::AngleBracketed(args) => Some(args.args.iter().collect()),
+        _ => return Err(vec![unsupported("generic method arguments", span)]),
+    };
+    method_call(
+        graph,
+        &id,
+        &method,
+        MethodReceiver::Type(concrete),
+        explicit,
+        operands,
+        expected,
+        ctx,
+        span,
+    )
+    .map(Some)
 }
 
 pub(super) fn structure_literal(
@@ -1369,10 +2119,18 @@ pub(super) fn structure_literal(
         return Ok(None);
     };
     let signature = graph.structs.borrow()[id].clone();
-    let mut args = initial_args(explicit, signature.parameters, id, ctx, span)?;
+    let mut args = initial_args(
+        explicit,
+        signature.parameters,
+        &signature.const_parameters,
+        id,
+        ctx.names,
+        span,
+    )?;
     if let Some(ValueType::Struct(name)) = expected {
-        if let Some((owner, types)) = graph.applications.borrow().get(name) {
-            if owner == id {
+        let application = graph.applications.borrow().get(name).cloned();
+        if let Some((owner, types)) = application {
+            if &owner == id {
                 let scheme = TypePattern::Struct(
                     id.clone(),
                     (0..types.len()).map(TypePattern::Parameter).collect(),

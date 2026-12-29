@@ -7,6 +7,8 @@ pub(super) struct Runtime {
     pub(super) fs: bool,
     pub(super) utf8: bool,
     pub(super) intrinsics: BTreeSet<String>,
+    pub(super) foreign: BTreeMap<String, String>,
+    pub(super) foreign_conflict: Option<String>,
     literals: BTreeMap<Vec<u8>, usize>,
     statics: BTreeMap<String, ConstantValue>,
     malloc: bool,
@@ -17,7 +19,12 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn declarations(self, out: &mut String) {
+    pub(super) fn declarations(self, out: &mut String) -> io::Result<()> {
+        if let Some(name) = &self.foreign_conflict {
+            return Err(invalid(format!(
+                "conflicting extern C declarations for '{name}'"
+            )));
+        }
         if self.fs {
             out.push_str(super::filesystem::DECLARATIONS);
         }
@@ -57,6 +64,14 @@ impl Runtime {
             )
             .unwrap();
         }
+        let mut declared = BTreeSet::new();
+        if self.fs {
+            declared.extend(
+                super::filesystem::DECLARATIONS
+                    .lines()
+                    .filter_map(declared_symbol),
+            );
+        }
         for (used, declaration) in [
             (self.malloc, "declare noalias i8* @malloc(i64)"),
             (self.realloc, "declare noalias i8* @realloc(i8*, i64)"),
@@ -66,8 +81,15 @@ impl Runtime {
         ] {
             if used {
                 writeln!(out, "{declaration}").unwrap();
+                declared.extend(declared_symbol(declaration));
             }
         }
+        for (name, declaration) in &self.foreign {
+            if !declared.contains(name.as_str()) {
+                writeln!(out, "{declaration}").unwrap();
+            }
+        }
+        Ok(())
     }
     fn literal(&mut self, bytes: &[u8]) -> usize {
         let next = self.literals.len();
@@ -82,6 +104,11 @@ impl Runtime {
             "{{ i8* getelementptr ({array}, {array}* @.bytes.{index}, i64 0, i64 0), i64 {len} }}"
         )
     }
+}
+
+fn declared_symbol(declaration: &str) -> Option<&str> {
+    let (_, rest) = declaration.split_once('@')?;
+    rest.split_once('(').map(|(name, _)| name)
 }
 
 fn static_symbol(name: &str) -> String {
@@ -288,7 +315,12 @@ impl Function<'_> {
 
     pub(super) fn deref_pointer(&mut self, expr: &Expr) -> Operand {
         let value = self.value(expr, false);
-        if let ValueType::Boxed(inner) = &value.ty {
+        if let ValueType::RawPtr(inner, mutable) = &value.ty {
+            Operand::new(
+                ValueType::reference((**inner).clone(), *mutable),
+                value.value,
+            )
+        } else if let ValueType::Boxed(inner) = &value.ty {
             self.nonnull(&value);
             Operand::new(ValueType::reference((**inner).clone(), true), value.value)
         } else if let ValueType::Shared(_, inner) = &value.ty {

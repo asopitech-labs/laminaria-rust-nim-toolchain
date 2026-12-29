@@ -16,9 +16,9 @@ use syn::{
 
 use crate::diagnostics::{Diagnostic, LoweringError};
 use crate::types::{
-    CollectionOp, ConstantValue, EnumVariant, Expr, FnFact, FnId, FnSignature, IntWidth, LocalId,
-    MatchArm, MatchPattern, Program, Provenance, PublicInterface, SourceLanguage, SourcePosition,
-    SourceSpan, Stmt, StructConstructor, StructField, TypeAlias, ValueType,
+    CollectionOp, ConstantValue, EnumVariant, Expr, FnFact, FnId, FnSignature, IntOp, IntWidth,
+    LocalId, MatchArm, MatchPattern, Program, Provenance, PublicInterface, SourceLanguage,
+    SourcePosition, SourceSpan, Stmt, StructConstructor, StructField, TypeAlias, ValueType,
 };
 
 mod collections;
@@ -35,6 +35,7 @@ mod modules;
 mod numeric;
 mod objects;
 mod patterns;
+mod pointers;
 mod preprocess;
 mod traits;
 mod values;
@@ -283,6 +284,8 @@ fn lower_file<'g>(
     let mut definitions = BTreeMap::new();
     let mut generic_functions = BTreeMap::new();
     let mut generic_structs = BTreeMap::new();
+    let mut foreign = BTreeMap::new();
+    let mut const_functions = BTreeMap::new();
     let mut impls = Vec::new();
     let mut receiver_types = BTreeMap::new();
     let mut method_traits = BTreeMap::new();
@@ -310,6 +313,9 @@ fn lower_file<'g>(
             match item {
                 Item::Fn(function) => {
                     let name = key(&function.sig.ident);
+                    if function.sig.constness.is_some() {
+                        const_functions.insert(name.clone(), (location.clone(), function.clone()));
+                    }
                     if requested.is_some_and(|names| !names.contains(&name.as_str())) {
                         continue;
                     }
@@ -376,7 +382,13 @@ fn lower_file<'g>(
                 Item::Const(_) | Item::Static(_) if requested.is_none() => {
                     declarations.constant(unit, &location, item)?;
                 }
+                Item::Const(item) => {
+                    declarations.selected_constant(&location, item);
+                }
                 Item::Type(item) if requested.is_none() => declarations.alias(&location, item)?,
+                Item::ForeignMod(item) => {
+                    pointers::collect_foreign(item, &location, &mut foreign)?;
+                }
                 Item::Use(item) => uses.push((module.name.as_str(), item)),
                 Item::Impl(item) if requested.is_none() => impls.push((location.clone(), item)),
                 other if requested.is_none() => {
@@ -421,6 +433,7 @@ fn lower_file<'g>(
         interface.exports = published.exports;
         interface.exported_modules = published.exported_modules;
     }
+    declarations.const_functions = const_functions;
     let mut names = Names {
         unit: unit.into(),
         local_types: types
@@ -445,6 +458,8 @@ fn lower_file<'g>(
                 (name.clone(), symbol)
             })
             .collect(),
+        unsafe_functions: imports.unsafe_functions.clone(),
+        foreign_functions: imports.foreign_functions.clone(),
         imported_types: imports
             .layouts
             .types()
@@ -456,7 +471,17 @@ fn lower_file<'g>(
                 .then_some((id, ty))
             })
             .collect(),
-        imported_functions: imports.functions.clone(),
+        imported_functions: imports
+            .functions
+            .iter()
+            .map(|(id, signature)| (id.clone(), signature.clone()))
+            .chain(
+                imports
+                    .foreign_functions
+                    .iter()
+                    .map(|(id, declaration)| (id.clone(), declaration.signature.clone())),
+            )
+            .collect(),
         defined_signatures: Default::default(),
         dependency_names: dependency_names.cloned(),
         type_uses: BTreeMap::new(),
@@ -480,6 +505,10 @@ fn lower_file<'g>(
             imports.generic_functions.keys(),
         ),
         type_args: BTreeMap::new(),
+        const_args: BTreeMap::new(),
+        const_parameters: BTreeMap::new(),
+        const_depth: 0,
+        symbolic_self: None,
         module: String::new(),
         scopes,
         external: std::sync::Arc::new(external),
@@ -503,11 +532,28 @@ fn lower_file<'g>(
         ),
         type_bounds: BTreeMap::new(),
     };
+    for (name, (_, declaration)) in &foreign {
+        let id = owned_name(unit, name);
+        if names.local_functions.insert(name.clone(), id).is_some() {
+            return Err(vec![unsupported_shape(
+                format!("duplicate declaration of '{name}'"),
+                declaration.span(),
+            )]);
+        }
+    }
     for (module, item) in uses {
         names.module = module.into();
         names.add_use(item, requested.is_some())?;
     }
     for id in names.exposed.iter() {
+        if imports.unsafe_functions.contains(id) {
+            interface.unsafe_functions.insert(id.clone());
+        }
+        if let Some(declaration) = imports.foreign_functions.get(id) {
+            interface
+                .foreign_functions
+                .insert(id.clone(), declaration.clone());
+        }
         if let Some(signature) = imports.functions.get(id) {
             interface.functions.insert(id.clone(), signature.clone());
         }
@@ -545,6 +591,27 @@ fn lower_file<'g>(
         }
     }
     if let Some(graph) = graph {
+        let mut ordinary = Vec::new();
+        for (location, item) in impls {
+            names.module.clone_from(&location.module);
+            if item.generics.params.is_empty() {
+                ordinary.push((location, item));
+            } else {
+                graph.collect_impl(
+                    &names,
+                    item,
+                    &location,
+                    &mut generic_functions,
+                    &mut locations,
+                )?;
+            }
+        }
+        impls = ordinary;
+        names.generic_functions.extend(
+            generic_functions
+                .keys()
+                .map(|name| (name.clone(), owned_name(unit, name))),
+        );
         for (name, item) in &trait_items {
             names.module.clone_from(&locations[name].module);
             graph.traits.header(&names, name, item)?;
@@ -702,9 +769,11 @@ fn lower_file<'g>(
             graph.traits.verify_impl(&declaration, &ty, item, &names)?;
         }
     }
-    names
-        .declarations
-        .publish(&names, &mut interface, file_span)?;
+    if requested.is_none() {
+        names
+            .declarations
+            .publish(&names, &mut interface, file_span)?;
+    }
     names.method_access = std::sync::Arc::new(method_access);
     let mut referenced = TypeReferences {
         unit,
@@ -793,6 +862,26 @@ fn lower_file<'g>(
             scope
         }
     };
+    for (name, (location, declaration)) in foreign {
+        names.module = location.module;
+        let id = names.local_functions[&name].clone();
+        let function = pointers::foreign_signature(&declaration, &names)?;
+        if names.published(&name, &declaration.vis) {
+            interface
+                .foreign_functions
+                .insert(id.clone(), function.clone());
+            interface.unsafe_functions.insert(id.clone());
+        }
+        names.foreign_functions.insert(id.clone(), function);
+        names.unsafe_functions.insert(id);
+    }
+    for (name, function) in &definitions {
+        if function.sig.unsafety.is_some() {
+            names
+                .unsafe_functions
+                .insert(names.local_functions[name].clone());
+        }
+    }
     let mut parameters = BTreeMap::new();
     for (name, function) in &definitions {
         let scope = method_names(&names, name);
@@ -867,6 +956,9 @@ fn lower_file<'g>(
             _ => names.published(&name, &function.vis),
         };
         if public || conversions::is_symbol(symbol) {
+            if function.sig.unsafety.is_some() {
+                interface.unsafe_functions.insert(symbol.clone());
+            }
             interface
                 .functions
                 .insert(symbol.clone(), fact.function.signature());
@@ -898,6 +990,12 @@ fn lower_file<'g>(
     for ty in public_types
         .iter()
         .chain(interface.functions.values().flat_map(FnSignature::types))
+        .chain(
+            interface
+                .foreign_functions
+                .values()
+                .flat_map(|declaration| declaration.signature.types()),
+        )
     {
         interface
             .layouts
@@ -1004,6 +1102,7 @@ fn lower_fact(
             .collect(),
         mutable_locals: BTreeSet::new(),
         next_local: 0,
+        unsafe_context: function.sig.unsafety.is_some(),
         loops: Vec::new(),
         names,
         types: crate::validate::TypeContext {
@@ -1108,6 +1207,8 @@ struct Names<'a> {
     unit: String,
     local_types: BTreeMap<String, ValueType>,
     local_functions: BTreeMap<String, String>,
+    unsafe_functions: BTreeSet<String>,
+    foreign_functions: BTreeMap<String, crate::types::ForeignFunction>,
     imported_types: BTreeMap<String, ValueType>,
     imported_functions: BTreeMap<String, FnSignature>,
     defined_signatures: std::rc::Rc<BTreeMap<String, FnSignature>>,
@@ -1122,6 +1223,10 @@ struct Names<'a> {
     generic_types: BTreeMap<String, String>,
     generic_functions: BTreeMap<String, String>,
     type_args: BTreeMap<String, ValueType>,
+    const_args: BTreeMap<String, ConstantValue>,
+    const_parameters: BTreeMap<String, (usize, ValueType)>,
+    const_depth: usize,
+    symbolic_self: Option<crate::types::TypePattern>,
     type_bounds: BTreeMap<String, BTreeSet<String>>,
     traits: BTreeMap<String, String>,
     module: String,
@@ -1144,6 +1249,9 @@ impl Names<'_> {
         };
         names.module = module.into();
         names.type_args.clear();
+        names.const_args.clear();
+        names.const_parameters.clear();
+        names.symbolic_self = None;
         names.type_bounds.clear();
         names.self_type = None;
         names
@@ -1411,6 +1519,13 @@ impl Names<'_> {
                 .map_or(true, |access| access.allows(&self.module))
     }
 
+    fn local_const_function(&self, name: &str) -> Option<String> {
+        self.declarations
+            .const_functions
+            .contains_key(name)
+            .then(|| owned_name(&self.unit, name))
+    }
+
     fn function(&self, path: &str, span: Span) -> Result<Option<String>, Vec<LoweringError>> {
         if let Some((prefix, member)) = path.rsplit_once("::") {
             if let Ok(ty) = self.ty(prefix, span) {
@@ -1640,6 +1755,9 @@ fn lower_enum(item: &syn::ItemEnum, names: &Names) -> Result<Vec<EnumVariant>, V
 }
 
 fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>> {
+    if let Some(ty) = pointers::c_type(ty, names)? {
+        return Ok(ty);
+    }
     if let Some(ty) = io::type_shape(
         ty,
         names,
@@ -1663,6 +1781,10 @@ fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>>
             .map(|ty| lower_type(ty, names))
             .collect::<Result<_, _>>()
             .map(ValueType::Tuple),
+        Type::Ptr(pointer) => Ok(ValueType::RawPtr(
+            Box::new(lower_type(&pointer.elem, names)?),
+            pointer.mutability.is_some(),
+        )),
         Type::Reference(reference) if reference.lifetime.is_none() => Ok(ValueType::reference(
             lower_type(&reference.elem, names)?,
             reference.mutability.is_some(),
@@ -1714,12 +1836,7 @@ fn check_fn_shape(item: &ItemFn) -> Result<(), Vec<LoweringError>> {
         return Err(attrs.0);
     }
     let sig = &item.sig;
-    if sig.asyncness.is_some()
-        || sig.unsafety.is_some()
-        || sig.abi.is_some()
-        || sig.constness.is_some()
-        || sig.variadic.is_some()
-    {
+    if sig.asyncness.is_some() || sig.abi.is_some() || sig.variadic.is_some() {
         return Err(vec![unsupported(
             "function signature outside the owned subset",
             sig.span(),
@@ -1806,6 +1923,7 @@ struct Ctx<'a, 'g> {
     names: &'a Names<'g>,
     types: crate::validate::TypeContext<'a>,
     loops: Vec<LoopContext>,
+    unsafe_context: bool,
 }
 
 struct LoopContext {
@@ -1814,6 +1932,35 @@ struct LoopContext {
 }
 
 impl Ctx<'_, '_> {
+    fn require_unsafe(&self, operation: &str, span: Span) -> Result<(), Vec<LoweringError>> {
+        if self.unsafe_context {
+            Ok(())
+        } else {
+            Err(vec![unsupported_shape(
+                format!("{operation} requires an unsafe context"),
+                span,
+            )])
+        }
+    }
+
+    fn unsafe_block(
+        &mut self,
+        block: &Block,
+        end: BlockEnd<'_>,
+    ) -> Result<Stmt, Vec<LoweringError>> {
+        let previous = std::mem::replace(&mut self.unsafe_context, true);
+        let result = lower_block(block, self, end);
+        self.unsafe_context = previous;
+        result
+    }
+
+    fn check_call_safety(&self, symbol: &str, span: Span) -> Result<(), Vec<LoweringError>> {
+        if self.names.unsafe_functions.contains(symbol) {
+            self.require_unsafe(&format!("call to unsafe function '{symbol}'"), span)?;
+        }
+        Ok(())
+    }
+
     fn prov(&self, span: Span) -> Provenance {
         to_provenance(self.source_file, span)
     }
@@ -1935,6 +2082,7 @@ impl Ctx<'_, '_> {
                 ValueType::Ref {
                     mutable: writable, ..
                 } => !mutable || writable,
+                ValueType::RawPtr(_, writable) => !mutable || writable,
                 ValueType::Boxed(_) => return self.place(reference, mutable, span),
                 ValueType::Shared(kind, _) => {
                     if mutable && kind.deref_mutability() == Some(true) {
@@ -2364,6 +2512,16 @@ fn lower_block(
                     prefixes.push(Prefix::Eval(value, provenance));
                 }
             }
+            SynStmt::Expr(SynExpr::Unsafe(expr), None) if last => {
+                tail = Some(ctx.unsafe_block(&expr.block, end)?);
+            }
+            SynStmt::Expr(SynExpr::Unsafe(expr), _) => {
+                let body = ctx.unsafe_block(&expr.block, BlockEnd::Branch)?;
+                prefixes.push(Prefix::Eval(
+                    Expr::Branch(Box::new(body), ctx.prov(expr.span())),
+                    ctx.prov(expr.span()),
+                ));
+            }
             SynStmt::Expr(SynExpr::If(expr), semi) if last && semi.is_none() => {
                 tail = Some(lower_branches(expr, ctx, end)?.finish());
             }
@@ -2591,6 +2749,16 @@ fn lower_expr(
     if let Some(ValueType::Slice(element, mutable)) = expected {
         return collections::coerce_slice(value, Some(element), *mutable, ctx, expr.span());
     }
+    if let Some(target @ ValueType::RawPtr(inner, false)) = expected {
+        if matches!(ctx.type_of(&value, expr.span())?, ValueType::RawPtr(source, true) if source == *inner)
+        {
+            return Ok(Expr::Cast(
+                Box::new(value),
+                target.clone(),
+                ctx.prov(expr.span()),
+            ));
+        }
+    }
     if let Some(ValueType::Dyn(kind, id)) = expected {
         return objects::coerce(value, *kind, id, ctx, expr.span());
     }
@@ -2658,13 +2826,45 @@ fn lower_expr_inner(
             ))
         }
         SynExpr::Unary(unary) if matches!(unary.op, syn::UnOp::Not(_)) => {
-            let value = lower_expr(&unary.expr, ctx, Some(&ValueType::Bool))?;
-            Ok(Expr::BoolNot(Box::new(value), provenance))
+            let value = lower_expr(&unary.expr, ctx, expected)?;
+            match ctx.type_of(&value, span)? {
+                ValueType::Bool => Ok(Expr::BoolNot(Box::new(value), provenance)),
+                ty if ty.is_integer() => {
+                    let width = ty.integer().unwrap();
+                    let mask = if width.bits() == 128 {
+                        Expr::WideIntLit(
+                            crate::types::WideInteger::new(u128::MAX),
+                            width,
+                            provenance.clone(),
+                        )
+                    } else {
+                        let mask = if width.signed() {
+                            -1
+                        } else {
+                            width.max() as i64
+                        };
+                        Expr::IntLit(mask, width, provenance.clone())
+                    };
+                    Ok(Expr::IntBinary(
+                        IntOp::Xor,
+                        Box::new(value),
+                        Box::new(mask),
+                        provenance,
+                    ))
+                }
+                _ => Err(vec![unsupported(
+                    "negation of a non-boolean or non-integer value",
+                    span,
+                )]),
+            }
         }
-        SynExpr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => Ok(Expr::Deref(
-            Box::new(lower_expr(&unary.expr, ctx, None)?),
-            provenance,
-        )),
+        SynExpr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+            let pointer = lower_expr(&unary.expr, ctx, None)?;
+            if matches!(ctx.type_of(&pointer, span)?, ValueType::RawPtr(..)) {
+                ctx.require_unsafe("raw pointer dereference", span)?;
+            }
+            Ok(Expr::Deref(Box::new(pointer), provenance))
+        }
         SynExpr::Array(array) => collections::array(array, ctx, expected),
         SynExpr::Repeat(repeat) => collections::repeat(repeat, ctx, expected),
         SynExpr::Index(index) => collections::index(index, ctx),
@@ -2783,6 +2983,12 @@ fn lower_expr_inner(
                 )])
             }
         }
+        SynExpr::Const(_) => declarations::evaluate(expr, ctx.names, expected)
+            .map(|value| declarations::constant_expr(value, provenance)),
+        SynExpr::Unsafe(block) => {
+            let body = ctx.unsafe_block(&block.block, BlockEnd::Value(expected))?;
+            value_block(body, ctx, span)
+        }
         SynExpr::Block(block) if block.label.is_none() => {
             let stmts = lower_block(&block.block, ctx, BlockEnd::Value(expected))?;
             value_block(stmts, ctx, span)
@@ -2809,6 +3015,9 @@ fn lower_expr_inner(
                 receiver_hint.or(inferred_receiver.as_ref()),
             )?;
             let mut ty = ctx.type_of(&receiver, call.receiver.span())?;
+            if let Some(value) = pointers::method(call, &receiver, &ty, ctx)? {
+                return Ok(value);
+            }
             if let Some(value) = control::combinator(call, &receiver, &ty, expected, ctx)? {
                 return Ok(value);
             }
@@ -2860,6 +3069,9 @@ fn lower_expr_inner(
                 };
                 receiver = Expr::Deref(Box::new(receiver), provenance.clone());
             }
+            if let Some(value) = generics::method(call, &receiver, &ty, expected, ctx)? {
+                return Ok(value);
+            }
             let type_parameter = ctx.type_parameter(&receiver).map(str::to_owned);
             let inherent = if type_parameter.is_none() {
                 ty.referent()
@@ -2878,7 +3090,7 @@ fn lower_expr_inner(
                         )]);
                     }
                     let signature = ctx.signature(&symbol, span)?;
-                    Some((symbol, signature))
+                    Some((symbol, signature, false))
                 } else if let Some(graph) = ctx.names.graph {
                     graph.traits.dispatch(
                         ctx.names,
@@ -2890,7 +3102,11 @@ fn lower_expr_inner(
                 } else {
                     None
                 };
-                if let Some((symbol, signature)) = resolved {
+                if let Some((symbol, signature, unsafe_call)) = resolved {
+                    if unsafe_call {
+                        ctx.require_unsafe(&format!("call to unsafe method '{symbol}'"), span)?;
+                    }
+                    ctx.check_call_safety(&symbol, span)?;
                     for ty in signature.types() {
                         ctx.load_layout(ty, span)?;
                     }
@@ -2976,6 +3192,14 @@ fn lower_expr_inner(
             if path.qself.is_some() {
                 return Err(vec![unsupported("call with a qualified self type", span)]);
             }
+            if let Some(value) =
+                generics::associated_call(&path.path, &call.args, expected, ctx, span)?
+            {
+                return Ok(value);
+            }
+            if let Some(value) = pointers::call(&path.path, &call.args, ctx, expected)? {
+                return Ok(value);
+            }
             if let Some(value) = numeric::call(&path.path, &call.args, ctx)? {
                 return Ok(value);
             }
@@ -3034,6 +3258,17 @@ fn lower_expr_inner(
                     span,
                 )]);
             };
+            if let Some(function) = ctx.names.foreign_functions.get(&symbol).cloned() {
+                ctx.require_unsafe(&format!("call to extern \"C\" function '{symbol}'"), span)?;
+                let args = lower_call_args(&call.args, &function.signature.params, ctx)?;
+                return collections::op(
+                    CollectionOp::Library(crate::types::LibraryOp::ForeignCall(function)),
+                    args,
+                    ctx,
+                    span,
+                );
+            }
+            ctx.check_call_safety(&symbol, span)?;
             let signature = ctx.signature(&symbol, span)?;
             let args = lower_call_args(&call.args, &signature.params, ctx)?;
             Ok(Expr::Call(FnId(symbol), args, provenance))
@@ -3127,7 +3362,10 @@ fn lower_expr_inner(
         SynExpr::Field(field) => {
             let mut base = lower_expr(&field.base, ctx, None)?;
             let mut ty = ctx.type_of(&base, field.base.span())?;
-            while let Some((target, _)) = ty.deref_target() {
+            while let Some((target, _)) = ty
+                .deref_target()
+                .filter(|_| !matches!(ty, ValueType::RawPtr(..)))
+            {
                 base = Expr::Deref(Box::new(base), provenance.clone());
                 ty = target.clone();
             }
@@ -3559,10 +3797,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_unsafe_function() {
+    fn accepts_an_unsafe_function() {
         let source = "unsafe fn f(x: i32) -> i32 { x }";
         let result = lower_rust_source(&path(), source, &["f"]);
-        assert!(result.is_err());
+        assert!(result.is_ok());
     }
 
     #[test]

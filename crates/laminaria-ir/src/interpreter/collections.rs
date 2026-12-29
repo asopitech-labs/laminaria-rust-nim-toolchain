@@ -19,9 +19,15 @@ impl Sequence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceValue {
-    storage: Reference,
+    storage: SliceStorage,
     start: usize,
     len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SliceStorage {
+    Sequence(Reference),
+    Raw(RawPointer),
 }
 
 impl SliceValue {
@@ -31,30 +37,65 @@ impl SliceValue {
             _ => Err(EvalError::InvalidValue("view requires contiguous storage")),
         })?;
         Ok(Self {
-            storage,
+            storage: SliceStorage::Sequence(storage),
             start: 0,
             len,
         })
     }
 
     fn bytes(bytes: &[u8]) -> Self {
+        let mut slice = Self::full(Self::byte_storage(bytes)).unwrap();
+        slice.set_mutability(false).unwrap();
+        slice
+    }
+
+    fn byte_storage(bytes: &[u8]) -> Reference {
         let Sequence(mut storage) = Sequence::new(bytes.iter().copied().map(Value::U8).collect());
         storage.mutable = false;
+        storage
+    }
+
+    pub(super) fn raw(pointer: RawPointer, len: usize) -> Self {
         Self {
-            storage,
+            storage: SliceStorage::Raw(pointer),
             start: 0,
-            len: bytes.len(),
+            len,
         }
+    }
+
+    pub(super) fn data(&self, ty: &ValueType, mutable: bool) -> Result<RawPointer, EvalError> {
+        match &self.storage {
+            SliceStorage::Sequence(storage) => {
+                RawPointer::from_sequence(storage.clone(), ty, mutable)
+            }
+            SliceStorage::Raw(pointer) => pointer.cast(ty, mutable),
+        }
+        .offset(self.start as i128)
+    }
+
+    fn mutable(&self) -> bool {
+        match &self.storage {
+            SliceStorage::Sequence(value) => value.mutable,
+            SliceStorage::Raw(value) => value.mutable(),
+        }
+    }
+
+    fn set_mutability(&mut self, mutable: bool) -> Result<(), EvalError> {
+        if mutable && !self.mutable() {
+            return Err(EvalError::InvalidValue("expected mutable slice storage"));
+        }
+        match &mut self.storage {
+            SliceStorage::Sequence(value) => value.mutable = mutable,
+            SliceStorage::Raw(value) => value.set_mutable(mutable),
+        }
+        Ok(())
     }
 
     fn subview(mut self, start: usize, end: usize, mutable: bool) -> Result<Self, EvalError> {
         if start > end || end > self.len {
             return Err(EvalError::InvalidValue("slice range out of bounds"));
         }
-        if mutable && !self.storage.mutable {
-            return Err(EvalError::InvalidValue("expected mutable slice storage"));
-        }
-        self.storage.mutable = mutable;
+        self.set_mutability(mutable)?;
         self.start += start;
         self.len = end - start;
         Ok(self)
@@ -64,15 +105,23 @@ impl SliceValue {
         if index >= self.len {
             return Err(EvalError::InvalidValue("index out of bounds"));
         }
-        let mut reference = self.storage.clone();
-        reference.fields.push(Projection::Index(self.start + index));
-        Ok(reference)
+        let index = self.start + index;
+        match &self.storage {
+            SliceStorage::Sequence(storage) => {
+                let mut reference = storage.clone();
+                reference.fields.push(Projection::Index(index));
+                Ok(reference)
+            }
+            SliceStorage::Raw(pointer) => pointer.offset(index as i128)?.place(),
+        }
     }
 
     pub(super) fn matches(&self, inner: &ValueType, mutable: bool, program: &Program) -> bool {
-        self.storage.mutable == mutable
-            && self
-                .storage
+        if self.mutable() != mutable {
+            return false;
+        }
+        match &self.storage {
+            SliceStorage::Sequence(storage) => storage
                 .with(|value| match value {
                     Value::Array(values) => Ok(values
                         .get(self.start..self.start + self.len)
@@ -81,17 +130,26 @@ impl SliceValue {
                         })),
                     _ => Ok(false),
                 })
-                .unwrap_or(false)
+                .unwrap_or(false),
+            SliceStorage::Raw(_) => (0..self.len).all(|index| {
+                self.at(index)
+                    .and_then(|place| place.with(|value| Ok(value.matches(inner, program))))
+                    .unwrap_or(false)
+            }),
+        }
     }
 
     pub(super) fn copy(&self) -> Result<Vec<Value>, EvalError> {
-        self.storage.with(|value| match value {
-            Value::Array(values) => values
-                .get(self.start..self.start + self.len)
-                .map(<[Value]>::to_vec)
-                .ok_or(EvalError::InvalidValue("slice range out of bounds")),
-            _ => Err(EvalError::InvalidValue("invalid slice")),
-        })
+        match &self.storage {
+            SliceStorage::Sequence(storage) => storage.with(|value| match value {
+                Value::Array(values) => values
+                    .get(self.start..self.start + self.len)
+                    .map(<[Value]>::to_vec)
+                    .ok_or(EvalError::InvalidValue("slice range out of bounds")),
+                _ => Err(EvalError::InvalidValue("invalid slice")),
+            }),
+            SliceStorage::Raw(_) => (0..self.len).map(|index| self.at(index)?.read()).collect(),
+        }
     }
 }
 
@@ -217,7 +275,7 @@ impl EvalState<'_> {
                 reference.mutable = *mutable;
                 Value::Ref(reference)
             }
-            (Bytes(bytes, true), []) => Value::Ref(SliceValue::bytes(bytes).storage),
+            (Bytes(bytes, true), []) => Value::Ref(SliceValue::byte_storage(bytes)),
             (Bytes(bytes, false), []) => Value::Str(SliceValue::bytes(bytes)),
             (StaticRef(name, value), []) => Value::Ref(
                 self.statics
@@ -271,7 +329,7 @@ impl EvalState<'_> {
             }
             (AsStr, [value]) => {
                 let mut slice = view(value.clone())?;
-                slice.storage.mutable = false;
+                slice.set_mutability(false)?;
                 Value::Str(slice)
             }
             (BoxNew, [value]) => Value::Boxed(Reference::root(slot(value.clone()))),

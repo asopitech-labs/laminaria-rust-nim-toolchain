@@ -14,6 +14,8 @@ impl Function<'_> {
     pub(super) fn library(&mut self, op: &LibraryOp, values: Vec<Operand>) -> Operand {
         use LibraryOp::*;
         match op {
+            Pointer(op) => self.raw_pointer(op, &values),
+            ForeignCall(function) => self.foreign_call(function, &values),
             Io(operation) => self.filesystem(*operation, &values),
             Format(fragments) => self.format_text(fragments, &values),
             DynUpcast {

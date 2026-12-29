@@ -1277,7 +1277,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"16";
+        const IR_OUTPUT_VERSION: &[u8] = b"17";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);
@@ -1433,6 +1433,8 @@ fn decode_llvm_interface(bytes: &[u8]) -> io::Result<PublicInterface> {
 #[cfg(target_os = "linux")]
 fn extend_llvm_interface(into: &mut PublicInterface, interface: PublicInterface) -> io::Result<()> {
     into.methods.extend(interface.methods);
+    into.unsafe_functions.extend(interface.unsafe_functions);
+    into.foreign_functions.extend(interface.foreign_functions);
     into.exports.extend(interface.exports);
     into.exported_modules.extend(interface.exported_modules);
     into.aliases.extend(interface.aliases);

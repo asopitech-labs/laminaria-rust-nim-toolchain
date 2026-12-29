@@ -89,6 +89,8 @@ pub(super) fn bound(id: &str) -> Option<BuiltinTrait> {
         "$lib::cmp::PartialOrd" => BuiltinTrait::PartialOrd,
         "$lib::cmp::Ord" => BuiltinTrait::Ord,
         "$lib::hash::Hash" => BuiltinTrait::Hash,
+        "$lib::marker::Copy" => BuiltinTrait::Copy,
+        "$lib::clone::Clone" => BuiltinTrait::Clone,
         _ => return None,
     })
 }
@@ -98,8 +100,10 @@ pub(super) fn bound_path(path: &syn::Path, names: &Names) -> Option<String> {
         .filter(|id| bound(id).is_some())
         .or_else(|| {
             let ident = path.get_ident()?.to_string();
-            let id = format!("$lib::cmp::{ident}");
-            bound(&id).is_some().then_some(id)
+            ["cmp", "marker", "clone"]
+                .into_iter()
+                .map(|module| format!("$lib::{module}::{ident}"))
+                .find(|id| bound(id).is_some())
         })
 }
 

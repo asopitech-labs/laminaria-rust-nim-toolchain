@@ -192,6 +192,12 @@ pub(super) fn method(
             span,
         )]);
     }
+    if scheme.unsafe_call {
+        ctx.require_unsafe(
+            &format!("call to unsafe method '{id}::{}'", call.method),
+            span,
+        )?;
+    }
     let mut signature = traits::concrete_signature(graph, scheme, &ValueType::U8, span)?;
     let mutable = matches!(
         signature.params.remove(0),

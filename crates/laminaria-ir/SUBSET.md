@@ -1,6 +1,6 @@
 # Declared source subsets
 
-## Rust LLVM units (Phase 2 Steps 2.3a–2.5d)
+## Rust LLVM units (Phase 2 Steps 2.3a–2.5e)
 
 `lower_named_rust_unit` lowers an ordinary Rust source unit to owned IR and
 its A6 public interface. `lower_rust_graph` also resolves generic definitions
@@ -45,7 +45,7 @@ manifest name and version, and assigns one graph owner per `name@version`.
 | Keyed collections | `BTreeMap<K, V>` and `HashMap<K, V>` support `new`, `insert`, `get`, `contains_key`, `remove`, `len`, and `is_empty`. `HashSet<T>` supports `new`, `insert`, `contains`, `remove`, `len`, and `is_empty`. | Keys use structural equality, including integers, `String`, `Vec<u8>`, and derived `PartialEq`/`Eq` records. The tree API uses sorted contiguous entries and lexicographic structural order. The hash APIs sort entries by a structural fingerprint and resolve collisions by equality. Map `get` returns `Option<&V>` tied to the receiver. Mutation can invalidate entry references. Constructors infer from an expected type or a direct, type-resolvable `insert` in the same block. |
 | Shared owners and locks | `Arc::new`, `Arc::clone(&a)`, `a.clone()`, and shared dereference. `Mutex::new` / `lock`, `RwLock::new` / `read` / `write`, `unwrap`, and dereference of the corresponding guards. | LLVM 14 uses libc heap storage, atomic reference counts, and spin locks with shared readers and exclusive writers. Scope exit or `drop` releases guards. The single-threaded interpreter reports an acquisition that would block. Lock poisoning and fairness are outside the subset. |
 | Comparison and replacement | `cmp::Ordering` (including matches), structural `.cmp(&other)` and `.partial_cmp(&other)`, `Ord::cmp`, `PartialOrd::partial_cmp`, comparison operators, `cmp::min`, `cmp::max`, `mem::swap`, and `mem::replace`. `Option` and `Result` support `unwrap` and presence tests. | Structural ordering compares fields lexicographically and orders enum variants by declaration. A NaN in the first differing field is unordered. `swap` and `replace` transfer owned values through mutable places. `unwrap` of an absent or error value traps. |
-| Generic functions and structs | Function bounds `T: Trait` and `where T: Trait<Output = U>`, projections such as `T::Output` and `Self::Output`, unbounded named-field structs, explicit type arguments, and inference from arguments, fields, and result types | The source graph resolves projection types and checks supertrait obligations and associated type equalities before code generation. It owns each concrete function by its A7 key and shares the symbol across callers. Bound-method calls support direct parameter and local bindings, including borrows and dereferences. Const parameters, default arguments, user-defined generic enums, and polymorphic recursion are outside the subset. |
+| Generic functions and structs | Function bounds `T: Trait` and `where T: Trait<Output = U>`, projections such as `T::Output` and `Self::Output`, unbounded named-field structs, explicit type arguments, and inference from arguments, fields, and result types | The source graph resolves projection types and checks supertrait obligations and associated type equalities before code generation. It owns each concrete function by its A7 key and shares the symbol across callers. Bound-method calls support direct parameter and local bindings, including borrows and dereferences. Default arguments, user-defined generic enums, and polymorphic recursion are outside the subset. |
 | Expressions and control flow | Boolean negation and short-circuit `&&` / `\|\|`, calls, returns, `let`, conditional branches, `while`, `loop`, `break`, `break value`, and `continue` | Unlabeled exits target the innermost loop. Only `loop` accepts a break value, and its breaks must agree on the result type. Value blocks support bindings, expressions, and conditional values. A unit `main` exits with status 0. `std::process::exit(i32)` terminates the native executable or returns a process-exit outcome from the interpreter. |
 | Conditional compilation | `target_os`, `target_arch`, `target_endian`, `target_pointer_width`, `target_family`, `target_env`, `target_vendor`, `feature`, `test`, `unix`, and `windows` predicates with nested `all`, `any`, and `not`. Source cfg applies to items, statements, fields, variants, match arms, and removable expressions in argument and element lists. | Workspace dependency selection uses host target facts. The frontend uses the explicit target environment and vendor when the triple supplies them and otherwise uses the target resolver defaults. The native workspace build uses Linux GNU with vendor `unknown`. Workspace binaries evaluate `test` as false. Build-script cfg applies to the owning package's sources. Invalid or unsupported source predicates are diagnosed before code generation. |
 | Built-in derives | `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash`, `PartialOrd`, `Ord`, `Default`, and `Debug` on supported types. Named, tuple and unit structs and enums accept qualified paths such as `std::fmt::Debug`. | A6 carries structural capabilities. Hash keys use the existing structural fingerprint and equality scan. Default initializes fields and selects the unit variant annotated `#[default]` for enums. Debug emits named fields and active variant payloads. Recursive owned layouts are outside the subset. |
@@ -53,7 +53,7 @@ manifest name and version, and assigns one graph owner per `name@version`.
 | For loops | Integer `start..end` and `start..=end`, slice views, and borrowed vectors and arrays. The loop provides integer values for ranges and element references for borrowed collections. | Bounds and iterable expressions are evaluated once. Unlabeled `break` and `continue` target the innermost loop. Labels and general iterator traits are outside the `for` subset. |
 | Iterator chains | Shared `iter()` and consuming or borrowing `into_iter()` on slices, vectors, and arrays. Integer ranges work directly and with `into_iter()`. Adapters include `enumerate`, `map`, and `filter`. Terminals include `collect::<Vec<_>>()`, type-directed `collect()`, `sum`, `count`, `any`, and `all`. | Each chain evaluates its source once and traverses it in one IR loop. Only `collect` creates a result vector. `filter` borrows its input item, `enumerate` counts at its position in the chain, and `any` / `all` stop at the first decisive item. Collection elements must be owned values. Generic chains lower in their existing A7 instance. First-class iterator values and user-defined iterator implementations are outside the subset. |
 | Closures and prelude combinators | Immediate closure calls, `Option::map`, `Option::unwrap_or`, `Option::unwrap_or_else`, `Result::map`, `Result::map_err`, and `Result::unwrap_or_else`. Inline closures may read or mutate captured bindings, and `move` captures bind before dispatch. | Closures lower in the enclosing function or A7 instance. Escaping closures, first-class closure types, and `?` inside closures are outside the subset. Use explicit prelude type arguments where constructor inference needs them. |
-| Constants and statics | Module and crate-level `const` and immutable `static` with integer, floating-point, character, boolean, `&str`, and `&[u8]` values. Initializers support literals, declaration references, scalar operations and casts, and byte arrays borrowed as slices. | Constant arithmetic diagnoses overflow and division by zero. Declaration cycles are diagnosed. A6 carries public values, and references to an immutable static use persistent storage with its declaration's identity. Mutable statics and initializers that call functions are outside this subset. |
+| Constants and statics | Module and crate-level `const` and immutable `static` with integer, floating-point, character, boolean, `&str`, and `&[u8]` values. Initializers support literals, declaration references, scalar operations and casts, and byte arrays borrowed as slices. | Constant arithmetic diagnoses overflow and division by zero. Declaration cycles are diagnosed. A6 carries public values, and references to an immutable static use persistent storage with its declaration's identity. Mutable statics are outside the subset. Initializers may call supported const functions. |
 | Type aliases | `type Alias = Target` and type-parameterized aliases, including the leaf idiom `type Result<T> = Result<T, Error>` with a two-argument prelude `Result` on the right. | A6 carries public alias schemes. Normalization substitutes type arguments before layout or A7 identity is determined. Recursive aliases and type-parameter bounds on aliases are outside this subset. |
 | Lifetime syntax | Lifetime parameters and arguments, reference annotations such as `&'a mut T` and `&'static [u8]`, and ordinary lifetime bounds on parameters and in `where` clauses. | The frontend erases lifetime annotations before type resolution. Full lifetime, borrow, and move checking remain outside the subset. |
 | Other attributes | Inner and outer `doc`, `allow`, `warn`, `deny`, and `expect`, and item annotations `inline`, `must_use`, `non_exhaustive`, `cold`, `track_caller`, and `repr`. | The frontend accepts these as metadata. It does not implement Rust lint levels, caller-location propagation, or a Rust/C ABI based on `repr`. Other unsupported attributes produce diagnostics. |
@@ -89,6 +89,50 @@ scripts are skipped. Other proc-macro targets produce an unsupported-target
 diagnostic before LLVM runs. Derived functions belong to the type's defining
 unit. Generic consumers keep their existing A7 instantiation owner and
 depend on the signatures and layouts they use.
+
+### Unsafe, raw pointers, C declarations and const generics in Step 2.5e
+
+The frontend accepts `unsafe { ... }` and `unsafe fn`. It requires an unsafe
+context to dereference a raw pointer, call an unsafe Rust or declared C
+function, or use `add`, `sub`, `offset`, `read`, `write`,
+`copy_nonoverlapping`, `from_raw_parts`, or `from_raw_parts_mut`.
+Unsafe Rust declarations retain their call constraint across crate imports.
+
+Raw pointers have typed `*const T` and `*mut T` forms. References can cast to
+compatible raw pointers. Arrays, slices and vectors expose their backing
+storage through `as_ptr` and, when mutable, `as_mut_ptr`. Raw pointers
+support `null`, `null_mut`, `is_null`, `cast::<U>`, `cast_const`,
+`cast_mut`, element offsets, reads and writes. The `core` and `std`
+paths for the pointer and slice functions share the same IR. Raw slices
+share their backing storage. Raw read, write and nonoverlapping copy
+operations support initialized values without owned storage or contained
+borrows. Interpreter byte reinterpretation covers scalar and array
+representations on the little-endian Linux lane. Valid address ranges,
+alignment, aliasing, and lifetimes are the unsafe caller's responsibility.
+
+An `extern "C" { ... }` block declares C symbols with scalar or thin
+raw-pointer parameters and scalar, raw-pointer or unit results. LLVM
+emits C ABI declarations, supports `#[link_name = "..."]`, and resolves
+symbols at native link time. Common IR interprets `memcmp` and `strlen`
+using bytes from its own storage. External symbol execution beyond those
+functions, C variadics, and C aggregate ABIs are outside this subset.
+
+Named-field generic structs, their inherent methods, and generic functions
+accept integer, boolean, and character const parameters. A `usize` const
+parameter can supply an array length and can be inferred from an array
+argument. Const arguments may be literals, forwarded parameters, or
+concrete constant expressions. A7 incorporates canonical constant values
+into `InstantiationKey` alongside the type arguments. Callers sharing the
+same key import one instance from its defining declaration, including
+across crate boundaries.
+
+Supported `const fn` calls evaluate at compile time in array lengths,
+constant definitions and const arguments. Constant expressions share
+checked scalar arithmetic, shifts and bitwise operations, comparisons,
+`if`, casts and local bindings. A const function can also be called as a
+regular function from runtime code. Generic-dependent const expressions
+beyond direct parameter forwarding, generic const evaluation, const
+aliases, and generic trait implementations are outside this subset.
 
 ### Workspace build scripts
 

@@ -65,8 +65,10 @@ pub fn observed_calls(effects: &[CallEvent], observed_fn_name: &str) -> Vec<i64>
 mod collections;
 mod library;
 mod numeric;
+mod pointers;
 pub use collections::{Sequence, SliceValue};
 pub use library::{SharedValue, TableValue};
+pub use pointers::RawPointer;
 mod objects;
 pub use objects::DynValue;
 mod io;
@@ -95,6 +97,7 @@ pub enum Value {
     Struct(String, BTreeMap<String, Value>),
     Enum(String, usize, Vec<Value>),
     Ref(Reference),
+    RawPtr(RawPointer),
     Array(Vec<Value>),
     Slice(SliceValue),
     Str(SliceValue),
@@ -131,6 +134,7 @@ enum Projection {
     Field(String),
     Index(usize),
     Tuple(usize),
+    Raw(RawPointer),
 }
 
 impl PartialEq for Reference {
@@ -153,6 +157,9 @@ impl Reference {
     }
 
     fn with<T>(&self, read: impl FnOnce(&Value) -> Result<T, EvalError>) -> Result<T, EvalError> {
+        if let [Projection::Raw(pointer)] = self.fields.as_slice() {
+            return read(&pointer.read_bits()?);
+        }
         let root = self.root.borrow();
         let mut value = &*root;
         for field in &self.fields {
@@ -192,6 +199,12 @@ impl Reference {
     ) -> Result<T, EvalError> {
         if !self.mutable {
             return Err(EvalError::InvalidValue("write through shared reference"));
+        }
+        if let [Projection::Raw(pointer)] = self.fields.as_slice() {
+            let mut value = pointer.read_bits()?;
+            let result = write(&mut value)?;
+            pointer.write_bits(&value)?;
+            return Ok(result);
         }
         let mut root = self.root.borrow_mut();
         let mut place = &mut *root;
@@ -277,6 +290,19 @@ impl Value {
     }
 
     pub(crate) fn cast(&self, target: &ValueType) -> Result<Self, EvalError> {
+        if let ValueType::RawPtr(ty, mutable) = target {
+            return match self {
+                Self::Ref(reference) => Ok(Self::RawPtr(RawPointer::from_reference(
+                    reference.clone(),
+                    ty,
+                    *mutable,
+                ))),
+                Self::RawPtr(pointer) => Ok(Self::RawPtr(pointer.cast(ty, *mutable))),
+                _ => Err(EvalError::InvalidValue(
+                    "raw pointer cast requires a pointer or reference",
+                )),
+            };
+        }
         if let Some(width) = target.integer() {
             let bits = match self {
                 Self::Float(value) if width.signed() => {
@@ -319,6 +345,9 @@ impl Value {
 
     fn matches(&self, ty: &ValueType, program: &Program) -> bool {
         match (self, ty) {
+            (Self::RawPtr(pointer), ValueType::RawPtr(target, mutable)) => {
+                pointer.matches(target, *mutable)
+            }
             (Self::Float(value), ty) => value.ty() == *ty,
             (Self::Char(_), ValueType::Char)
             | (Self::I8(_), ValueType::I8)
@@ -792,6 +821,7 @@ impl EvalState<'_> {
                 .ok_or_else(|| EvalError::UnboundLocal(*id).into()),
             Expr::Deref(expr, _) => match self.value(expr, false)? {
                 Value::Ref(reference) | Value::Boxed(reference) => Ok(reference),
+                Value::RawPtr(pointer) => Ok(pointer.place()?),
                 Value::Shared(kind, owner) => {
                     let mut reference = owner.payload.clone();
                     reference.mutable = kind.deref_mutability().ok_or(EvalError::InvalidValue(

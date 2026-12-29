@@ -361,6 +361,8 @@ impl EvalState<'_> {
         use LibraryOp::*;
         let layouts = &self.program.layouts;
         Ok(match (operation, args.as_slice()) {
+            (Pointer(op), args) => return super::pointers::evaluate(op, args),
+            (ForeignCall(function), args) => return super::pointers::foreign(function, args),
             (TableNew(ty), []) => Value::Table(TableValue {
                 ty: ty.clone(),
                 entries: Rc::default(),

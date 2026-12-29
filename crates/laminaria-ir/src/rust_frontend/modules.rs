@@ -87,11 +87,34 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
     ("convert", &["From", "Into"]),
     ("path", &["Path", "PathBuf"]),
     ("env", &["var", "var_os", "VarError"]),
-    ("ffi", &["OsString"]),
+    (
+        "ffi",
+        &[
+            "OsString",
+            "c_void",
+            "c_char",
+            "c_schar",
+            "c_uchar",
+            "c_short",
+            "c_ushort",
+            "c_int",
+            "c_uint",
+            "c_long",
+            "c_ulong",
+            "c_longlong",
+            "c_ulonglong",
+            "c_float",
+            "c_double",
+        ],
+    ),
+    ("ptr", &["null", "null_mut", "copy_nonoverlapping"]),
+    ("slice", &["from_raw_parts", "from_raw_parts_mut"]),
     ("process", &["exit"]),
     ("fs", &["File", "read", "write", "remove_file"]),
     ("io", &["Error", "ErrorKind", "Result", "Read", "Write"]),
     ("hash", &["Hash"]),
+    ("marker", &["Copy"]),
+    ("clone", &["Clone"]),
     ("vec", &["Vec"]),
     ("string", &["String"]),
     ("boxed", &["Box"]),
@@ -400,6 +423,25 @@ impl ModuleReader {
                             format!("duplicate declaration '{id}'"),
                             ident.span(),
                         )]);
+                    }
+                }
+                if let Item::ForeignMod(item) = &item {
+                    for member in &item.items {
+                        if let syn::ForeignItem::Fn(function) = member {
+                            let ident = &function.sig.ident;
+                            let id = qualify(&name, &ident.to_string());
+                            if self
+                                .scopes
+                                .access
+                                .insert(id.clone(), access(&function.vis, &name)?)
+                                .is_some()
+                            {
+                                return Err(vec![unsupported_shape(
+                                    format!("duplicate declaration '{id}'"),
+                                    ident.span(),
+                                )]);
+                            }
+                        }
                     }
                 }
                 let Item::Mod(mut item) = item else {

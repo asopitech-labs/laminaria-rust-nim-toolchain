@@ -15,6 +15,7 @@ mod filesystem;
 mod library;
 mod numeric;
 mod objects;
+mod pointers;
 use collections::Runtime;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -187,7 +188,7 @@ impl LoweredModule {
         if needs_trap {
             output.push_str("\ndeclare void @llvm.trap()\n");
         }
-        runtime.declarations(&mut output);
+        runtime.declarations(&mut output)?;
         Ok(output)
     }
 }
@@ -240,7 +241,7 @@ fn llvm_type(ty: &ValueType) -> String {
         ValueType::Unit => "{}".into(),
         ValueType::Struct(name) => struct_type(name),
         ValueType::Enum(name) => enum_type(name),
-        ValueType::Ref { target, .. } | ValueType::Boxed(target) => {
+        ValueType::Ref { target, .. } | ValueType::Boxed(target) | ValueType::RawPtr(target, _) => {
             format!("{}*", llvm_type(target))
         }
         ValueType::Array(inner, len) => format!("[{len} x {}]", llvm_type(inner)),
@@ -660,6 +661,9 @@ impl Function<'_> {
     fn cast(&mut self, value: Operand, target: ValueType) -> Operand {
         if value.ty == target {
             return value;
+        }
+        if matches!(target, ValueType::RawPtr(..)) {
+            return self.pointer_cast(value, target);
         }
         let destination = llvm_type(&target);
         let op = match (&value.ty, &target) {
