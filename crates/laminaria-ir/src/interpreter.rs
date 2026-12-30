@@ -109,6 +109,9 @@ pub enum Value {
     Dyn(DynValue),
     Path(SliceValue),
     PathBuf(Sequence),
+    OsStr(SliceValue),
+    OsString(Sequence),
+    FormatArgs(Sequence),
     File(OwnedFile),
     IoError(i64),
     Released,
@@ -242,6 +245,8 @@ impl Value {
             | Self::Vec(..)
             | Self::String(_)
             | Self::PathBuf(_)
+            | Self::OsString(_)
+            | Self::FormatArgs(_)
             | Self::File(_)
             | Self::Table(_)
             | Self::Shared(..) => true,
@@ -391,6 +396,9 @@ impl Value {
             (Self::String(_), ValueType::String) => true,
             (Self::Path(_), ValueType::Path)
             | (Self::PathBuf(_), ValueType::PathBuf)
+            | (Self::OsStr(_), ValueType::OsStr)
+            | (Self::OsString(_), ValueType::OsString)
+            | (Self::FormatArgs(_), ValueType::FormatArgs)
             | (Self::File(_), ValueType::File)
             | (Self::IoError(_), ValueType::IoError) => true,
             (Self::Dyn(value), ValueType::Dyn(..)) => &value.ty == ty,

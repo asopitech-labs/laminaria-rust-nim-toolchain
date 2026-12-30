@@ -1,6 +1,6 @@
 use super::collections::{borrow, op, type_arguments, Shape};
 use super::*;
-use crate::types::{BuiltinTrait, LibraryOp, SharedKind, TableKind, TableOp};
+use crate::types::{BuiltinTrait, CellOp, LibraryOp, SharedKind, TableKind, TableOp};
 
 type Result<T> = std::result::Result<T, Vec<LoweringError>>;
 type Args = syn::punctuated::Punctuated<SynExpr, syn::Token![,]>;
@@ -33,6 +33,11 @@ fn owner(ty: &syn::Path, names: &Names) -> Option<Builtin> {
         "$lib::sync::MutexGuard" => Shared(SharedKind::MutexGuard),
         "$lib::sync::RwLockReadGuard" => Shared(SharedKind::ReadGuard),
         "$lib::sync::RwLockWriteGuard" => Shared(SharedKind::WriteGuard),
+        "$lib::cell::Cell" => Shared(SharedKind::Cell),
+        "$lib::cell::UnsafeCell" => Shared(SharedKind::UnsafeCell),
+        "$lib::cell::RefCell" => Shared(SharedKind::RefCell),
+        "$lib::cell::Ref" => Shared(SharedKind::CellRef),
+        "$lib::cell::RefMut" => Shared(SharedKind::CellRefMut),
         "$lib::cmp::Ordering" => Ordering,
         _ => return None,
     })
@@ -50,7 +55,17 @@ pub(super) fn type_shape<T>(
     let Some(kind) = owner(path, names) else {
         return Ok(None);
     };
-    let args = type_arguments(&path.segments.last().unwrap().arguments)?;
+    let arguments = &path.segments.last().unwrap().arguments;
+    let args = match (&kind, arguments) {
+        (
+            Builtin::Shared(SharedKind::CellRef | SharedKind::CellRefMut),
+            syn::PathArguments::AngleBracketed(args),
+        ) => match args.args.iter().collect::<Vec<_>>().as_slice() {
+            [syn::GenericArgument::Lifetime(_), syn::GenericArgument::Type(ty)] => vec![ty],
+            _ => type_arguments(arguments)?,
+        },
+        _ => type_arguments(arguments)?,
+    };
     let shape = match (kind, args.as_slice()) {
         (Builtin::Table(TableKind::HashSet), [key]) => {
             Shape::Table(TableKind::HashSet, lower(key)?, None)
@@ -359,13 +374,42 @@ pub(super) fn method(
             )
         }
         (ValueType::Shared(kind, inner), name) => {
-            let guard = match (kind, name) {
-                (SharedKind::Mutex, "lock") => SharedKind::MutexGuard,
-                (SharedKind::RwLock, "read") => SharedKind::ReadGuard,
-                (SharedKind::RwLock, "write") => SharedKind::WriteGuard,
-                _ => return Ok(None),
-            };
-            (LibraryOp::Lock(guard, (**inner).clone()), vec![], false)
+            if kind.is_cell() {
+                let (operation, params) = match (kind, name) {
+                    (SharedKind::Cell, "get") => (CellOp::Get, vec![]),
+                    (SharedKind::Cell, "set" | "replace") => (
+                        CellOp::Replace {
+                            return_old: name == "replace",
+                        },
+                        vec![(**inner).clone()],
+                    ),
+                    (SharedKind::UnsafeCell, "get") => (CellOp::AsPtr((**inner).clone()), vec![]),
+                    (SharedKind::RefCell, "borrow" | "borrow_mut") => (
+                        CellOp::Borrow {
+                            mutable: name == "borrow_mut",
+                        },
+                        vec![],
+                    ),
+                    (_, "into_inner") => (CellOp::IntoInner, vec![]),
+                    _ => return Ok(None),
+                };
+                if operation == CellOp::IntoInner {
+                    generics::check_arity(&method, call.args.len(), 0, span)?;
+                    if call.turbofish.is_some() {
+                        return Err(error("unexpected type arguments for into_inner", span));
+                    }
+                    return emit(LibraryOp::Cell(operation), vec![recv()], ctx, span).map(Some);
+                }
+                (LibraryOp::Cell(operation), params, false)
+            } else {
+                let guard = match (kind, name) {
+                    (SharedKind::Mutex, "lock") => SharedKind::MutexGuard,
+                    (SharedKind::RwLock, "read") => SharedKind::ReadGuard,
+                    (SharedKind::RwLock, "write") => SharedKind::WriteGuard,
+                    _ => return Ok(None),
+                };
+                (LibraryOp::Lock(guard, (**inner).clone()), vec![], false)
+            }
         }
         (
             ValueType::Option(_) | ValueType::Result(..),
@@ -426,22 +470,27 @@ pub(super) fn method(
     if call.args.len() != params.len() || call.turbofish.is_some() {
         return Err(error(format!("wrong arguments for '{method}'"), span));
     }
-    if matches!(operation, LibraryOp::Lock(..))
-        && !matches!(ty, ValueType::Ref { .. })
+    if matches!(
+        operation,
+        LibraryOp::Lock(..)
+            | LibraryOp::Cell(CellOp::Get | CellOp::Replace { .. } | CellOp::Borrow { .. })
+    ) && !matches!(ty, ValueType::Ref { .. })
         && ctx.place(receiver, false, span).is_err()
     {
         let local = ctx.fresh_local();
         let p = ctx.prov(span);
+        let mut operands = vec![Expr::Borrow(
+            Box::new(Expr::Local(local, p.clone())),
+            false,
+            p.clone(),
+        )];
+        operands.extend(lower_call_args(&call.args, &params, ctx)?);
         let result = Expr::Let {
             local,
             value: Box::new(recv()),
             body: Box::new(Expr::Collection(
                 CollectionOp::Library(operation),
-                vec![Expr::Borrow(
-                    Box::new(Expr::Local(local, p.clone())),
-                    false,
-                    p.clone(),
-                )],
+                operands,
                 p.clone(),
             )),
             provenance: p,

@@ -1593,10 +1593,24 @@ pub(super) fn type_id(ty: &ValueType) -> String {
         ValueType::Dyn(kind, id) => format!("{kind:?}<dyn {id}>"),
         ValueType::Path => "&std::path::Path".into(),
         ValueType::PathBuf => "std::path::PathBuf".into(),
+        ValueType::OsStr => "&std::ffi::OsStr".into(),
+        ValueType::OsString => "std::ffi::OsString".into(),
+        ValueType::FormatArgs => "core::fmt::Arguments".into(),
         ValueType::File => "std::fs::File".into(),
         ValueType::IoError => "std::io::Error".into(),
         ValueType::IoErrorKind => "std::io::ErrorKind".into(),
-        ValueType::Shared(kind, inner) => format!("std::sync::{kind:?}<{}>", type_id(inner)),
+        ValueType::Shared(kind, inner) => {
+            use crate::types::SharedKind;
+            let name = match kind {
+                SharedKind::Cell => "core::cell::Cell",
+                SharedKind::UnsafeCell => "core::cell::UnsafeCell",
+                SharedKind::RefCell => "core::cell::RefCell",
+                SharedKind::CellRef => "core::cell::Ref",
+                SharedKind::CellRefMut => "core::cell::RefMut",
+                _ => return format!("std::sync::{kind:?}<{}>", type_id(inner)),
+            };
+            format!("{name}<{}>", type_id(inner))
+        }
         ValueType::Table(crate::types::TableKind::HashSet, key, _) => {
             format!("std::collections::HashSet<{}>", type_id(key))
         }

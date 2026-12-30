@@ -482,7 +482,9 @@ pub(super) fn render(value: Expr, debug: bool, ctx: &mut Ctx, span: Span) -> Res
             return Ok(rendered);
         }
     }
-    if ty == ValueType::String && ctx.place(&value, false, span).is_ok() {
+    if matches!(ty, ValueType::String | ValueType::FormatArgs)
+        && ctx.place(&value, false, span).is_ok()
+    {
         collections::borrow(value, false, ctx, span)
     } else {
         Ok(value)

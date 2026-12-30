@@ -3304,8 +3304,8 @@ fn llvm_ir_backend_step_23g_for_closure_combinators_share_one_a7_instance() {
     for (invalid, diagnostic) in [
         ("fn main() -> i32 { unknown!() }", "undefined macro"),
         (
-            "#[cfg(any(unix, unknown))] fn main() -> i32 { 1 }",
-            "unsupported cfg predicate",
+            "#[cfg(any(unix, unknown()))] fn main() -> i32 { 1 }",
+            "unsupported cfg combinator",
         ),
         (
             "#[cfg(not(unix, test))] fn main() -> i32 { 1 }",
@@ -6412,8 +6412,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             "unknown or private item",
         ),
         (
-            "#[cfg_attr(unix, cfg(unknown_gate))] fn main() -> i32 { 0 }",
-            "unsupported cfg predicate 'unknown_gate'",
+            "#[cfg_attr(unix, cfg(unknown_gate()))] fn main() -> i32 { 0 }",
+            "unsupported cfg combinator 'unknown_gate'",
         ),
         (
             "macro_rules! zip { (($($key:ident),*); ($($value:expr),*)) => { $(let $key = $value;)* }; } fn main() -> i32 { zip!((a, b); (1)); 0 }",
@@ -6572,6 +6572,223 @@ fn llvm_ir_backend_step_25g_writers_cfg_and_never_relink() {
     let error = build().unwrap_err().to_string();
     assert!(error.contains("missing an operand"), "{error}");
     fixture.assert_calls(0, 0);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn llvm_ir_backend_step_25h_cells_os_strings_and_format_args_relink() {
+    use laminaria_ir::interpreter::EvalError;
+    use std::os::unix::{ffi::OsStringExt, process::ExitStatusExt};
+
+    const TEST: &str = "llvm_ir_backend_step_25h_cells_os_strings_and_format_args_relink";
+    const INVALID_OS_KEY: &str = "LAMINARIA_STEP_25H_INVALID_OS";
+    if run_with_native_tools_only_env(TEST, |command| {
+        command.env(
+            INVALID_OS_KEY,
+            std::ffi::OsString::from_vec(vec![
+                b'A', 0xe2, 0x82, b'Z', 0xed, 0xa0, 0x80, 0xf0, 0x9f,
+            ]),
+        );
+    }) {
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let output = fixture.root.join("formatted");
+    let manifest = fixture.root.join("Cargo.toml");
+    let library = r#"
+        #[cfg(any(miri, loom, stable_arm_crc32_intrinsics, unconfigured = "yes"))]
+        mod absent;
+
+        #[macro_use]
+        mod metadata {
+            macro_rules! counter { ($value:expr) => { metadata::Counter($value) }; }
+            #[non_exhaustive]
+            #[repr(transparent)]
+            pub struct Counter(pub i32);
+        }
+
+        #[macro_export]
+        macro_rules! declare {
+            ($(#[$attribute:meta])* $vis:vis fn $name:ident() -> i32 $body:block; $extra:item; $carry:path) => {
+                $(#[$attribute])* $vis fn $name() -> i32 { $carry(core::cell::Cell::new($body)).get() }
+                $extra
+            };
+        }
+
+        pub trait Seed {
+            #[target_feature(enable = "sse2")]
+            unsafe fn read(&self) -> i32;
+        }
+        impl Seed for metadata::Counter {
+            unsafe fn read(&self) -> i32 { self.0 }
+        }
+
+        #[track_caller]
+        #[no_mangle]
+        #[inline(never)]
+        pub fn seed() -> i32 { unsafe { counter!(10).read() } }
+
+        pub fn carry<T>(value: T) -> T { value }
+    "#;
+    let adapter = r#"
+        use core::cell::Cell;
+        library::declare! {
+            #[doc(hidden)] #[deprecated(note = "test metadata")]
+            pub fn offset() -> i32 { 4i32 };
+            #[automatically_derived] #[unsafe(export_name = "auxiliary")] fn auxiliary() -> i32 { 5 };
+            library::carry
+        }
+        pub fn update(cell: &Cell<i32>) -> i32 {
+            let previous = cell.replace(offset());
+            cell.set(cell.get() + auxiliary());
+            previous
+        }
+    "#;
+    let app = r#"
+        use core::cell::{Cell, UnsafeCell, RefCell};
+        use std::{ffi::{OsStr, OsString}, fmt};
+
+        macro_rules! select {
+            ($lifetime:lifetime, $value:literal, $pattern:pat) => {{
+                let text: &$lifetime str = "ok";
+                match $value { $pattern => text, _ => panic!() }
+            }};
+        }
+
+        fn add_line(out: &mut String, args: fmt::Arguments<'_>) {
+            fmt::Write::write_fmt(out, args).unwrap();
+        }
+
+        fn main() -> i32 {
+            assert!(!cfg!(any(miri, loom, stable_arm_crc32_intrinsics, fuzzing = "on")));
+            let cell = library::carry(Cell::new(library::seed()));
+            let original = adapter::update(&cell);
+            let raw = UnsafeCell::new(cell.into_inner());
+            unsafe { *raw.get() += 3; }
+            let inner = RefCell::new(raw.into_inner());
+            let first = inner.borrow();
+            let second = inner.borrow();
+            let sum = *first + *second;
+            drop(first);
+            drop(second);
+            {
+                let mut update = inner.borrow_mut();
+                *update += original;
+            }
+            let final_value = inner.into_inner();
+
+            let os = OsString::from(OsStr::new(select!('static, -2, -2)));
+            let slice: &OsStr = os.as_os_str();
+            assert_eq!(slice.as_encoded_bytes()[0], b'o');
+            assert_eq!(OsString::new().as_os_str().to_str().unwrap().len(), 0);
+            let invalid = std::env::var_os("LAMINARIA_STEP_25H_INVALID_OS").unwrap();
+            assert!(invalid.to_str().is_none());
+            let invalid = match invalid.into_string() {
+                Err(bytes) => bytes,
+                Ok(_) => panic!(format_args!("invalid OS data at {}", original)),
+            };
+            assert_eq!(invalid.as_encoded_bytes().len(), 9);
+            let text = os.into_string().unwrap();
+            let mut out = fmt::format(format_args!("{text}:"));
+            let counts = format_args!(" {original}/{sum}");
+            assert_eq!(counts.to_string().len(), 6);
+            write!(&mut out, "{}", counts).unwrap();
+            add_line(&mut out, format_args!("/{final_value} "));
+            writeln!(&mut out, format_args!("{}", invalid.to_string_lossy())).unwrap();
+            let mut file = std::fs::File::create("OUTPUT_PATH").unwrap();
+            std::io::Write::write_fmt(&mut file, format_args!("{out}")).unwrap();
+            final_value
+        }
+    "#
+    .replace("OUTPUT_PATH", output.to_str().unwrap());
+    let units = [
+        ("library", &[][..], library),
+        ("adapter", &["library"][..], adapter),
+        ("app", &["adapter", "library"][..], app.as_str()),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let mut handoff = fixture.handoff();
+    let mut build = || {
+        handoff.build_rust_workspace_with_source_roots(
+            &manifest,
+            "app",
+            &RustWorkspaceFeatures::default(),
+            &[],
+        )
+    };
+    let check = |built: &BuildResult, status, text: &str| {
+        let native = Command::new(&built.executable).output().unwrap();
+        assert!(native.stdout.is_empty());
+        assert!(native.stderr.is_empty());
+        assert_eq!(native.status.code(), Some(status));
+        let bytes = fs::read(&output).unwrap();
+        assert_eq!(bytes, text.as_bytes());
+        fs::remove_file(&output).unwrap();
+        assert_eq!(
+            evaluate_rust_workspace_fixture(&fixture, &units),
+            Ok(status)
+        );
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        fs::remove_file(&output).unwrap();
+    };
+
+    let first = build().unwrap();
+    assert_eq!(first.instantiations.len(), 1);
+    let key = first.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "library::carry");
+    assert_eq!(key.type_arguments, ["core::cell::Cell<i32>"]);
+    check(&first, 22, "ok: 10/24/22 A�Z����\n");
+    fixture.assert_calls(4, 1);
+
+    write_workspace_file(
+        &fixture.root,
+        "library/src/lib.rs",
+        &library.replace("counter!(10)", "counter!(11)"),
+    );
+    let changed = build().unwrap();
+    assert_eq!(changed.rebuilt, [("library".into(), DirtyReason::BodyOnly)]);
+    assert!(changed.relinked);
+    check(&changed, 23, "ok: 11/24/23 A�Z����\n");
+    fixture.assert_calls(1, 1);
+
+    write_workspace_file(
+        &fixture.root,
+        "app/src/main.rs",
+        r#"use core::cell::RefCell;
+        fn main() -> i32 {
+            let cell = RefCell::new(1);
+            let held = cell.borrow();
+            let mut exclusive = cell.borrow_mut();
+            *exclusive += *held;
+            *exclusive
+        }"#,
+    );
+    let conflict = build().unwrap();
+    assert_eq!(
+        Command::new(conflict.executable).status().unwrap().signal(),
+        Some(libc::SIGILL)
+    );
+    assert_eq!(
+        evaluate_rust_workspace_fixture(&fixture, &units),
+        Err(EvalError::Trap)
+    );
+
+    write_workspace_file(
+        &fixture.root,
+        "app/build.rs",
+        r#"fn main() { println!("cargo:rustc-check-cfg=cfg(mode, values(\"known\"))"); }"#,
+    );
+    write_workspace_file(
+        &fixture.root,
+        "app/src/main.rs",
+        "#[cfg(mode = \"unknown\")] mod spelling_error; fn main() -> i32 { 0 }",
+    );
+    let error = build().unwrap_err().to_string();
+    assert!(
+        error.contains("unexpected cfg value for 'mode'") && error.contains("unknown"),
+        "{error}"
+    );
 }
 
 #[test]

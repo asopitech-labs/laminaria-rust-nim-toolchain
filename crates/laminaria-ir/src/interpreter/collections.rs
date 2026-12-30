@@ -155,10 +155,14 @@ impl SliceValue {
 
 pub(super) fn view(value: Value) -> Result<SliceValue, EvalError> {
     match value {
-        Value::Slice(slice) | Value::Str(slice) | Value::Path(slice) => Ok(slice),
+        Value::Slice(slice) | Value::Str(slice) | Value::Path(slice) | Value::OsStr(slice) => {
+            Ok(slice)
+        }
         Value::Vec(_, Sequence(storage))
         | Value::String(Sequence(storage))
-        | Value::PathBuf(Sequence(storage)) => SliceValue::full(storage),
+        | Value::FormatArgs(Sequence(storage))
+        | Value::PathBuf(Sequence(storage))
+        | Value::OsString(Sequence(storage)) => SliceValue::full(storage),
         Value::Array(values) => {
             let mut storage = Reference::root(slot(Value::Array(values)));
             storage.mutable = false;
@@ -168,14 +172,17 @@ pub(super) fn view(value: Value) -> Result<SliceValue, EvalError> {
             let view = reference.with(|value| match value {
                 Value::Vec(_, Sequence(storage))
                 | Value::String(Sequence(storage))
-                | Value::PathBuf(Sequence(storage)) => {
+                | Value::FormatArgs(Sequence(storage))
+                | Value::PathBuf(Sequence(storage))
+                | Value::OsString(Sequence(storage)) => {
                     let mut storage = storage.clone();
                     storage.mutable = reference.mutable;
                     SliceValue::full(storage).map(Some)
                 }
-                Value::Slice(slice) | Value::Str(slice) | Value::Path(slice) => {
-                    Ok(Some(slice.clone()))
-                }
+                Value::Slice(slice)
+                | Value::Str(slice)
+                | Value::Path(slice)
+                | Value::OsStr(slice) => Ok(Some(slice.clone())),
                 _ => Ok(None),
             })?;
             view.map_or_else(|| SliceValue::full(reference), Ok)
@@ -201,7 +208,9 @@ pub(super) fn release(value: &Value) -> Result<(), EvalError> {
         Value::Boxed(owner)
         | Value::Vec(_, Sequence(owner))
         | Value::String(Sequence(owner))
-        | Value::PathBuf(Sequence(owner)) => {
+        | Value::FormatArgs(Sequence(owner))
+        | Value::PathBuf(Sequence(owner))
+        | Value::OsString(Sequence(owner)) => {
             let inner = owner.with_mut(|value| Ok(std::mem::replace(value, Value::Released)))?;
             release(&inner)?;
         }
@@ -271,6 +280,12 @@ impl EvalState<'_> {
             }
             (Library(LibraryOp::FormatHex(spec)), [value]) => io::format_hex(*spec, value)?,
             (Library(LibraryOp::Format(fragments)), _) => io::format(fragments, &values)?,
+            (Library(LibraryOp::MakeFormatArgs), [Value::String(text)]) => {
+                Value::FormatArgs(text.clone())
+            }
+            (Library(LibraryOp::FormatArgsIntoString), [Value::FormatArgs(text)]) => {
+                Value::String(text.clone())
+            }
             (
                 Library(
                     library @ (LibraryOp::DynUpcast { .. }
@@ -425,6 +440,9 @@ fn clone_value(value: &Value) -> Result<Value, EvalError> {
             sequence.0.with(clone_value)?,
         )))),
         Value::PathBuf(sequence) => Value::PathBuf(Sequence(Reference::root(slot(
+            sequence.0.with(clone_value)?,
+        )))),
+        Value::OsString(sequence) => Value::OsString(Sequence(Reference::root(slot(
             sequence.0.with(clone_value)?,
         )))),
         Value::Released => return Err(EvalError::InvalidValue("clone of a released value")),

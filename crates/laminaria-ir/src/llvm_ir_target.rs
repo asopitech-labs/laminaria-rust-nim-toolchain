@@ -246,10 +246,12 @@ fn llvm_type(ty: &ValueType) -> String {
         }
         ValueType::Array(inner, len) => format!("[{len} x {}]", llvm_type(inner)),
         ValueType::Slice(inner, _) => format!("{{ {}*, i64 }}", llvm_type(inner)),
-        ValueType::Str | ValueType::Path => "{ i8*, i64 }".into(),
+        ValueType::Str | ValueType::Path | ValueType::OsStr => "{ i8*, i64 }".into(),
         ValueType::Dyn(..) => "{ i8*, i8* }".into(),
         ValueType::Vec(inner) => format!("{{ {}*, i64, i64 }}", llvm_type(inner)),
-        ValueType::String | ValueType::PathBuf => "{ i8*, i64, i64 }".into(),
+        ValueType::String | ValueType::PathBuf | ValueType::OsString | ValueType::FormatArgs => {
+            "{ i8*, i64, i64 }".into()
+        }
         ValueType::File => "i32".into(),
         ValueType::IoError => "i64".into(),
         ValueType::IoErrorKind => "{ i32 }".into(),

@@ -17,13 +17,15 @@ declare void @exit(i32) noreturn
 declare i32* @__errno_location()
 ";
 
-// The continuation bounds reject overlong scalars, surrogates and values above U+10FFFF.
+// Return the valid prefix length and the number of bytes to replace at the
+// first error. A truncated final scalar is replaced as one sequence.
 pub(super) const UTF8_VALIDATOR: &str = "
-define internal i1 @__laminaria$valid_utf8(i8* %data, i64 %len) {
+define internal { i64, i64 } @__laminaria$utf8_prefix(i8* %data, i64 %len) {
 entry:
   br label %scan
 scan:
   %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %scalar = phi i64 [ 0, %entry ], [ %nextscalar, %advance ]
   %remaining = phi i8 [ 0, %entry ], [ %left, %advance ]
   %lo = phi i8 [ 128, %entry ], [ %nextlo, %advance ]
   %hi = phi i8 [ 191, %entry ], [ %nexthi, %advance ]
@@ -61,15 +63,26 @@ continuation:
   %contleft = sub i8 %remaining, 1
   br i1 %in_range, label %advance, label %invalid
 advance:
+  %nextscalar = phi i64 [ %i, %start ], [ %scalar, %continuation ]
   %left = phi i8 [ %startleft, %start ], [ %contleft, %continuation ]
   %nextlo = phi i8 [ %startlo, %start ], [ 128, %continuation ]
   %nexthi = phi i8 [ %starthi, %start ], [ 191, %continuation ]
   %next = add i64 %i, 1
   br label %scan
 finish:
-  ret i1 %boundary
+  %prefix = select i1 %boundary, i64 %len, i64 %scalar
+  %trailing = sub i64 %len, %prefix
+  %finished_prefix = insertvalue { i64, i64 } poison, i64 %prefix, 0
+  %finished = insertvalue { i64, i64 } %finished_prefix, i64 %trailing, 1
+  ret { i64, i64 } %finished
 invalid:
-  ret i1 false
+  %bad_start = phi i64 [ %i, %start ], [ %scalar, %continuation ]
+  %resume = phi i64 [ 1, %start ], [ 0, %continuation ]
+  %consumed = sub i64 %i, %bad_start
+  %bad_len = add i64 %consumed, %resume
+  %bad_prefix = insertvalue { i64, i64 } poison, i64 %bad_start, 0
+  %bad = insertvalue { i64, i64 } %bad_prefix, i64 %bad_len, 1
+  ret { i64, i64 } %bad
 }
 ";
 
@@ -87,11 +100,21 @@ impl Function<'_> {
         let first = args[0].clone();
         match operation {
             PathView => self.byte_view(first, ValueType::Path),
-            PathOwned => {
-                if matches!(first.ty, ValueType::String | ValueType::PathBuf) {
-                    Operand::new(ValueType::PathBuf, first.value)
+            OsView => self.byte_view(first, ValueType::OsStr),
+            OsBytes => self.byte_view(first, ValueType::Slice(Box::new(ValueType::U8), false)),
+            PathOwned | OsOwned => {
+                let ty = if operation == PathOwned {
+                    ValueType::PathBuf
                 } else {
-                    let out = self.empty_owner(ValueType::PathBuf);
+                    ValueType::OsString
+                };
+                if matches!(
+                    first.ty,
+                    ValueType::String | ValueType::PathBuf | ValueType::OsString
+                ) {
+                    Operand::new(ty, first.value)
+                } else {
+                    let out = self.empty_owner(ty);
                     let text = self.byte_view(first, ValueType::Str);
                     self.push(out.clone(), text, true);
                     self.load(out)
@@ -106,6 +129,17 @@ impl Function<'_> {
                 let some = self.variant(ty.clone(), 0, &[text]);
                 let none = self.variant(ty, 1, &[]);
                 self.select(&valid, &some, &none)
+            }
+            OsLossy => self.lossy_utf8(first),
+            OsIntoString => {
+                let (data, len) = self.storage(first.clone());
+                let valid = self.valid_utf8(&data, &len);
+                let ty =
+                    ValueType::Result(Box::new(ValueType::String), Box::new(ValueType::OsString));
+                let text = Operand::new(ValueType::String, &first.value);
+                let ok = self.variant(ty.clone(), 0, &[text]);
+                let err = self.variant(ty, 1, &[first]);
+                self.select(&valid, &ok, &err)
             }
             EnvVar { os } => self.env_var(first, os),
             Exit => {
@@ -269,16 +303,66 @@ impl Function<'_> {
         self.load(out)
     }
 
-    fn valid_utf8(&mut self, data: &Operand, len: &Operand) -> Operand {
+    fn utf8_prefix(&mut self, data: &Operand, len: &Operand) -> Operand {
         self.runtime.utf8 = true;
         self.instruction(
-            ValueType::Bool,
+            ValueType::Tuple(vec![ValueType::Usize, ValueType::Usize]),
             format!(
-                "call i1 @__laminaria$valid_utf8({}, {})",
+                "call {{ i64, i64 }} @__laminaria$utf8_prefix({}, {})",
                 data.typed(),
                 len.typed()
             ),
         )
+    }
+
+    fn valid_utf8(&mut self, data: &Operand, len: &Operand) -> Operand {
+        let scan = self.utf8_prefix(data, len);
+        let invalid = self.extract(&scan, 1, ValueType::Usize);
+        self.cmp("eq", &invalid, &usize_operand(0))
+    }
+
+    fn lossy_utf8(&mut self, value: Operand) -> Operand {
+        let (data, len) = self.storage(value);
+        let out = self.empty_owner(ValueType::String);
+        let offset = self.slot(usize_operand(0));
+        let id = self.fresh();
+        let head = format!("lossy_head{id}");
+        let scan = format!("lossy_scan{id}");
+        let replace = format!("lossy_replace{id}");
+        let done = format!("lossy_done{id}");
+        self.jump(&head);
+        self.label(&head);
+        let start = self.load(offset.clone());
+        let nonempty = self.cmp("ult", &start, &len);
+        self.branch_if(&nonempty, &scan, &done);
+        self.label(&scan);
+        let rest = self.pointer_offset(&data, &start);
+        let remaining = self.instruction(
+            ValueType::Usize,
+            format!("sub {}, {}", len.typed(), start.value),
+        );
+        let chunk = self.utf8_prefix(&rest, &remaining);
+        let prefix = self.extract(&chunk, 0, ValueType::Usize);
+        let invalid = self.extract(&chunk, 1, ValueType::Usize);
+        let text = self.aggregate(ValueType::Str, &[rest, prefix.clone()]);
+        self.push(out.clone(), text, true);
+        let has_error = self.cmp("ne", &invalid, &usize_operand(0));
+        self.branch_if(&has_error, &replace, &done);
+        self.label(&replace);
+        let replacement = self.bytes("\u{fffd}".as_bytes(), false);
+        self.push(out.clone(), replacement, true);
+        let consumed = self.instruction(
+            ValueType::Usize,
+            format!("add {}, {}", prefix.typed(), invalid.value),
+        );
+        let next = self.instruction(
+            ValueType::Usize,
+            format!("add {}, {}", start.typed(), consumed.value),
+        );
+        self.store(&offset, &next);
+        self.jump(&head);
+        self.label(&done);
+        self.load(out)
     }
 
     fn c_string(&mut self, value: Operand) -> (Operand, Operand, Operand) {
@@ -357,7 +441,7 @@ impl Function<'_> {
         }
         let view = self.aggregate(ValueType::Str, &[value, len]);
         let storage = self.empty_owner(if os {
-            ValueType::PathBuf
+            ValueType::OsString
         } else {
             ValueType::String
         });
@@ -664,7 +748,9 @@ impl Function<'_> {
                     let no = self.bytes(b"false", false);
                     self.select(&read, &yes, &no)
                 }
-                ValueType::Str | ValueType::String => self.byte_view(read, ValueType::Str),
+                ValueType::Str | ValueType::String | ValueType::FormatArgs => {
+                    self.byte_view(read, ValueType::Str)
+                }
                 ValueType::Char => self.utf8_char(read),
                 _ => self.decimal(read),
             };

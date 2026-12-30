@@ -3438,7 +3438,7 @@ fn lower_expr_inner(
                 .ok_or_else(|| vec![unsupported("derive intrinsic", span)])
         }
         SynExpr::Macro(mac)
-            if ["format", "println", "eprintln"]
+            if ["format", "format_args", "println", "eprintln"]
                 .iter()
                 .any(|name| mac.mac.path.is_ident(name)) =>
         {

@@ -54,11 +54,17 @@ impl Repetition {
 enum Fragment {
     Expr,
     Type,
+    Path,
     Ident,
     TokenTree,
     Meta,
     Visibility,
     Literal,
+    Lifetime,
+    Item,
+    Block,
+    Pattern,
+    PatternParam,
 }
 
 impl Fragment {
@@ -68,11 +74,28 @@ impl Fragment {
         match self {
             Self::Expr => syn::parse2::<syn::Expr>(stream).is_ok(),
             Self::Type => syn::parse2::<syn::Type>(stream).is_ok(),
+            Self::Path => syn::parse2::<syn::TypePath>(stream).is_ok(),
             Self::Ident => syn::Ident::parse_any.parse2(stream).is_ok(),
             Self::TokenTree => true,
             Self::Meta => syn::parse2::<syn::Meta>(stream).is_ok(),
             Self::Visibility => syn::parse2::<syn::Visibility>(stream).is_ok(),
-            Self::Literal => syn::parse2::<syn::Lit>(stream).is_ok(),
+            Self::Literal => (|input: ParseStream| {
+                let negative = input.parse::<Option<syn::Token![-]>>()?.is_some();
+                let lit = input.parse::<syn::Lit>()?;
+                if negative && !matches!(lit, syn::Lit::Int(_) | syn::Lit::Float(_)) {
+                    return Err(input.error("expected a numeric literal after '-'"));
+                }
+                Ok(())
+            })
+            .parse2(stream)
+            .is_ok(),
+            Self::Lifetime => syn::parse2::<syn::Lifetime>(stream).is_ok(),
+            Self::Item => syn::parse2::<syn::Item>(stream).is_ok(),
+            Self::Block => syn::parse2::<syn::Block>(stream).is_ok(),
+            Self::Pattern => syn::Pat::parse_multi_with_leading_vert
+                .parse2(stream)
+                .is_ok(),
+            Self::PatternParam => syn::Pat::parse_single.parse2(stream).is_ok(),
         }
     }
 }
@@ -162,11 +185,17 @@ fn parse_pattern(stream: TokenStream, names: &mut BTreeSet<String>) -> syn::Resu
                     let fragment = match tokens.next().map(|t| t.to_string()).as_deref() {
                         Some("expr") => Fragment::Expr,
                         Some("ty") => Fragment::Type,
+                        Some("path") => Fragment::Path,
                         Some("ident") => Fragment::Ident,
                         Some("tt") => Fragment::TokenTree,
                         Some("meta") => Fragment::Meta,
                         Some("vis") => Fragment::Visibility,
                         Some("literal") => Fragment::Literal,
+                        Some("lifetime") => Fragment::Lifetime,
+                        Some("item") => Fragment::Item,
+                        Some("block") => Fragment::Block,
+                        Some("pat") => Fragment::Pattern,
+                        Some("pat_param") => Fragment::PatternParam,
                         _ => {
                             return Err(syn::Error::new(name.span(), "unsupported macro fragment"))
                         }

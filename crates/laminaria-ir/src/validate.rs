@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    BuiltinTrait, CollectionOp, DynKind, Expr, FnFact, FnId, FnSignature, IntOp, IntWidth, IoOp,
-    LibraryOp, LocalId, MatchArm, MatchPattern, Program, Stmt, TableKind, TableOp, TypeLayouts,
-    ValueType,
+    BuiltinTrait, CellOp, CollectionOp, DynKind, Expr, FnFact, FnId, FnSignature, IntOp, IntWidth,
+    IoOp, LibraryOp, LocalId, MatchArm, MatchPattern, Program, SharedKind, Stmt, TableKind,
+    TableOp, TypeLayouts, ValueType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1202,9 +1202,44 @@ impl TypeContext<'_> {
             (SharedNew(kind), [inner]) if kind.lock_owner().is_none() && storable(inner) => {
                 Ok(ValueType::Shared(*kind, Box::new(inner.clone())))
             }
+            (Cell(CellOp::IntoInner), [ValueType::Shared(kind, inner)]) if kind.is_cell() => {
+                Ok((**inner).clone())
+            }
+            (Cell(operation), [ValueType::Ref { target, .. }, rest @ ..]) => {
+                let ValueType::Shared(kind, inner) = target.as_ref() else {
+                    return Err(wrong());
+                };
+                match (operation, kind, rest) {
+                    (CellOp::Get, SharedKind::Cell, [])
+                        if self.layouts.supports(inner, BuiltinTrait::Copy) =>
+                    {
+                        Ok((**inner).clone())
+                    }
+                    (CellOp::Replace { return_old }, SharedKind::Cell, [value]) => {
+                        self.require(inner, value.clone())?;
+                        Ok(if *return_old {
+                            (**inner).clone()
+                        } else {
+                            ValueType::Unit
+                        })
+                    }
+                    (CellOp::AsPtr(pointee), SharedKind::UnsafeCell, [])
+                        if pointee == inner.as_ref() =>
+                    {
+                        Ok(ValueType::RawPtr(inner.clone(), true))
+                    }
+                    (CellOp::Borrow { mutable }, SharedKind::RefCell, []) => Ok(ValueType::Shared(
+                        CellOp::borrow_kind(*mutable),
+                        inner.clone(),
+                    )),
+                    _ => Err(wrong()),
+                }
+            }
             (Lock(guard, ty), [ValueType::Ref { target, .. }]) => match target.as_ref() {
                 ValueType::Shared(owner, inner)
-                    if guard.lock_owner() == Some(*owner) && inner.as_ref() == ty =>
+                    if !owner.is_cell()
+                        && guard.lock_owner() == Some(*owner)
+                        && inner.as_ref() == ty =>
                 {
                     Ok(ValueType::Result(
                         Box::new(ValueType::Shared(*guard, inner.clone())),
@@ -1344,6 +1379,8 @@ impl TypeContext<'_> {
                 ))
             }
             (FormatHex(_), [ty]) if ty.referent().is_integer() => Ok(ValueType::String),
+            (MakeFormatArgs, [ValueType::String]) => Ok(ValueType::FormatArgs),
+            (FormatArgsIntoString, [ValueType::FormatArgs]) => Ok(ValueType::String),
             (Format(fragments), args)
                 if fragments.len() == args.len() + 1
                     && args.iter().all(|ty| {
@@ -1354,6 +1391,7 @@ impl TypeContext<'_> {
                                     | ValueType::Char
                                     | ValueType::Str
                                     | ValueType::String
+                                    | ValueType::FormatArgs
                             )
                     }) =>
             {
@@ -1377,9 +1415,22 @@ impl TypeContext<'_> {
                 ValueType::PathBuf
             }
             (PathToStr, [path])
-                if matches!(path.referent(), ValueType::Path | ValueType::PathBuf) =>
+                if matches!(path.referent(), ValueType::Path | ValueType::PathBuf)
+                    || IoOp::os(path) =>
             {
                 ValueType::option(ValueType::Str)
+            }
+            (OsView | OsOwned, [text]) if IoOp::path(text) => {
+                if op == OsView {
+                    ValueType::OsStr
+                } else {
+                    ValueType::OsString
+                }
+            }
+            (OsBytes, [text]) if IoOp::os(text) => ValueType::Slice(Box::new(ValueType::U8), false),
+            (OsLossy, [text]) if IoOp::os(text) => ValueType::String,
+            (OsIntoString, [ValueType::OsString]) => {
+                ValueType::Result(Box::new(ValueType::String), Box::new(ValueType::OsString))
             }
             (FileOpen { .. }, [path]) if IoOp::path(path) => IoOp::result(ValueType::File),
             (Read, [path]) if IoOp::path(path) => IoOp::result(byte_vec),

@@ -234,7 +234,10 @@ impl Function<'_> {
                 }
                 self.free(ptr);
             }
-            ValueType::String | ValueType::PathBuf => {
+            ValueType::String
+            | ValueType::PathBuf
+            | ValueType::OsString
+            | ValueType::FormatArgs => {
                 let (ptr, _) = self.storage(value);
                 self.free(ptr);
             }
@@ -784,7 +787,7 @@ impl Function<'_> {
                 let cloned = self.clone_value(original);
                 self.box_new(cloned)
             }
-            ValueType::Vec(_) | ValueType::String | ValueType::PathBuf => {
+            ValueType::Vec(_) | ValueType::String | ValueType::PathBuf | ValueType::OsString => {
                 let ty = value.ty.clone();
                 let (source, len) = self.storage(value);
                 let empty = Operand::new(source.ty.clone(), "null");

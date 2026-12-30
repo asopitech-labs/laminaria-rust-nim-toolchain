@@ -79,7 +79,6 @@ pub struct CfgContext {
 pub(crate) struct RustCustomCfg {
     active: BTreeMap<String, BTreeSet<Option<String>>>,
     expected: BTreeMap<String, Option<BTreeSet<Option<String>>>>,
-    allow_unknown: bool,
 }
 
 impl RustCustomCfg {
@@ -116,7 +115,6 @@ impl RustCustomCfg {
                     let args;
                     syn::parenthesized!(args in content);
                     if name == "any" && names.is_empty() && args.is_empty() && content.is_empty() {
-                        self.allow_unknown = true;
                         break;
                     }
                     if name != "values" || names.is_empty() {
@@ -184,18 +182,10 @@ impl RustCustomCfg {
                 return Err(format!("unexpected cfg value for '{name}': {value:?}"));
             }
         }
-        if let Some(active) = self.active.get(name) {
-            return Ok(active.contains(&value));
-        }
-        // A normal native build sets neither the Rust doctest flag nor the
-        // docs.rs convention. Frontend clients may activate them explicitly.
-        if self.expected.contains_key(name)
-            || self.allow_unknown
-            || (value.is_none() && matches!(name, "docsrs" | "doctest"))
-        {
-            return Ok(false);
-        }
-        Err(format!("unsupported cfg predicate '{name}'"))
+        Ok(self
+            .active
+            .get(name)
+            .is_some_and(|active| active.contains(&value)))
     }
 }
 

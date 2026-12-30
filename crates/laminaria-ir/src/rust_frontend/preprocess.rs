@@ -70,10 +70,12 @@ impl RustConfiguration {
 }
 
 pub(super) type Exports = BTreeMap<String, Definition>;
+type MacroBinding = (Definition, syn::Ident);
 
 #[derive(Clone, Default)]
 pub(super) struct Scope {
-    local: BTreeMap<String, (Definition, syn::Ident)>,
+    local: BTreeMap<String, MacroBinding>,
+    declarations_for_parent: Option<BTreeMap<String, MacroBinding>>,
 }
 
 pub(super) struct Preprocessor<'a> {
@@ -229,6 +231,27 @@ impl<'a> Preprocessor<'a> {
         self.scope = scope;
     }
 
+    pub fn enter_module(&mut self, macro_use: bool) -> Scope {
+        let parent = self.save_scope();
+        self.scope.declarations_for_parent = macro_use.then(BTreeMap::new);
+        parent
+    }
+
+    pub fn leave_module(&mut self, parent: Scope) {
+        let declarations = self.scope.declarations_for_parent.take();
+        self.restore_scope(parent);
+        for (name, binding) in declarations.into_iter().flatten() {
+            self.bind_declaration(name, binding);
+        }
+    }
+
+    fn bind_declaration(&mut self, name: String, binding: MacroBinding) {
+        if let Some(declarations) = &mut self.scope.declarations_for_parent {
+            declarations.insert(name.clone(), binding.clone());
+        }
+        self.scope.local.insert(name, binding);
+    }
+
     fn declare(&mut self, item: &syn::ItemMacro) -> syn::Result<()> {
         let name = item.ident.as_ref().unwrap().to_string();
         let mut definition = syn::parse2::<Definition>(item.mac.tokens.clone())?;
@@ -270,9 +293,7 @@ impl<'a> Preprocessor<'a> {
                 format!("duplicate exported macro '{name}'"),
             ));
         }
-        self.scope
-            .local
-            .insert(name, (definition, syn::Ident::new("crate", item.span())));
+        self.bind_declaration(name, (definition, syn::Ident::new("crate", item.span())));
         Ok(())
     }
 
@@ -565,6 +586,7 @@ impl<'a> Preprocessor<'a> {
     fn argument_macro(&self, mac: &syn::Macro) -> bool {
         [
             "format",
+            "format_args",
             "println",
             "eprintln",
             "write",
@@ -849,6 +871,13 @@ impl VisitMut for Preprocessor<'_> {
     fn visit_impl_item_fn_mut(&mut self, function: &mut syn::ImplItemFn) {
         self.function_features(&mut function.attrs);
         visit_mut::visit_impl_item_fn_mut(self, function);
+    }
+
+    fn visit_trait_item_fn_mut(&mut self, function: &mut syn::TraitItemFn) {
+        if function.sig.unsafety.is_some() {
+            self.function_features(&mut function.attrs);
+        }
+        visit_mut::visit_trait_item_fn_mut(self, function);
     }
 
     fn visit_expr_mut(&mut self, expr: &mut SynExpr) {
@@ -1193,6 +1222,14 @@ pub(super) fn accepted_metadata(attr: &syn::Attribute) -> bool {
         return matches!(attr.style, syn::AttrStyle::Inner(_))
             && matches!(attr.meta, syn::Meta::Path(_));
     }
+    if let Some(accepted) = symbol_metadata(&attr.meta) {
+        return accepted;
+    }
+    if attr.path().is_ident("unsafe") {
+        return attr
+            .parse_args::<syn::Meta>()
+            .is_ok_and(|meta| symbol_metadata(&meta) == Some(true));
+    }
     attr.path().get_ident().is_some_and(|name| {
         matches!(
             name.to_string().as_str(),
@@ -1206,8 +1243,23 @@ pub(super) fn accepted_metadata(attr: &syn::Attribute) -> bool {
                 | "non_exhaustive"
                 | "cold"
                 | "track_caller"
+                | "automatically_derived"
+                | "macro_use"
+                | "deprecated"
                 | "repr"
                 | "doc"
         )
     })
+}
+
+fn symbol_metadata(meta: &syn::Meta) -> Option<bool> {
+    if meta.path().is_ident("no_mangle") {
+        Some(matches!(meta, syn::Meta::Path(_)))
+    } else if meta.path().is_ident("export_name") {
+        Some(
+            matches!(meta, syn::Meta::NameValue(value) if matches!(&value.value, SynExpr::Lit(lit) if matches!(lit.lit, Lit::Str(_)))),
+        )
+    } else {
+        None
+    }
 }

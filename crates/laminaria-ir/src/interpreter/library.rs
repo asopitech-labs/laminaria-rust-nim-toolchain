@@ -1,11 +1,12 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell as StateCell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
 use super::collections::{equal_value, release};
 use super::*;
 use crate::types::{
-    LibraryOp, SharedKind, TableKind, TableOp, TypeLayouts, TABLE_HASH_FACTOR, TABLE_HASH_SEED,
+    CellOp, LibraryOp, SharedKind, TableKind, TableOp, TypeLayouts, TABLE_HASH_FACTOR,
+    TABLE_HASH_SEED,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,8 +150,8 @@ pub struct SharedValue {
 
 #[derive(Debug)]
 struct SharedState {
-    owners: Cell<usize>,
-    lock: Cell<isize>,
+    owners: StateCell<usize>,
+    lock: StateCell<isize>,
 }
 
 impl PartialEq for SharedValue {
@@ -166,8 +167,8 @@ impl SharedValue {
         Self {
             payload: Reference::root(slot(value)),
             state: Rc::new(SharedState {
-                owners: Cell::new(1),
-                lock: Cell::new(0),
+                owners: StateCell::new(1),
+                lock: StateCell::new(0),
             }),
         }
     }
@@ -185,7 +186,7 @@ impl SharedValue {
 
     fn lock(&self, guard: SharedKind) -> Result<(), EvalError> {
         let state = self.state.lock.get();
-        let next = if guard == SharedKind::ReadGuard && state >= 0 {
+        let next = if guard.is_read_guard() && state >= 0 {
             state.checked_add(1)
         } else if state == 0 {
             Some(-1)
@@ -202,7 +203,7 @@ impl SharedValue {
 
     pub(super) fn release(&self, kind: SharedKind) -> Result<(), EvalError> {
         if kind.lock_owner().is_some() {
-            if kind == SharedKind::ReadGuard {
+            if kind.is_read_guard() {
                 self.state.lock.set(self.state.lock.get() - 1);
             } else {
                 self.state.lock.set(0);
@@ -219,6 +220,43 @@ impl SharedValue {
             release(&take(&self.payload)?)?;
         }
         Ok(())
+    }
+
+    fn cell(operation: &CellOp, args: &[Value]) -> Result<Value, EvalError> {
+        if let (CellOp::IntoInner, [Value::Shared(_, owner)]) = (operation, args) {
+            if owner.state.owners.get() != 1 {
+                return Err(EvalError::Trap);
+            }
+            owner.state.owners.set(0);
+            return take(&owner.payload);
+        }
+        let [Value::Ref(reference), rest @ ..] = args else {
+            return Err(EvalError::InvalidValue("expected borrowed cell"));
+        };
+        let Value::Shared(_, owner) = reference.read()? else {
+            return Err(EvalError::InvalidValue("expected cell storage"));
+        };
+        match (operation, rest) {
+            (CellOp::Get, []) => owner.payload.read(),
+            (CellOp::Replace { return_old }, [value]) => {
+                let old = replace(&owner.payload, value.clone())?;
+                if *return_old {
+                    Ok(old)
+                } else {
+                    release(&old)?;
+                    Ok(Value::Unit)
+                }
+            }
+            (CellOp::Borrow { mutable }, []) => {
+                let guard = CellOp::borrow_kind(*mutable);
+                owner.lock(guard).map_err(|_| EvalError::Trap)?;
+                Ok(Value::Shared(guard, owner))
+            }
+            (CellOp::AsPtr(inner), []) => Ok(Value::RawPtr(
+                super::pointers::RawPointer::from_reference(owner.payload, inner, true),
+            )),
+            _ => Err(EvalError::InvalidValue("invalid cell operation")),
+        }
     }
 }
 
@@ -374,6 +412,7 @@ impl EvalState<'_> {
                 table.apply(*op, args, layouts)?
             }
             (SharedNew(kind), [value]) => Value::Shared(*kind, SharedValue::new(value.clone())),
+            (Cell(operation), args) => SharedValue::cell(operation, args)?,
             (Lock(guard, inner), [Value::Ref(reference)]) => {
                 let Value::Shared(_, owner) = reference.read()? else {
                     return Err(EvalError::InvalidValue("expected lock owner"));

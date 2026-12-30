@@ -121,10 +121,37 @@ pub(super) fn operation(op: IoOp, values: &[Value]) -> Result<Value, EvalError> 
     let value = &values[0];
     Ok(match op {
         PathView => Value::Path(view(value.clone())?),
-        PathOwned => match value {
-            Value::String(storage) | Value::PathBuf(storage) => Value::PathBuf(storage.clone()),
-            _ => Value::PathBuf(sequence(bytes(value)?)),
-        },
+        PathOwned | OsOwned => {
+            let storage = match value {
+                Value::String(storage) | Value::PathBuf(storage) | Value::OsString(storage) => {
+                    storage.clone()
+                }
+                _ => sequence(bytes(value)?),
+            };
+            if op == PathOwned {
+                Value::PathBuf(storage)
+            } else {
+                Value::OsString(storage)
+            }
+        }
+        OsView => Value::OsStr(view(value.clone())?),
+        OsBytes => Value::Slice(view(value.clone())?),
+        OsLossy => Value::String(sequence(
+            String::from_utf8_lossy(&bytes(value)?)
+                .into_owned()
+                .into_bytes(),
+        )),
+        OsIntoString => {
+            let Value::OsString(storage) = value else {
+                return Err(EvalError::InvalidValue("expected owned OsString"));
+            };
+            let ty = ValueType::Result(Box::new(ValueType::String), Box::new(ValueType::OsString));
+            if std::str::from_utf8(&bytes(value)?).is_ok() {
+                Value::Prelude(ty, 0, vec![Value::String(storage.clone())])
+            } else {
+                Value::Prelude(ty, 1, vec![value.clone()])
+            }
+        }
         PathJoin => {
             let mut base = native_path(value)?;
             base.push(native_path(&values[1])?);
@@ -146,7 +173,7 @@ pub(super) fn operation(op: IoOp, values: &[Value]) -> Result<Value, EvalError> 
             let ty = IoOp::env_result(os);
             match found {
                 Some(value) if os => {
-                    Value::Prelude(ty, 0, vec![Value::PathBuf(sequence(native_bytes(value)))])
+                    Value::Prelude(ty, 0, vec![Value::OsString(sequence(native_bytes(value)))])
                 }
                 Some(value) => match value.into_string() {
                     Ok(text) => {
@@ -291,7 +318,7 @@ pub(super) fn format(fragments: &[String], args: &[Value]) -> Result<Value, Eval
         match read {
             Value::Bool(value) => out.push_str(if value { "true" } else { "false" }),
             Value::Char(value) => out.push(value),
-            Value::Str(_) | Value::String(_) => out.push_str(&utf8(&read)?),
+            Value::Str(_) | Value::String(_) | Value::FormatArgs(_) => out.push_str(&utf8(&read)?),
             _ => {
                 let (width, integer) = read.integer()?;
                 if width.signed() {

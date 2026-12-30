@@ -23,11 +23,12 @@ pub(super) fn type_shape<T>(
 ) -> Result<Option<T>> {
     if let Type::Reference(reference) = ty {
         if let Type::Path(path) = reference.elem.as_ref() {
-            if path.qself.is_none()
-                && reference.mutability.is_none()
-                && scoped(&path.path, names).as_deref() == Some("$lib::path::Path")
-            {
-                return Ok(Some(concrete(ValueType::Path)));
+            if path.qself.is_none() && reference.mutability.is_none() {
+                match scoped(&path.path, names).as_deref() {
+                    Some("$lib::path::Path") => return Ok(Some(concrete(ValueType::Path))),
+                    Some("$lib::ffi::OsStr") => return Ok(Some(concrete(ValueType::OsStr))),
+                    _ => (),
+                }
             }
         }
     }
@@ -44,17 +45,23 @@ pub(super) fn type_shape<T>(
     );
     let name = scoped(&base, names);
     let ty = match name.as_deref() {
-        Some("$lib::fmt::Formatter") => {
+        Some("$lib::fmt::Formatter" | "$lib::fmt::Arguments") => {
             if !matches!(&arguments, syn::PathArguments::None)
                 && !matches!(&arguments, syn::PathArguments::AngleBracketed(args)
                     if args.args.len() == 1 && matches!(args.args.first(), Some(syn::GenericArgument::Lifetime(_))))
             {
                 return Err(vec![unsupported_shape(
-                    "expected a Formatter lifetime",
+                    "expected a formatting lifetime",
                     ty.span(),
                 )]);
             }
-            return Ok(Some(concrete(ValueType::String)));
+            return Ok(Some(concrete(
+                if name.as_deref() == Some("$lib::fmt::Arguments") {
+                    ValueType::FormatArgs
+                } else {
+                    ValueType::String
+                },
+            )));
         }
         Some("$lib::fmt::Error") => ValueType::Unit,
         Some("$lib::fmt::Result") if arguments.is_empty() => {
@@ -63,7 +70,8 @@ pub(super) fn type_shape<T>(
                 Box::new(ValueType::Unit),
             ))));
         }
-        Some("$lib::path::PathBuf" | "$lib::ffi::OsString") => ValueType::PathBuf,
+        Some("$lib::path::PathBuf") => ValueType::PathBuf,
+        Some("$lib::ffi::OsString") => ValueType::OsString,
         Some("$lib::fs::File") => ValueType::File,
         Some("$lib::io::Error" | "$lib::env::VarError") => ValueType::IoError,
         Some("$lib::io::ErrorKind") => ValueType::IoErrorKind,
@@ -112,14 +120,35 @@ pub(super) fn call(path: &syn::Path, args: &Args, ctx: &mut Ctx) -> Result<Optio
     let member = owner.segments.pop().unwrap().into_value();
     owner.segments.pop_punct();
     let name = member.ident.to_string();
-    if scoped(path, ctx.names).as_deref() == Some("$lib::fmt::Write::write_str") {
-        generics::check_arity("write_str", args.len(), 2, span)?;
-        let destination = lower_expr(&args[0], ctx, None)?;
-        let text = lower_expr(&args[1], ctx, Some(&ValueType::Str))?;
-        let ty = ctx.type_of(&destination, span)?;
-        return write_text(destination, &ty, text, ctx, span).map(Some);
+    let resolved = scoped(path, ctx.names);
+    match resolved.as_deref() {
+        Some(
+            "$lib::fmt::Write::write_str"
+            | "$lib::fmt::Write::write_fmt"
+            | "$lib::io::Write::write_fmt",
+        ) => {
+            generics::check_arity(&name, args.len(), 2, span)?;
+            let destination = lower_expr(&args[0], ctx, None)?;
+            let text = write_argument(&args[1], &name, ctx, span)?;
+            let ty = ctx.type_of(&destination, span)?;
+            if name == "write_fmt"
+                && (resolved.as_deref() == Some("$lib::io::Write::write_fmt")) != byte_writer(&ty)
+            {
+                return Err(vec![unsupported_shape(
+                    "write_fmt receiver has the wrong Write trait",
+                    span,
+                )]);
+            }
+            return write_text(destination, &ty, text, ctx, span).map(Some);
+        }
+        Some("$lib::fmt::format") => {
+            generics::check_arity(&name, args.len(), 1, span)?;
+            let value = lower_expr(&args[0], ctx, Some(&ValueType::FormatArgs))?;
+            return format_args_into_string(value, ctx, span).map(Some);
+        }
+        _ => (),
     }
-    let operation = match scoped(path, ctx.names).as_deref() {
+    let operation = match resolved.as_deref() {
         Some("$lib::process::exit") => IoOp::Exit,
         Some("$lib::env::var") => IoOp::EnvVar { os: false },
         Some("$lib::env::var_os") => IoOp::EnvVar { os: true },
@@ -133,6 +162,13 @@ pub(super) fn call(path: &syn::Path, args: &Args, ctx: &mut Ctx) -> Result<Optio
             match (scoped(&owner, ctx.names).as_deref(), name.as_str()) {
                 (Some("$lib::path::Path"), "new") => IoOp::PathView,
                 (Some("$lib::path::PathBuf"), "from") => IoOp::PathOwned,
+                (Some("$lib::ffi::OsStr"), "new") => IoOp::OsView,
+                (Some("$lib::ffi::OsString"), "from") => IoOp::OsOwned,
+                (Some("$lib::ffi::OsString"), "new") if member.arguments.is_empty() => {
+                    generics::check_arity(&name, args.len(), 0, span)?;
+                    let empty = lower_expr(&syn::parse_quote_spanned!(span=> ""), ctx, None)?;
+                    return emit(IoOp::OsOwned, vec![empty], ctx, span);
+                }
                 (Some("$lib::fs::File"), "create") => IoOp::FileOpen { create: true },
                 (Some("$lib::fs::File"), "open") => IoOp::FileOpen { create: false },
                 (Some("$lib::io::Error"), "from_raw_os_error") => IoOp::ErrorFromCode,
@@ -169,14 +205,46 @@ pub(super) fn method(
     ctx: &mut Ctx,
 ) -> Result<Option<Expr>> {
     let name = call.method.to_string();
-    if name == "write_str" && *ty.referent() == ValueType::String {
+    let span = call.span();
+    if (name == "write_str" && *ty.referent() == ValueType::String)
+        || (name == "write_fmt"
+            && (*ty.referent() == ValueType::String
+                || byte_writer(ty)
+                || ty.referent().named().is_some_and(|owner| {
+                    !ctx.names.methods.contains(&format!("{owner}::write_fmt"))
+                        && ctx
+                            .types
+                            .signatures
+                            .contains_key(&format!("{owner}::__laminaria_write_str"))
+                })))
+    {
         generics::check_arity(&name, call.args.len(), 1, call.span())?;
-        let text = lower_expr(&call.args[0], ctx, Some(&ValueType::Str))?;
-        return write_text(receiver.clone(), ty, text, ctx, call.span()).map(Some);
+        let text = write_argument(&call.args[0], &name, ctx, span)?;
+        return write_text(receiver.clone(), ty, text, ctx, span).map(Some);
+    }
+    if name == "to_string" && *ty.referent() == ValueType::FormatArgs {
+        generics::check_arity(&name, call.args.len(), 0, span)?;
+        let value = derives::render(receiver.clone(), false, ctx, span)?;
+        return collections::op(
+            CollectionOp::Library(LibraryOp::Format(vec![String::new(), String::new()])),
+            vec![value],
+            ctx,
+            span,
+        )
+        .map(Some);
     }
     let (operation, args) = match (ty.referent(), name.as_str()) {
         (ValueType::Path | ValueType::PathBuf, "join") => (IoOp::PathJoin, 1),
-        (ValueType::Path | ValueType::PathBuf, "to_str") => (IoOp::PathToStr, 0),
+        (
+            ValueType::Path | ValueType::PathBuf | ValueType::OsStr | ValueType::OsString,
+            "to_str",
+        ) => (IoOp::PathToStr, 0),
+        (ValueType::Path | ValueType::PathBuf | ValueType::OsString, "as_os_str") => {
+            (IoOp::OsView, 0)
+        }
+        (ValueType::OsStr | ValueType::OsString, "as_encoded_bytes") => (IoOp::OsBytes, 0),
+        (ValueType::OsStr | ValueType::OsString, "to_string_lossy") => (IoOp::OsLossy, 0),
+        (ValueType::OsString, "into_string") => (IoOp::OsIntoString, 0),
         (ValueType::PathBuf, "as_path") => (IoOp::PathView, 0),
         (ValueType::File, "read_to_end") => (IoOp::FileRead, 1),
         (ValueType::File, "write_all") => (IoOp::FileWrite, 1),
@@ -184,7 +252,6 @@ pub(super) fn method(
         (ValueType::IoError, "kind") => (IoOp::ErrorKind, 0),
         _ => return Ok(None),
     };
-    let span = call.span();
     if call.turbofish.is_some() {
         return Err(vec![unsupported(
             "explicit type arguments for an I/O method",
@@ -205,7 +272,7 @@ pub(super) fn method(
 }
 
 pub(super) fn format(mac: &syn::Macro, ctx: &mut Ctx) -> Result<Expr> {
-    let print = !mac.path.is_ident("format");
+    let print = mac.path.is_ident("println") || mac.path.is_ident("eprintln");
     let formatted = format_text(mac, print, ctx)?;
     if print {
         emit(
@@ -217,6 +284,13 @@ pub(super) fn format(mac: &syn::Macro, ctx: &mut Ctx) -> Result<Expr> {
             mac.span(),
         )
         .map(Option::unwrap)
+    } else if mac.path.is_ident("format_args") {
+        collections::op(
+            CollectionOp::Library(LibraryOp::MakeFormatArgs),
+            vec![formatted],
+            ctx,
+            mac.span(),
+        )
     } else {
         Ok(formatted)
     }
@@ -235,6 +309,22 @@ fn format_text(mac: &syn::Macro, newline: bool, ctx: &mut Ctx) -> Result<Expr> {
 }
 
 fn format_arguments(args: &[SynExpr], newline: bool, ctx: &mut Ctx, span: Span) -> Result<Expr> {
+    if let [arg] = args {
+        if matches!(unparenthesized(arg), SynExpr::Macro(mac) if mac.mac.path.is_ident("format_args"))
+        {
+            let value = lower_expr(arg, ctx, Some(&ValueType::FormatArgs))?;
+            return if newline {
+                collections::op(
+                    CollectionOp::Library(LibraryOp::Format(vec![String::new(), "\n".into()])),
+                    vec![value],
+                    ctx,
+                    span,
+                )
+            } else {
+                format_args_into_string(value, ctx, span)
+            };
+        }
+    }
     if args.is_empty() && newline {
         return collections::op(
             CollectionOp::Library(LibraryOp::Format(vec!["\n".into()])),
@@ -440,6 +530,10 @@ fn write_text(
     ctx: &mut Ctx,
     span: Span,
 ) -> Result<Expr> {
+    if *ty.referent() == ValueType::File {
+        let destination = collections::borrow(destination, true, ctx, span)?;
+        return emit(IoOp::FileWrite, vec![destination, text], ctx, span).map(Option::unwrap);
+    }
     if matches!(ty.referent(), ValueType::String)
         || matches!(ty.referent(), ValueType::Vec(inner) if **inner == ValueType::U8)
     {
@@ -452,6 +546,29 @@ fn write_text(
         );
     }
     custom_write(destination, ty, text, ctx, span)
+}
+
+fn write_argument(arg: &SynExpr, method: &str, ctx: &mut Ctx, span: Span) -> Result<Expr> {
+    if method == "write_fmt" {
+        let value = lower_expr(arg, ctx, Some(&ValueType::FormatArgs))?;
+        format_args_into_string(value, ctx, span)
+    } else {
+        lower_expr(arg, ctx, Some(&ValueType::Str))
+    }
+}
+
+fn byte_writer(ty: &ValueType) -> bool {
+    matches!(ty.referent(), ValueType::File)
+        || matches!(ty.referent(), ValueType::Vec(inner) if **inner == ValueType::U8)
+}
+
+fn format_args_into_string(value: Expr, ctx: &mut Ctx, span: Span) -> Result<Expr> {
+    collections::op(
+        CollectionOp::Library(LibraryOp::FormatArgsIntoString),
+        vec![value],
+        ctx,
+        span,
+    )
 }
 
 fn custom_write(

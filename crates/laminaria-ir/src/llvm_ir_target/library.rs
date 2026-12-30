@@ -1,6 +1,8 @@
 use super::collections::{byte_pointer, usize_operand};
 use super::*;
-use crate::types::{LibraryOp, SharedKind, TableKind, TableOp, TABLE_HASH_FACTOR, TABLE_HASH_SEED};
+use crate::types::{
+    CellOp, LibraryOp, SharedKind, TableKind, TableOp, TABLE_HASH_FACTOR, TABLE_HASH_SEED,
+};
 
 pub(super) fn shared_header(inner: &ValueType) -> ValueType {
     ValueType::Tuple(vec![ValueType::Usize, ValueType::Isize, inner.clone()])
@@ -42,6 +44,8 @@ impl Function<'_> {
             }
             FormatHex(spec) => self.format_hex(*spec, values[0].clone()),
             Format(fragments) => self.format_text(fragments, &values),
+            MakeFormatArgs => Operand::new(ValueType::FormatArgs, &values[0].value),
+            FormatArgsIntoString => Operand::new(ValueType::String, &values[0].value),
             DynUpcast {
                 kind,
                 trait_id,
@@ -55,6 +59,7 @@ impl Function<'_> {
             Table(op) => self.table(*op, &values),
             SharedNew(kind) => self.new_shared(*kind, values[0].clone()),
             Lock(guard, inner) => self.lock_shared(*guard, inner, values[0].clone()),
+            Cell(operation) => self.cell(operation, &values),
             EnumTag => {
                 let value = self.load(values[0].clone());
                 self.extract(&value, 0, ValueType::I32)
@@ -484,6 +489,70 @@ impl Function<'_> {
         self.variant(result, 0, &[Operand::new(ty, owner.value)])
     }
 
+    fn cell(&mut self, operation: &CellOp, args: &[Operand]) -> Operand {
+        let owner = if *operation == CellOp::IntoInner {
+            args[0].clone()
+        } else {
+            self.load(args[0].clone())
+        };
+        self.nonnull(&owner);
+        let header = Self::shared_pointer(&owner);
+        let payload = self.tuple_pointer(header.clone(), 2);
+        match operation {
+            CellOp::Get => self.load(payload),
+            CellOp::Replace { return_old } => {
+                let old = self.load(payload.clone());
+                self.store(&payload, &args[1]);
+                if *return_old {
+                    old
+                } else {
+                    self.drop_value(old);
+                    Operand::unit()
+                }
+            }
+            CellOp::AsPtr(pointee) => Operand::new(
+                ValueType::RawPtr(Box::new(pointee.clone()), true),
+                payload.value,
+            ),
+            CellOp::Borrow { mutable } => {
+                let lock = self.tuple_pointer(header, 1);
+                let state = self.load(lock.clone());
+                let (invalid, next) = if *mutable {
+                    let busy = self.cmp("ne", &state, &Operand::new(ValueType::Isize, "0"));
+                    (busy, Operand::new(ValueType::Isize, "-1"))
+                } else {
+                    let invalid = self.cmp(
+                        "uge",
+                        &state,
+                        &Operand::new(ValueType::Isize, isize::MAX.to_string()),
+                    );
+                    let next =
+                        self.instruction(ValueType::Isize, format!("add {}, 1", state.typed()));
+                    (invalid, next)
+                };
+                self.guard(invalid);
+                self.store(&lock, &next);
+                self.retain_shared(&owner);
+                Operand::new(
+                    ValueType::Shared(
+                        CellOp::borrow_kind(*mutable),
+                        Box::new(payload.ty.referent().clone()),
+                    ),
+                    owner.value,
+                )
+            }
+            CellOp::IntoInner => {
+                let count = self.tuple_pointer(header.clone(), 0);
+                let count = self.load(count);
+                let aliased = self.cmp("ne", &count, &usize_operand(1));
+                self.guard(aliased);
+                let value = self.load(payload);
+                self.free(header);
+                value
+            }
+        }
+    }
+
     pub(super) fn drop_shared(&mut self, owner: Operand, kind: SharedKind) {
         let id = self.fresh();
         let active = format!("shared_active{id}");
@@ -495,7 +564,7 @@ impl Function<'_> {
         let header = Self::shared_pointer(&owner);
         if kind.lock_owner().is_some() {
             let lock = self.tuple_pointer(header.clone(), 1);
-            if kind == SharedKind::ReadGuard {
+            if kind.is_read_guard() {
                 self.instruction(
                     ValueType::Isize,
                     format!("atomicrmw sub {}, i64 1 release", lock.typed()),

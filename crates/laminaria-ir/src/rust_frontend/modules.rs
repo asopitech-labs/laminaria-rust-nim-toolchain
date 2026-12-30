@@ -47,6 +47,7 @@ struct Binding {
 
 const LIBRARY_MODULES: &[(&str, &[&str])] = &[
     ("collections", &["BTreeMap", "HashMap", "HashSet"]),
+    ("cell", &["Cell", "UnsafeCell", "RefCell", "Ref", "RefMut"]),
     (
         "sync",
         &[
@@ -76,9 +77,18 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
     ("default::Default", &["default"]),
     (
         "fmt",
-        &["Debug", "Display", "Formatter", "Result", "Error", "Write"],
+        &[
+            "Arguments",
+            "Debug",
+            "Display",
+            "Formatter",
+            "Result",
+            "Error",
+            "Write",
+            "format",
+        ],
     ),
-    ("fmt::Write", &["write_str"]),
+    ("fmt::Write", &["write_str", "write_fmt"]),
     (
         "serde",
         &["Serialize", "Deserialize", "to_vec", "from_slice"],
@@ -95,6 +105,7 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
         "ffi",
         &[
             "OsString",
+            "OsStr",
             "c_void",
             "c_char",
             "c_schar",
@@ -116,6 +127,7 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
     ("process", &["exit"]),
     ("fs", &["File", "read", "write", "remove_file"]),
     ("io", &["Error", "ErrorKind", "Result", "Read", "Write"]),
+    ("io::Write", &["write_all", "write_fmt"]),
     ("hash", &["Hash"]),
     ("marker", &["Copy"]),
     ("clone", &["Clone"]),
@@ -487,7 +499,11 @@ impl ModuleReader {
                 self.scopes.modules.insert(module.clone());
                 let child_directory =
                     module_directory.join(child.strip_prefix("r#").unwrap_or(&child));
-                let scope = preprocess.save_scope();
+                let macro_use = item
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("macro_use"));
+                let scope = preprocess.enter_module(macro_use);
                 let from_include = origin != path;
                 if from_include && !self.ancestors.insert(origin.clone()) {
                     return Err(module_error(
@@ -552,7 +568,7 @@ impl ModuleReader {
                 if from_include {
                     self.ancestors.remove(&origin);
                 }
-                preprocess.restore_scope(scope);
+                preprocess.leave_module(scope);
                 preprocess.set_source_path(path);
             }
         }

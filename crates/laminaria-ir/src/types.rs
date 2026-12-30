@@ -236,6 +236,9 @@ pub enum ValueType {
     File,
     IoError,
     IoErrorKind,
+    OsStr,
+    OsString,
+    FormatArgs,
 }
 
 // Linux errno values used by the libc backend. Unknown codes retain their
@@ -327,13 +330,18 @@ pub enum SharedKind {
     MutexGuard,
     ReadGuard,
     WriteGuard,
+    Cell,
+    UnsafeCell,
+    RefCell,
+    CellRef,
+    CellRefMut,
 }
 
 impl SharedKind {
     pub(crate) fn deref_mutability(self) -> Option<bool> {
         match self {
-            Self::Arc | Self::ReadGuard => Some(false),
-            Self::MutexGuard | Self::WriteGuard => Some(true),
+            Self::Arc | Self::ReadGuard | Self::CellRef => Some(false),
+            Self::MutexGuard | Self::WriteGuard | Self::CellRefMut => Some(true),
             _ => None,
         }
     }
@@ -342,8 +350,17 @@ impl SharedKind {
         match self {
             Self::MutexGuard => Some(Self::Mutex),
             Self::ReadGuard | Self::WriteGuard => Some(Self::RwLock),
+            Self::CellRef | Self::CellRefMut => Some(Self::RefCell),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_read_guard(self) -> bool {
+        matches!(self, Self::ReadGuard | Self::CellRef)
+    }
+
+    pub(crate) fn is_cell(self) -> bool {
+        matches!(self, Self::Cell | Self::UnsafeCell | Self::RefCell)
     }
 }
 
@@ -623,8 +640,8 @@ impl TypeLayouts {
             ValueType::Dyn(DynKind::Arc, _) => capability == Clone,
             ValueType::Dyn(..) => false,
             ValueType::Table(..) => false,
-            ValueType::Path => matches!(capability, Copy | Clone),
-            ValueType::PathBuf => capability == Clone,
+            ValueType::Path | ValueType::OsStr => matches!(capability, Copy | Clone),
+            ValueType::PathBuf | ValueType::OsString => capability == Clone,
             ValueType::File | ValueType::IoError => false,
             ValueType::Struct(name) | ValueType::Enum(name) => {
                 if !self
@@ -707,6 +724,8 @@ impl TypeLayouts {
             | ValueType::String
             | ValueType::Dyn(DynKind::Box | DynKind::Arc, _)
             | ValueType::PathBuf
+            | ValueType::OsString
+            | ValueType::FormatArgs
             | ValueType::File
             | ValueType::Shared(..)
             | ValueType::Table(..) => true,
@@ -1323,6 +1342,7 @@ pub enum LibraryOp {
     Table(TableOp),
     SharedNew(SharedKind),
     Lock(SharedKind, ValueType),
+    Cell(CellOp),
     Compare,
     PartialCompare,
     CompareTest(IntOp),
@@ -1351,9 +1371,30 @@ pub enum LibraryOp {
     },
     Io(IoOp),
     Format(Vec<String>),
+    MakeFormatArgs,
+    FormatArgsIntoString,
     Trap(ValueType),
     WriteText,
     FormatHex(HexFormat),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CellOp {
+    Get,
+    Replace { return_old: bool },
+    AsPtr(ValueType),
+    Borrow { mutable: bool },
+    IntoInner,
+}
+
+impl CellOp {
+    pub(crate) fn borrow_kind(mutable: bool) -> SharedKind {
+        if mutable {
+            SharedKind::CellRefMut
+        } else {
+            SharedKind::CellRef
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1382,6 +1423,11 @@ pub enum IoOp {
     EnvVar { os: bool },
     Print { stderr: bool },
     Exit,
+    OsView,
+    OsOwned,
+    OsBytes,
+    OsLossy,
+    OsIntoString,
 }
 
 impl IoOp {
@@ -1391,7 +1437,7 @@ impl IoOp {
 
     pub(crate) fn env_result(os: bool) -> ValueType {
         if os {
-            ValueType::option(ValueType::PathBuf)
+            ValueType::option(ValueType::OsString)
         } else {
             Self::result(ValueType::String)
         }
@@ -1414,8 +1460,17 @@ impl IoOp {
     pub(crate) fn path(ty: &ValueType) -> bool {
         matches!(
             ty.referent(),
-            ValueType::Path | ValueType::PathBuf | ValueType::Str | ValueType::String
+            ValueType::Path
+                | ValueType::PathBuf
+                | ValueType::Str
+                | ValueType::String
+                | ValueType::OsStr
+                | ValueType::OsString
         )
+    }
+
+    pub(crate) fn os(ty: &ValueType) -> bool {
+        matches!(ty.referent(), ValueType::OsStr | ValueType::OsString)
     }
 }
 
@@ -1453,6 +1508,9 @@ impl CollectionOp {
                         IoOp::PathView
                             | IoOp::PathToStr
                             | IoOp::PathJoin
+                            | IoOp::OsView
+                            | IoOp::OsBytes
+                            | IoOp::OsLossy
                             | IoOp::ErrorCode
                             | IoOp::ErrorKind
                     ))
