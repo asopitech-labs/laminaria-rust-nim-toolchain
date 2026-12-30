@@ -6426,3 +6426,247 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         fixture.assert_calls(0, 0);
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn llvm_ir_backend_step_25g_writers_cfg_and_never_relink() {
+    use laminaria_ir::interpreter::EvalError;
+    use std::os::unix::process::ExitStatusExt;
+
+    if run_with_native_tools_only("llvm_ir_backend_step_25g_writers_cfg_and_never_relink") {
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let output = fixture.root.join("formatted");
+    let manifest = fixture.root.join("Cargo.toml");
+    let dependency = r#"
+        use core::fmt;
+        pub struct Number(pub u8);
+        impl fmt::Display for Number {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                core::write!(f, "n={:02x}", self.0)
+            }
+        }
+
+        impl fmt::Debug for Number {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("debug")
+            }
+        }
+
+        #[inline(never)]
+        #[cfg(target_feature = "sse2")]
+        #[target_feature(enable = "sse2")]
+        pub unsafe fn number() -> Number {
+            Number(10)
+        }
+
+        #[cfg(target_feature = "avx2")]
+        mod unavailable;
+    "#;
+    let app = r#"
+        use std::fmt;
+
+        struct Buffer { text: String }
+        impl fmt::Write for Buffer {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.text.push_str(text);
+                Ok(())
+            }
+        }
+        fn touch(count: &mut i32) -> i32 {
+            *count += 1;
+            *count
+        }
+        fn tail() -> i32 { panic!("tail"); }
+        fn main() -> i32 {
+            let mut calls = 0;
+            debug_assert!(touch(&mut calls) != 0, "called");
+            debug_assert_eq!(touch(&mut calls), 1, "count {}", calls);
+            debug_assert_ne!(touch(&mut calls), 0);
+            assert!(cfg!(all(target_feature = "sse", target_feature = "sse2")), "target");
+            assert_eq!(cfg!(any(target_feature = "avx2", target_feature = "neon")), false);
+            assert_ne!(touch(&mut calls), touch(&mut calls), "called {}", tail());
+            assert_eq!(calls, 2);
+
+            let number = match cfg!(target_feature = "sse2") {
+                false => unreachable!(),
+                true => unsafe { sample::number() },
+            };
+            let hex = if calls == 2 { 0xabu8 } else { panic!("calls: {}", calls) };
+            let mut custom = Buffer { text: String::new() };
+            write!(&mut custom, "{number} / {number:?}").unwrap();
+            let mut text = String::from("head ");
+            writeln!(&mut text, "{} {hex:#06X} {2}{1}{2}", custom.text.as_str(), "a", "b").unwrap();
+            let mut bytes: Vec<u8> = vec![b'>'];
+            write!(&mut bytes, "{}", text).unwrap();
+            writeln!(&mut bytes).unwrap();
+            std::fs::write("OUTPUT_PATH", bytes.as_slice()).unwrap();
+            calls + 15
+        }
+    "#
+    .replace("OUTPUT_PATH", output.to_str().unwrap());
+
+    let units = [
+        ("sample", &[] as &[&str], dependency),
+        ("app", &["sample"], app.as_str()),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let mut handoff = fixture.handoff();
+    let mut build = || {
+        handoff.build_rust_workspace_with_source_roots(
+            &manifest,
+            "app",
+            &RustWorkspaceFeatures::default(),
+            &[],
+        )
+    };
+    let check = |built: &BuildResult, expected: &[u8]| {
+        let interpreted = evaluate_rust_workspace_fixture(&fixture, &units).unwrap();
+        let text = fs::read(&output).unwrap();
+        assert_eq!(text, expected);
+        fs::remove_file(&output).unwrap();
+        assert_eq!(exit_code(&built.executable), interpreted);
+        assert_eq!(interpreted, 17);
+        assert_eq!(fs::read(&output).unwrap(), text);
+        fs::remove_file(&output).unwrap();
+    };
+
+    let first = build().unwrap();
+    check(&first, b">head n=0a / debug 0x00AB bab\n\n");
+    fixture.assert_calls(2, 1);
+
+    write_workspace_file(
+        &fixture.root,
+        "sample/src/lib.rs",
+        &dependency.replace("Number(10)", "Number(11)"),
+    );
+    let changed = build().unwrap();
+    assert_eq!(changed.rebuilt, [("sample".into(), DirtyReason::BodyOnly)]);
+    assert!(changed.relinked);
+    check(&changed, b">head n=0b / debug 0x00AB bab\n\n");
+    fixture.assert_calls(1, 1);
+
+    for source in [
+        r#"fn main() -> i32 { assert_ne!(1, 1, "same {}", 1); 0 }"#,
+        r#"fn main() -> i32 { match 2 { 0 => 0, _ => unreachable!("unexpected {}", 2) } }"#,
+        "fn main() -> i32 { if true { todo!() } else { unimplemented!() } }",
+    ] {
+        write_workspace_file(&fixture.root, "app/src/main.rs", source);
+        let trapped = build().unwrap();
+        let native = Command::new(&trapped.executable).status().unwrap();
+        assert_eq!(native.signal(), Some(libc::SIGILL));
+        assert_eq!(
+            evaluate_rust_workspace_fixture(&fixture, &units),
+            Err(EvalError::Trap)
+        );
+        fixture.assert_calls(1, usize::from(trapped.relinked));
+    }
+
+    write_workspace_file(
+        &fixture.root,
+        "app/src/main.rs",
+        "fn main() { debug_assert_eq!(1); }",
+    );
+    let error = build().unwrap_err().to_string();
+    assert!(error.contains("missing an operand"), "{error}");
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_step_25g_debug_assertions_follow_target_cfg() {
+    use laminaria_ir::{
+        interpreter::EvalError,
+        llvm_ir_target::LoweredModule,
+        rust_frontend::{lower_rust_crates_configured, RustConfiguration, RustCrateSource},
+    };
+    use std::os::unix::process::ExitStatusExt;
+
+    if run_with_native_tools_only("llvm_ir_backend_step_25g_debug_assertions_follow_target_cfg") {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.install_tools();
+    let root = fixture.root.join("main.rs");
+    let executable = fixture.root.join("app");
+    let target = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+    let source = r#"
+        fn next(count: &mut i32) -> i32 {
+            *count += 1;
+            *count
+        }
+        fn main() -> i32 {
+            let mut count = 0;
+            debug_assert!(next(&mut count) == 1, "first {}", count);
+            debug_assert_eq!(next(&mut count), 2, "second {}", count);
+            debug_assert_ne!(next(&mut count), 3, "third {}", count);
+            assert_eq!(count, 0);
+            23
+        }
+    "#;
+    fs::write(&root, source).unwrap();
+
+    for enabled in [false, true] {
+        let mut configuration = RustConfiguration::for_target(&target);
+        if enabled {
+            configuration.custom_cfg.push("debug_assertions".into());
+        }
+        let lower = || {
+            lower_rust_crates_configured(
+                &[(
+                    RustCrateSource {
+                        name: "app",
+                        root: &root,
+                        dependencies: &[],
+                        entry_point: true,
+                    },
+                    configuration.clone(),
+                )],
+                &target,
+            )
+            .unwrap()
+        };
+        let ir = evaluate_lowered_workspace(lower());
+        let unit = lower().units.pop().unwrap().1;
+        let llvm = LoweredModule {
+            program: unit.program,
+            imports: unit.imports,
+            exports: ["main".into()].into(),
+        }
+        .emit_llvm_ir()
+        .unwrap();
+        fs::write(fixture.root.join("app.ll"), llvm).unwrap();
+        for (tool, args) in [
+            ("llvm-as", &["app.ll", "-o", "app.bc"][..]),
+            ("opt", &["-O2", "app.bc", "-o", "app.opt.bc"][..]),
+            (
+                "llc",
+                &[
+                    "-filetype=obj",
+                    "-relocation-model=pic",
+                    "app.opt.bc",
+                    "-o",
+                    "app.o",
+                ][..],
+            ),
+            ("clang", &["--ld-path=bin/ld.lld", "app.o", "-o", "app"][..]),
+        ] {
+            let status = Command::new(fixture.backend().llvm_bin.join(tool))
+                .current_dir(&fixture.root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{tool}: {status}");
+        }
+        let native = Command::new(&executable).status().unwrap();
+        if enabled {
+            assert_eq!(ir, Err(EvalError::Trap));
+            assert_eq!(native.signal(), Some(libc::SIGILL));
+        } else {
+            assert_eq!(ir, Ok(23));
+            assert_eq!(native.code(), Some(23));
+        }
+        fixture.assert_calls(1, 1);
+    }
+}

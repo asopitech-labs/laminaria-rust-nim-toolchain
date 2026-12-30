@@ -17,6 +17,30 @@ impl Function<'_> {
             Pointer(op) => self.raw_pointer(op, &values),
             ForeignCall(function) => self.foreign_call(function, &values),
             Io(operation) => self.filesystem(*operation, &values),
+            Trap(ty) => {
+                self.trap();
+                Operand::new(ty.clone(), "poison")
+            }
+            WriteText => {
+                let owner = values[0].clone();
+                let value = values[1].clone();
+                let text = if value.ty == ValueType::Str {
+                    value
+                } else {
+                    let data = self.extract(&value, 0, byte_pointer());
+                    let len = self.extract(&value, 1, ValueType::Usize);
+                    self.aggregate(ValueType::Str, &[data, len])
+                };
+                self.push(owner.clone(), text, true);
+                self.drop_value(values[1].clone());
+                let ty = if *owner.ty.referent() == ValueType::String {
+                    ValueType::Result(Box::new(ValueType::Unit), Box::new(ValueType::Unit))
+                } else {
+                    crate::types::IoOp::result(ValueType::Unit)
+                };
+                self.variant(ty, 0, &[Operand::unit()])
+            }
+            FormatHex(spec) => self.format_hex(*spec, values[0].clone()),
             Format(fragments) => self.format_text(fragments, &values),
             DynUpcast {
                 kind,

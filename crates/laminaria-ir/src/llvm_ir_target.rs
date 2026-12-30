@@ -786,6 +786,16 @@ impl Function<'_> {
         }
     }
 
+    fn trap(&mut self) {
+        *self.needs_trap = true;
+        let label = self.fresh();
+        writeln!(
+            self.output,
+            "  call void @llvm.trap()\n  unreachable\nafter_trap{label}:"
+        )
+        .unwrap();
+    }
+
     fn guard(&mut self, invalid: Operand) {
         *self.needs_trap = true;
         let label = self.fresh();

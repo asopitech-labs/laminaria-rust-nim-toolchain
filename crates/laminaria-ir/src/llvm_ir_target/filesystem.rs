@@ -676,29 +676,50 @@ impl Function<'_> {
         self.load(out)
     }
 
+    pub(super) fn format_hex(&mut self, spec: crate::types::HexFormat, value: Operand) -> Operand {
+        let value = self.read_scalar(value);
+        let digits = self.radix(value, Some(spec));
+        let out = self.empty_owner(ValueType::String);
+        self.push(out.clone(), digits, true);
+        self.load(out)
+    }
+
     fn decimal(&mut self, value: Operand) -> Operand {
+        self.radix(value, None)
+    }
+
+    fn radix(&mut self, value: Operand, hex: Option<crate::types::HexFormat>) -> Operand {
         let width = value.ty.integer().unwrap();
         let work = if width.bits() == 128 {
             ValueType::U128
         } else {
             ValueType::U64
         };
-        let sign = if width.signed() {
+        let sign = if width.signed() && hex.is_none() {
             let zero = Operand::new(value.ty.clone(), "0");
             self.cmp("slt", &value, &zero)
         } else {
             Operand::new(ValueType::Bool, "false")
         };
-        let integer = self.cast(value, work.clone());
+        let integer = if hex.is_some() && width.bits() < work.integer().unwrap().bits() {
+            self.instruction(
+                work.clone(),
+                format!("zext {} to {}", value.typed(), llvm_type(&work)),
+            )
+        } else {
+            self.cast(value, work.clone())
+        };
         let negative = self.instruction(
             work.clone(),
             format!("sub {} 0, {}", llvm_type(&work), integer.value),
         );
         let magnitude = self.select(&sign, &negative, &integer);
         let magnitude = self.slot(magnitude);
-        let digits = self.allocate(&ValueType::Array(Box::new(ValueType::U8), 40));
+        let capacity = hex.map_or(40, |spec| usize::from(spec.width).max(34));
+        let digits = self.allocate(&ValueType::Array(Box::new(ValueType::U8), capacity));
         let digits = self.pointer_cast(digits, byte_pointer());
-        let start = self.slot(usize_operand(40));
+        let start = self.slot(usize_operand(capacity));
+        let radix = if hex.is_some() { 16 } else { 10 };
         let id = self.fresh();
         let head = format!("decimal{id}");
         let sign_test = format!("decimal_sign_test{id}");
@@ -707,11 +728,20 @@ impl Function<'_> {
         self.jump(&head);
         self.label(&head);
         let current = self.load(magnitude.clone());
-        let digit = self.instruction(work.clone(), format!("urem {}, 10", current.typed()));
+        let digit = self.instruction(work.clone(), format!("urem {}, {radix}", current.typed()));
         let digit = self.cast(digit, ValueType::U8);
-        let digit = self.instruction(ValueType::U8, format!("add {}, 48", digit.typed()));
+        let decimal = self.instruction(ValueType::U8, format!("add {}, 48", digit.typed()));
+        let digit = if let Some(spec) = hex {
+            let offset = if spec.upper { 55 } else { 87 };
+            let letter =
+                self.instruction(ValueType::U8, format!("add {}, {offset}", digit.typed()));
+            let numeric = self.cmp("ult", &digit, &Operand::new(ValueType::U8, "10"));
+            self.select(&numeric, &decimal, &letter)
+        } else {
+            decimal
+        };
         self.prepend_byte(&digits, &start, &digit);
-        let quotient = self.instruction(work.clone(), format!("udiv {}, 10", current.typed()));
+        let quotient = self.instruction(work.clone(), format!("udiv {}, {radix}", current.typed()));
         self.store(&magnitude, &quotient);
         let more = self.cmp("ne", &quotient, &Operand::new(work, "0"));
         self.branch_if(&more, &head, &sign_test);
@@ -721,9 +751,41 @@ impl Function<'_> {
         self.prepend_byte(&digits, &start, &Operand::new(ValueType::U8, "45"));
         self.jump(&done);
         self.label(&done);
+        if let Some(spec) = hex {
+            let pad = |this: &mut Self, from| {
+                let id = this.fresh();
+                let head = format!("hex_pad{id}");
+                let body = format!("hex_padding{id}");
+                let done = format!("hex_done{id}");
+                this.jump(&head);
+                this.label(&head);
+                let offset = this.load(start.clone());
+                let needed = this.cmp("ugt", &offset, &usize_operand(from));
+                this.branch_if(&needed, &body, &done);
+                this.label(&body);
+                let byte = Operand::new(ValueType::U8, if spec.zero { "48" } else { "32" });
+                this.prepend_byte(&digits, &start, &byte);
+                this.jump(&head);
+                this.label(&done);
+            };
+            let from = capacity - usize::from(spec.width);
+            if spec.zero {
+                pad(self, from + usize::from(spec.prefix) * 2);
+            }
+            if spec.prefix {
+                self.prepend_byte(&digits, &start, &Operand::new(ValueType::U8, "120"));
+                self.prepend_byte(&digits, &start, &Operand::new(ValueType::U8, "48"));
+            }
+            if !spec.zero && spec.width != 0 {
+                pad(self, from);
+            }
+        }
         let offset = self.load(start);
         let data = self.pointer_offset(&digits, &offset);
-        let len = self.instruction(ValueType::Usize, format!("sub i64 40, {}", offset.value));
+        let len = self.instruction(
+            ValueType::Usize,
+            format!("sub i64 {capacity}, {}", offset.value),
+        );
         self.aggregate(ValueType::Str, &[data, len])
     }
 

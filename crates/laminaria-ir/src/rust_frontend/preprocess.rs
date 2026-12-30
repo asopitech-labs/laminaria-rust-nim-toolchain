@@ -46,6 +46,9 @@ impl RustConfiguration {
         if self.test {
             true_idents.insert("test".into());
         }
+        if self.custom_cfg.iter().any(|cfg| cfg == "debug_assertions") {
+            true_idents.insert("debug_assertions".into());
+        }
         CfgContext {
             true_idents,
             active_features: self.features.clone(),
@@ -485,20 +488,18 @@ impl<'a> Preprocessor<'a> {
                     result.extend(statements.into_iter().flatten());
                 }
                 SynStmt::Macro(mac)
-                    if [
-                        "format",
-                        "println",
-                        "eprintln",
-                        "include_str",
-                        "include_bytes",
-                        "env",
-                        "option_env",
-                        "concat",
-                        "cfg",
-                        "vec",
-                    ]
-                    .iter()
-                    .any(|name| self.builtin(&mac.mac, name)) =>
+                    if self.argument_macro(&mac.mac)
+                        || [
+                            "include_str",
+                            "include_bytes",
+                            "env",
+                            "option_env",
+                            "concat",
+                            "cfg",
+                            "vec",
+                        ]
+                        .iter()
+                        .any(|name| self.builtin(&mac.mac, name)) =>
                 {
                     let mut expr = SynExpr::Macro(syn::ExprMacro {
                         attrs: mac.attrs,
@@ -525,6 +526,70 @@ impl<'a> Preprocessor<'a> {
             }
         }
         result
+    }
+
+    fn function_features(&mut self, attrs: &mut Vec<syn::Attribute>) {
+        attrs.retain(|attr| {
+            if !attr.path().is_ident("target_feature") {
+                return true;
+            }
+            let mut enabled = false;
+            let parsed = attr.parse_nested_meta(|meta| {
+                if !meta.path.is_ident("enable") {
+                    return Err(meta.error("expected target_feature(enable = \"...\")"));
+                }
+                let features = meta.value()?.parse::<syn::LitStr>()?;
+                if features.value().split(',').any(|feature| {
+                    feature.is_empty()
+                        || !feature
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+                }) {
+                    return Err(meta.error("invalid target feature list"));
+                }
+                enabled = true;
+                Ok(())
+            });
+            if let Err(error) = parsed {
+                self.error(error);
+            } else if !enabled {
+                self.error(syn::Error::new(
+                    attr.span(),
+                    "missing target feature enable list",
+                ));
+            }
+            false
+        });
+    }
+
+    fn argument_macro(&self, mac: &syn::Macro) -> bool {
+        [
+            "format",
+            "println",
+            "eprintln",
+            "write",
+            "writeln",
+            "panic",
+            "unreachable",
+            "unimplemented",
+            "todo",
+            "assert",
+            "assert_eq",
+            "assert_ne",
+            "debug_assert",
+            "debug_assert_eq",
+            "debug_assert_ne",
+        ]
+        .iter()
+        .any(|name| {
+            self.builtin(mac, name)
+                || (mac.path.segments.len() == 2
+                    && matches!(
+                        mac.path.segments[0].ident.to_string().as_str(),
+                        "std" | "core"
+                    )
+                    && mac.path.segments[1].ident == *name)
+        })
     }
 
     fn builtin(&self, mac: &syn::Macro, name: &str) -> bool {
@@ -776,6 +841,16 @@ impl VisitMut for Preprocessor<'_> {
         self.restore_scope(scope);
     }
 
+    fn visit_item_fn_mut(&mut self, function: &mut ItemFn) {
+        self.function_features(&mut function.attrs);
+        visit_mut::visit_item_fn_mut(self, function);
+    }
+
+    fn visit_impl_item_fn_mut(&mut self, function: &mut syn::ImplItemFn) {
+        self.function_features(&mut function.attrs);
+        visit_mut::visit_impl_item_fn_mut(self, function);
+    }
+
     fn visit_expr_mut(&mut self, expr: &mut SynExpr) {
         if expr_attrs(expr).is_some_and(|attrs| !self.configured(attrs)) {
             self.error(syn::Error::new(
@@ -819,16 +894,25 @@ impl VisitMut for Preprocessor<'_> {
                 }
                 return;
             }
-            if ["format", "println", "eprintln"]
-                .iter()
-                .any(|name| self.builtin(&mac.mac, name))
-            {
+            if self.argument_macro(&mac.mac) {
                 match syn::punctuated::Punctuated::<SynExpr, syn::Token![,]>::parse_terminated
                     .parse2(mac.mac.tokens.clone())
                 {
                     Ok(mut args) => {
                         self.expressions(&mut args);
                         mac.mac.tokens = args.into_token_stream();
+                        mac.mac.path = mac.mac.path.segments.last().unwrap().ident.clone().into();
+                        // Carry the target's cfg into lowering without using the
+                        // profile that built the frontend itself.
+                        if !self.context.true_idents.contains("debug_assertions")
+                            && ["debug_assert", "debug_assert_eq", "debug_assert_ne"]
+                                .iter()
+                                .any(|name| mac.mac.path.is_ident(name))
+                        {
+                            let inner = expr.clone();
+                            *expr =
+                                syn::parse_quote_spanned!(inner.span()=> if false { (#inner); });
+                        }
                     }
                     Err(error) => self.error(error),
                 }

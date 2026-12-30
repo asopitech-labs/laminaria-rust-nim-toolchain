@@ -453,6 +453,7 @@ pub struct TypedEvalOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalError {
+    Trap,
     UnknownFunction(String),
     ArityMismatch {
         function: String,

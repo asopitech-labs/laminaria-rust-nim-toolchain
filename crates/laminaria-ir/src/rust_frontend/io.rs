@@ -1,7 +1,7 @@
 use syn::parse::Parser;
 
 use super::*;
-use crate::types::{IoOp, LibraryOp, IO_ERROR_KINDS};
+use crate::types::{HexFormat, IoOp, LibraryOp, IO_ERROR_KINDS};
 
 type Result<T> = std::result::Result<T, Vec<LoweringError>>;
 type Args = syn::punctuated::Punctuated<SynExpr, syn::Token![,]>;
@@ -44,6 +44,25 @@ pub(super) fn type_shape<T>(
     );
     let name = scoped(&base, names);
     let ty = match name.as_deref() {
+        Some("$lib::fmt::Formatter") => {
+            if !matches!(&arguments, syn::PathArguments::None)
+                && !matches!(&arguments, syn::PathArguments::AngleBracketed(args)
+                    if args.args.len() == 1 && matches!(args.args.first(), Some(syn::GenericArgument::Lifetime(_))))
+            {
+                return Err(vec![unsupported_shape(
+                    "expected a Formatter lifetime",
+                    ty.span(),
+                )]);
+            }
+            return Ok(Some(concrete(ValueType::String)));
+        }
+        Some("$lib::fmt::Error") => ValueType::Unit,
+        Some("$lib::fmt::Result") if arguments.is_empty() => {
+            return Ok(Some(concrete(ValueType::Result(
+                Box::new(ValueType::Unit),
+                Box::new(ValueType::Unit),
+            ))));
+        }
         Some("$lib::path::PathBuf" | "$lib::ffi::OsString") => ValueType::PathBuf,
         Some("$lib::fs::File") => ValueType::File,
         Some("$lib::io::Error" | "$lib::env::VarError") => ValueType::IoError,
@@ -93,6 +112,13 @@ pub(super) fn call(path: &syn::Path, args: &Args, ctx: &mut Ctx) -> Result<Optio
     let member = owner.segments.pop().unwrap().into_value();
     owner.segments.pop_punct();
     let name = member.ident.to_string();
+    if scoped(path, ctx.names).as_deref() == Some("$lib::fmt::Write::write_str") {
+        generics::check_arity("write_str", args.len(), 2, span)?;
+        let destination = lower_expr(&args[0], ctx, None)?;
+        let text = lower_expr(&args[1], ctx, Some(&ValueType::Str))?;
+        let ty = ctx.type_of(&destination, span)?;
+        return write_text(destination, &ty, text, ctx, span).map(Some);
+    }
     let operation = match scoped(path, ctx.names).as_deref() {
         Some("$lib::process::exit") => IoOp::Exit,
         Some("$lib::env::var") => IoOp::EnvVar { os: false },
@@ -143,6 +169,11 @@ pub(super) fn method(
     ctx: &mut Ctx,
 ) -> Result<Option<Expr>> {
     let name = call.method.to_string();
+    if name == "write_str" && *ty.referent() == ValueType::String {
+        generics::check_arity(&name, call.args.len(), 1, call.span())?;
+        let text = lower_expr(&call.args[0], ctx, Some(&ValueType::Str))?;
+        return write_text(receiver.clone(), ty, text, ctx, call.span()).map(Some);
+    }
     let (operation, args) = match (ty.referent(), name.as_str()) {
         (ValueType::Path | ValueType::PathBuf, "join") => (IoOp::PathJoin, 1),
         (ValueType::Path | ValueType::PathBuf, "to_str") => (IoOp::PathToStr, 0),
@@ -195,61 +226,510 @@ fn format_text(mac: &syn::Macro, newline: bool, ctx: &mut Ctx) -> Result<Expr> {
     let args = Args::parse_terminated
         .parse2(mac.tokens.clone())
         .map_err(|error| vec![unsupported_shape(error.to_string(), error.span())])?;
+    format_arguments(
+        &args.into_iter().collect::<Vec<_>>(),
+        newline,
+        ctx,
+        mac.span(),
+    )
+}
+
+fn format_arguments(args: &[SynExpr], newline: bool, ctx: &mut Ctx, span: Span) -> Result<Expr> {
     if args.is_empty() && newline {
         return collections::op(
             CollectionOp::Library(LibraryOp::Format(vec!["\n".into()])),
             Vec::new(),
             ctx,
-            mac.span(),
+            span,
         );
     }
     let Some(SynExpr::Lit(syn::ExprLit {
         lit: Lit::Str(template),
         ..
-    })) = args.first()
+    })) = args.first().map(unparenthesized)
     else {
         return Err(vec![unsupported(
             "format! requires a literal format string",
-            mac.span(),
+            span,
         )]);
     };
     let (mut fragments, placeholders) = format_placeholders(&template.value(), template.span())?;
     if newline {
         fragments.last_mut().unwrap().push('\n');
     }
-    let mut next = 1;
+    // Ordinary fields consume each argument in source order. Keep them
+    // directly in the format operation, including nested derived formatting.
+    if !args[1..]
+        .iter()
+        .any(|arg| matches!(arg, SynExpr::Assign(_)))
+        && !placeholders
+            .iter()
+            .any(|(name, _)| name.parse::<usize>().is_ok())
+    {
+        let mut positional = args[1..].iter();
+        let mut values = Vec::with_capacity(placeholders.len());
+        for (name, style) in placeholders {
+            let value = if name.is_empty() {
+                let arg = positional
+                    .next()
+                    .ok_or_else(|| vec![unsupported_shape("missing format argument", span)])?;
+                lower_expr(arg, ctx, None)?
+            } else {
+                format_capture(&name, ctx, span)?
+            };
+            values.push(render_field(value, style, ctx, span)?);
+        }
+        if positional.next().is_some() {
+            return Err(vec![unsupported_shape("unused format argument", span)]);
+        }
+        return collections::op(
+            CollectionOp::Library(LibraryOp::Format(fragments)),
+            values,
+            ctx,
+            span,
+        );
+    }
+    let mut named = BTreeMap::new();
+    let mut bindings = Vec::new();
+    let mut positional = 0;
+    for arg in &args[1..] {
+        let expr = if let SynExpr::Assign(assign) = arg {
+            if let SynExpr::Path(path) = &*assign.left {
+                if let Some(name) = path.path.get_ident() {
+                    if named.insert(name.to_string(), bindings.len()).is_some() {
+                        return Err(vec![unsupported_shape(
+                            "duplicate named format argument",
+                            name.span(),
+                        )]);
+                    }
+                    &*assign.right
+                } else {
+                    return Err(vec![unsupported_shape(
+                        "expected a named format argument",
+                        arg.span(),
+                    )]);
+                }
+            } else {
+                return Err(vec![unsupported_shape(
+                    "expected a named format argument",
+                    arg.span(),
+                )]);
+            }
+        } else {
+            if !named.is_empty() {
+                return Err(vec![unsupported_shape(
+                    "positional argument follows a named format argument",
+                    arg.span(),
+                )]);
+            }
+            positional += 1;
+            arg
+        };
+        let value = lower_expr(expr, ctx, None)?;
+        let ty = ctx.type_of(&value, expr.span())?;
+        let p = ctx.prov(expr.span());
+        let bound =
+            if ctx.types.layouts.needs_drop(&ty) && ctx.place(&value, false, expr.span()).is_ok() {
+                collections::borrow(value, false, ctx, expr.span())?
+            } else {
+                value
+            };
+        let ty = ctx.type_of(&bound, expr.span())?;
+        let id = ctx.fresh_local();
+        ctx.types.locals.insert(id, ty);
+        bindings.push((id, bound, p));
+    }
+    let mut used = BTreeSet::new();
+    let mut next = 0;
     let values = placeholders
         .iter()
-        .map(|(name, debug)| {
-            let arg = if name.is_empty() {
+        .map(|(name, style)| {
+            let index = if name.is_empty() {
                 let index = next;
                 next += 1;
-                args.get(index)
-                    .cloned()
-                    .ok_or_else(|| vec![unsupported_shape("missing format argument", mac.span())])?
+                Some(index)
             } else {
-                let ident = syn::parse_str::<syn::Ident>(name).map_err(|_| {
-                    vec![unsupported_shape(
-                        "expected a named format capture",
-                        mac.span(),
-                    )]
-                })?;
-                syn::parse_quote_spanned!(mac.span()=> #ident)
+                name.parse::<usize>().ok()
             };
-            let value = lower_expr(&arg, ctx, None)?;
-            derives::render(value, *debug, ctx, arg.span())
+            let value = if let Some(index) = index.or_else(|| named.get(name).copied()) {
+                if !named.contains_key(name) && index >= positional {
+                    return Err(vec![unsupported_shape("missing format argument", span)]);
+                }
+                used.insert(index);
+                Expr::Local(bindings[index].0, bindings[index].2.clone())
+            } else {
+                format_capture(name, ctx, span)?
+            };
+            render_field(value, *style, ctx, span)
         })
-        .collect::<Result<_>>()?;
-    generics::check_arity("format!", args.len() - 1, next - 1, mac.span())?;
-    collections::op(
+        .collect::<Result<Vec<_>>>()?;
+    if used.len() != bindings.len() {
+        return Err(vec![unsupported_shape("unused format argument", span)]);
+    }
+    let formatted = collections::op(
         CollectionOp::Library(LibraryOp::Format(fragments)),
         values,
+        ctx,
+        span,
+    )?;
+    Ok(bindings
+        .into_iter()
+        .rev()
+        .fold(formatted, |body, (local, value, provenance)| {
+            ctx.types.locals.remove(&local);
+            Expr::Let {
+                local,
+                value: Box::new(value),
+                body: Box::new(body),
+                provenance,
+            }
+        }))
+}
+
+fn unparenthesized(mut expr: &SynExpr) -> &SynExpr {
+    loop {
+        expr = match expr {
+            SynExpr::Group(group) => &group.expr,
+            SynExpr::Paren(paren) => &paren.expr,
+            _ => return expr,
+        };
+    }
+}
+
+fn format_capture(name: &str, ctx: &mut Ctx, span: Span) -> Result<Expr> {
+    let ident = syn::parse_str::<syn::Ident>(name).map_err(|_| {
+        vec![unsupported_shape(
+            "expected a format argument index or capture name",
+            span,
+        )]
+    })?;
+    lower_expr(&syn::parse_quote_spanned!(span=> #ident), ctx, None)
+}
+
+fn render_field(value: Expr, style: FormatStyle, ctx: &mut Ctx, span: Span) -> Result<Expr> {
+    match style {
+        FormatStyle::Hex(spec) => collections::op(
+            CollectionOp::Library(LibraryOp::FormatHex(spec)),
+            vec![value],
+            ctx,
+            span,
+        ),
+        _ => derives::render(value, style == FormatStyle::Debug, ctx, span),
+    }
+}
+
+pub(super) fn write(mac: &syn::Macro, ctx: &mut Ctx) -> Result<Expr> {
+    let span = mac.span();
+    let args = macro_args(mac)?;
+    let Some((destination, format)) = args.split_first() else {
+        return Err(vec![unsupported_shape(
+            "write macro requires a destination",
+            span,
+        )]);
+    };
+    let destination = lower_expr(destination, ctx, None)?;
+    let ty = ctx.type_of(&destination, span)?;
+    let text = format_arguments(format, mac.path.is_ident("writeln"), ctx, span)?;
+    write_text(destination, &ty, text, ctx, span)
+}
+
+fn write_text(
+    destination: Expr,
+    ty: &ValueType,
+    text: Expr,
+    ctx: &mut Ctx,
+    span: Span,
+) -> Result<Expr> {
+    if matches!(ty.referent(), ValueType::String)
+        || matches!(ty.referent(), ValueType::Vec(inner) if **inner == ValueType::U8)
+    {
+        let destination = collections::borrow(destination, true, ctx, span)?;
+        return collections::op(
+            CollectionOp::Library(LibraryOp::WriteText),
+            vec![destination, text],
+            ctx,
+            span,
+        );
+    }
+    custom_write(destination, ty, text, ctx, span)
+}
+
+fn custom_write(
+    destination: Expr,
+    ty: &ValueType,
+    text: Expr,
+    ctx: &mut Ctx,
+    span: Span,
+) -> Result<Expr> {
+    let Some(owner) = ty.referent().named() else {
+        return Err(vec![unsupported_shape(
+            "write macro requires a writable buffer or write_str method",
+            span,
+        )]);
+    };
+    let inherent = format!("{owner}::write_str");
+    let builtin = format!("{owner}::__laminaria_write_str");
+    let symbol =
+        if ctx.names.methods.contains(&inherent) && ctx.names.method_is_accessible(&inherent) {
+            inherent
+        } else {
+            builtin
+        };
+    let (symbol, signature) = if ctx.types.signatures.contains_key(&symbol) {
+        let signature = ctx.signature(&symbol, span)?;
+        (symbol, signature)
+    } else if let Some((symbol, signature, false)) = ctx
+        .names
+        .graph
+        .map(|graph| {
+            graph
+                .traits
+                .dispatch(ctx.names, None, ty.referent(), "write_str", span)
+        })
+        .transpose()?
+        .flatten()
+    {
+        (symbol, signature)
+    } else {
+        return Err(vec![unsupported_shape(
+            "no accessible write_str method for the destination",
+            span,
+        )]);
+    };
+    let expected = ValueType::reference(ty.referent().clone(), true);
+    if signature.params != [expected, ValueType::Str]
+        || !matches!(&signature.result, ValueType::Result(ok, _) if **ok == ValueType::Unit)
+    {
+        return Err(vec![unsupported_shape(
+            "write_str must take &mut self and &str and return Result<(), E>",
+            span,
+        )]);
+    }
+    ctx.check_call_safety(&symbol, span)?;
+    for ty in signature.types() {
+        ctx.load_layout(ty, span)?;
+    }
+    ctx.types
+        .signatures
+        .to_mut()
+        .insert(symbol.clone(), signature);
+    let p = ctx.prov(span);
+    let receiver = ctx.fresh_local();
+    let string = ctx.fresh_local();
+    let view = if ctx.type_of(&text, span)? == ValueType::Str {
+        Expr::Local(string, p.clone())
+    } else {
+        Expr::Collection(
+            CollectionOp::AsStr,
+            vec![Expr::Local(string, p.clone())],
+            p.clone(),
+        )
+    };
+    Ok(Expr::Let {
+        local: receiver,
+        value: Box::new(collections::borrow(destination, true, ctx, span)?),
+        body: Box::new(Expr::Let {
+            local: string,
+            value: Box::new(text),
+            body: Box::new(Expr::Call(
+                FnId(symbol),
+                vec![Expr::Local(receiver, p.clone()), view],
+                p.clone(),
+            )),
+            provenance: p.clone(),
+        }),
+        provenance: p,
+    })
+}
+
+pub(super) fn formatting_impl(
+    names: &Names,
+    path: &syn::Path,
+    item: &syn::ItemImpl,
+) -> Result<Option<Vec<ItemFn>>> {
+    let (member, internal, wrapper) = match scoped(path, names).as_deref() {
+        Some("$lib::fmt::Display") => (
+            "fmt",
+            "__laminaria_fmt_display",
+            Some("__laminaria_display"),
+        ),
+        Some("$lib::fmt::Debug") => ("fmt", "__laminaria_fmt_debug", Some("__laminaria_debug")),
+        Some("$lib::fmt::Write") => ("write_str", "__laminaria_write_str", None),
+        _ => return Ok(None),
+    };
+    let [syn::ImplItem::Fn(method)] = item.items.as_slice() else {
+        return Err(vec![unsupported_shape(
+            format!("expected one {member} method"),
+            item.span(),
+        )]);
+    };
+    let span = method.span();
+    if method.sig.ident != member
+        || method.sig.inputs.len() != 2
+        || method.sig.receiver().is_none()
+        || method.sig.unsafety.is_some()
+        || method.defaultness.is_some()
+        || !matches!(method.vis, syn::Visibility::Inherited)
+    {
+        return Err(vec![unsupported_shape(
+            format!("invalid {member} method signature"),
+            span,
+        )]);
+    }
+    let mut function = traits::impl_function(method);
+    let internal = syn::Ident::new(internal, span);
+    function.sig.ident = internal.clone();
+    function.vis = syn::parse_quote_spanned!(span=> pub);
+    let mut methods = vec![function];
+    if let Some(wrapper) = wrapper {
+        let wrapper = syn::Ident::new(wrapper, span);
+        methods.push(syn::parse_quote_spanned!(span=>
+            pub fn #wrapper(&self) -> String {
+                let mut __output = String::new();
+                if self.#internal(&mut __output).is_err() { (panic!()); }
+                __output
+            }
+        ));
+    }
+    Ok(Some(methods))
+}
+
+fn macro_args(mac: &syn::Macro) -> Result<Vec<SynExpr>> {
+    Args::parse_terminated
+        .parse2(mac.tokens.clone())
+        .map(|args| args.into_iter().collect())
+        .map_err(|error| vec![unsupported_shape(error.to_string(), error.span())])
+}
+
+pub(super) fn is_panic(mac: &syn::Macro) -> bool {
+    ["panic", "unreachable", "unimplemented", "todo"]
+        .iter()
+        .any(|name| mac.path.is_ident(name))
+}
+
+fn trap(message: &[SynExpr], ty: ValueType, ctx: &mut Ctx, span: Span) -> Result<Expr> {
+    let args = if message.is_empty() {
+        Vec::new()
+    } else {
+        vec![format_arguments(message, false, ctx, span)?]
+    };
+    Ok(Expr::Collection(
+        CollectionOp::Library(LibraryOp::Trap(ty)),
+        args,
+        ctx.prov(span),
+    ))
+}
+
+pub(super) fn panic(mac: &syn::Macro, ctx: &mut Ctx, expected: Option<&ValueType>) -> Result<Expr> {
+    trap(
+        &macro_args(mac)?,
+        expected.cloned().unwrap_or(ValueType::Unit),
         ctx,
         mac.span(),
     )
 }
 
-type Placeholders = (Vec<String>, Vec<(String, bool)>);
+pub(super) fn diverges(expr: &Expr) -> bool {
+    match expr {
+        Expr::Collection(CollectionOp::Library(LibraryOp::Trap(_)), _, _) => true,
+        Expr::Let { body, .. } => diverges(body),
+        Expr::Match(_, arms, _) => arms.iter().all(|arm| diverges(&arm.body)),
+        _ => false,
+    }
+}
+
+pub(super) fn coerce_never(expr: &mut Expr, ty: &ValueType) {
+    match expr {
+        Expr::Collection(CollectionOp::Library(LibraryOp::Trap(result)), _, _) => {
+            result.clone_from(ty);
+        }
+        Expr::Let { body, .. } => coerce_never(body, ty),
+        Expr::Match(_, arms, _) if arms.iter().all(|arm| diverges(&arm.body)) => {
+            for arm in arms {
+                coerce_never(&mut arm.body, ty);
+            }
+        }
+        _ => (),
+    }
+}
+
+pub(super) fn is_assert(mac: &syn::Macro) -> bool {
+    [
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "debug_assert",
+        "debug_assert_eq",
+        "debug_assert_ne",
+    ]
+    .iter()
+    .any(|name| mac.path.is_ident(name))
+}
+
+pub(super) fn assertion(mac: &syn::Macro, ctx: &mut Ctx) -> Result<Expr> {
+    let span = mac.span();
+    let args = macro_args(mac)?;
+    let name = mac.path.segments[0].ident.to_string();
+    let (condition, message) = match args.as_slice() {
+        [condition, rest @ ..] if matches!(name.as_str(), "assert" | "debug_assert") => {
+            (condition.clone(), rest)
+        }
+        [left, right, rest @ ..] if name.ends_with("_eq") => {
+            (syn::parse_quote_spanned!(span=> (#left) == (#right)), rest)
+        }
+        [left, right, rest @ ..] if name.ends_with("_ne") => {
+            (syn::parse_quote_spanned!(span=> (#left) != (#right)), rest)
+        }
+        _ => {
+            return Err(vec![unsupported_shape(
+                format!("{name}! is missing an operand"),
+                span,
+            )])
+        }
+    };
+    let flag = lower_expr(&condition, ctx, Some(&ValueType::Bool))?;
+    ctx.require_type(&ValueType::Bool, &flag, condition.span())?;
+    let p = ctx.prov(span);
+    let no = trap(message, ValueType::Unit, ctx, span)?;
+    Ok(patterns::choose(flag, Expr::Unit(p.clone()), no, p))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FormatStyle {
+    Display,
+    Debug,
+    Hex(HexFormat),
+}
+
+type Placeholders = (Vec<String>, Vec<(String, FormatStyle)>);
+
+fn format_style(input: &str) -> Option<FormatStyle> {
+    match input {
+        "" => Some(FormatStyle::Display),
+        "?" => Some(FormatStyle::Debug),
+        _ => {
+            let suffix = input.chars().last()?;
+            if !matches!(suffix, 'x' | 'X') {
+                return None;
+            }
+            let mut width = &input[..input.len() - 1];
+            let prefix = width.starts_with('#');
+            if prefix {
+                width = &width[1..];
+            }
+            Some(FormatStyle::Hex(HexFormat {
+                upper: suffix == 'X',
+                prefix,
+                width: if width.is_empty() {
+                    0
+                } else {
+                    width.parse().ok()?
+                },
+                zero: width.starts_with('0'),
+            }))
+        }
+    }
+}
 
 pub(super) fn format_placeholders(template: &str, span: Span) -> Result<Placeholders> {
     let mut chars = template.chars().peekable();
@@ -258,7 +738,7 @@ pub(super) fn format_placeholders(template: &str, span: Span) -> Result<Placehol
     let mut text = String::new();
     let invalid = || {
         vec![unsupported_shape(
-            "expected {}, {:?}, a positional or named field, or escaped braces",
+            "expected a literal format with display, debug, hexadecimal fields or escaped braces",
             span,
         )]
     };
@@ -273,21 +753,16 @@ pub(super) fn format_placeholders(template: &str, span: Span) -> Result<Placehol
                 loop {
                     match chars.next() {
                         Some('}') => break,
-                        Some(c) if c.is_alphanumeric() || matches!(c, '_' | ':' | '?') => {
+                        Some(c) if c.is_alphanumeric() || matches!(c, '_' | ':' | '?' | '#') => {
                             name.push(c)
                         }
                         _ => return Err(invalid()),
                     }
                 }
-                let debug = name.ends_with(":?");
-                if debug {
-                    name.truncate(name.len() - 2);
-                }
-                if name.contains([':', '?']) {
-                    return Err(invalid());
-                }
+                let (name, spec) = name.split_once(':').unwrap_or((&name, ""));
+                let style = format_style(spec).ok_or_else(invalid)?;
                 fragments.push(std::mem::take(&mut text));
-                placeholders.push((name, debug));
+                placeholders.push((name.to_owned(), style));
             }
             '}' => return Err(invalid()),
             _ => text.push(ch),
@@ -297,12 +772,32 @@ pub(super) fn format_placeholders(template: &str, span: Span) -> Result<Placehol
     Ok((fragments, placeholders))
 }
 
-pub(super) fn format_template(fragments: &[String], placeholders: &[(String, bool)]) -> String {
+pub(super) fn format_template(
+    fragments: &[String],
+    placeholders: &[(String, FormatStyle)],
+) -> String {
     let mut template = String::new();
     for (index, fragment) in fragments.iter().enumerate() {
         template.push_str(&fragment.replace('{', "{{").replace('}', "}}"));
-        if let Some((_, debug)) = placeholders.get(index) {
-            template.push_str(if *debug { "{:?}" } else { "{}" });
+        if let Some((_, style)) = placeholders.get(index) {
+            match style {
+                FormatStyle::Display => template.push_str("{}"),
+                FormatStyle::Debug => template.push_str("{:?}"),
+                FormatStyle::Hex(spec) => {
+                    template.push_str("{:");
+                    if spec.prefix {
+                        template.push('#');
+                    }
+                    if spec.zero {
+                        template.push('0');
+                    }
+                    if spec.width != 0 {
+                        template.push_str(&spec.width.to_string());
+                    }
+                    template.push(if spec.upper { 'X' } else { 'x' });
+                    template.push('}');
+                }
+            }
         }
     }
     template

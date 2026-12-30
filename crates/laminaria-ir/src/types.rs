@@ -1351,6 +1351,17 @@ pub enum LibraryOp {
     },
     Io(IoOp),
     Format(Vec<String>),
+    Trap(ValueType),
+    WriteText,
+    FormatHex(HexFormat),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HexFormat {
+    pub upper: bool,
+    pub prefix: bool,
+    pub width: u8,
+    pub zero: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

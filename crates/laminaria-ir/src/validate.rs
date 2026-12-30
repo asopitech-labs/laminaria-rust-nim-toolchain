@@ -1325,6 +1325,25 @@ impl TypeContext<'_> {
                 Ok(ValueType::String)
             }
             (Io(operation), args) => Self::io(*operation, args).ok_or_else(wrong),
+            (Trap(ty), [] | [ValueType::String]) => Ok(ty.clone()),
+            (
+                WriteText,
+                [ValueType::Ref {
+                    target,
+                    mutable: true,
+                }, ValueType::String | ValueType::Str],
+            ) => {
+                let error = match target.as_ref() {
+                    ValueType::String => ValueType::Unit,
+                    ValueType::Vec(ty) if **ty == ValueType::U8 => ValueType::IoError,
+                    _ => return Err(self.invalid("expected a writable text or byte buffer")),
+                };
+                Ok(ValueType::Result(
+                    Box::new(ValueType::Unit),
+                    Box::new(error),
+                ))
+            }
+            (FormatHex(_), [ty]) if ty.referent().is_integer() => Ok(ValueType::String),
             (Format(fragments), args)
                 if fragments.len() == args.len() + 1
                     && args.iter().all(|ty| {

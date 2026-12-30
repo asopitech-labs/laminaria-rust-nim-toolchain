@@ -249,6 +249,27 @@ impl EvalState<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let result = match (op, values.as_slice()) {
             (Library(LibraryOp::Io(op)), _) => io::operation(*op, &values)?,
+            (Library(LibraryOp::Trap(_)), _) => return Err(EvalError::Trap.into()),
+            (Library(LibraryOp::WriteText), [Value::Ref(destination), text]) => {
+                let bytes = io::bytes(text)?;
+                let (sequence, error) = destination.with(|value| match value {
+                    Value::String(sequence) => Ok((sequence.clone(), ValueType::Unit)),
+                    Value::Vec(ValueType::U8, sequence) => {
+                        Ok((sequence.clone(), ValueType::IoError))
+                    }
+                    _ => Err(EvalError::InvalidValue(
+                        "expected a writable text or byte buffer",
+                    )),
+                })?;
+                sequence.edit(|values| values.extend(bytes.into_iter().map(Value::U8)))?;
+                release(text)?;
+                Value::Prelude(
+                    ValueType::Result(Box::new(ValueType::Unit), Box::new(error)),
+                    0,
+                    vec![Value::Unit],
+                )
+            }
+            (Library(LibraryOp::FormatHex(spec)), [value]) => io::format_hex(*spec, value)?,
             (Library(LibraryOp::Format(fragments)), _) => io::format(fragments, &values)?,
             (
                 Library(

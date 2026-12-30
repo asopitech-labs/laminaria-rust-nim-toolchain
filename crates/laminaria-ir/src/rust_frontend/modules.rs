@@ -74,7 +74,11 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
     ("cmp::PartialOrd", &["partial_cmp"]),
     ("default", &["Default"]),
     ("default::Default", &["default"]),
-    ("fmt", &["Debug", "Display"]),
+    (
+        "fmt",
+        &["Debug", "Display", "Formatter", "Result", "Error", "Write"],
+    ),
+    ("fmt::Write", &["write_str"]),
     (
         "serde",
         &["Serialize", "Deserialize", "to_vec", "from_slice"],

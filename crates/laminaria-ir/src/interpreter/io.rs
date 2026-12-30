@@ -35,7 +35,7 @@ fn sequence(bytes: impl IntoIterator<Item = u8>) -> Sequence {
     Sequence::new(bytes.into_iter().map(Value::U8).collect())
 }
 
-fn bytes(value: &Value) -> Result<Vec<u8>, EvalError> {
+pub(super) fn bytes(value: &Value) -> Result<Vec<u8>, EvalError> {
     view(value.clone())?
         .copy()?
         .into_iter()
@@ -257,6 +257,28 @@ pub(super) fn operation(op: IoOp, values: &[Value]) -> Result<Value, EvalError> 
             Value::Prelude(ValueType::IoErrorKind, index, vec![])
         }
     })
+}
+
+pub(super) fn format_hex(spec: crate::types::HexFormat, value: &Value) -> Result<Value, EvalError> {
+    let read = match value {
+        Value::Ref(pointer) => pointer.read()?,
+        value => value.clone(),
+    };
+    let (width, integer) = read.integer()?;
+    let bits = (integer as u128) & (u128::MAX >> (128 - width.bits()));
+    let digits = if spec.upper {
+        format!("{bits:X}")
+    } else {
+        format!("{bits:x}")
+    };
+    let prefix = if spec.prefix { "0x" } else { "" };
+    let pad = usize::from(spec.width).saturating_sub(digits.len() + prefix.len());
+    let text = if spec.zero {
+        format!("{prefix}{:0>pad$}{digits}", "")
+    } else {
+        format!("{:>pad$}{prefix}{digits}", "")
+    };
+    Ok(Value::String(sequence(text.into_bytes())))
 }
 
 pub(super) fn format(fragments: &[String], args: &[Value]) -> Result<Value, EvalError> {

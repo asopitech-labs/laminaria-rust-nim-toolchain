@@ -678,6 +678,29 @@ fn lower_file<'g>(
                 )]
             })?;
         let methods = if let Some((negation, path, _)) = &item.trait_ {
+            if negation.is_none() {
+                if let Some(methods) = io::formatting_impl(&names, path, item)? {
+                    for method in methods {
+                        let symbol = format!("{id}::{}", method.sig.ident);
+                        if definitions.contains_key(&symbol) {
+                            return Err(vec![unsupported_shape(
+                                format!("duplicate formatting method '{symbol}'"),
+                                method.span(),
+                            )]);
+                        }
+                        names.local_functions.insert(symbol.clone(), symbol.clone());
+                        names.methods.insert(symbol.clone());
+                        method_access.insert(
+                            symbol.clone(),
+                            modules::access(&method.vis, &location.module)?,
+                        );
+                        locations.insert(symbol.clone(), location.clone());
+                        receiver_types.insert(symbol.clone(), ty.clone());
+                        definitions.insert(symbol, method);
+                    }
+                    continue;
+                }
+            }
             let graph = graph.filter(|_| negation.is_none()).ok_or_else(|| {
                 vec![unsupported(
                     "trait impl outside the source graph subset",
@@ -2528,7 +2551,11 @@ fn lower_block(
             SynStmt::Expr(SynExpr::If(expr), _) => {
                 prefixes.push(Prefix::If(lower_branches(expr, ctx, BlockEnd::Branch)?));
             }
-            SynStmt::Expr(expr, None) if last => {
+            SynStmt::Expr(expr, semi)
+                if last
+                    && (semi.is_none()
+                        || matches!(expr, SynExpr::Macro(mac) if io::is_panic(&mac.mac))) =>
+            {
                 let value = lower_expr(expr, ctx, expected)?;
                 let provenance = ctx.prov(expr.span());
                 tail = Some(match end {
@@ -2746,6 +2773,9 @@ fn lower_expr(
     expected: Option<&ValueType>,
 ) -> Result<Expr, Vec<LoweringError>> {
     let value = lower_expr_inner(expr, ctx, expected)?;
+    if io::diverges(&value) {
+        return Ok(value);
+    }
     if let Some(ValueType::Slice(element, mutable)) = expected {
         return collections::coerce_slice(value, Some(element), *mutable, ctx, expr.span());
     }
@@ -3414,6 +3444,13 @@ fn lower_expr_inner(
         {
             io::format(&mac.mac, ctx)
         }
+        SynExpr::Macro(mac) if io::is_panic(&mac.mac) => io::panic(&mac.mac, ctx, expected),
+        SynExpr::Macro(mac) if io::is_assert(&mac.mac) => io::assertion(&mac.mac, ctx),
+        SynExpr::Macro(mac)
+            if mac.mac.path.is_ident("write") || mac.mac.path.is_ident("writeln") =>
+        {
+            io::write(&mac.mac, ctx)
+        }
         SynExpr::Macro(mac) if mac.mac.path.is_ident("vec") => {
             collections::vec_literal(&mac.mac, ctx, expected)
         }
@@ -3532,12 +3569,16 @@ fn value_block(stmts: Stmt, ctx: &mut Ctx, span: Span) -> Result<Expr, Vec<Lower
             then,
             els,
             provenance,
-        } => Ok(patterns::choose(
-            cond,
-            value_block(*then, ctx, span)?,
-            value_block(*els, ctx, span)?,
-            provenance,
-        )),
+        } => {
+            let mut yes = value_block(*then, ctx, span)?;
+            let mut no = value_block(*els, ctx, span)?;
+            if !io::diverges(&yes) {
+                io::coerce_never(&mut no, &ctx.type_of(&yes, span)?);
+            } else if !io::diverges(&no) {
+                io::coerce_never(&mut yes, &ctx.type_of(&no, span)?);
+            }
+            Ok(patterns::choose(cond, yes, no, provenance))
+        }
         Stmt::IfThen {
             cond,
             then,

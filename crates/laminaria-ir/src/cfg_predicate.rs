@@ -215,11 +215,19 @@ impl CfgPredicate {
         manifest: bool,
     ) -> Result<bool, String> {
         match self {
-            Self::Ident(name) if matches!(name.as_str(), "unix" | "windows" | "test") => {
+            Self::Ident(name)
+                if matches!(
+                    name.as_str(),
+                    "unix" | "windows" | "test" | "debug_assertions"
+                ) =>
+            {
                 Ok(ctx.true_idents.contains(name))
             }
             Self::KeyValue(key, value) if key == "feature" => {
                 Ok(ctx.active_features.contains(value))
+            }
+            Self::KeyValue(key, value) if key == "target_feature" => {
+                Ok(target.arch == "x86_64" && matches!(value.as_str(), "sse" | "sse2"))
             }
             Self::KeyValue(key, value) if key == "target_os" => Ok(value == &target.os),
             Self::KeyValue(key, value) if key == "target_arch" => Ok(value == &target.arch),

@@ -356,7 +356,7 @@ pub(super) fn match_expr(
             ctx.mutable_locals.extend(mutable);
             let guard = guard?;
             let body = lower_expr(&source.body, ctx, arm_type.as_ref())?;
-            if arm_type.is_none() {
+            if arm_type.is_none() && !io::diverges(&body) {
                 arm_type = Some(ctx.type_of(&body, source.body.span())?);
             }
             Ok((guard, body))
@@ -366,6 +366,11 @@ pub(super) fn match_expr(
             guard,
             body,
         });
+    }
+    if let Some(ty) = arm_type {
+        for arm in &mut arms {
+            io::coerce_never(&mut arm.body, &ty);
+        }
     }
     let result = Expr::Match(Box::new(value), arms, ctx.prov(expr.span()));
     ctx.type_of(&result, expr.span())?;
@@ -389,20 +394,28 @@ pub(super) fn if_let(
     } else {
         BlockEnd::Value(expected)
     };
-    let (pattern, (yes, inferred)) = in_pattern(&test.pat, &ty, ctx, |ctx, _| {
+    let (pattern, (mut yes, inferred)) = in_pattern(&test.pat, &ty, ctx, |ctx, _| {
         let body = lower_block(&expr.then_branch, ctx, end)?;
         if statement {
-            Ok((Expr::Branch(Box::new(body), p.clone()), ValueType::Unit))
+            Ok((
+                Expr::Branch(Box::new(body), p.clone()),
+                Some(ValueType::Unit),
+            ))
         } else {
             let value = value_block(body, ctx, expr.then_branch.span())?;
             let ty = ctx.type_of(&value, expr.then_branch.span())?;
             if expr.else_branch.is_none() {
                 ctx.require_type(&ValueType::Unit, &value, expr.then_branch.span())?;
             }
-            Ok((value, ty))
+            let inferred = if io::diverges(&value) {
+                expected.cloned()
+            } else {
+                Some(ty)
+            };
+            Ok((value, inferred))
         }
     })?;
-    let no = match &expr.else_branch {
+    let mut no = match &expr.else_branch {
         Some((_, otherwise)) if statement => {
             let body = match &**otherwise {
                 SynExpr::Block(block) if block.label.is_none() => {
@@ -412,9 +425,14 @@ pub(super) fn if_let(
             };
             Expr::Branch(Box::new(body), p.clone())
         }
-        Some((_, otherwise)) => lower_expr(otherwise, ctx, Some(&inferred))?,
+        Some((_, otherwise)) => lower_expr(otherwise, ctx, inferred.as_ref())?,
         None => Expr::Unit(p.clone()),
     };
+    if io::diverges(&yes) {
+        io::coerce_never(&mut yes, &ctx.type_of(&no, expr.span())?);
+    } else if io::diverges(&no) {
+        io::coerce_never(&mut no, &ctx.type_of(&yes, expr.span())?);
+    }
     Ok(Expr::Match(
         Box::new(value),
         vec![arm(pattern, yes), arm(MatchPattern::Wildcard, no)],
