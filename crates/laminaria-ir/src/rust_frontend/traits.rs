@@ -261,7 +261,14 @@ impl Traits {
                         return Err(vec![unsupported("supertrait arguments", bound.span())]);
                     }
                 }
-                bound_id(names, bound)
+                let id = bound_id(names, bound)?;
+                if id == "$lib::default::Default" {
+                    return Err(error(
+                        "Default supertraits are outside the owned subset",
+                        bound.span(),
+                    ));
+                }
+                Ok(id)
             })
             .collect::<Result<_>>()?;
         let dyn_incompatible = item.items.iter().find_map(|member| match member {

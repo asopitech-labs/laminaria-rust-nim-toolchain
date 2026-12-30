@@ -491,9 +491,52 @@ pub(super) fn render(value: Expr, debug: bool, ctx: &mut Ctx, span: Span) -> Res
     }
 }
 
+pub(super) const DEFAULT_METHOD: &str = "__laminaria_default";
+
+pub(super) fn explicit_default(names: &Names, item: &syn::ItemImpl) -> Result<Option<ItemFn>> {
+    let Some((None, path, _)) = &item.trait_ else {
+        return Ok(None);
+    };
+    if library::path(path, names).as_deref() != Some("$lib::default::Default") {
+        return Ok(None);
+    }
+    let invalid = || {
+        error(
+            "Default requires a single safe default function returning the implementing type",
+            item.span(),
+        )
+    };
+    let [syn::ImplItem::Fn(method)] = item.items.as_slice() else {
+        return Err(invalid());
+    };
+    let sig = &method.sig;
+    if path
+        .segments
+        .iter()
+        .any(|segment| !segment.arguments.is_empty())
+        || sig.ident != "default"
+        || !sig.inputs.is_empty()
+        || sig.unsafety.is_some()
+        || !sig.generics.params.is_empty()
+        || sig.generics.where_clause.is_some()
+        || method.defaultness.is_some()
+        || !matches!(method.vis, syn::Visibility::Inherited)
+        || !matches!(sig.output, ReturnType::Type(..))
+    {
+        return Err(invalid());
+    }
+    let mut function = traits::impl_function(method);
+    function.sig.ident = syn::Ident::new(DEFAULT_METHOD, sig.ident.span());
+    function.vis = syn::parse_quote!(pub);
+    Ok(Some(function))
+}
+
 fn default_value(ty: &ValueType, ctx: &mut Ctx, span: Span) -> Result<Expr> {
     let p = ctx.prov(span);
-    if let Some(value) = associated(ty, "__laminaria_default", Vec::new(), ctx, span)? {
+    if let Some(value) = generics::default_call(ty, ctx, span)? {
+        return Ok(value);
+    }
+    if let Some(value) = associated(ty, DEFAULT_METHOD, Vec::new(), ctx, span)? {
         return Ok(value);
     }
     if let Some(width) = ty.integer() {
@@ -554,22 +597,30 @@ pub(super) fn associated_call(
     if let Some(value) = wire::call(path, args, ctx, expected)? {
         return Ok(Some(value));
     }
-    let Ok(name) = path_name(path) else {
+    let mut receiver = path.clone();
+    let member = receiver.segments.pop().unwrap().into_value();
+    receiver.segments.pop_punct();
+    if member.ident != "default" || !member.arguments.is_empty() || receiver.segments.is_empty() {
+        return Ok(None);
+    }
+    let Ok((owner, applied)) = generics::split_path(&receiver) else {
         return Ok(None);
     };
-    let Some(owner) = name.strip_suffix("::default") else {
-        return Ok(None);
-    };
-    let ty = if matches!(
-        owner,
-        "Default" | "std::default::Default" | "core::default::Default"
-    ) || ctx.names.scoped_path(owner, span).ok().as_deref()
+    let ty = if ctx.names.scoped_path(&owner, span).ok().as_deref()
         == Some("$lib::default::Default")
     {
         expected
             .cloned()
             .ok_or_else(|| error("cannot infer Default result type", span))?
-    } else if let Some(ty) = ValueType::primitive(owner).or_else(|| ctx.names.ty(owner, span).ok())
+    } else if let Some(ty) = generics::concrete_type_path(&receiver, ctx.names)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            applied
+                .is_none()
+                .then(|| ValueType::primitive(&owner).or_else(|| ctx.names.ty(&owner, span).ok()))
+                .flatten()
+        })
     {
         let symbol = ty.named().map(|name| format!("{name}::default"));
         if symbol.is_some_and(|symbol| ctx.types.signatures.contains_key(&symbol)) {

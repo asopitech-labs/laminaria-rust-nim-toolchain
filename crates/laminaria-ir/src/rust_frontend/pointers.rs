@@ -235,6 +235,20 @@ pub(super) fn method(
     operation(op, values, ctx, span).map(Some)
 }
 
+pub(super) fn address(address: &syn::ExprRawAddr, ctx: &mut Ctx) -> Result<Expr> {
+    let span = address.span();
+    let provenance = ctx.prov(span);
+    let place = lower_expr(&address.expr, ctx, None)?;
+    let mutable = matches!(address.mutability, syn::PointerMutability::Mut(_));
+    ctx.place(&place, mutable, span)?;
+    let pointee = ctx.type_of(&place, span)?;
+    let pointer = ValueType::RawPtr(Box::new(pointee), mutable);
+    let borrowed = Expr::Borrow(Box::new(place), mutable, provenance.clone());
+    let address = Expr::Cast(Box::new(borrowed), pointer, provenance);
+    ctx.type_of(&address, span)?;
+    Ok(address)
+}
+
 pub(super) fn call(
     path: &syn::Path,
     args: &Arguments,

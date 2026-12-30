@@ -7168,3 +7168,216 @@ fn llvm_ir_backend_rejects_unowned_library_types_and_operator_traits_before_code
         fixture.assert_calls(0, 0);
     }
 }
+
+#[test]
+fn llvm_ir_backend_step_25j_disk_modules_share_one_instance_and_relink() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_25j_disk_modules_share_one_instance_and_relink",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let write = |path: &str, source: &str| write_workspace_file(&fixture.root, path, source);
+    let units = [
+        ("storage", &[][..], "mod detail; pub mod nested; pub use self::detail::{kernel, Count};"),
+        ("facade", &["storage"][..], "pub use ::storage::{kernel as api, Count, nested::util};"),
+        ("left", &["storage"][..], "pub fn run() -> i32 { storage::kernel::measure(storage::Count(5)) }"),
+        ("right", &["facade"][..], "pub fn run() -> i32 { ::facade::api::measure::<facade::Count>(facade::Count(7)) + facade::api() }"),
+        ("app", &["left", "right"][..], "fn main() -> i32 { left::run() + right::run() }"),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    write(
+        "storage/src/detail.rs",
+        r#"
+        #[path = "switched/custom.rs"]
+        pub mod kernel;
+        pub struct Count(pub i32);
+        pub fn kernel() -> i32 { crate::nested::util::extra() }
+        impl self::kernel::Score for Count {
+            fn score(&self) -> i32 { self.0 + self::kernel::offset() }
+        }
+    "#,
+    );
+    write(
+        "storage/src/switched/custom.rs",
+        "
+        mod math;
+        pub trait Score { fn score(&self) -> i32; }
+        pub fn measure<T: Score>(value: T) -> i32 { value.score() }
+        pub(super) fn offset() -> i32 { self::math::bias() }
+        pub fn origin() -> i32 { super::kernel() }
+    ",
+    );
+    let math = "pub(super) fn bias() -> i32 { 2 }";
+    write("storage/src/switched/math.rs", math);
+    write(
+        "storage/src/nested/mod.rs",
+        "pub mod util; fn util() -> i32 { 99 }",
+    );
+    write("storage/src/nested/util.rs", "pub fn extra() -> i32 { 3 }");
+
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&first.executable), 19);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 19);
+    assert_eq!(first.llvm_invocations, 1);
+    assert_eq!(first.instantiations.len(), 1);
+    let key = first.instantiations.keys().next().unwrap();
+    assert_eq!(key.declaration_id, "storage::detail::kernel::measure");
+    assert_eq!(key.type_arguments, ["storage::detail::Count"]);
+    fixture.assert_calls(6, 1);
+
+    write(
+        "storage/src/switched/math.rs",
+        &math.replace("{ 2 }", "{ 4 }"),
+    );
+    let edited = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&edited.executable), 23);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 23);
+    assert_eq!(edited.rebuilt, [("storage".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(edited.llvm_invocations, 0);
+    assert_eq!(
+        edited.instantiations[key].object,
+        first.instantiations[key].object
+    );
+    assert!(edited.relinked);
+    fixture.assert_calls(1, 1);
+
+    write(
+        "right/src/lib.rs",
+        "pub fn run() -> i32 { ::facade::util() }",
+    );
+    let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+    assert!(
+        error.to_string().contains("unknown or private item"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+    write("right/src/lib.rs", units[3].2);
+
+    write(
+        "storage/src/lib.rs",
+        &format!("mod absent; {} use crate::absent::Missing;", units[0].2),
+    );
+    use laminaria_ir::rust_frontend::{inspect_rust_crate, RustConfiguration, RustCrateSource};
+    let root = fixture.root.join("storage/src/lib.rs");
+    let inspection = inspect_rust_crate(
+        &RustCrateSource {
+            name: "storage",
+            root: &root,
+            dependencies: &[],
+            entry_point: false,
+        },
+        &RustConfiguration::host(),
+        "x86_64-unknown-linux-gnu",
+        &Default::default(),
+    );
+    assert_eq!(inspection.modules.len(), 6);
+    assert_eq!(inspection.files.len(), 6);
+    assert!(!inspection.modules.contains_key("absent"));
+    assert_eq!(
+        inspection.modules["detail::kernel::math"],
+        fixture.root.join("storage/src/switched/math.rs")
+    );
+    assert_eq!(inspection.diagnostics.len(), 2);
+    let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+    assert!(
+        error.to_string().contains("missing module 'absent'"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_step_25j_owned_default_and_legacy_macros() {
+    if run_with_native_tools_only("llvm_ir_backend_step_25j_owned_default_and_legacy_macros") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let defaults = r"
+        pub struct Manual(pub i32);
+        impl Default for Manual { fn default() -> Manual { Manual(5) } }
+        pub struct Wrapper<T> { pub inner: T }
+        impl<T: Default> Default for Wrapper<T> {
+            fn default() -> Self { Self { inner: T::default() } }
+        }
+        pub fn fresh<T: Default>() -> T { Default::default() }
+    ";
+    let app = r"
+        use core::ptr::{self, addr_of as address};
+        fn pick(flag: bool) -> Result<i32, i32> {
+            if flag { Ok(7) } else { Err(11) }
+        }
+        fn add(flag: bool) -> Result<i32, i32> {
+            let a: defaults::Wrapper<defaults::Manual> = defaults::fresh();
+            let mut n = a.inner.0;
+            let p = ptr::addr_of_mut!(n);
+            unsafe { p.write(p.read() + 4); }
+            let q = address!(n);
+            Ok(unsafe { q.read() } + r#try!(pick(flag)))
+        }
+        fn main() -> i32 {
+            add(true).unwrap() + match add(false) { Ok(_) => 99, Err(n) => n }
+        }
+    ";
+    let units = [
+        ("defaults", &[][..], defaults),
+        ("app", &["defaults"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let mut handoff = fixture.handoff();
+    let manifest = fixture.root.join("Cargo.toml");
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&first.executable), 27);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 27);
+    assert_eq!(first.instantiations.len(), 2);
+    assert_eq!(first.llvm_invocations, 2);
+    fixture.assert_calls(4, 1);
+
+    let invalid = app.replace("r#try!(pick(flag))", "r#try!(Some(7))");
+    write_workspace_file(&fixture.root, "app/src/main.rs", &invalid);
+    let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+    assert!(
+        error.to_string().contains("try! requires a Result operand"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+
+    write_workspace_file(&fixture.root, "app/src/main.rs", app);
+    let invalid = defaults.replace("fn default() -> Manual", "fn default() -> i32");
+    write_workspace_file(&fixture.root, "defaults/src/lib.rs", &invalid);
+    let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Default implementation returns a different type"),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_step_25j_parameterized_library_type_diagnostic() {
+    if run_with_native_tools_only("llvm_ir_backend_step_25j_parameterized_library_type_diagnostic")
+    {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let manifest = fixture.root.join("Cargo.toml");
+    for source in [
+        "fn invalid(_value: std::collections::VecDeque<i32>) {} fn main() {}",
+        "use std::collections::VecDeque as Queue; fn invalid<T>(_value: Queue<T>) {} fn main() {}",
+    ] {
+        write_rust_workspace_fixture(&fixture, &[("app", &[], source)]);
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "standard library type 'collections::VecDeque' is outside the owned subset"
+            ),
+            "{error}"
+        );
+        fixture.assert_calls(0, 0);
+    }
+}

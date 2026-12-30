@@ -75,13 +75,24 @@ type MacroBinding = (Definition, syn::Ident);
 #[derive(Clone, Copy)]
 enum BuiltinMacro {
     X86Feature,
+    Try,
+    AddressOf { mutable: bool },
     Logging(logging::Logging),
+}
+
+fn pointer_macro(name: &syn::Ident) -> Option<BuiltinMacro> {
+    match name.to_string().as_str() {
+        "addr_of" => Some(BuiltinMacro::AddressOf { mutable: false }),
+        "addr_of_mut" => Some(BuiltinMacro::AddressOf { mutable: true }),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     local: BTreeMap<String, MacroBinding>,
     builtins: BTreeMap<String, BuiltinMacro>,
+    pointer_modules: BTreeSet<String>,
     declarations_for_parent: Option<BTreeMap<String, MacroBinding>>,
 }
 
@@ -332,8 +343,10 @@ impl<'a> Preprocessor<'a> {
                 .builtins
                 .get(&name.to_string())
                 .copied()
-                .or_else(|| {
-                    (name == "is_x86_feature_detected").then_some(BuiltinMacro::X86Feature)
+                .or_else(|| match name.to_string().as_str() {
+                    "is_x86_feature_detected" => Some(BuiltinMacro::X86Feature),
+                    "try" | "r#try" => Some(BuiltinMacro::Try),
+                    _ => None,
                 }),
             [root, name] if root == "std" && name == "is_x86_feature_detected" => {
                 Some(BuiltinMacro::X86Feature)
@@ -342,6 +355,18 @@ impl<'a> Preprocessor<'a> {
                 if root == "std" && arch == "arch" && name == "is_x86_feature_detected" =>
             {
                 Some(BuiltinMacro::X86Feature)
+            }
+            [root, name]
+                if modules::library_root(&root.to_string())
+                    && matches!(name.to_string().as_str(), "try" | "r#try") =>
+            {
+                Some(BuiltinMacro::Try)
+            }
+            [root, module, name] if modules::library_root(&root.to_string()) && module == "ptr" => {
+                pointer_macro(name)
+            }
+            [module, name] if self.scope.pointer_modules.contains(&module.to_string()) => {
+                pointer_macro(name)
             }
             [root, name] => logging::Logging::named(&root.to_string(), &name.to_string())
                 .map(BuiltinMacro::Logging),
@@ -375,10 +400,25 @@ impl<'a> Preprocessor<'a> {
             syn::UseTree::Rename(item) => (&item.ident, &item.rename),
             syn::UseTree::Glob(_) => return false,
         };
-        if path.is_empty() || name == "self" {
+        if path.is_empty() {
+            return false;
+        }
+        if name == "self" {
+            if matches!(path.as_slice(), [root, module] if modules::library_root(&root.to_string()) && module == "ptr")
+            {
+                self.scope.pointer_modules.insert(if alias == "self" {
+                    "ptr".into()
+                } else {
+                    alias.to_string()
+                });
+            }
             return false;
         }
         path.push(name.clone());
+        if matches!(path.as_slice(), [root, module] if modules::library_root(&root.to_string()) && module == "ptr")
+        {
+            self.scope.pointer_modules.insert(alias.to_string());
+        }
         let imported = if let Some(binding) = self.lookup(path) {
             self.scope.local.insert(alias.to_string(), binding);
             true
@@ -1008,6 +1048,28 @@ impl VisitMut for Preprocessor<'_> {
             if let Some(kind) = self.invocation_kind(&mac.mac) {
                 let result = match kind {
                     BuiltinMacro::X86Feature => self.x86_feature(&mac.mac),
+                    BuiltinMacro::Try | BuiltinMacro::AddressOf { .. } => {
+                        let span = mac.span();
+                        Self::arguments(&mac.mac).and_then(|args| {
+                            let [arg] = args.as_slice() else {
+                                return Err(syn::Error::new(span, "expected one macro argument"));
+                            };
+                            let mut arg = arg.clone();
+                            self.visit_expr_mut(&mut arg);
+                            Ok(match kind {
+                                BuiltinMacro::Try => {
+                                    syn::parse_quote_spanned!(span=> __laminaria_try!(#arg))
+                                }
+                                BuiltinMacro::AddressOf { mutable: true } => {
+                                    syn::parse_quote_spanned!(span=> &raw mut #arg)
+                                }
+                                BuiltinMacro::AddressOf { mutable: false } => {
+                                    syn::parse_quote_spanned!(span=> &raw const #arg)
+                                }
+                                _ => unreachable!(),
+                            })
+                        })
+                    }
                     BuiltinMacro::Logging(logging) => {
                         logging.expand(&mac.mac).map(|mut expanded| {
                             self.visit_expr_mut(&mut expanded);

@@ -622,6 +622,31 @@ impl TypeLayouts {
         visiting: &mut BTreeSet<&'a str>,
     ) -> bool {
         use BuiltinTrait::{Clone, Copy, Eq, Hash, Ord};
+        if capability == BuiltinTrait::Default {
+            return match ty {
+                ValueType::Struct(id) | ValueType::Enum(id) => self
+                    .derives
+                    .get(id)
+                    .is_some_and(|derived| derived.contains(&capability)),
+                ValueType::Array(inner, _) | ValueType::Boxed(inner) => {
+                    self.supports_inner(inner, capability, visiting)
+                }
+                ValueType::Tuple(fields) => fields
+                    .iter()
+                    .all(|ty| self.supports_inner(ty, capability, visiting)),
+                ValueType::Unit
+                | ValueType::Bool
+                | ValueType::Char
+                | ValueType::F32
+                | ValueType::F64
+                | ValueType::Str
+                | ValueType::String
+                | ValueType::Vec(_)
+                | ValueType::Option(_)
+                | ValueType::Table(..) => true,
+                _ => ty.is_integer(),
+            };
+        }
         match ty {
             ValueType::Ref { target, mutable } => match capability {
                 Clone | Copy => !mutable,
@@ -651,10 +676,6 @@ impl TypeLayouts {
                     || !visiting.insert(name)
                 {
                     return false;
-                }
-                if capability == BuiltinTrait::Default {
-                    visiting.remove(name.as_str());
-                    return true;
                 }
                 let result = self
                     .structs
@@ -833,6 +854,9 @@ pub struct PublicInterface {
     /// re-exports. These rows grant lookup access independently of ABI rows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exports: BTreeMap<String, String>,
+    /// Public functions, constants and struct constructors in the value namespace.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub value_exports: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub exported_modules: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

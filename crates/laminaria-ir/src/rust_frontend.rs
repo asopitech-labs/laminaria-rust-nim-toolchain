@@ -43,11 +43,11 @@ mod traits;
 mod values;
 
 pub use generics::{
-    lower_rust_crates, lower_rust_crates_configured, lower_rust_graph, LoweredRustGraph,
-    RustCrateSource, RustGraphModule, RustGraphUnit,
+    inspect_rust_crate, lower_rust_crates, lower_rust_crates_configured, lower_rust_graph,
+    LoweredRustGraph, RustCrateInspection, RustCrateSource, RustGraphModule, RustGraphUnit,
 };
 use generics::{GenericGraph, Owner};
-use modules::{ExternalNames, ModuleScopes, SourceTree};
+use modules::{ExternalNames, ModuleScopes, Namespace, SourceTree};
 pub use preprocess::RustConfiguration;
 
 pub(crate) fn to_source_position(lc: LineColumn) -> SourcePosition {
@@ -322,6 +322,7 @@ fn lower_file<'g>(
     let mut method_traits = BTreeMap::new();
     let mut default_owners = BTreeMap::new();
     let mut trait_checks = Vec::new();
+    let mut explicit_defaults = BTreeSet::new();
     let mut method_access = BTreeMap::new();
     let mut uses = Vec::new();
     let mut trait_items = BTreeMap::new();
@@ -460,6 +461,7 @@ fn lower_file<'g>(
 
     let external = ExternalNames {
         exports: imports.exports.clone(),
+        value_exports: imports.value_exports.clone(),
         exported_modules: imports.exported_modules.clone(),
     };
     let mut interface = PublicInterface::default();
@@ -467,10 +469,23 @@ fn lower_file<'g>(
     let mut scopes = source.scopes.clone();
     if let Some(scopes) = &mut scopes {
         let scopes = std::sync::Arc::make_mut(scopes);
-        scopes.add_uses(unit, &external, std::mem::take(&mut uses))?;
+        if let Some(error) = scopes
+            .add_uses(unit, &external, std::mem::take(&mut uses))
+            .into_iter()
+            .next()
+        {
+            return Err(vec![error]);
+        }
         let published = scopes.exported(unit, &external);
-        exposed.extend(published.exports.values().cloned());
+        exposed.extend(
+            published
+                .exports
+                .values()
+                .chain(published.value_exports.values())
+                .cloned(),
+        );
         interface.exports = published.exports;
+        interface.value_exports = published.value_exports;
         interface.exported_modules = published.exported_modules;
     }
     declarations.const_functions = const_functions;
@@ -607,6 +622,12 @@ fn lower_file<'g>(
             interface
                 .generic_structs
                 .insert(id.clone(), signature.clone());
+        }
+        let default = format!("{id}::{}", derives::DEFAULT_METHOD);
+        if let Some(signature) = imports.generic_functions.get(&default) {
+            interface
+                .generic_functions
+                .insert(default, signature.clone());
         }
         if let Some(signature) = imports.traits.get(id) {
             interface.traits.insert(id.clone(), signature.clone());
@@ -748,7 +769,22 @@ fn lower_file<'g>(
                     item.span(),
                 )]
             })?;
-            if let Some(symbol) = conversions::implementation(&names, &ty, path, item)? {
+            if let Some(function) = derives::explicit_default(&names, item)? {
+                let scope = names.clone().with_receiver(ty.clone(), None);
+                let (_, signature) = lower_fn_signature(&function, &scope)?;
+                if signature.result != ty {
+                    return Err(vec![unsupported_shape(
+                        "Default implementation returns a different type",
+                        function.sig.output.span(),
+                    )]);
+                }
+                explicit_defaults.insert(id.to_owned());
+                vec![(
+                    format!("{id}::{}", derives::DEFAULT_METHOD),
+                    function,
+                    location.clone(),
+                )]
+            } else if let Some(symbol) = conversions::implementation(&names, &ty, path, item)? {
                 let syn::ImplItem::Fn(method) = &item.items[0] else {
                     unreachable!("checked From method");
                 };
@@ -757,37 +793,38 @@ fn lower_file<'g>(
                 receiver_types.insert(symbol.clone(), ty);
                 definitions.insert(symbol, traits::impl_function(method));
                 continue;
-            }
-            let (declaration, methods) =
-                graph
-                    .traits
-                    .implementation(&names, &ty, path, item, &mut interface)?;
-            let mut definitions = methods
-                .into_iter()
-                .map(|(name, function)| (name, (function, location.clone(), None)))
-                .collect::<BTreeMap<_, _>>();
-            for (name, default) in graph.traits.defaults(&declaration) {
+            } else {
+                let (declaration, methods) =
+                    graph
+                        .traits
+                        .implementation(&names, &ty, path, item, &mut interface)?;
+                let mut definitions = methods
+                    .into_iter()
+                    .map(|(name, function)| (name, (function, location.clone(), None)))
+                    .collect::<BTreeMap<_, _>>();
+                for (name, default) in graph.traits.defaults(&declaration) {
+                    definitions.entry(name).or_insert_with(|| {
+                        (default.function, default.location, Some(default.unit))
+                    });
+                }
+                trait_checks.push((
+                    declaration.clone(),
+                    ty.clone(),
+                    location.module.clone(),
+                    item,
+                ));
                 definitions
-                    .entry(name)
-                    .or_insert_with(|| (default.function, default.location, Some(default.unit)));
+                    .into_iter()
+                    .map(|(name, (function, location, owner))| {
+                        let symbol = traits::method_symbol(id, &declaration, &name);
+                        method_traits.insert(symbol.clone(), declaration.clone());
+                        if let Some(owner) = owner {
+                            default_owners.insert(symbol.clone(), owner);
+                        }
+                        (symbol, function, location)
+                    })
+                    .collect::<Vec<_>>()
             }
-            trait_checks.push((
-                declaration.clone(),
-                ty.clone(),
-                location.module.clone(),
-                item,
-            ));
-            definitions
-                .into_iter()
-                .map(|(name, (function, location, owner))| {
-                    let symbol = traits::method_symbol(id, &declaration, &name);
-                    method_traits.insert(symbol.clone(), declaration.clone());
-                    if let Some(owner) = owner {
-                        default_owners.insert(symbol.clone(), owner);
-                    }
-                    (symbol, function, location)
-                })
-                .collect::<Vec<_>>()
         } else {
             let mut methods = Vec::new();
             for member in &item.items {
@@ -893,7 +930,10 @@ fn lower_file<'g>(
             TypeItem::Struct(item) => &item.attrs,
             TypeItem::Enum(item) => &item.attrs,
         };
-        let derived = derives::declarations(attrs)?;
+        let mut derived = derives::declarations(attrs)?;
+        if explicit_defaults.contains(id) {
+            derived.insert(crate::types::BuiltinTrait::Default);
+        }
         if !derived.is_empty() {
             layouts.derives.insert(id.to_owned(), derived);
         }
@@ -1346,19 +1386,56 @@ impl Names<'_> {
         path: &'p str,
         span: Span,
     ) -> Result<Cow<'p, str>, Vec<LoweringError>> {
+        self.resolve_path(path, span, Namespace::Type)
+    }
+
+    fn scoped_value_path<'p>(
+        &self,
+        path: &'p str,
+        span: Span,
+    ) -> Result<Cow<'p, str>, Vec<LoweringError>> {
+        self.resolve_path(path, span, Namespace::Value)
+    }
+
+    fn resolve_path<'p>(
+        &self,
+        path: &'p str,
+        span: Span,
+        namespace: Namespace,
+    ) -> Result<Cow<'p, str>, Vec<LoweringError>> {
         match &self.scopes {
             Some(scopes)
                 if !matches!(path, "i32" | "i64" | "bool" | "Self")
                     && !path.starts_with("Self::")
                     && !self.type_args.contains_key(path) =>
             {
-                let resolve =
-                    |name| scopes.path(&self.unit, &self.module, &self.external, name, span);
-                resolve(path).map(Cow::Owned).map_err(|errors| {
+                let resolve = |name, namespace| {
+                    scopes.path(
+                        &self.unit,
+                        &self.module,
+                        &self.external,
+                        name,
+                        span,
+                        namespace,
+                    )
+                };
+                let resolved = resolve(path, namespace).or_else(|errors| {
+                    // The path may name an owned prelude value or associated
+                    // item catalogued with its library type.
+                    if namespace == Namespace::Value {
+                        match resolve(path, Namespace::Type) {
+                            Ok(target) if target.starts_with("$lib::") => Ok(target),
+                            _ => Err(errors),
+                        }
+                    } else {
+                        Err(errors)
+                    }
+                });
+                resolved.map(Cow::Owned).map_err(|errors| {
                     let Some((owner, member)) = path.rsplit_once("::") else {
                         return errors;
                     };
-                    let Ok(target) = resolve(owner) else {
+                    let Ok(target) = resolve(owner, Namespace::Type) else {
                         return errors;
                     };
                     let Some(library_name) = target.strip_prefix("$lib::") else {
@@ -1376,7 +1453,13 @@ impl Names<'_> {
                 })
             }
             None => Ok(modules::flat_library_path(&self.library_uses, path)
-                .or_else(|| self.external.exports.get(path).cloned())
+                .or_else(|| {
+                    (namespace == Namespace::Value)
+                        .then(|| self.external.value_exports.get(path))
+                        .flatten()
+                        .or_else(|| self.external.exports.get(path))
+                        .cloned()
+                })
                 .map_or_else(|| Cow::Borrowed(path), Cow::Owned)),
             _ => Ok(Cow::Borrowed(path)),
         }
@@ -1688,7 +1771,7 @@ impl Names<'_> {
                 }
             }
         }
-        let normalized = self.scoped_path(path, span)?;
+        let normalized = self.scoped_value_path(path, span)?;
         let name = normalized.as_ref();
         let found = if name.contains("::") {
             self.local_functions
@@ -1961,7 +2044,19 @@ fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>>
             if let Some(ty) = generics::concrete_type_path(&path.path, names)? {
                 return Ok(ty);
             }
-            names.ty(&path_name(&path.path)?, ty.span())
+            let (base, args) = generics::split_path(&path.path)?;
+            if args.is_some() {
+                if let Ok(resolved) = names.scoped_path(&base, ty.span()) {
+                    if let Some(name) = resolved.strip_prefix("$lib::") {
+                        return Err(vec![unsupported_shape(
+                            format!("standard library type '{name}' is outside the owned subset"),
+                            ty.span(),
+                        )]);
+                    }
+                }
+                return Err(vec![unsupported("parameterized path", path.span())]);
+            }
+            names.ty(&base, ty.span())
         }
         _ => Err(vec![unsupported(
             "type outside the owned value subset",
@@ -2891,6 +2986,38 @@ fn float_literal(
     value.map_err(|error| vec![unsupported_shape(error.to_string(), lit.span())])
 }
 
+fn lower_try(
+    operand: &SynExpr,
+    result_only: bool,
+    ctx: &mut Ctx,
+    provenance: Provenance,
+    span: Span,
+) -> Result<Expr, Vec<LoweringError>> {
+    let value = lower_expr(operand, ctx, None)?;
+    if result_only && !matches!(ctx.type_of(&value, span)?, ValueType::Result(..)) {
+        return Err(vec![unsupported_shape(
+            "try! requires a Result operand",
+            span,
+        )]);
+    }
+    let conversion = conversions::residual(&value, ctx, span)?;
+    let result = Expr::Try(Box::new(value), conversion, provenance);
+    ctx.type_of(&result, span)?;
+    Ok(result)
+}
+
+fn lower_try_macro(
+    mac: &syn::Macro,
+    ctx: &mut Ctx,
+    provenance: Provenance,
+    span: Span,
+) -> Result<Expr, Vec<LoweringError>> {
+    let operand = mac
+        .parse_body::<SynExpr>()
+        .map_err(|error| vec![unsupported_shape(error.to_string(), error.span())])?;
+    lower_try(&operand, true, ctx, provenance, span)
+}
+
 fn lower_expr(
     expr: &SynExpr,
     ctx: &mut Ctx,
@@ -3030,6 +3157,7 @@ fn lower_expr_inner(
         SynExpr::Array(array) => collections::array(array, ctx, expected),
         SynExpr::Repeat(repeat) => collections::repeat(repeat, ctx, expected),
         SynExpr::Index(index) => collections::index(index, ctx),
+        SynExpr::RawAddr(address) => pointers::address(address, ctx),
         SynExpr::Reference(reference) => {
             if let Some(value) = objects::borrow(reference, ctx)? {
                 return Ok(value);
@@ -3094,12 +3222,9 @@ fn lower_expr_inner(
             span,
         ),
         SynExpr::ForLoop(expr) => control::for_loop(expr, ctx),
-        SynExpr::Try(expr) => {
-            let value = lower_expr(&expr.expr, ctx, None)?;
-            let conversion = conversions::residual(&value, ctx, span)?;
-            let result = Expr::Try(Box::new(value), conversion, provenance);
-            ctx.type_of(&result, span)?;
-            Ok(result)
+        SynExpr::Try(expr) => lower_try(&expr.expr, false, ctx, provenance, span),
+        SynExpr::Macro(mac) if mac.mac.path.is_ident("__laminaria_try") => {
+            lower_try_macro(&mac.mac, ctx, provenance, span)
         }
         SynExpr::Path(path) if path.qself.is_some() => traits::constant(path, ctx.names)?
             .map(|value| declarations::constant_expr(value, provenance))

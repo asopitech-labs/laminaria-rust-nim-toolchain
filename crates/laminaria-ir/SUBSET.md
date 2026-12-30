@@ -1,6 +1,6 @@
 # Declared source subsets
 
-## Rust LLVM units (Phase 2 Steps 2.3a–2.5i)
+## Rust LLVM units (Phase 2 Steps 2.3a–2.5j)
 
 `lower_named_rust_unit` lowers an ordinary Rust source unit to owned IR and
 its A6 public interface. `lower_rust_graph` also resolves generic definitions
@@ -19,7 +19,7 @@ manifest name and version, and assigns one graph owner per `name@version`.
 | Construct | Supported Rust source | Boundary |
 |---|---|---|
 | Disk manifests | Workspace members, path dependencies, local locked registry packages, workspace inheritance, aliases, and custom library and binary targets. Per-package feature unification supports optional dependencies, implicit optional features, `dep:name`, strong `name/feature` and weak `name?/feature` forwarding, and default-feature opt-out. Target `cfg(...)` dependency tables use host facts. | Lockfile checksums must be lowercase SHA-256. A local `.cargo-checksum.json` package field must agree with the lockfile when present. Graph inspection reports build scripts, build dependencies, and ordinary, native, or unsupported proc-macro boundaries. Unsupported proc-macro targets are diagnosed before code generation. Git and custom registry dependencies, patch application, and development targets are outside the subset. |
-| Modules | Inline and external modules, including `#[path = "..."]` relative to the declaring source directory. Nested modules retain their Rust lookup directories. Items and struct fields accept `pub`, `pub(crate)`, `pub(super)`, `pub(self)`, and `pub(in crate::...)`, `pub(in super::...)`, or `pub(in self::...)` naming an ancestor. | The disk graph enforces visibility on lexical paths and re-exports before code generation. A6 exposes items reachable through public paths or permitted public re-exports. Missing and recursive module files are diagnosed. |
+| Modules | Inline and external modules, including `#[path = "..."]` relative to the declaring source directory. Nested modules retain their Rust lookup directories. Module and type names can coexist with value names of the same spelling. Items and struct fields accept `pub`, `pub(crate)`, `pub(super)`, `pub(self)`, and `pub(in crate::...)`, `pub(in super::...)`, or `pub(in self::...)` naming an ancestor. | The disk graph enforces visibility on lexical paths and re-exports before code generation. A6 exposes items reachable through public paths or permitted public re-exports. Missing and recursive module files are diagnosed. |
 | Scalar and unit values | `i8`, `i16`, `i32`, `i64`, `i128`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `isize`, `f32`, `f64`, `char`, `bool`, and `()` in parameters, results, locals, and aggregate fields | Unsuffixed numeric literals use the expected type when available and otherwise default to `i32` or `f64`. Pointer-sized integers use the LLVM lane's 64-bit Linux ABI. Character literals carry Unicode scalar values. |
 | Integer operations | Integer comparisons, division, remainder, `&`, `\|`, `^`, `<<`, `>>`, integer `as` casts, and `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `checked_add`, `checked_sub`, `checked_mul`, `saturating_add`, `saturating_sub`, `rotate_left`, and `rotate_right`. All supported widths have `to_le_bytes` / `from_le_bytes` and `to_be_bytes` / `from_be_bytes` using fixed-size byte arrays. | Checked arithmetic returns `None` on overflow or underflow. Rotations take a `u32` count modulo the integer width. Byte conversion requires exactly `[u8; N]` for that width. Division, remainder, comparison, and right shift follow operand signedness. Shift counts can use any supported integer type. Invalid division, remainder, and shift counts trap. Widening casts follow source signedness. |
 | Floating-point operations and casts | Floating-point `+`, `-`, `*`, `/`, unary negation, and comparisons. Numeric `as` casts between integer and float widths, integer casts from `char` and `bool`, and `u8 as char`. `f32::from_bits` / `to_bits` use `u32` and `f64::from_bits` / `to_bits` use `u64`. | Bit conversions preserve the representation, including NaN payloads and signed zero. Float-to-integer casts truncate toward zero and saturate. NaN casts to zero and compares unequal to itself. `char` comparisons use Unicode scalar order. |
@@ -28,7 +28,7 @@ manifest name and version, and assigns one graph owner per `name@version`.
 | Tuples | Tuple types and literals with at least two elements, `t.0` projections, and `let (a, b) = t` destructuring | Tuple values use LLVM structures in element order. Destructuring evaluates the initializer once. |
 | Prelude enums and `?` | `Option<T>` with `Some` and `None`, and `Result<T, E>` with `Ok` and `Err`. They participate in match, public signatures, and generic type schemes. | `?` evaluates its operand once. It extracts the success payload or returns the residual from the enclosing function. A different result error type requires a resolved `From` conversion, called only on the error path. |
 | Conversions | Concrete `impl From<A> for B` on a local named destination type, `B::from(a)`, and `a.into()` with an expected destination type. | The reflexive conversion passes its argument through. `Into` and `?` share the same conversion lookup. Conversion signatures pass through A6. Generic conversion impls and generic conversion bounds are outside the subset. |
-| `use` and qualified paths | The disk graph resolves renamed imports, nested groups with `self`, and globs over local modules and dependencies. Public and restricted re-exports use the same forms. | Globs expand visible module entries and diagnose conflicting bindings. Re-exports preserve the declaration's owner and symbol. Private and transitive layouts needed by signatures can travel through A6 as ABI data. |
+| `use` and qualified paths | The disk graph resolves renamed imports, nested groups with `self`, and globs over local modules and dependencies. Public and restricted re-exports use the same forms. | Globs expand visible module entries and diagnose conflicts in the same namespace. Paths may start at the crate root, the lexical module or its ancestors, or a direct dependency alias. Re-exports preserve the declaration's owner and symbol through intermediate crates. Private and transitive layouts needed by signatures can travel through A6 as ABI data. |
 | Inherent `impl` | Associated functions, constants, `Self`, and methods with `self`, `&self`, or `&mut self` on local named types | A6 carries public method and associated function signatures and associated constant values. Generic impl blocks are outside the subset. |
 | Traits | Receiver methods with `self`, `&self`, or `&mut self`, default bodies, supertraits, associated types and constants, and constants with defaults. Concrete impls of local named types can implement traits from a dependency. | A6 records trait schemes, supertrait edges, default availability, and public impl items. Default bodies resolve lexical names in the trait's defining module and call the selected concrete methods. Generic methods and qualified trait method calls are outside the subset. |
 | Trait objects | Concrete coercions to `&dyn Trait`, `&mut dyn Trait`, `Box<dyn Trait>`, and `Arc<dyn Trait>`, borrowed views of owned objects, and dynamic method calls. | The declared trait and supported supertraits supply a stable method order and signatures. Object methods take `&self` or `&mut self` and use concrete types outside the receiver. A6 carries the object type and trait contract. LLVM 14 passes two pointers and dispatches method calls, owner destruction, and Arc retention through the vtable. Trait associated items, explicit object bounds, and user-defined destructors are outside this slice. |
@@ -206,9 +206,43 @@ an installed logger, neither backend evaluates the arguments or emits a
 message. Logger registration, an explicit `logger:` argument, filtering,
 and tracing subscriber dispatch are outside the owned fallback.
 
-The LLVM handoff uses IR output version 22. Its cache identity includes the
-version so objects and executables produced with the earlier `stringify!`
-semantics cannot satisfy the new handoff.
+### Crate trees, Default, and legacy macros in Step 2.5j
+
+The disk frontend starts from the selected crate root, follows configured
+external modules and inline module scopes, and resolves imports after collecting
+the crate's declarations. A6 publishes separate type and value bindings with
+the original qualified declaration identity. A module and a function of the
+same name can be re-exported through another crate and looked up in the
+appropriate namespace. One generic declaration keeps its A7 instances when
+called through multiple such paths. Editing a nongeneric body in an external
+module can relink the owner without recompiling its consumers or their
+unchanged A7 instances.
+
+`inspect_rust_crate` uses the same loader and import resolver to report resolved
+modules, distinct source files, and discovery or import diagnostics. It continues
+through independent inputs after an error. Import resolution uses the dependency
+interfaces supplied by the caller. The inspection stops before type and body
+lowering and does not invoke LLVM.
+
+The owned `Default` subset accepts an explicit safe `default()` function
+returning the implementing type for local named types, including implementations on local generic named-field
+structs. Default calls use the concrete type and its declared implementation.
+Generic calls and bounds are resolved through A7 with the supported type
+arguments and where predicates. Independent calls to the same concrete
+implementation share the defining declaration's instance. A recognized
+standard type with no owned representation, such as `VecDeque<T>`, reports a
+standard-library subset diagnostic in type position before LLVM runs.
+
+The legacy `try!` macro on `Result` shares the residual conversion and early
+return used by `?`. The owned `core::ptr` and `std::ptr` forms of `addr_of!`
+and `addr_of_mut!`, including imported names, share lowering with raw address
+expressions on addressable places. The frontend checks the same place and
+mutability rules as for the supported pointer casts. Rust's full alignment,
+aliasing and lifetime semantics remain outside the owned pointer subset.
+
+The LLVM handoff uses IR output version 23. Namespace-aware re-exports change
+the public interface's cache identity and explicit Default implementations and
+raw address macros can generate new owned IR.
 
 ### Workspace build scripts
 

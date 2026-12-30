@@ -22,16 +22,33 @@ pub(super) struct SourceModule {
 #[derive(Clone, Default)]
 pub(super) struct ExternalNames {
     pub exports: BTreeMap<String, String>,
+    pub value_exports: BTreeMap<String, String>,
     pub exported_modules: BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct ModuleScopes {
-    access: BTreeMap<String, Access>,
+    types: Bindings,
+    values: Bindings,
     modules: BTreeSet<String>,
-    uses: BTreeMap<String, Binding>,
     anonymous_uses: BTreeMap<String, BTreeSet<String>>,
     pub dependencies: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Namespace {
+    Type,
+    Value,
+}
+
+impl Namespace {
+    const ALL: [Self; 2] = [Self::Type, Self::Value];
+}
+
+#[derive(Clone, Default)]
+struct Bindings {
+    declarations: BTreeMap<String, Access>,
+    imports: BTreeMap<String, Binding>,
 }
 
 #[derive(Clone)]
@@ -44,6 +61,7 @@ pub(super) enum Access {
 struct Binding {
     target: String,
     access: Access,
+    source: usize,
 }
 
 // These are source names. Lowering still checks whether a referenced type,
@@ -695,6 +713,7 @@ impl SourceTree {
             scopes: ModuleScopes::default(),
             ancestors: BTreeSet::new(),
             allow_external: false,
+            inspection_errors: None,
         };
         preprocess.set_source_path(path);
         let directory = source_directory(path);
@@ -740,6 +759,17 @@ impl SourceTree {
         entry_point: bool,
         preprocess: &mut Preprocessor,
     ) -> Result<Self, Vec<LoweringError>> {
+        let (source, _) = Self::read_disk(path, dependencies, entry_point, preprocess, false)?;
+        Ok(source)
+    }
+
+    pub fn read_disk(
+        path: &Path,
+        dependencies: &[(&str, &str)],
+        entry_point: bool,
+        preprocess: &mut Preprocessor,
+        inspect: bool,
+    ) -> Result<(Self, Vec<LoweringError>), Vec<LoweringError>> {
         let scopes = ModuleScopes {
             dependencies: dependencies
                 .iter()
@@ -753,16 +783,21 @@ impl SourceTree {
             scopes,
             ancestors: BTreeSet::new(),
             allow_external: true,
+            inspection_errors: inspect.then(Vec::new),
         };
-        reader.read(String::new(), path, source_directory(path), preprocess)?;
-        preprocess.take_errors()?;
-        Ok(Self {
-            root: path.to_owned(),
-            files: reader.files,
-            source_files: reader.source_files,
-            scopes: Some(Arc::new(reader.scopes)),
-            entry_point,
-        })
+        let result = reader.read(String::new(), path, source_directory(path), preprocess);
+        reader.check(result)?;
+        reader.check(preprocess.take_errors())?;
+        Ok((
+            Self {
+                root: path.to_owned(),
+                files: reader.files,
+                source_files: reader.source_files,
+                scopes: Some(Arc::new(reader.scopes)),
+                entry_point,
+            },
+            reader.inspection_errors.unwrap_or_default(),
+        ))
     }
 }
 
@@ -823,9 +858,20 @@ struct ModuleReader {
     scopes: ModuleScopes,
     ancestors: BTreeSet<PathBuf>,
     allow_external: bool,
+    inspection_errors: Option<Vec<LoweringError>>,
 }
 
 impl ModuleReader {
+    fn check(&mut self, result: Result<(), Vec<LoweringError>>) -> Result<(), Vec<LoweringError>> {
+        match (&mut self.inspection_errors, result) {
+            (Some(diagnostics), Err(errors)) => {
+                diagnostics.extend(errors);
+                Ok(())
+            }
+            (_, result) => result,
+        }
+    }
+
     fn read(
         &mut self,
         name: String,
@@ -843,24 +889,26 @@ impl ModuleReader {
                 Span::call_site(),
             ));
         }
-        let source = std::fs::read_to_string(&canonical)
-            .map_err(|error| module_error(path, error.to_string(), Span::call_site()))?;
-        use sha2::{Digest, Sha256};
-        self.source_files
-            .insert(path.to_owned(), Sha256::digest(source.as_bytes()).into());
-        let file = syn::parse_file(&source)
-            .map_err(|error| module_error(path, error.to_string(), error.span()))?;
-        preprocess.set_source_path(path);
-        self.read_module(
-            name,
-            path,
-            directory,
-            source_directory(path),
-            file,
-            preprocess,
-        )?;
+        let result = (|| {
+            let source = std::fs::read_to_string(&canonical)
+                .map_err(|error| module_error(path, error.to_string(), Span::call_site()))?;
+            use sha2::{Digest, Sha256};
+            self.source_files
+                .insert(path.to_owned(), Sha256::digest(source.as_bytes()).into());
+            let file = syn::parse_file(&source)
+                .map_err(|error| module_error(path, error.to_string(), error.span()))?;
+            preprocess.set_source_path(path);
+            self.read_module(
+                name,
+                path,
+                directory,
+                source_directory(path),
+                file,
+                preprocess,
+            )
+        })();
         self.ancestors.remove(&canonical);
-        Ok(())
+        result
     }
 
     fn read_module(
@@ -878,166 +926,23 @@ impl ModuleReader {
         let mut errors = Vec::new();
         reject_unsupported_attrs(&file.attrs, &mut errors);
         if !errors.is_empty() {
-            return Err(errors);
+            self.check(Err(errors))?;
         }
         for raw in std::mem::take(&mut file.items) {
             let items = preprocess.item(raw);
-            preprocess.take_errors()?;
+            self.check(preprocess.take_errors())?;
             for (item, origin) in items {
-                let declaration = match &item {
-                    Item::Mod(item) => Some((&item.ident, &item.vis)),
-                    Item::Fn(item) => Some((&item.sig.ident, &item.vis)),
-                    Item::Struct(item) => Some((&item.ident, &item.vis)),
-                    Item::Enum(item) => Some((&item.ident, &item.vis)),
-                    Item::Trait(item) => Some((&item.ident, &item.vis)),
-                    Item::Const(item) => Some((&item.ident, &item.vis)),
-                    Item::Static(item) => Some((&item.ident, &item.vis)),
-                    Item::Type(item) => Some((&item.ident, &item.vis)),
-                    _ => None,
-                };
-                if let Some((ident, visibility)) = declaration {
-                    let id = qualify(&name, &ident.to_string());
-                    if self
-                        .scopes
-                        .access
-                        .insert(id.clone(), access(visibility, &name)?)
-                        .is_some()
-                    {
-                        return Err(vec![unsupported_shape(
-                            format!("duplicate declaration '{id}'"),
-                            ident.span(),
-                        )]);
-                    }
-                }
-                if let Item::ForeignMod(item) = &item {
-                    for member in &item.items {
-                        if let syn::ForeignItem::Fn(function) = member {
-                            let ident = &function.sig.ident;
-                            let id = qualify(&name, &ident.to_string());
-                            if self
-                                .scopes
-                                .access
-                                .insert(id.clone(), access(&function.vis, &name)?)
-                                .is_some()
-                            {
-                                return Err(vec![unsupported_shape(
-                                    format!("duplicate declaration '{id}'"),
-                                    ident.span(),
-                                )]);
-                            }
-                        }
-                    }
-                }
-                let Item::Mod(mut item) = item else {
-                    if origin == path {
-                        file.items.push(item);
-                    } else {
-                        self.files.push(SourceModule {
-                            name: name.clone(),
-                            path: origin,
-                            file: syn::File {
-                                shebang: None,
-                                attrs: Vec::new(),
-                                items: vec![item],
-                            },
-                        });
-                    }
-                    continue;
-                };
-                let (module_directory, attribute_directory) = if origin == path {
-                    (directory, attribute_directory)
-                } else {
-                    let included_directory = source_directory(&origin);
-                    (included_directory, included_directory)
-                };
-                let custom_path = module_path(&mut item, &origin)?
-                    .map(|relative| attribute_directory.join(relative));
-                reject_unsupported_attrs(&item.attrs, &mut errors);
-                if !errors.is_empty() {
-                    return Err(errors);
-                }
-                let child = item.ident.to_string();
-                let module = qualify(&name, &child);
-                self.scopes.modules.insert(module.clone());
-                let child_directory =
-                    module_directory.join(child.strip_prefix("r#").unwrap_or(&child));
-                let macro_use = item
-                    .attrs
-                    .iter()
-                    .any(|attr| attr.path().is_ident("macro_use"));
-                let scope = preprocess.enter_module(macro_use);
-                let from_include = origin != path;
-                if from_include && !self.ancestors.insert(origin.clone()) {
-                    return Err(module_error(
-                        &origin,
-                        "recursive include!".into(),
-                        item.span(),
-                    ));
-                }
-                if let Some((_, items)) = item.content {
-                    let child_directory = custom_path.unwrap_or(child_directory);
-                    preprocess.set_source_path(&origin);
-                    self.read_module(
-                        module,
-                        &origin,
-                        &child_directory,
-                        &child_directory,
-                        syn::File {
-                            shebang: None,
-                            attrs: item.attrs,
-                            items,
-                        },
-                        preprocess,
-                    )?;
-                } else if !self.allow_external {
-                    return Err(module_error(
-                        &origin,
-                        format!("external module '{child}' requires a disk source graph"),
-                        item.span(),
-                    ));
-                } else if let Some(custom_path) = custom_path {
-                    self.read(
-                        module,
-                        &custom_path,
-                        source_directory(&custom_path),
-                        preprocess,
-                    )?;
-                } else {
-                    let sibling = child_directory.with_extension("rs");
-                    let nested = child_directory.join("mod.rs");
-                    let child_path = match (file_exists(&sibling)?, file_exists(&nested)?) {
-                        (true, false) => sibling,
-                        (false, true) => nested,
-                        (true, true) => {
-                            return Err(module_error(
-                                &origin,
-                                format!(
-                                    "ambiguous module '{module}' at {} and {}",
-                                    sibling.display(),
-                                    nested.display()
-                                ),
-                                item.span(),
-                            ));
-                        }
-                        (false, false) => {
-                            return Err(module_error(
-                                &origin,
-                                format!(
-                                    "missing module '{module}' at {} or {}",
-                                    sibling.display(),
-                                    nested.display()
-                                ),
-                                item.span(),
-                            ));
-                        }
-                    };
-                    self.read(module, &child_path, &child_directory, preprocess)?;
-                }
-                if from_include {
-                    self.ancestors.remove(&origin);
-                }
-                preprocess.leave_module(scope);
-                preprocess.set_source_path(path);
+                let result = self.read_item(
+                    &name,
+                    path,
+                    directory,
+                    attribute_directory,
+                    &mut file,
+                    item,
+                    origin,
+                    preprocess,
+                );
+                self.check(result)?;
             }
         }
         self.files.push(SourceModule {
@@ -1046,6 +951,166 @@ impl ModuleReader {
             file,
         });
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_item(
+        &mut self,
+        name: &str,
+        path: &Path,
+        directory: &Path,
+        attribute_directory: &Path,
+        file: &mut syn::File,
+        item: Item,
+        origin: PathBuf,
+        preprocess: &mut Preprocessor,
+    ) -> Result<(), Vec<LoweringError>> {
+        use Namespace::{Type, Value};
+        let declaration = match &item {
+            Item::Mod(item) => Some((&item.ident, &item.vis, &[Type][..])),
+            Item::Fn(item) => Some((&item.sig.ident, &item.vis, &[Value][..])),
+            Item::Struct(item) => Some((
+                &item.ident,
+                &item.vis,
+                if matches!(item.fields, syn::Fields::Named(_)) {
+                    &[Type][..]
+                } else {
+                    &[Type, Value][..]
+                },
+            )),
+            Item::Enum(item) => Some((&item.ident, &item.vis, &[Type][..])),
+            Item::Trait(item) => Some((&item.ident, &item.vis, &[Type][..])),
+            Item::Const(item) if item.ident != "_" => Some((&item.ident, &item.vis, &[Value][..])),
+            Item::Static(item) => Some((&item.ident, &item.vis, &[Value][..])),
+            Item::Type(item) => Some((&item.ident, &item.vis, &[Type][..])),
+            _ => None,
+        };
+        if let Some((ident, visibility, namespaces)) = declaration {
+            for &namespace in namespaces {
+                self.scopes.declare(name, ident, visibility, namespace)?;
+            }
+        }
+        if let Item::ForeignMod(item) = &item {
+            for member in &item.items {
+                if let syn::ForeignItem::Fn(function) = member {
+                    self.scopes
+                        .declare(name, &function.sig.ident, &function.vis, Value)?;
+                }
+            }
+        }
+        let Item::Mod(mut item) = item else {
+            if origin == path {
+                file.items.push(item);
+            } else {
+                self.files.push(SourceModule {
+                    name: name.to_owned(),
+                    path: origin,
+                    file: syn::File {
+                        shebang: None,
+                        attrs: Vec::new(),
+                        items: vec![item],
+                    },
+                });
+            }
+            return Ok(());
+        };
+        let (module_directory, attribute_directory) = if origin == path {
+            (directory, attribute_directory)
+        } else {
+            let included_directory = source_directory(&origin);
+            (included_directory, included_directory)
+        };
+        let custom_path =
+            module_path(&mut item, &origin)?.map(|relative| attribute_directory.join(relative));
+        let mut errors = Vec::new();
+        reject_unsupported_attrs(&item.attrs, &mut errors);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let child = item.ident.to_string();
+        let module = qualify(name, &child);
+        self.scopes.modules.insert(module.clone());
+        let child_directory = module_directory.join(child.strip_prefix("r#").unwrap_or(&child));
+        let macro_use = item
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("macro_use"));
+        let from_include = origin != path;
+        if from_include && !self.ancestors.insert(origin.clone()) {
+            return Err(module_error(
+                &origin,
+                "recursive include!".into(),
+                item.span(),
+            ));
+        }
+        let scope = preprocess.enter_module(macro_use);
+        let result = (|| {
+            if let Some((_, items)) = item.content {
+                let child_directory = custom_path.unwrap_or(child_directory);
+                preprocess.set_source_path(&origin);
+                self.read_module(
+                    module,
+                    &origin,
+                    &child_directory,
+                    &child_directory,
+                    syn::File {
+                        shebang: None,
+                        attrs: item.attrs,
+                        items,
+                    },
+                    preprocess,
+                )
+            } else if !self.allow_external {
+                Err(module_error(
+                    &origin,
+                    format!("external module '{child}' requires a disk source graph"),
+                    item.span(),
+                ))
+            } else if let Some(custom_path) = custom_path {
+                self.read(
+                    module,
+                    &custom_path,
+                    source_directory(&custom_path),
+                    preprocess,
+                )
+            } else {
+                let sibling = child_directory.with_extension("rs");
+                let nested = child_directory.join("mod.rs");
+                let child_path = match (file_exists(&sibling)?, file_exists(&nested)?) {
+                    (true, false) => sibling,
+                    (false, true) => nested,
+                    (true, true) => {
+                        return Err(module_error(
+                            &origin,
+                            format!(
+                                "ambiguous module '{module}' at {} and {}",
+                                sibling.display(),
+                                nested.display()
+                            ),
+                            item.span(),
+                        ));
+                    }
+                    (false, false) => {
+                        return Err(module_error(
+                            &origin,
+                            format!(
+                                "missing module '{module}' at {} or {}",
+                                sibling.display(),
+                                nested.display()
+                            ),
+                            item.span(),
+                        ));
+                    }
+                };
+                self.read(module, &child_path, &child_directory, preprocess)
+            }
+        })();
+        if from_include {
+            self.ancestors.remove(&origin);
+        }
+        preprocess.leave_module(scope);
+        preprocess.set_source_path(path);
+        result
     }
 }
 
@@ -1146,7 +1211,49 @@ impl Access {
     }
 }
 
+impl ExternalNames {
+    fn bindings(&self, namespace: Namespace) -> &BTreeMap<String, String> {
+        match namespace {
+            Namespace::Type => &self.exports,
+            Namespace::Value => &self.value_exports,
+        }
+    }
+}
+
 impl ModuleScopes {
+    fn bindings(&self, namespace: Namespace) -> &Bindings {
+        match namespace {
+            Namespace::Type => &self.types,
+            Namespace::Value => &self.values,
+        }
+    }
+
+    fn bindings_mut(&mut self, namespace: Namespace) -> &mut Bindings {
+        match namespace {
+            Namespace::Type => &mut self.types,
+            Namespace::Value => &mut self.values,
+        }
+    }
+
+    fn declare(
+        &mut self,
+        module: &str,
+        ident: &syn::Ident,
+        visibility: &syn::Visibility,
+        namespace: Namespace,
+    ) -> Result<(), Vec<LoweringError>> {
+        let id = qualify(module, &ident.to_string());
+        let declarations = &mut self.bindings_mut(namespace).declarations;
+        if declarations.contains_key(&id) {
+            return Err(vec![unsupported_shape(
+                format!("duplicate declaration '{id}'"),
+                ident.span(),
+            )]);
+        }
+        declarations.insert(id, access(visibility, module)?);
+        Ok(())
+    }
+
     pub fn exported(&self, unit: &str, imports: &ExternalNames) -> ExternalNames {
         let mut public = ExternalNames::default();
         let mut pending = BTreeSet::from([unit.to_owned()]);
@@ -1154,18 +1261,29 @@ impl ModuleScopes {
             if !public.exported_modules.insert(module.clone()) {
                 continue;
             }
-            for (alias, target) in self.children(unit, &module, imports, &module, &Access::Public) {
-                if self.is_module(unit, imports, &target) {
-                    pending.insert(target.clone());
+            for namespace in Namespace::ALL {
+                for (alias, target) in
+                    self.children(unit, &module, imports, &module, &Access::Public, namespace)
+                {
+                    let bindings = match namespace {
+                        Namespace::Type => {
+                            if self.is_module(unit, imports, &target) {
+                                pending.insert(target.clone());
+                            }
+                            &mut public.exports
+                        }
+                        Namespace::Value => &mut public.value_exports,
+                    };
+                    bindings.insert(qualify(&module, &alias), target);
                 }
-                public.exports.insert(qualify(&module, &alias), target);
             }
         }
         public
     }
 
     pub fn aliases<'a>(&'a self, module: &'a str) -> impl Iterator<Item = &'a String> + 'a {
-        self.uses
+        self.types
+            .imports
             .iter()
             .filter(move |(path, _)| parent(path) == module)
             .map(|(_, binding)| &binding.target)
@@ -1174,7 +1292,7 @@ impl ModuleScopes {
 
     pub fn public(&self, mut module: &str) -> bool {
         while !module.is_empty() {
-            if !matches!(self.access.get(module), Some(Access::Public)) {
+            if !matches!(self.types.declarations.get(module), Some(Access::Public)) {
                 return false;
             }
             module = parent(module);
@@ -1183,7 +1301,10 @@ impl ModuleScopes {
     }
 
     fn local<'a>(&self, unit: &str, target: &'a str) -> Option<&'a str> {
-        if unit.is_empty() && self.access.contains_key(target) {
+        if unit.is_empty()
+            && (self.types.declarations.contains_key(target)
+                || self.values.declarations.contains_key(target))
+        {
             Some(target)
         } else if target == unit {
             Some("")
@@ -1202,37 +1323,35 @@ impl ModuleScopes {
         imports: &ExternalNames,
         path: &str,
         span: Span,
+        namespace: Namespace,
     ) -> Result<String, Vec<LoweringError>> {
-        self.binding(unit, module, imports, path, span)
+        self.binding(unit, module, imports, path, span, namespace)
             .map(|binding| binding.target)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn binding(
         &self,
         unit: &str,
         module: &str,
         imports: &ExternalNames,
-        path: &str,
+        spelling: &str,
         span: Span,
-    ) -> Result<Binding, Vec<LoweringError>> {
-        if path.starts_with("::") {
-            return flat_library_path(&BTreeMap::new(), path)
-                .map(|target| Binding {
-                    target,
-                    access: Access::Public,
-                })
-                .ok_or_else(|| {
-                    vec![unsupported(
-                        "absolute import outside the owned libraries",
-                        span,
-                    )]
-                });
-        }
+        namespace: Namespace,
+    ) -> Result<ResolvedPath, Vec<LoweringError>> {
+        let absolute = spelling.starts_with("::");
+        let path = spelling.strip_prefix("::").unwrap_or(spelling);
         let (head, tail) = split(path);
+        let bindings = self.bindings(if tail.is_empty() {
+            namespace
+        } else {
+            Namespace::Type
+        });
+        let local = qualify(module, head);
         let (root, rest) = match head {
-            "crate" => (unit.to_owned(), tail),
-            "self" => (qualify(unit, module), tail),
-            "super" => {
+            "crate" if !absolute => (unit.to_owned(), tail),
+            "self" if !absolute => (qualify(unit, module), tail),
+            "super" if !absolute => {
                 let mut scope = module;
                 let mut rest = path;
                 while let ("super", tail) = split(rest) {
@@ -1244,8 +1363,9 @@ impl ModuleScopes {
                 }
                 (qualify(unit, scope), rest)
             }
-            _ if self.access.contains_key(&qualify(module, head))
-                || self.uses.contains_key(&qualify(module, head)) =>
+            _ if !absolute
+                && (bindings.declarations.contains_key(&local)
+                    || bindings.imports.contains_key(&local)) =>
             {
                 (qualify(unit, module), path)
             }
@@ -1258,12 +1378,15 @@ impl ModuleScopes {
                     (LIBRARY.into(), tail)
                 }
                 None => {
-                    let prelude = library_prelude(head).ok_or_else(|| {
-                        vec![unsupported_shape(
-                            format!("unknown name '{path}' in module '{module}'"),
-                            span,
-                        )]
-                    })?;
+                    let prelude = (!absolute)
+                        .then(|| library_prelude(head))
+                        .flatten()
+                        .ok_or_else(|| {
+                            vec![unsupported_shape(
+                                format!("unknown name '{spelling}' in module '{module}'"),
+                                span,
+                            )]
+                        })?;
                     (prelude, tail)
                 }
             },
@@ -1271,14 +1394,24 @@ impl ModuleScopes {
         let mut target = root;
         let mut visibility = self
             .local(unit, &target)
-            .and_then(|path| self.access.get(path))
+            .and_then(|path| self.types.declarations.get(path))
             .cloned()
             .unwrap_or(Access::Public);
-        for segment in rest.split("::").filter(|segment| !segment.is_empty()) {
+        let mut segments = rest
+            .split("::")
+            .filter(|segment| !segment.is_empty())
+            .peekable();
+        while let Some(segment) = segments.next() {
+            let namespace = if segments.peek().is_none() {
+                namespace
+            } else {
+                Namespace::Type
+            };
             let next = qualify(&target, segment);
             if target == LIBRARY || target.starts_with("$lib::") {
                 if let Some(resolved) = library_path(&target, segment) {
                     target = resolved;
+                    visibility = Access::Public;
                     continue;
                 }
             } else if let Some(local) = self.local(unit, &target) {
@@ -1287,20 +1420,21 @@ impl ModuleScopes {
                     continue;
                 }
                 let key = qualify(local, segment);
-                if let Some(binding) = self.uses.get(&key) {
+                let bindings = self.bindings(namespace);
+                if let Some(binding) = bindings.imports.get(&key) {
                     if binding.access.allows(module) {
                         target.clone_from(&binding.target);
                         visibility = binding.access.clone();
                         continue;
                     }
-                } else if let Some(access) = self.access.get(&key) {
+                } else if let Some(access) = bindings.declarations.get(&key) {
                     if access.allows(module) {
                         target = next;
                         visibility = access.clone();
                         continue;
                     }
                 }
-            } else if let Some(export) = imports.exports.get(&next) {
+            } else if let Some(export) = imports.bindings(namespace).get(&next) {
                 target.clone_from(export);
                 visibility = Access::Public;
                 continue;
@@ -1313,11 +1447,11 @@ impl ModuleScopes {
                 continue;
             }
             return Err(vec![unsupported_shape(
-                format!("unknown or private item '{path}'"),
+                format!("unknown or private item '{spelling}'"),
                 span,
             )]);
         }
-        Ok(Binding {
+        Ok(ResolvedPath {
             target,
             access: visibility,
         })
@@ -1345,6 +1479,7 @@ impl ModuleScopes {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn children(
         &self,
         unit: &str,
@@ -1352,21 +1487,28 @@ impl ModuleScopes {
         imports: &ExternalNames,
         target: &str,
         visibility: &Access,
+        namespace: Namespace,
     ) -> Vec<(String, String)> {
         let permits =
             |access: &Access| access.allows(module) && access.permits_reexport(visibility);
         if let Some(children) = library_children(target) {
+            if namespace == Namespace::Value {
+                return Vec::new();
+            }
             children
                 .into_iter()
                 .map(|(name, id)| (name.into(), id))
                 .collect()
         } else if let Some(local) = self.local(unit, target) {
-            self.access
+            let bindings = self.bindings(namespace);
+            bindings
+                .declarations
                 .iter()
                 .filter(|(path, access)| parent(path) == local && permits(access))
                 .map(|(path, _)| (short_name(path).into(), qualify(unit, path)))
                 .chain(
-                    self.uses
+                    bindings
+                        .imports
                         .iter()
                         .filter(|(path, binding)| parent(path) == local && permits(&binding.access))
                         .map(|(path, binding)| (short_name(path).into(), binding.target.clone())),
@@ -1374,7 +1516,7 @@ impl ModuleScopes {
                 .collect()
         } else {
             imports
-                .exports
+                .bindings(namespace)
                 .iter()
                 .filter(|(path, _)| parent(path) == target)
                 .map(|(path, id)| (short_name(path).into(), id.clone()))
@@ -1387,139 +1529,178 @@ impl ModuleScopes {
         unit: &str,
         imports: &ExternalNames,
         items: Vec<(&str, &syn::ItemUse)>,
-    ) -> Result<(), Vec<LoweringError>> {
+    ) -> Vec<LoweringError> {
         let mut pending = Vec::new();
+        let mut diagnostics = Vec::new();
         for (module, item) in items {
             let mut errors = Vec::new();
             reject_unsupported_attrs(&item.attrs, &mut errors);
+            let visibility = match access(&item.vis, module) {
+                Ok(visibility) => visibility,
+                Err(errors) => {
+                    diagnostics.extend(errors);
+                    continue;
+                }
+            };
             if !errors.is_empty() {
-                return Err(errors);
+                diagnostics.extend(errors);
+                continue;
             }
-            let visibility = access(&item.vis, module)?;
             let mut leaves = Vec::new();
             use_leaves(item, &mut leaves);
-            pending.extend(leaves.into_iter().map(|(path, alias)| Import {
-                module,
-                path,
-                alias,
-                visibility: visibility.clone(),
-                span: item.span(),
-            }));
+            for (path, alias) in leaves {
+                pending.push(Import {
+                    index: pending.len(),
+                    module,
+                    path,
+                    alias,
+                    visibility: visibility.clone(),
+                    span: item.span(),
+                });
+            }
         }
 
-        // A use can name another use, including names introduced by a
-        // glob. Revisit globs as their source modules acquire bindings.
+        // Revisit imports as their source modules acquire bindings in either
+        // namespace. A row is idempotent when revisiting the same import.
         loop {
-            let mut changed = false;
-            let mut first_error = None;
-            let mut remaining = Vec::new();
-            for import in pending {
-                let binding =
-                    match self.binding(unit, import.module, imports, &import.path, import.span) {
-                        Ok(binding) => binding,
-                        Err(error) => {
-                            first_error.get_or_insert(error);
-                            remaining.push(import);
-                            continue;
-                        }
-                    };
-                let target = &binding.target;
-                let module = self.is_module(unit, imports, target);
-                if let Some(alias) = &import.alias {
-                    let exists = module
-                        || target.starts_with("$lib::")
-                        || self.local(unit, target).map_or_else(
-                            || imports.exports.values().any(|id| id == target),
-                            |id| self.access.contains_key(id),
-                        );
-                    if !exists {
-                        return Err(vec![unsupported_shape(
-                            format!("unknown or private import '{}'", import.path),
-                            import.span,
-                        )]);
-                    }
-                    if !binding.access.permits_reexport(&import.visibility) {
-                        return Err(vec![unsupported_shape(
-                            format!("cannot re-export restricted item '{target}'"),
-                            import.span,
-                        )]);
-                    }
-                    changed |= self.bind(alias, binding.target, &import, false)?;
-                } else {
-                    if !module
-                        && !matches!(
-                            target.as_str(),
-                            "$lib::cmp::Ordering"
-                                | "$lib::ops::Bound"
-                                | "$lib::sync::atomic::Ordering"
-                                | "$lib::option::Option"
-                                | "$lib::result::Result"
-                                | "$lib::task::Poll"
-                                | "$lib::io::SeekFrom"
-                                | "$lib::io::ErrorKind"
-                        )
-                    {
-                        return Err(vec![unsupported_shape(
-                            "glob requires a module",
-                            import.span,
-                        )]);
-                    }
-                    for (alias, target) in
-                        self.children(unit, import.module, imports, target, &import.visibility)
-                    {
-                        changed |= self.bind(&alias, target, &import, true)?;
-                    }
-                    remaining.push(import);
+            let bindings = self.types.imports.len() + self.values.imports.len();
+            let mut errors = Vec::new();
+            for import in &pending {
+                if let Err(error) = self.bind_import(unit, imports, import) {
+                    errors.extend(error);
                 }
             }
-            if !changed {
-                return first_error.map_or(Ok(()), Err);
+            if bindings == self.types.imports.len() + self.values.imports.len() {
+                diagnostics.extend(errors);
+                return diagnostics;
             }
-            pending = remaining;
         }
+    }
+
+    fn bind_import(
+        &mut self,
+        unit: &str,
+        imports: &ExternalNames,
+        import: &Import,
+    ) -> Result<(), Vec<LoweringError>> {
+        let lookup = |scopes: &Self, namespace| {
+            scopes.binding(
+                unit,
+                import.module,
+                imports,
+                &import.path,
+                import.span,
+                namespace,
+            )
+        };
+        if let Some(alias) = &import.alias {
+            let mut found = false;
+            let mut lookup_error = None;
+            for namespace in Namespace::ALL {
+                let binding = match lookup(self, namespace) {
+                    Ok(binding) => binding,
+                    Err(errors) => {
+                        lookup_error.get_or_insert(errors);
+                        continue;
+                    }
+                };
+                let target = &binding.target;
+                let exists = match self.local(unit, target) {
+                    Some(id) => self.bindings(namespace).declarations.contains_key(id),
+                    None => imports.bindings(namespace).values().any(|id| id == target),
+                } || (namespace == Namespace::Type
+                    && (self.is_module(unit, imports, target) || target.starts_with("$lib::")));
+                if !exists {
+                    continue;
+                }
+                if !binding.access.permits_reexport(&import.visibility) {
+                    return Err(vec![unsupported_shape(
+                        format!("cannot re-export restricted item '{target}'"),
+                        import.span,
+                    )]);
+                }
+                found = true;
+                self.bind(namespace, alias, binding.target, import)?;
+            }
+            if !found {
+                return Err(lookup_error.unwrap_or_else(|| {
+                    vec![unsupported_shape(
+                        format!("unknown or private import '{}'", import.path),
+                        import.span,
+                    )]
+                }));
+            }
+        } else {
+            let binding = lookup(self, Namespace::Type)?;
+            let target = &binding.target;
+            if !self.is_module(unit, imports, target) && library_children(target).is_none() {
+                return Err(vec![unsupported_shape(
+                    "glob requires a module",
+                    import.span,
+                )]);
+            }
+            for namespace in Namespace::ALL {
+                for (alias, target) in self.children(
+                    unit,
+                    import.module,
+                    imports,
+                    target,
+                    &import.visibility,
+                    namespace,
+                ) {
+                    self.bind(namespace, &alias, target, import)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn bind(
         &mut self,
+        namespace: Namespace,
         alias: &str,
         target: String,
         import: &Import,
-        glob: bool,
-    ) -> Result<bool, Vec<LoweringError>> {
+    ) -> Result<(), Vec<LoweringError>> {
         if alias == "_" {
-            return Ok(self
-                .anonymous_uses
+            self.anonymous_uses
                 .entry(import.module.into())
                 .or_default()
-                .insert(target));
+                .insert(target);
+            return Ok(());
         }
         let key = qualify(import.module, alias);
-        if glob
-            && self
-                .uses
-                .get(&key)
-                .is_some_and(|binding| binding.target == target)
-        {
-            return Ok(false);
+        let bindings = self.bindings_mut(namespace);
+        if bindings.imports.get(&key).is_some_and(|previous| {
+            previous.source == import.index || (import.alias.is_none() && previous.target == target)
+        }) {
+            return Ok(());
         }
-        if self.access.contains_key(&key) || self.uses.contains_key(&key) {
+        if bindings.declarations.contains_key(&key) || bindings.imports.contains_key(&key) {
             return Err(vec![unsupported_shape(
                 format!("ambiguous or duplicate import '{alias}'"),
                 import.span,
             )]);
         }
-        self.uses.insert(
+        bindings.imports.insert(
             key,
             Binding {
                 target,
                 access: import.visibility.clone(),
+                source: import.index,
             },
         );
-        Ok(true)
+        Ok(())
     }
 }
 
+struct ResolvedPath {
+    target: String,
+    access: Access,
+}
+
 struct Import<'a> {
+    index: usize,
     module: &'a str,
     path: String,
     alias: Option<String>,

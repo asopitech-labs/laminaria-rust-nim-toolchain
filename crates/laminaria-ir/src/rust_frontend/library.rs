@@ -11,7 +11,7 @@ enum Builtin {
     Ordering,
 }
 
-fn path(path: &syn::Path, names: &Names) -> Option<String> {
+pub(super) fn path(path: &syn::Path, names: &Names) -> Option<String> {
     let mut base = path.clone();
     base.segments.last_mut()?.arguments = syn::PathArguments::None;
     let text = path_name(&base).ok()?;
@@ -106,6 +106,7 @@ pub(super) fn bound(id: &str) -> Option<BuiltinTrait> {
         "$lib::hash::Hash" => BuiltinTrait::Hash,
         "$lib::marker::Copy" => BuiltinTrait::Copy,
         "$lib::clone::Clone" => BuiltinTrait::Clone,
+        "$lib::default::Default" => BuiltinTrait::Default,
         _ => return None,
     })
 }

@@ -128,6 +128,66 @@ pub fn lower_rust_graph(
     lower_graph(units, target).map_err(diagnostics)
 }
 
+/// Module and import resolution for a disk crate, before type or body lowering.
+pub struct RustCrateInspection {
+    /// Resolved module names relative to the crate root. The empty name is the root.
+    pub modules: BTreeMap<String, PathBuf>,
+    /// Distinct physical Rust module files read, including the root.
+    pub files: BTreeSet<PathBuf>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Inspect active module declarations and imports with the same reader as the
+/// build. Continue through independent declarations after errors. The supplied
+/// dependency interfaces determine which external names can be resolved.
+pub fn inspect_rust_crate(
+    unit: &RustCrateSource<'_>,
+    configuration: &RustConfiguration,
+    target: &str,
+    imports: &PublicInterface,
+) -> RustCrateInspection {
+    let macros = BTreeMap::new();
+    let mut preprocess =
+        preprocess::Preprocessor::new(configuration, target, unit.dependencies, &macros);
+    let (tree, mut errors) = SourceTree::read_disk(
+        unit.root,
+        unit.dependencies,
+        unit.entry_point,
+        &mut preprocess,
+        true,
+    )
+    .expect("module inspection records discovery errors");
+    let uses = tree.files.iter().flat_map(|module| {
+        module.file.items.iter().filter_map(|item| match item {
+            Item::Use(item) => Some((module.name.as_str(), item)),
+            _ => None,
+        })
+    });
+    let mut scopes = tree.scopes.as_deref().unwrap().clone();
+    errors.extend(scopes.add_uses(
+        unit.name,
+        &ExternalNames {
+            exports: imports.exports.clone(),
+            value_exports: imports.value_exports.clone(),
+            exported_modules: imports.exported_modules.clone(),
+        },
+        uses.collect(),
+    ));
+    RustCrateInspection {
+        modules: tree
+            .files
+            .into_iter()
+            .map(|module| (module.name, module.path))
+            .collect(),
+        files: tree
+            .source_files
+            .keys()
+            .filter_map(|path| path.canonicalize().ok())
+            .collect(),
+        diagnostics: diagnostics(errors),
+    }
+}
+
 pub fn lower_rust_crates(
     units: &[RustCrateSource<'_>],
     target: &str,
@@ -207,6 +267,9 @@ fn lower_graph<'a>(
                 .extend(interface.foreign_functions.clone());
             imports.methods.extend(interface.methods.clone());
             imports.exports.extend(interface.exports.clone());
+            imports
+                .value_exports
+                .extend(interface.value_exports.clone());
             imports
                 .exported_modules
                 .extend(interface.exported_modules.clone());
@@ -772,6 +835,7 @@ impl GenericGraph {
         functions: &mut BTreeMap<String, ItemFn>,
         locations: &mut BTreeMap<String, Location>,
     ) -> LoweringResult<()> {
+        let trait_default = derives::explicit_default(names, item)?;
         let Type::Path(receiver) = item.self_ty.as_ref() else {
             return Err(vec![unsupported(
                 "generic impl receiver",
@@ -789,7 +853,10 @@ impl GenericGraph {
                     receiver.span(),
                 )]
             })?;
-        if item.unsafety.is_some() || item.defaultness.is_some() || item.trait_.is_some() {
+        if item.unsafety.is_some()
+            || item.defaultness.is_some()
+            || (item.trait_.is_some() && trait_default.is_none())
+        {
             return Err(vec![unsupported(
                 "generic trait, unsafe, or default impl",
                 item.span(),
@@ -808,7 +875,9 @@ impl GenericGraph {
                     member.span(),
                 )]);
             }
-            let mut function = traits::impl_function(method);
+            let mut function = trait_default
+                .clone()
+                .unwrap_or_else(|| traits::impl_function(method));
             let member_generics = std::mem::take(&mut function.sig.generics);
             function.sig.generics = item.generics.clone();
             function.sig.generics.params.extend(member_generics.params);
@@ -820,8 +889,9 @@ impl GenericGraph {
                     .predicates
                     .extend(clause.predicates);
             }
-            let id = format!("{owner}::{}", method.sig.ident);
+            let id = format!("{owner}::{}", function.sig.ident);
             let key = names.local_key(&id).to_owned();
+            let access = modules::access(&function.vis, &location.module)?;
             if functions.insert(key.clone(), function).is_some() {
                 return Err(vec![unsupported_shape(
                     format!("duplicate generic method '{id}'"),
@@ -834,7 +904,7 @@ impl GenericGraph {
                 GenericMethod {
                     owner: owner.clone(),
                     receiver: (*item.self_ty).clone(),
-                    access: modules::access(&method.vis, &location.module)?,
+                    access,
                     has_self: method.sig.receiver().is_some(),
                     impl_parameters: item.generics.params.len(),
                     pattern: None,
@@ -961,6 +1031,17 @@ impl GenericGraph {
                 ReturnType::Default => TypePattern::Concrete(ValueType::Unit),
                 ReturnType::Type(_, ty) => pattern(ty, &names, &params)?,
             };
+            if item.sig.ident == derives::DEFAULT_METHOD
+                && names
+                    .symbolic_self
+                    .as_ref()
+                    .is_some_and(|receiver| receiver != &result)
+            {
+                return Err(vec![unsupported_shape(
+                    "Default implementation returns a different type",
+                    item.sig.output.span(),
+                )]);
+            }
             let signature = GenericFunctionSignature {
                 parameters: params.len(),
                 unsafe_call: item.sig.unsafety.is_some(),
@@ -970,8 +1051,13 @@ impl GenericGraph {
                 inputs,
                 result,
             };
-            let generic_method = self.methods.borrow().contains_key(&id);
-            if names.published(name, &item.vis) && !generic_method {
+            let methods = self.methods.borrow();
+            let public = if let Some(method) = methods.get(&id) {
+                item.sig.ident == derives::DEFAULT_METHOD && names.exposed.contains(&method.owner)
+            } else {
+                names.published(name, &item.vis)
+            };
+            if public {
                 interface
                     .generic_functions
                     .insert(id.clone(), signature.clone());
@@ -1431,15 +1517,12 @@ impl GenericGraph {
         }
     }
 
-    fn request(
+    fn check_arguments(
         &self,
-        id: &str,
-        arguments: Vec<Argument>,
-        caller: &str,
+        signature: &GenericFunctionSignature,
+        arguments: &[Argument],
         span: Span,
-    ) -> LoweringResult<String> {
-        let schemes = self.functions.borrow();
-        let signature = &schemes[id];
+    ) -> LoweringResult<()> {
         for (index, (argument, bounds)) in arguments.iter().zip(&signature.bounds).enumerate() {
             if let Argument::Const(value) = argument {
                 if parameter_type(&signature.const_parameters, index)
@@ -1464,7 +1547,7 @@ impl GenericGraph {
             let mut user_bounds = BTreeSet::new();
             for bound in bounds {
                 if let Some(capability) = library::bound(bound) {
-                    if !self.layouts.borrow().supports(ty, capability) {
+                    if !self.supports(ty, capability, span) {
                         return Err(vec![unsupported_shape(
                             format!("type {ty:?} does not implement {capability:?}"),
                             span,
@@ -1493,6 +1576,55 @@ impl GenericGraph {
                 )]);
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn supports(
+        &self,
+        ty: &ValueType,
+        capability: crate::types::BuiltinTrait,
+        span: Span,
+    ) -> bool {
+        use crate::types::BuiltinTrait::Default;
+        if capability != Default {
+            return self.layouts.borrow().supports(ty, capability);
+        }
+        match ty {
+            ValueType::Array(inner, _) | ValueType::Boxed(inner) => {
+                self.supports(inner, Default, span)
+            }
+            ValueType::Tuple(fields) => fields.iter().all(|ty| self.supports(ty, Default, span)),
+            _ => {
+                let Some((owner, _)) = ty
+                    .named()
+                    .and_then(|id| self.applications.borrow().get(id).cloned())
+                else {
+                    return self.layouts.borrow().supports(ty, Default);
+                };
+                let id = format!("{owner}::{}", derives::DEFAULT_METHOD);
+                let Some(method) = self.methods.borrow().get(&id).cloned() else {
+                    return false;
+                };
+                let signature = self.functions.borrow()[&id].clone();
+                let mut args = vec![None; signature.parameters];
+                self.infer(method.pattern.as_ref().unwrap(), ty, &mut args, span)
+                    .is_ok()
+                    && finish_args(args, &id, span)
+                        .is_ok_and(|args| self.check_arguments(&signature, &args, span).is_ok())
+            }
+        }
+    }
+
+    fn request(
+        &self,
+        id: &str,
+        arguments: Vec<Argument>,
+        caller: &str,
+        span: Span,
+    ) -> LoweringResult<String> {
+        let schemes = self.functions.borrow();
+        let signature = &schemes[id];
+        self.check_arguments(signature, &arguments, span)?;
         let key = InstantiationKey {
             declaration_id: id.into(),
             type_arguments: arguments
@@ -1826,7 +1958,7 @@ pub(super) fn call(
     {
         return Ok(None);
     }
-    let base = ctx.names.scoped_path(&base, span)?;
+    let base = ctx.names.scoped_value_path(&base, span)?;
     let Some(id) = ctx
         .names
         .resolve(&ctx.names.generic_functions, &base, span)?
@@ -2007,6 +2139,41 @@ fn method_call(
     } else {
         Ok(call)
     }
+}
+
+pub(super) fn default_call(
+    ty: &ValueType,
+    ctx: &mut Ctx,
+    span: Span,
+) -> LoweringResult<Option<Expr>> {
+    let Some(graph) = ctx.names.graph else {
+        return Ok(None);
+    };
+    let Some(owner) = ty.named().and_then(|name| {
+        graph
+            .applications
+            .borrow()
+            .get(name)
+            .map(|(owner, _)| owner.clone())
+    }) else {
+        return Ok(None);
+    };
+    let id = format!("{owner}::{}", derives::DEFAULT_METHOD);
+    let Some(method) = graph.methods.borrow().get(&id).cloned() else {
+        return Ok(None);
+    };
+    method_call(
+        graph,
+        &id,
+        &method,
+        MethodReceiver::Type(Some(ty.clone())),
+        None,
+        &ExprList::new(),
+        Some(ty),
+        ctx,
+        span,
+    )
+    .map(Some)
 }
 
 pub(super) fn method(

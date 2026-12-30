@@ -62,7 +62,11 @@ impl Declarations {
             _ => unreachable!(),
         };
         check_attrs(attrs)?;
-        let name = owned_name(&location.module, &ident.to_string());
+        let name = if ident == "_" {
+            owned_name(&location.module, &format!("_#{}", self.constants.len()))
+        } else {
+            owned_name(&location.module, &ident.to_string())
+        };
         if matches!(item, Item::Static(_)) {
             self.statics.insert(owned_name(unit, &name));
         }
@@ -72,7 +76,11 @@ impl Declarations {
                 name.clone(),
                 Constant {
                     location: location.clone(),
-                    visibility: visibility.clone(),
+                    visibility: if ident == "_" {
+                        syn::Visibility::Inherited
+                    } else {
+                        visibility.clone()
+                    },
                     ty: ty.clone(),
                     expr: expr.clone(),
                     attrs: Vec::new(),
@@ -362,8 +370,8 @@ fn check_attrs(attrs: &[syn::Attribute]) -> Result<()> {
     }
 }
 
-fn path_id(names: &Names, path: &str, span: Span) -> Result<String> {
-    let resolved = names.scoped_path(path, span)?;
+fn path_id(names: &Names, path: &str, span: Span, namespace: Namespace) -> Result<String> {
+    let resolved = names.resolve_path(path, span, namespace)?;
     Ok(if names.scopes.is_none() && !path.contains("::") {
         owned_name(&names.unit, &resolved)
     } else {
@@ -377,7 +385,7 @@ pub(super) fn alias_pattern(
     params: &BTreeMap<String, usize>,
 ) -> Result<Option<TypePattern>> {
     let (base, args) = generics::split_path(path)?;
-    let Ok(id) = path_id(names, &base, path.span()) else {
+    let Ok(id) = path_id(names, &base, path.span(), Namespace::Type) else {
         return Ok(None);
     };
     let args = args.unwrap_or_default();
@@ -432,7 +440,7 @@ fn lookup(path: &str, names: &Names, span: Span) -> Result<Option<ConstantValue>
     if let Some(value) = names.const_args.get(path) {
         return Ok(Some(value.clone()));
     }
-    let id = path_id(names, path, span)?;
+    let id = path_id(names, path, span, Namespace::Value)?;
     names.declarations.value(&id, names, span)
 }
 
@@ -440,7 +448,7 @@ pub(super) fn expression(path: &str, ctx: &Ctx, span: Span) -> Result<Option<Exp
     if let Some(value) = ctx.names.const_args.get(path) {
         return Ok(Some(constant_expr(value.clone(), ctx.prov(span))));
     }
-    let Ok(id) = path_id(ctx.names, path, span) else {
+    let Ok(id) = path_id(ctx.names, path, span, Namespace::Value) else {
         return Ok(None);
     };
     if ctx.names.declarations.statics.contains(&id) {
