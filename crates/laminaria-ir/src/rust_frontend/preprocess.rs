@@ -99,6 +99,7 @@ pub(super) struct Preprocessor<'a> {
     errors: Vec<LoweringError>,
     source_path: PathBuf,
     includes: BTreeMap<PathBuf, Vec<u8>>,
+    stringify_spacing: stringify::Spacing,
 }
 
 impl<'a> Preprocessor<'a> {
@@ -145,6 +146,7 @@ impl<'a> Preprocessor<'a> {
             errors,
             source_path: PathBuf::new(),
             includes: BTreeMap::new(),
+            stringify_spacing: stringify::Spacing::default(),
         }
     }
 
@@ -465,7 +467,9 @@ impl<'a> Preprocessor<'a> {
         }
         self.depth += 1;
         let tokens = match definition {
-            Some((definition, owner)) => definition.expand(call, owner),
+            Some((definition, owner)) => {
+                definition.expand(call, owner, &mut self.stringify_spacing)
+            }
             None => super::patterns::expand_matches(call),
         };
         let result = tokens.and_then(|tokens| parse(tokens, self));
@@ -915,7 +919,7 @@ impl<'a> Preprocessor<'a> {
         } else if self.builtin(mac, "concat") {
             self.concat(mac)
         } else if self.builtin(mac, "stringify") {
-            let value = syn::LitStr::new(&mac.tokens.to_string(), span);
+            let value = syn::LitStr::new(&self.stringify_spacing.render(mac.tokens.clone()), span);
             Ok(syn::parse_quote_spanned!(span=> #value))
         } else if self.builtin(mac, "include_str") || self.builtin(mac, "include_bytes") {
             self.include_file(mac).and_then(|path| {

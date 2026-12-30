@@ -7047,3 +7047,124 @@ fn llvm_ir_backend_step_25i_selected_tuple_constructor_and_diagnostics() {
         );
     }
 }
+
+#[test]
+fn llvm_ir_backend_stringify_token_spelling() {
+    const TEST: &str = "llvm_ir_backend_stringify_token_spelling";
+    if run_with_native_tools_only(TEST) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let source = r####"
+        macro_rules! forward { ($($token:tt)*) => { stringify!($($token)*) }; }
+        macro_rules! expression { ($expr:expr) => { stringify!($expr) }; }
+        macro_rules! path_fragment { ($path:path) => { stringify!($path+) }; }
+        macro_rules! template { () => { stringify!(a::b, 1+2, {x}[y]+z) }; }
+        macro_rules! spaced_ids { ($($id:ident),*) => { stringify!($($id)*) }; }
+        const LABEL: &str = concat!("<", forward!(a::b), "/", stringify!(1+2), ">");
+        fn main() -> i32 {
+            assert_eq!(stringify!(a::b), "a::b");
+            assert_eq!(stringify!(1+2), "1+2");
+            assert_eq!(stringify!(a+b * c), "a+b * c");
+            assert_eq!(stringify!(a :: b), "a :: b");
+            assert_eq!(stringify!(left  /* gap */ +
+                right), "left + right");
+            assert_eq!(stringify!(f ( a . b , [1 ; 2] )), "f(a.b, [1; 2])");
+            assert_eq!(stringify!({x} { x} {x } { }), "{x} { x } {x} {}");
+            assert_eq!(stringify!(a ..= b && c<<=d), "a ..= b && c<<=d");
+            assert_eq!(stringify!(if !x { m !([()]) }), "if !x { m!([()]) }");
+            assert_eq!(stringify!(#[flag] 'a r#type "a\nb" r##"a b"## 0xff_u8),
+                       r###"#[flag] 'a r#type "a\nb" r##"a b"## 0xff_u8"###);
+            assert_eq!(stringify!(concat!(a, b)), "concat!(a, b)");
+            assert_eq!(stringify!(), "");
+            assert_eq!(forward!(a+b * c), "a+b * c");
+            assert_eq!(expression!(a+b * c), "a+b * c");
+            assert_eq!(path_fragment!(a::b), "a::b +");
+            assert_eq!(template!(), "a :: b, 1 + 2, {x}[y] + z");
+            assert_eq!(spaced_ids!(x,y,z), "x y z");
+            assert_eq!(LABEL, "<a::b/1+2>");
+            assert_eq!(6 & 3, 2);
+            stringify!(a::b).len() as i32
+                + stringify!(1+2).len() as i32
+                + stringify!(a+b * c).len() as i32
+        }
+    "####;
+    let units = [("app", &[][..], source)];
+    write_rust_workspace_fixture(&fixture, &units);
+    assert_eq!(evaluate_rust_workspace_fixture(&fixture, &units), Ok(14));
+    let mut handoff = fixture.handoff();
+    let built = handoff
+        .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+        .unwrap();
+    assert_eq!(exit_code(&built.executable), 14);
+    fixture.assert_calls(1, 1);
+}
+
+#[test]
+fn llvm_ir_backend_rejects_unowned_library_types_and_operator_traits_before_codegen() {
+    const TEST: &str =
+        "llvm_ir_backend_rejects_unowned_library_types_and_operator_traits_before_codegen";
+    if run_with_native_tools_only(TEST) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let flat = "use std::collections::VecDeque; fn main() { let _ = VecDeque::new(); }";
+    let errors =
+        laminaria_ir::rust_frontend::lower_rust_source(Path::new("input.rs"), flat, &["main"])
+            .unwrap_err();
+    assert!(
+        errors.iter().any(|error| error
+            .message
+            .contains("standard library type 'collections::VecDeque' is outside the owned subset")),
+        "{errors:?}"
+    );
+    for (source, expected) in [
+        (
+            flat,
+            "standard library associated item 'collections::VecDeque::new' is outside the owned subset",
+        ),
+        (
+            "fn main() { let _ = std::collections::VecDeque::new(); }",
+            "standard library associated item 'collections::VecDeque::new' is outside the owned subset",
+        ),
+        (
+            "struct W(i32); fn main() { let _ = W(6) & W(3); }",
+            "operator trait dispatch for '&' on type",
+        ),
+        (
+            "struct W(i32); fn main() { let mut w = W(6); w &= W(3); }",
+            "operator trait dispatch for '&=' on type",
+        ),
+        (
+            "struct W(i32); fn main() { let _ = !W(6); }",
+            "operator trait dispatch for '!' on type",
+        ),
+        (
+            "fn main() { let _ = std::collections::Wrong::new(); }",
+            "unknown or private",
+        ),
+        (
+            "mod inner { struct Hidden; } fn main() { let _: inner::Hidden = inner::Hidden; }",
+            "unknown or private",
+        ),
+        (
+            "fn main() { let _ = 1i32 & false; }",
+            "uses a bool operand in integer arithmetic",
+        ),
+    ] {
+        write_rust_workspace_fixture(&fixture, &[("app", &[], source)]);
+        let error = fixture
+            .handoff()
+            .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(expected), "{source}\n{message}");
+        if source.contains("struct W") {
+            assert!(
+                message.contains("W' is outside the owned subset"),
+                "{message}"
+            );
+        }
+        fixture.assert_calls(0, 0);
+    }
+}

@@ -38,6 +38,7 @@ mod objects;
 mod patterns;
 mod pointers;
 mod preprocess;
+mod stringify;
 mod traits;
 mod values;
 
@@ -1351,9 +1352,28 @@ impl Names<'_> {
                     && !path.starts_with("Self::")
                     && !self.type_args.contains_key(path) =>
             {
-                scopes
-                    .path(&self.unit, &self.module, &self.external, path, span)
-                    .map(Cow::Owned)
+                let resolve =
+                    |name| scopes.path(&self.unit, &self.module, &self.external, name, span);
+                resolve(path).map(Cow::Owned).map_err(|errors| {
+                    let Some((owner, member)) = path.rsplit_once("::") else {
+                        return errors;
+                    };
+                    let Ok(target) = resolve(owner) else {
+                        return errors;
+                    };
+                    let Some(library_name) = target.strip_prefix("$lib::") else {
+                        return errors;
+                    };
+                    if scopes.is_module(&self.unit, &self.external, &target) {
+                        return errors;
+                    }
+                    vec![unsupported_shape(
+                        format!(
+                            "standard library associated item '{library_name}::{member}' is outside the owned subset"
+                        ),
+                        span,
+                    )]
+                })
             }
             None => Ok(modules::flat_library_path(&self.library_uses, path)
                 .or_else(|| self.external.exports.get(path).cloned())
@@ -1607,10 +1627,12 @@ impl Names<'_> {
             None
         };
         found.cloned().ok_or_else(|| {
-            vec![unsupported_shape(
-                format!("unknown or private type '{path}'"),
-                span,
-            )]
+            let message = if let Some(name) = path.strip_prefix("$lib::") {
+                format!("standard library type '{name}' is outside the owned subset")
+            } else {
+                format!("unknown or private type '{path}'")
+            };
+            vec![unsupported_shape(message, span)]
         })
     }
 
@@ -2952,10 +2974,11 @@ fn lower_expr_inner(
                     return integer_literal(lit, true, expected, provenance, span);
                 }
             }
-            Ok(Expr::Neg(
-                Box::new(lower_expr(&unary.expr, ctx, expected)?),
-                provenance,
-            ))
+            let value = lower_expr(&unary.expr, ctx, expected)?;
+            if let Some(name) = ctx.type_of(&value, span)?.named() {
+                return Err(values::unsupported_operator(&unary.op, name, span));
+            }
+            Ok(Expr::Neg(Box::new(value), provenance))
         }
         SynExpr::Unary(unary) if matches!(unary.op, syn::UnOp::Not(_)) => {
             let value = lower_expr(&unary.expr, ctx, expected)?;
@@ -2984,6 +3007,9 @@ fn lower_expr_inner(
                         provenance,
                     ))
                 }
+                ValueType::Struct(name) | ValueType::Enum(name) => {
+                    Err(values::unsupported_operator(&unary.op, &name, span))
+                }
                 _ => Err(vec![unsupported(
                     "negation of a non-boolean or non-integer value",
                     span,
@@ -2992,8 +3018,12 @@ fn lower_expr_inner(
         }
         SynExpr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
             let pointer = lower_expr(&unary.expr, ctx, None)?;
-            if matches!(ctx.type_of(&pointer, span)?, ValueType::RawPtr(..)) {
-                ctx.require_unsafe("raw pointer dereference", span)?;
+            match ctx.type_of(&pointer, span)? {
+                ValueType::RawPtr(..) => ctx.require_unsafe("raw pointer dereference", span)?,
+                ValueType::Struct(name) | ValueType::Enum(name) => {
+                    return Err(values::unsupported_operator(&unary.op, &name, span));
+                }
+                _ => {}
             }
             Ok(Expr::Deref(Box::new(pointer), provenance))
         }

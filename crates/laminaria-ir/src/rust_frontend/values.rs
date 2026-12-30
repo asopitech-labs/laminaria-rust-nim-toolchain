@@ -239,6 +239,16 @@ pub(super) fn pattern_variant(
     Ok(Some(index))
 }
 
+pub(super) fn unsupported_operator(op: &impl ToTokens, ty: &str, span: Span) -> Vec<LoweringError> {
+    vec![unsupported_shape(
+        format!(
+            "operator trait dispatch for '{}' on type '{ty}' is outside the owned subset",
+            op.to_token_stream()
+        ),
+        span,
+    )]
+}
+
 pub(super) fn binary(
     expr: &syn::ExprBinary,
     ctx: &mut Ctx,
@@ -295,8 +305,8 @@ pub(super) fn binary(
             | BinOp::ShlAssign(_)
             | BinOp::ShrAssign(_)
     );
-    let hint = expected
-        .filter(|ty| (ty.is_integer() || ty.is_float()) && !op.is_some_and(IntOp::comparison));
+    let comparison = op.is_some_and(IntOp::comparison);
+    let hint = expected.filter(|ty| (ty.is_integer() || ty.is_float()) && !comparison);
     let (left, right) = if !shift
         && hint.is_none()
         && generics::unsuffixed_number(&expr.left)
@@ -311,8 +321,8 @@ pub(super) fn binary(
         let right = lower_expr(&expr.right, ctx, (!shift).then_some(&ty))?;
         (left, right)
     };
+    let left_type = ctx.type_of(&left, expr.left.span())?;
     if let Some(op @ (IntOp::Eq | IntOp::Ne)) = op {
-        let left_type = ctx.type_of(&left, span)?;
         if !left_type.is_integer() && !left_type.is_float() && left_type != ValueType::Char {
             let equal = derives::operation(CollectionOp::Equal, vec![left, right], ctx, span)?;
             return Ok(if op == IntOp::Ne {
@@ -323,8 +333,7 @@ pub(super) fn binary(
         }
     }
     if let Some(op @ (IntOp::Lt | IntOp::Le | IntOp::Gt | IntOp::Ge)) = op {
-        let ty = ctx.type_of(&left, span)?;
-        if !ty.is_integer() && !ty.is_float() && ty != ValueType::Char {
+        if !left_type.is_integer() && !left_type.is_float() && left_type != ValueType::Char {
             return derives::operation(
                 CollectionOp::Library(crate::types::LibraryOp::CompareTest(op)),
                 vec![left, right],
@@ -333,8 +342,16 @@ pub(super) fn binary(
             );
         }
     }
-    let (left, right, assignment) = if compound {
+    if compound {
         ctx.place(&left, true, expr.left.span())?;
+    }
+    if !comparison {
+        let right_type = ctx.type_of(&right, expr.right.span())?;
+        if let Some(name) = left_type.named().or_else(|| right_type.named()) {
+            return Err(unsupported_operator(&expr.op, name, span));
+        }
+    }
+    let (left, right, assignment) = if compound {
         let rhs = ctx.fresh_local();
         let place = ctx.fresh_local();
         let address = Expr::Borrow(Box::new(left), true, provenance.clone());

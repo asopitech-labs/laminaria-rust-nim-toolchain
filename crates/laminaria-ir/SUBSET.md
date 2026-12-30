@@ -147,7 +147,11 @@ as `alloc::alloc::Layout`, and `std::io` names including `IoSlice` and
 `IoSliceMut`. Qualified names, groups, and renames use their canonical library
 paths. Recognition of a standard library name does not supply its layout,
 trait implementation, or executable operations. Lowering diagnoses uses
-that require library semantics outside the owned subset.
+that require library semantics outside the owned subset, including types
+without an owned layout such as `collections::VecDeque`. Arithmetic, bitwise,
+shift and corresponding compound-assignment operators on named structs or
+enums require operator trait dispatch outside the subset, as do unary
+`-`, `!` and `*` on these types.
 
 Single-file units accept grouped imports, nested paths, aliases, inline
 modules, and supported local trait declarations and implementations. An
@@ -163,6 +167,27 @@ that the constant evaluator can resolve in the enclosing scope. File paths
 in `include!`, `include_str!`, and `include_bytes!` must become strings in
 preprocessing, before declaration resolution. A `concat!` format template
 can use declaration constants.
+
+`stringify!` prints the argument's token trees before expanding macros
+inside them. For source tokens it preserves adjacency, reduces whitespace
+and ordinary comments at token boundaries to a single space where needed,
+and keeps literal spelling. The printer omits certain spaces around
+punctuation and delimiters, including before a comma after an identifier
+and inside parentheses or brackets. A nonempty brace group is padded
+symmetrically according to the spacing after its opening brace. For
+example, `a::b`, `1+2` and `a+b * c` keep their spelling. This follows Rust
+1.92.0's token printer and lexer.
+[Pretty printer](https://github.com/rust-lang/rust/blob/1.92.0/compiler/rustc_ast_pretty/src/pprust/state.rs)
+[Token-tree lexer](https://github.com/rust-lang/rust/blob/1.92.0/compiler/rustc_parse/src/lexer/tokentrees.rs)
+
+Supported `macro_rules!` forwarding retains captured token spacing, while
+literal tokens from a macro template use the printer's conservative spacing.
+For example, a template containing `stringify!(1+2)` produces `1 + 2`.
+The frontend uses its existing fragment representation and keyword handling.
+Exact formatting of documentation comments, expansion tokens without
+source spans, and rustc's width-dependent line wrapping are outside this
+subset.
+[Declarative macro transcription](https://github.com/rust-lang/rust/blob/1.92.0/compiler/rustc_expand/src/mbe/transcribe.rs)
 
 `is_x86_feature_detected!` folds x86_64 baseline `sse` and `sse2` to `true`
 using the same target facts as `cfg(target_feature = ...)`. Known x86 features
@@ -181,9 +206,9 @@ an installed logger, neither backend evaluates the arguments or emits a
 message. Logger registration, an explicit `logger:` argument, filtering,
 and tracing subscriber dispatch are outside the owned fallback.
 
-The LLVM handoff uses IR output version 21. Its cache identity includes the
-version so objects emitted with earlier IR semantics cannot satisfy the new
-handoff.
+The LLVM handoff uses IR output version 22. Its cache identity includes the
+version so objects and executables produced with the earlier `stringify!`
+semantics cannot satisfy the new handoff.
 
 ### Workspace build scripts
 

@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
+
+use super::stringify::Spacing;
 
 #[derive(Clone)]
 pub(super) struct Definition(Vec<Arm>);
@@ -10,7 +12,7 @@ pub(super) struct Definition(Vec<Arm>);
 #[derive(Clone)]
 struct Arm {
     pattern: Vec<Pattern>,
-    output: TokenStream,
+    output: Group,
 }
 
 #[derive(Clone)]
@@ -115,7 +117,7 @@ impl Parse for Definition {
             let pattern = parse_pattern(left.stream(), &mut BTreeSet::new())?;
             arms.push(Arm {
                 pattern,
-                output: right.stream(),
+                output: right,
             });
             if input.is_empty() {
                 break;
@@ -219,7 +221,7 @@ type Captures = BTreeMap<String, Capture>;
 
 #[derive(Clone)]
 enum Capture {
-    Single(TokenStream),
+    Single(TokenStream, Fragment),
     Repeated(Vec<Capture>),
 }
 
@@ -292,7 +294,7 @@ impl Matcher {
                         } else {
                             value
                         };
-                        captures.insert(name.clone(), Capture::Single(value));
+                        captures.insert(name.clone(), Capture::Single(value, *fragment));
                         heads.push((count, captures));
                     }
                 }
@@ -405,17 +407,28 @@ fn repetition_count(
 }
 
 fn transcribe(
-    stream: TokenStream,
+    template: &Group,
     captures: &Captures,
     owner: &syn::Ident,
     indices: &mut Vec<usize>,
+    spacing: &mut Spacing,
 ) -> syn::Result<TokenStream> {
-    let mut tokens = stream.into_iter().peekable();
+    let mut tokens = template.stream().into_iter().peekable();
     let mut output = TokenStream::new();
     while let Some(token) = tokens.next() {
         let generated = match token {
             TokenTree::Group(group) => {
-                let inner = transcribe(group.stream(), captures, owner, indices)?;
+                // Preserve original delimiter spacing even when the
+                // neighboring template token is replaced by a capture.
+                if let Some(first) = group.stream().into_iter().next() {
+                    let open = group.span_open();
+                    spacing.set_after(open, spacing.joint(open, first.span()));
+                }
+                let next = tokens.peek().map_or(template.span_close(), TokenTree::span);
+                let joint =
+                    group.delimiter() != Delimiter::Bracket && spacing.joint(group.span(), next);
+                spacing.set_after(group.span(), joint);
+                let inner = transcribe(&group, captures, owner, indices, spacing)?;
                 let mut rebuilt = Group::new(group.delimiter(), inner);
                 rebuilt.set_span(group.span());
                 TokenTree::Group(rebuilt).into()
@@ -427,7 +440,16 @@ fn transcribe(
                 Some(TokenTree::Ident(name)) => {
                     let key = name.to_string();
                     match captures.get(&key).and_then(|value| value.at(indices)) {
-                        Some(Capture::Single(value)) => value.clone(),
+                        Some(Capture::Single(value, fragment)) => {
+                            // rustc keeps TT spacing and uses Alone after
+                            // other fragments, including invisible groups.
+                            if !matches!(fragment, Fragment::TokenTree) {
+                                if let Some(last) = value.clone().into_iter().last() {
+                                    spacing.set_after(last.span(), false);
+                                }
+                            }
+                            value.clone()
+                        }
                         _ => {
                             return Err(syn::Error::new(
                                 name.span(),
@@ -449,17 +471,23 @@ fn transcribe(
                     let mut repeated = TokenStream::new();
                     for i in 0..count {
                         if i != 0 {
+                            if let Some(separator) = &separator {
+                                spacing.set_after(separator.span(), false);
+                            }
                             repeated.extend(separator.iter().cloned());
                         }
                         indices.push(i);
-                        repeated.extend(transcribe(group.stream(), captures, owner, indices)?);
+                        repeated.extend(transcribe(&group, captures, owner, indices, spacing)?);
                         indices.pop();
                     }
                     repeated
                 }
                 _ => return Err(syn::Error::new(token.span(), "unsupported macro expansion")),
             },
-            token => token.into(),
+            token => {
+                spacing.set_after(token.span(), false);
+                token.into()
+            }
         };
         output.extend(generated);
     }
@@ -469,11 +497,21 @@ fn transcribe(
 impl Definition {
     pub(super) fn qualify_inner_macros(&mut self) {
         for arm in &mut self.0 {
-            arm.output = qualify_inner_macros(arm.output.clone());
+            let mut output = Group::new(
+                arm.output.delimiter(),
+                qualify_inner_macros(arm.output.stream()),
+            );
+            output.set_span(arm.output.span());
+            arm.output = output;
         }
     }
 
-    pub(super) fn expand(&self, call: &syn::Macro, owner: syn::Ident) -> syn::Result<TokenStream> {
+    pub(super) fn expand(
+        &self,
+        call: &syn::Macro,
+        owner: syn::Ident,
+        spacing: &mut Spacing,
+    ) -> syn::Result<TokenStream> {
         let input = call.tokens.clone().into_iter().collect::<Vec<_>>();
         let mut matcher = Matcher {
             remaining: 8192,
@@ -482,7 +520,9 @@ impl Definition {
         for arm in &self.0 {
             let matches = matcher.candidates(&arm.pattern, &input, Captures::new())?;
             if let Some((_, captures)) = matches.into_iter().find(|(len, _)| *len == input.len()) {
-                return transcribe(arm.output.clone(), &captures, &owner, &mut Vec::new());
+                let close: Span = call.delimiter.span().close();
+                spacing.remember_input(call.tokens.clone(), close);
+                return transcribe(&arm.output, &captures, &owner, &mut Vec::new(), spacing);
             }
         }
         Err(syn::Error::new(
