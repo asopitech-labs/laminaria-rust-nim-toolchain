@@ -170,11 +170,17 @@ fn library_path(target: &str, tail: &str) -> Option<String> {
     Some(target)
 }
 
-fn library_root(name: &str) -> bool {
+pub(super) fn library_root(name: &str) -> bool {
     matches!(name, "std" | "core" | "alloc")
 }
 
 pub(super) fn flat_library_path(uses: &BTreeMap<String, String>, path: &str) -> Option<String> {
+    if let Some(absolute) = path.strip_prefix("::") {
+        let (head, tail) = split(absolute);
+        return library_root(head)
+            .then(|| library_path(LIBRARY, tail))
+            .flatten();
+    }
     let (head, tail) = split(path);
     let root = uses
         .get(head)
@@ -187,7 +193,7 @@ pub(super) fn flat_library_uses(items: &[(&str, &syn::ItemUse)]) -> BTreeMap<Str
     let mut uses = BTreeMap::new();
     let mut leaves = Vec::new();
     for (_, item) in items {
-        flatten(&item.tree, "", &mut leaves);
+        use_leaves(item, &mut leaves);
     }
     loop {
         let mut changed = false;
@@ -211,7 +217,7 @@ pub(super) fn flat_library_uses(items: &[(&str, &syn::ItemUse)]) -> BTreeMap<Str
 
 pub(super) fn only_library_import(item: &syn::ItemUse, uses: &BTreeMap<String, String>) -> bool {
     let mut leaves = Vec::new();
-    flatten(&item.tree, "", &mut leaves);
+    use_leaves(item, &mut leaves);
     !leaves.is_empty()
         && leaves
             .iter()
@@ -718,6 +724,19 @@ impl ModuleScopes {
         path: &str,
         span: Span,
     ) -> Result<Binding, Vec<LoweringError>> {
+        if path.starts_with("::") {
+            return flat_library_path(&BTreeMap::new(), path)
+                .map(|target| Binding {
+                    target,
+                    access: Access::Public,
+                })
+                .ok_or_else(|| {
+                    vec![unsupported(
+                        "absolute import outside the owned libraries",
+                        span,
+                    )]
+                });
+        }
         let (head, tail) = split(path);
         let (root, rest) = match head {
             "crate" => (unit.to_owned(), tail),
@@ -875,12 +894,9 @@ impl ModuleScopes {
             if !errors.is_empty() {
                 return Err(errors);
             }
-            if item.leading_colon.is_some() {
-                return Err(vec![unsupported("absolute import", item.span())]);
-            }
             let visibility = access(&item.vis, module)?;
             let mut leaves = Vec::new();
-            flatten(&item.tree, "", &mut leaves);
+            use_leaves(item, &mut leaves);
             pending.extend(leaves.into_iter().map(|(path, alias)| Import {
                 module,
                 path,
@@ -989,6 +1005,16 @@ struct Import<'a> {
     alias: Option<String>,
     visibility: Access,
     span: Span,
+}
+
+fn use_leaves(item: &syn::ItemUse, leaves: &mut Vec<(String, Option<String>)>) {
+    let start = leaves.len();
+    flatten(&item.tree, "", leaves);
+    if item.leading_colon.is_some() {
+        for (path, _) in &mut leaves[start..] {
+            path.insert_str(0, "::");
+        }
+    }
 }
 
 fn flatten(tree: &syn::UseTree, prefix: &str, leaves: &mut Vec<(String, Option<String>)>) {

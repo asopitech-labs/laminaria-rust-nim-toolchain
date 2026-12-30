@@ -155,23 +155,41 @@ pub(super) fn array(
     ctx: &mut Ctx,
     expected: Option<&ValueType>,
 ) -> Result<Expr> {
-    let hint = expected.and_then(ValueType::element);
-    let mut values = Vec::new();
+    let (element, values) = lower_elements(
+        &array.elems,
+        expected.and_then(ValueType::element),
+        "array",
+        array.span(),
+        ctx,
+    )?;
+    op(CollectionOp::Array(element), values, ctx, array.span())
+}
+
+fn lower_elements(
+    items: &syn::punctuated::Punctuated<SynExpr, syn::Token![,]>,
+    hint: Option<&ValueType>,
+    kind: &str,
+    span: Span,
+    ctx: &mut Ctx,
+) -> Result<(ValueType, Vec<Expr>)> {
     // A suffixed literal can supply the element type before an unsuffixed
     // literal is lowered. Operand order in the resulting IR is unchanged.
     let typed_index = if hint.is_none() {
-        array.elems.iter().position(|expr| !matches!(expr, SynExpr::Lit(syn::ExprLit { lit: Lit::Int(int), .. }) if int.suffix().is_empty()))
+        items
+            .iter()
+            .position(|expr| !generics::unsuffixed_integer(expr))
     } else {
         None
     };
     let typed = typed_index
-        .map(|index| lower_expr(&array.elems[index], ctx, None))
+        .map(|index| lower_expr(&items[index], ctx, None))
         .transpose()?;
     let mut element = hint.cloned();
     if let Some(typed) = &typed {
-        element = Some(ctx.type_of(typed, array.span())?);
+        element = Some(ctx.type_of(typed, span)?);
     }
-    for (index, expr) in array.elems.iter().enumerate() {
+    let mut values = Vec::with_capacity(items.len());
+    for (index, expr) in items.iter().enumerate() {
         let value = if Some(index) == typed_index {
             typed.clone().unwrap()
         } else {
@@ -184,11 +202,92 @@ pub(super) fn array(
     }
     let element = element.ok_or_else(|| {
         vec![unsupported_shape(
-            "empty array requires an element type",
-            array.span(),
+            format!("empty {kind} requires an element type"),
+            span,
         )]
     })?;
-    op(CollectionOp::Array(element), values, ctx, array.span())
+    Ok((element, values))
+}
+
+pub(super) fn vec_arguments(mac: &syn::Macro) -> syn::Result<SynExpr> {
+    let tokens = &mac.tokens;
+    syn::parse2(quote::quote_spanned!(mac.span()=> [#tokens]))
+}
+
+pub(super) fn vec_literal(
+    mac: &syn::Macro,
+    ctx: &mut Ctx,
+    expected: Option<&ValueType>,
+) -> Result<Expr> {
+    use control::{bind, evaluate, local, Cursor};
+
+    let span = mac.span();
+    let p = &ctx.prov(span);
+    let hint = match expected {
+        Some(ValueType::Vec(inner)) => Some(inner.as_ref()),
+        _ => None,
+    };
+    let result = ctx.fresh_local();
+    let push = |value| {
+        Expr::Collection(
+            CollectionOp::Push,
+            vec![
+                Expr::Borrow(Box::new(local(result, p)), true, p.clone()),
+                value,
+            ],
+            p.clone(),
+        )
+    };
+    let mut bindings = Vec::new();
+    let arguments = vec_arguments(mac)
+        .map_err(|error| vec![unsupported_shape(error.to_string(), error.span())])?;
+    let (element, operations) = match arguments {
+        SynExpr::Array(list) => {
+            let (element, values) = lower_elements(&list.elems, hint, "vector", span, ctx)?;
+            (element, values.into_iter().map(push).collect::<Vec<_>>())
+        }
+        SynExpr::Repeat(repeat) => {
+            let value = lower_expr(&repeat.expr, ctx, hint)?;
+            let element = ctx.type_of(&value, repeat.expr.span())?;
+            let count = lower_expr(&repeat.len, ctx, Some(&ValueType::Usize))?;
+            ctx.require_type(&ValueType::Usize, &count, repeat.len.span())?;
+            let value_id = ctx.fresh_local();
+            bindings.push((value_id, value));
+            let cursor = Cursor::new(
+                Expr::IntLit(0, IntWidth::Usize, p.clone()),
+                count,
+                IntWidth::Usize,
+                false,
+                &mut bindings,
+                ctx,
+                p,
+            );
+            let clone = Expr::Collection(
+                CollectionOp::CloneValue,
+                vec![local(value_id, p)],
+                p.clone(),
+            );
+            let fill = cursor.lower(evaluate(push(clone), Stmt::Fallthrough(p.clone()), p), p);
+            (element, vec![fill])
+        }
+        _ => unreachable!("vector arguments parse as array syntax"),
+    };
+    bindings.push((
+        result,
+        Expr::Collection(CollectionOp::VecNew(element), Vec::new(), p.clone()),
+    ));
+    let body = operations
+        .into_iter()
+        .rev()
+        .fold(local(result, p), |body, operation| {
+            bind(ctx.fresh_local(), operation, body, p)
+        });
+    let value = bindings
+        .into_iter()
+        .rev()
+        .fold(body, |body, (id, value)| bind(id, value, body, p));
+    ctx.type_of(&value, span)?;
+    Ok(value)
 }
 
 pub(super) fn repeat(

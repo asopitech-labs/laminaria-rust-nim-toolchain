@@ -1,7 +1,5 @@
 use super::*;
-use crate::cfg_predicate::{
-    combined_cfg_predicate, CfgContext, CfgPredicate, RustCustomCfg, RustTarget,
-};
+use crate::cfg_predicate::{CfgContext, CfgPredicate, RustCustomCfg, RustTarget};
 use macros::Definition;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -168,23 +166,56 @@ impl<'a> Preprocessor<'a> {
 
     pub fn configured(&mut self, attrs: &mut Vec<syn::Attribute>) -> bool {
         let mut active = true;
-        for attr in attrs.iter().filter(|attr| attr.path().is_ident("cfg")) {
-            let result = combined_cfg_predicate(std::slice::from_ref(attr)).and_then(|predicate| {
-                predicate
-                    .unwrap()
-                    .evaluate_rust(&self.context, &self.custom, &self.target, false)
-                    .map_err(|error| syn::Error::new(attr.span(), error))
-            });
-            match result {
-                Ok(value) => active &= value,
-                Err(error) => {
-                    self.error(error);
-                    active = false;
+        let mut pending = std::mem::take(attrs);
+        pending.reverse();
+        while let Some(attr) = pending.pop() {
+            if attr.path().is_ident("cfg") {
+                match attr
+                    .parse_args()
+                    .and_then(|predicate| self.predicate(predicate, attr.span()))
+                {
+                    Ok(value) => active &= value,
+                    Err(error) => {
+                        self.error(error);
+                        active = false;
+                    }
                 }
+            } else if attr.path().is_ident("cfg_attr") {
+                let result = attr.parse_args_with(|input: syn::parse::ParseStream| {
+                    let predicate = input.parse()?;
+                    if !input.is_empty() {
+                        input.parse::<syn::Token![,]>()?;
+                    }
+                    let generated = input
+                        .parse_terminated(|input| input.parse::<syn::Meta>(), syn::Token![,])?;
+                    Ok((predicate, generated))
+                });
+                match result.and_then(|(predicate, generated)| {
+                    Ok(self.predicate(predicate, attr.span())?.then_some(generated))
+                }) {
+                    Ok(Some(generated)) => {
+                        pending.extend(generated.into_iter().rev().map(|meta| syn::Attribute {
+                            meta,
+                            ..attr.clone()
+                        }))
+                    }
+                    Ok(None) => (),
+                    Err(error) => {
+                        self.error(error);
+                        active = false;
+                    }
+                }
+            } else {
+                attrs.push(attr);
             }
         }
-        attrs.retain(|attr| !attr.path().is_ident("cfg"));
         active
+    }
+
+    fn predicate(&self, predicate: CfgPredicate, span: Span) -> syn::Result<bool> {
+        predicate
+            .evaluate_rust(&self.context, &self.custom, &self.target, false)
+            .map_err(|error| syn::Error::new(span, error))
     }
 
     pub fn save_scope(&self) -> Scope {
@@ -197,12 +228,28 @@ impl<'a> Preprocessor<'a> {
 
     fn declare(&mut self, item: &syn::ItemMacro) -> syn::Result<()> {
         let name = item.ident.as_ref().unwrap().to_string();
-        let definition = syn::parse2::<Definition>(item.mac.tokens.clone())?;
+        let mut definition = syn::parse2::<Definition>(item.mac.tokens.clone())?;
         let mut exported = false;
         for attr in &item.attrs {
-            if attr.path().is_ident("macro_export") && matches!(attr.meta, syn::Meta::Path(_)) {
+            if attr.path().is_ident("macro_export") {
+                match &attr.meta {
+                    syn::Meta::Path(_) => (),
+                    syn::Meta::List(_)
+                        if attr
+                            .parse_args::<syn::Ident>()
+                            .is_ok_and(|name| name == "local_inner_macros") =>
+                    {
+                        definition.qualify_inner_macros()
+                    }
+                    _ => {
+                        return Err(syn::Error::new(
+                            attr.span(),
+                            "unsupported macro_export arguments",
+                        ))
+                    }
+                }
                 exported = true;
-            } else if !attr.path().is_ident("doc") {
+            } else if !accepted_metadata(attr) {
                 return Err(syn::Error::new(
                     attr.span(),
                     "unsupported macro definition attribute",
@@ -322,6 +369,15 @@ impl<'a> Preprocessor<'a> {
             return Vec::new();
         }
         match &mut item {
+            Item::Fn(function)
+                if !self.context.true_idents.contains("test")
+                    && function.sig.inputs.is_empty()
+                    && function.attrs.iter().any(|attr| {
+                        attr.path().is_ident("test") && matches!(attr.meta, syn::Meta::Path(_))
+                    }) =>
+            {
+                Vec::new()
+            }
             Item::Macro(mac) if mac.ident.is_some() && mac.mac.path.is_ident("macro_rules") => {
                 if let Err(error) = self.declare(mac) {
                     self.error(error);
@@ -354,6 +410,16 @@ impl<'a> Preprocessor<'a> {
                 })
                 .unwrap_or_default(),
             Item::Use(item) if self.import(item) => Vec::new(),
+            Item::ExternCrate(item) if modules::library_root(&item.ident.to_string()) => {
+                let root = &item.ident;
+                let visibility = &item.vis;
+                let attrs = &item.attrs;
+                let name = item.rename.as_ref().map_or(root, |(_, name)| name);
+                let imported: syn::ItemUse = syn::parse_quote_spanned!(item.span()=>
+                    #(#attrs)* #visibility use ::#root as #name;
+                );
+                vec![(Item::Use(imported), self.source_path.clone())]
+            }
             // The module loader owns module scopes and file discovery.
             Item::Mod(_) => vec![(item, self.source_path.clone())],
             Item::Fn(function)
@@ -428,6 +494,8 @@ impl<'a> Preprocessor<'a> {
                         "env",
                         "option_env",
                         "concat",
+                        "cfg",
+                        "vec",
                     ]
                     .iter()
                     .any(|name| self.builtin(&mac.mac, name)) =>
@@ -658,7 +726,14 @@ impl<'a> Preprocessor<'a> {
 
     fn builtin_expression(&mut self, mac: &syn::Macro) -> Option<syn::Result<SynExpr>> {
         let span = mac.span();
-        let result = if self.builtin(mac, "env") {
+        let result = if self.builtin(mac, "cfg") {
+            mac.parse_body()
+                .and_then(|predicate| self.predicate(predicate, span))
+                .map(|value| {
+                    let value = syn::LitBool::new(value, span);
+                    syn::parse_quote_spanned!(span=> #value)
+                })
+        } else if self.builtin(mac, "env") {
             self.environment(mac, false).map(|value| {
                 let value = value.unwrap();
                 syn::parse_quote_spanned!(span=> #value)
@@ -723,6 +798,23 @@ impl VisitMut for Preprocessor<'_> {
             if let Some(result) = self.builtin_expression(&mac.mac) {
                 match result {
                     Ok(expanded) => *expr = expanded,
+                    Err(error) => self.error(error),
+                }
+                return;
+            }
+            if self.builtin(&mac.mac, "vec") {
+                match collections::vec_arguments(&mac.mac) {
+                    Ok(mut arguments) => {
+                        self.visit_expr_mut(&mut arguments);
+                        mac.mac.tokens = match arguments {
+                            SynExpr::Array(array) => array.elems.into_token_stream(),
+                            SynExpr::Repeat(repeat) => {
+                                let syn::ExprRepeat { expr, len, .. } = repeat;
+                                quote::quote!(#expr; #len)
+                            }
+                            _ => unreachable!("vector arguments parse as array syntax"),
+                        };
+                    }
                     Err(error) => self.error(error),
                 }
                 return;
@@ -1013,12 +1105,17 @@ fn expr_attrs(expr: &mut SynExpr) -> Option<&mut Vec<syn::Attribute>> {
 
 // These annotations do not change lowering in the supported language subset.
 pub(super) fn accepted_metadata(attr: &syn::Attribute) -> bool {
+    if attr.path().is_ident("no_std") {
+        return matches!(attr.style, syn::AttrStyle::Inner(_))
+            && matches!(attr.meta, syn::Meta::Path(_));
+    }
     attr.path().get_ident().is_some_and(|name| {
         matches!(
             name.to_string().as_str(),
             "allow"
                 | "warn"
                 | "deny"
+                | "forbid"
                 | "expect"
                 | "inline"
                 | "must_use"

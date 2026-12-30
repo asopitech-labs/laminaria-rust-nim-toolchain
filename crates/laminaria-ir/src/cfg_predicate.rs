@@ -187,7 +187,12 @@ impl RustCustomCfg {
         if let Some(active) = self.active.get(name) {
             return Ok(active.contains(&value));
         }
-        if self.expected.contains_key(name) || self.allow_unknown {
+        // A normal native build sets neither the Rust doctest flag nor the
+        // docs.rs convention. Frontend clients may activate them explicitly.
+        if self.expected.contains_key(name)
+            || self.allow_unknown
+            || (value.is_none() && matches!(name, "docsrs" | "doctest"))
+        {
             return Ok(false);
         }
         Err(format!("unsupported cfg predicate '{name}'"))

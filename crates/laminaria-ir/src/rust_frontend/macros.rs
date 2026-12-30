@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 
 #[derive(Clone)]
@@ -17,7 +18,36 @@ enum Pattern {
     Token(TokenTree),
     Group(Delimiter, Vec<Pattern>),
     Capture(String, Fragment),
-    Repeat(Vec<Pattern>, Option<TokenTree>, bool),
+    Repeat(Vec<Pattern>, Option<TokenTree>, Repetition),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repetition {
+    Many,
+    Nonempty,
+    Optional,
+}
+
+impl Repetition {
+    fn parse(token: &TokenTree) -> Option<Self> {
+        match token {
+            TokenTree::Punct(op) => match op.as_char() {
+                '*' => Some(Self::Many),
+                '+' => Some(Self::Nonempty),
+                '?' => Some(Self::Optional),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn accepts(self, count: usize) -> bool {
+        match self {
+            Self::Many => true,
+            Self::Nonempty => count != 0,
+            Self::Optional => count <= 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -25,18 +55,24 @@ enum Fragment {
     Expr,
     Type,
     Ident,
+    TokenTree,
+    Meta,
+    Visibility,
+    Literal,
 }
 
 impl Fragment {
     fn accepts(self, tokens: &[TokenTree]) -> bool {
-        if matches!(self, Self::Ident) && tokens.len() != 1 {
-            return false;
-        }
+        use syn::parse::Parser;
         let stream = tokens.iter().cloned().collect();
         match self {
             Self::Expr => syn::parse2::<syn::Expr>(stream).is_ok(),
             Self::Type => syn::parse2::<syn::Type>(stream).is_ok(),
-            Self::Ident => syn::parse2::<syn::Ident>(stream).is_ok(),
+            Self::Ident => syn::Ident::parse_any.parse2(stream).is_ok(),
+            Self::TokenTree => true,
+            Self::Meta => syn::parse2::<syn::Meta>(stream).is_ok(),
+            Self::Visibility => syn::parse2::<syn::Visibility>(stream).is_ok(),
+            Self::Literal => syn::parse2::<syn::Lit>(stream).is_ok(),
         }
     }
 }
@@ -53,8 +89,7 @@ impl Parse for Definition {
                     input.error("macro_rules! arm requires delimited matcher and expansion")
                 );
             };
-            let mut names = BTreeMap::new();
-            let pattern = parse_pattern(left.stream(), false, &mut names)?;
+            let pattern = parse_pattern(left.stream(), &mut BTreeSet::new())?;
             arms.push(Arm {
                 pattern,
                 output: right.stream(),
@@ -86,51 +121,58 @@ fn same(left: &TokenTree, right: &TokenTree) -> bool {
     }
 }
 
-fn repetition(tokens: &mut Tokens, group: &Group) -> syn::Result<(Option<TokenTree>, bool)> {
-    let first = tokens
-        .next()
-        .ok_or_else(|| syn::Error::new(group.span(), "macro repetition requires '*' or '+'"))?;
-    if punct(&first, '*') || punct(&first, '+') {
-        return Ok((None, punct(&first, '+')));
+fn repetition(tokens: &mut Tokens, group: &Group) -> syn::Result<(Option<TokenTree>, Repetition)> {
+    let error = || syn::Error::new(group.span(), "macro repetition requires '*', '+' or '?'");
+    let first = tokens.next().ok_or_else(error)?;
+    if let Some(op) = Repetition::parse(&first) {
+        return Ok((None, op));
     }
-    let op = tokens.next().filter(|t| punct(t, '*') || punct(t, '+'));
-    op.map(|op| (Some(first), punct(&op, '+')))
-        .ok_or_else(|| syn::Error::new(group.span(), "macro repetition requires '*' or '+'"))
+    let op = tokens
+        .next()
+        .as_ref()
+        .and_then(Repetition::parse)
+        .ok_or_else(error)?;
+    if op == Repetition::Optional || matches!(first, TokenTree::Group(_)) {
+        return Err(syn::Error::new(
+            first.span(),
+            "invalid macro repetition separator",
+        ));
+    }
+    Ok((Some(first), op))
 }
 
-fn parse_pattern(
-    stream: TokenStream,
-    repeated: bool,
-    names: &mut BTreeMap<String, bool>,
-) -> syn::Result<Vec<Pattern>> {
+fn parse_pattern(stream: TokenStream, names: &mut BTreeSet<String>) -> syn::Result<Vec<Pattern>> {
     let mut tokens = stream.into_iter().peekable();
     let mut result = Vec::new();
     while let Some(token) = tokens.next() {
         let pattern = match token {
-            TokenTree::Group(group) => Pattern::Group(
-                group.delimiter(),
-                parse_pattern(group.stream(), repeated, names)?,
-            ),
+            TokenTree::Group(group) => {
+                Pattern::Group(group.delimiter(), parse_pattern(group.stream(), names)?)
+            }
             token if punct(&token, '$') => match tokens.next() {
-                Some(TokenTree::Group(group)) if !repeated => {
-                    let (separator, required) = repetition(&mut tokens, &group)?;
-                    let body = parse_pattern(group.stream(), true, names)?;
+                Some(TokenTree::Group(group)) => {
+                    let (separator, op) = repetition(&mut tokens, &group)?;
+                    let body = parse_pattern(group.stream(), names)?;
                     if body.is_empty() {
                         return Err(syn::Error::new(group.span(), "empty macro repetition"));
                     }
-                    Pattern::Repeat(body, separator, required)
+                    Pattern::Repeat(body, separator, op)
                 }
                 Some(TokenTree::Ident(name)) if tokens.next().is_some_and(|t| punct(&t, ':')) => {
                     let fragment = match tokens.next().map(|t| t.to_string()).as_deref() {
                         Some("expr") => Fragment::Expr,
                         Some("ty") => Fragment::Type,
                         Some("ident") => Fragment::Ident,
+                        Some("tt") => Fragment::TokenTree,
+                        Some("meta") => Fragment::Meta,
+                        Some("vis") => Fragment::Visibility,
+                        Some("literal") => Fragment::Literal,
                         _ => {
                             return Err(syn::Error::new(name.span(), "unsupported macro fragment"))
                         }
                     };
                     let key = name.to_string();
-                    if names.insert(key.clone(), repeated).is_some() {
+                    if !names.insert(key.clone()) {
                         return Err(syn::Error::new(name.span(), "duplicate macro capture"));
                     }
                     Pattern::Capture(key, fragment)
@@ -144,10 +186,21 @@ fn parse_pattern(
     Ok(result)
 }
 
-#[derive(Clone, Default)]
-struct Captures {
-    single: BTreeMap<String, TokenStream>,
-    repeated: BTreeMap<String, Vec<TokenStream>>,
+type Captures = BTreeMap<String, Capture>;
+
+#[derive(Clone)]
+enum Capture {
+    Single(TokenStream),
+    Repeated(Vec<Capture>),
+}
+
+impl Capture {
+    fn at(&self, indices: &[usize]) -> Option<&Self> {
+        match (self, indices.split_first()) {
+            (Self::Repeated(values), Some((&index, rest))) => values.get(index)?.at(rest),
+            _ => Some(self),
+        }
+    }
 }
 
 // Match candidates in priority order. The budget also bounds malformed or
@@ -163,7 +216,6 @@ impl Matcher {
         pattern: &[Pattern],
         input: &[TokenTree],
         captures: Captures,
-        repeated: bool,
     ) -> syn::Result<Vec<(usize, Captures)>> {
         self.remaining = self
             .remaining
@@ -187,7 +239,7 @@ impl Matcher {
                     return Ok(Vec::new());
                 }
                 let inner_input = group.stream().into_iter().collect::<Vec<_>>();
-                self.candidates(inner, &inner_input, captures, repeated)?
+                self.candidates(inner, &inner_input, captures)?
                     .into_iter()
                     .filter_map(|(count, captures)| {
                         (count == inner_input.len()).then_some((1, captures))
@@ -196,7 +248,13 @@ impl Matcher {
             }
             Pattern::Capture(name, fragment) => {
                 let mut heads = Vec::new();
-                for count in (1..=input.len()).rev() {
+                let max = if matches!(fragment, Fragment::TokenTree | Fragment::Ident) {
+                    input.len().min(1)
+                } else {
+                    input.len()
+                };
+                let min = usize::from(!matches!(fragment, Fragment::Visibility));
+                for count in (min..=max).rev() {
                     if fragment.accepts(&input[..count]) {
                         let mut captures = captures.clone();
                         let value = input[..count].iter().cloned().collect();
@@ -205,40 +263,47 @@ impl Matcher {
                         } else {
                             value
                         };
-                        if repeated {
-                            captures
-                                .repeated
-                                .entry(name.clone())
-                                .or_default()
-                                .push(value);
-                        } else {
-                            captures.single.insert(name.clone(), value);
-                        }
+                        captures.insert(name.clone(), Capture::Single(value));
                         heads.push((count, captures));
                     }
                 }
                 heads
             }
-            Pattern::Repeat(inner, separator, required) => {
-                let mut captures = captures;
-                declare_repeated(inner, &mut captures);
-                let mut pending = vec![(0, captures.clone(), false)];
+            Pattern::Repeat(inner, separator, op) => {
+                let mut repeated = Captures::new();
+                declare_repeated(inner, &mut repeated);
+                let mut pending = vec![(0, repeated, 0)];
                 let mut heads = Vec::new();
-                while let Some((end, state, matched)) = pending.pop() {
-                    if matched || !required {
-                        heads.push((end, state.clone()));
+                while let Some((end, state, iterations)) = pending.pop() {
+                    if op.accepts(iterations) {
+                        let mut head = captures.clone();
+                        head.extend(state.clone());
+                        heads.push((end, head));
+                    }
+                    if *op == Repetition::Optional && iterations == 1 {
+                        continue;
                     }
                     let mut start = end;
-                    if let Some(separator) = separator.as_ref().filter(|_| matched) {
+                    if let Some(separator) = separator.as_ref().filter(|_| iterations != 0) {
                         if !input.get(end).is_some_and(|actual| same(separator, actual)) {
                             continue;
                         }
                         start += 1;
                     }
-                    for (count, state) in self.candidates(inner, &input[start..], state, true)? {
-                        if count != 0 {
-                            pending.push((start + count, state, true));
+                    for (count, captured) in
+                        self.candidates(inner, &input[start..], Captures::new())?
+                    {
+                        if count == 0 {
+                            continue;
                         }
+                        let mut next = state.clone();
+                        for (name, capture) in captured {
+                            let Capture::Repeated(values) = next.get_mut(&name).unwrap() else {
+                                unreachable!("repetition owns a sequence for each capture");
+                            };
+                            values.push(capture);
+                        }
+                        pending.push((start + count, next, iterations + 1));
                     }
                 }
                 heads.sort_by_key(|(end, _)| std::cmp::Reverse(*end));
@@ -250,7 +315,7 @@ impl Matcher {
         }
         let mut results = Vec::new();
         for (count, captures) in heads.drain(..) {
-            for (tail, captures) in self.candidates(rest, &input[count..], captures, repeated)? {
+            for (tail, captures) in self.candidates(rest, &input[count..], captures)? {
                 results.push((count + tail, captures));
             }
         }
@@ -262,10 +327,12 @@ fn declare_repeated(inner: &[Pattern], captures: &mut Captures) {
     for pattern in inner {
         match pattern {
             Pattern::Capture(name, _) => {
-                captures.repeated.entry(name.clone()).or_default();
+                captures.insert(name.clone(), Capture::Repeated(Vec::new()));
             }
-            Pattern::Group(_, inner) => declare_repeated(inner, captures),
-            _ => {}
+            Pattern::Group(_, inner) | Pattern::Repeat(inner, ..) => {
+                declare_repeated(inner, captures)
+            }
+            Pattern::Token(_) => {}
         }
     }
 }
@@ -273,25 +340,35 @@ fn declare_repeated(inner: &[Pattern], captures: &mut Captures) {
 fn repetition_count(
     stream: TokenStream,
     captures: &Captures,
+    indices: &[usize],
     count: &mut Option<usize>,
 ) -> syn::Result<()> {
     let mut tokens = stream.into_iter();
     while let Some(token) = tokens.next() {
         if let TokenTree::Group(group) = token {
-            repetition_count(group.stream(), captures, count)?;
+            repetition_count(group.stream(), captures, indices, count)?;
         } else if punct(&token, '$') {
-            if let Some(TokenTree::Ident(name)) = tokens.next() {
-                if let Some(values) = captures.repeated.get(&name.to_string()) {
-                    if count
-                        .replace(values.len())
-                        .is_some_and(|previous| previous != values.len())
+            match tokens.next() {
+                Some(TokenTree::Group(group)) => {
+                    repetition_count(group.stream(), captures, indices, count)?
+                }
+                Some(TokenTree::Ident(name)) => {
+                    if let Some(Capture::Repeated(values)) = captures
+                        .get(&name.to_string())
+                        .and_then(|value| value.at(indices))
                     {
-                        return Err(syn::Error::new(
-                            name.span(),
-                            "macro repetition lengths differ",
-                        ));
+                        if count
+                            .replace(values.len())
+                            .is_some_and(|previous| previous != values.len())
+                        {
+                            return Err(syn::Error::new(
+                                name.span(),
+                                "macro repetition lengths differ",
+                            ));
+                        }
                     }
                 }
+                _ => (),
             }
         }
     }
@@ -302,14 +379,14 @@ fn transcribe(
     stream: TokenStream,
     captures: &Captures,
     owner: &syn::Ident,
-    index: Option<usize>,
+    indices: &mut Vec<usize>,
 ) -> syn::Result<TokenStream> {
     let mut tokens = stream.into_iter().peekable();
     let mut output = TokenStream::new();
     while let Some(token) = tokens.next() {
         let generated = match token {
             TokenTree::Group(group) => {
-                let inner = transcribe(group.stream(), captures, owner, index)?;
+                let inner = transcribe(group.stream(), captures, owner, indices)?;
                 let mut rebuilt = Group::new(group.delimiter(), inner);
                 rebuilt.set_span(group.span());
                 TokenTree::Group(rebuilt).into()
@@ -320,34 +397,34 @@ fn transcribe(
                 }
                 Some(TokenTree::Ident(name)) => {
                     let key = name.to_string();
-                    captures
-                        .single
-                        .get(&key)
-                        .or_else(|| captures.repeated.get(&key)?.get(index?))
-                        .cloned()
-                        .ok_or_else(|| {
-                            syn::Error::new(name.span(), format!("unbound macro capture '${name}'"))
-                        })?
+                    match captures.get(&key).and_then(|value| value.at(indices)) {
+                        Some(Capture::Single(value)) => value.clone(),
+                        _ => {
+                            return Err(syn::Error::new(
+                                name.span(),
+                                format!("unbound macro capture '${name}'"),
+                            ))
+                        }
+                    }
                 }
-                Some(TokenTree::Group(group)) if index.is_none() => {
-                    let (separator, required) = repetition(&mut tokens, &group)?;
+                Some(TokenTree::Group(group)) => {
+                    let (separator, op) = repetition(&mut tokens, &group)?;
                     let mut count = None;
-                    repetition_count(group.stream(), captures, &mut count)?;
-                    let count =
-                        count
-                            .filter(|count| !required || *count != 0)
-                            .ok_or_else(|| {
-                                syn::Error::new(
-                                    group.span(),
-                                    "macro expansion repetition has no matching captures",
-                                )
-                            })?;
+                    repetition_count(group.stream(), captures, indices, &mut count)?;
+                    let count = count.filter(|count| op.accepts(*count)).ok_or_else(|| {
+                        syn::Error::new(
+                            group.span(),
+                            "macro expansion repetition has no matching captures",
+                        )
+                    })?;
                     let mut repeated = TokenStream::new();
                     for i in 0..count {
                         if i != 0 {
                             repeated.extend(separator.iter().cloned());
                         }
-                        repeated.extend(transcribe(group.stream(), captures, owner, Some(i))?);
+                        indices.push(i);
+                        repeated.extend(transcribe(group.stream(), captures, owner, indices)?);
+                        indices.pop();
                     }
                     repeated
                 }
@@ -361,6 +438,12 @@ fn transcribe(
 }
 
 impl Definition {
+    pub(super) fn qualify_inner_macros(&mut self) {
+        for arm in &mut self.0 {
+            arm.output = qualify_inner_macros(arm.output.clone());
+        }
+    }
+
     pub(super) fn expand(&self, call: &syn::Macro, owner: syn::Ident) -> syn::Result<TokenStream> {
         let input = call.tokens.clone().into_iter().collect::<Vec<_>>();
         let mut matcher = Matcher {
@@ -368,9 +451,9 @@ impl Definition {
             span: call.span(),
         };
         for arm in &self.0 {
-            let matches = matcher.candidates(&arm.pattern, &input, Captures::default(), false)?;
+            let matches = matcher.candidates(&arm.pattern, &input, Captures::new())?;
             if let Some((_, captures)) = matches.into_iter().find(|(len, _)| *len == input.len()) {
-                return transcribe(arm.output.clone(), &captures, &owner, None);
+                return transcribe(arm.output.clone(), &captures, &owner, &mut Vec::new());
             }
         }
         Err(syn::Error::new(
@@ -378,6 +461,34 @@ impl Definition {
             "no macro_rules! arm matches this invocation",
         ))
     }
+}
+
+fn qualify_inner_macros(stream: TokenStream) -> TokenStream {
+    let tokens: Vec<_> = stream.into_iter().collect();
+    let mut output = TokenStream::new();
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => {
+                let mut rebuilt =
+                    Group::new(group.delimiter(), qualify_inner_macros(group.stream()));
+                rebuilt.set_span(group.span());
+                output.extend([TokenTree::Group(rebuilt)]);
+            }
+            _ => {
+                if matches!(token, TokenTree::Ident(_))
+                    && tokens.get(index + 1).is_some_and(|token| punct(token, '!'))
+                    && matches!(tokens.get(index + 2), Some(TokenTree::Group(_)))
+                    && !index
+                        .checked_sub(1)
+                        .is_some_and(|prev| punct(&tokens[prev], ':') || punct(&tokens[prev], '$'))
+                {
+                    output.extend(quote::quote_spanned!(token.span()=> $crate::));
+                }
+                output.extend([token.clone()]);
+            }
+        }
+    }
+    output
 }
 
 use syn::spanned::Spanned;

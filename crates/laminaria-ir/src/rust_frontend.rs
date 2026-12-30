@@ -3414,6 +3414,9 @@ fn lower_expr_inner(
         {
             io::format(&mac.mac, ctx)
         }
+        SynExpr::Macro(mac) if mac.mac.path.is_ident("vec") => {
+            collections::vec_literal(&mac.mac, ctx, expected)
+        }
         other => Err(vec![unsupported(describe_expr_kind(other), span)]),
     }
 }

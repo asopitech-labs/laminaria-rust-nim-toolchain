@@ -6172,3 +6172,257 @@ fn llvm_ir_backend_step_25e_rejects_unsafe_operations_before_codegen() {
     assert_eq!(exit_code(&result.executable), 2);
     fixture.assert_calls(2, 1);
 }
+
+#[test]
+fn llvm_ir_backend_step_25f_locked_leaf_macros_and_body_only_relink() {
+    use laminaria_ir::rust_frontend::{
+        lower_rust_crates_configured, RustConfiguration, RustCrateSource,
+    };
+    use laminaria_run::llvm_handoff::inspect_rust_workspace;
+
+    if run_with_native_tools_only(
+        "llvm_ir_backend_step_25f_locked_leaf_macros_and_body_only_relink",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let vendor = fixture.root.join("vendor");
+    let output = fixture.root.join("result");
+    let manifest = fixture.root.join("Cargo.toml");
+    let features = RustWorkspaceFeatures::default();
+    let target = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+    let app = r#"
+        fn main() -> i32 {
+            let score = checksum::score(b"abc");
+            let text = format!("{}", score);
+            if std::fs::write("RESULT", text.as_bytes()).is_err() { return 1; }
+            0
+        }
+    "#
+    .replace("RESULT", output.to_str().unwrap());
+    let baseline = r#"
+        fn next(state: &mut u8, digit: u8) -> u8 {
+            *state = *state * 2 + digit;
+            *state
+        }
+
+        fn length(calls: &mut usize, len: usize) -> usize {
+            *calls += 1;
+            len
+        }
+
+        #[inline(never)]
+        pub fn score(input: &[u8]) -> i32 {
+            let mut state = crate::Flags::LOW;
+            let mut start = crate::Flags::HIGH;
+            mask_defs::_core::mem::swap(&mut state, &mut start);
+            let mut calls = 0usize;
+            let empty: Vec<u8> = vec![next(&mut state, 1); length(&mut calls, 0)];
+            let data = vec![next(&mut state, 2), next(&mut state, 3),];
+            let fill = vec![next(&mut state, 4); length(&mut calls, input.len())];
+            let typed = vec![1, 2u8];
+            let shared = &typed[0] as *const u8;
+            if shared.is_null() || !empty.is_empty() || fill.len() != input.len()
+                || !cfg!(all(unix, not(windows))) {
+                return 1;
+            }
+            data[0] as i32 + data[1] as i32 + fill[2] as i32 + calls as i32 + 200
+        }
+    "#;
+    for (path, source) in [
+        ("Cargo.toml", "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\nchecksum = { path = 'checksum' }"),
+        ("Cargo.lock", r#"
+version = 4
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["checksum"]
+[[package]]
+name = "checksum"
+version = "0.1.0"
+dependencies = ["cfg_switch", "mask_defs"]
+[[package]]
+name = "cfg_switch"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "mask_defs"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#),
+        ("src/main.rs", app.as_str()),
+        ("checksum/Cargo.toml", "[package]\nname = 'checksum'\nversion = '0.1.0'\n[dependencies]\ncfg_switch = '1'\nmask_defs = '1'"),
+        ("checksum/src/lib.rs", r#"
+            #![cfg_attr(not(test), no_std)]
+            #![forbid(unsafe_code)]
+            #[test]
+            fn private_test() { unsupported_test_only_macro!(); }
+
+            cfg_switch::choose! {
+                if #[cfg(windows)] { mod missing; }
+                else if #[cfg(all(unix, target_os = "linux"))] {
+                    #[cfg_attr(unix, cfg_attr(target_os = "linux", path = "baseline.rs"), allow(dead_code))]
+                    mod routine;
+                    pub use self::routine::score;
+                } else if #[cfg(unix)] { mod must_not_be_loaded; }
+                else { mod fallback; }
+            }
+            cfg_switch::choose! { if #[cfg(test)] { mod other_missing; } }
+
+            mask_defs::flags! {
+                #[allow(dead_code)]
+                pub(crate) struct Flags: u8 {
+                    #[allow(dead_code)]
+                    #[cfg_attr(unix, cfg(windows))]
+                    const INACTIVE = unknown_function();
+                    const LOW = 2;
+                    #[allow(dead_code)]
+                    const HIGH = 1;
+                }
+            }
+        "#),
+        ("checksum/src/baseline.rs", baseline),
+        ("vendor/cfg_switch-1.0.0/Cargo.toml", "[package]\nname = 'cfg_switch'\nversion = '1.0.0'"),
+        ("vendor/cfg_switch-1.0.0/src/lib.rs", r#"
+            #![no_std]
+            #![cfg_attr(docsrs, feature(doc_cfg))]
+            #[macro_export]
+            macro_rules! choose {
+                (if #[cfg($($first:tt)+)] {$($body:tt)*}
+                 $(else if #[cfg($($case:tt)+)] {$($more:tt)*})*
+                 $(else {$($last:tt)*})?) => {
+                    $crate::choose! { @scan ();
+                        (($($first)+) ($($body)*)),
+                        $((($($case)+) ($($more)*)),)*
+                        $((() ($($last)*)),)?
+                    }
+                };
+                (@scan ($(( $($previous:tt)+ ),)*);) => {};
+                (@scan ($(( $($previous:tt)+ ),)*);
+                    (($( $($current:tt)+ )?) ($($body:tt)*)), $($rest:tt)*
+                ) => {
+                    #[cfg(all($($($current)+,)? not(any($($($previous)+),*))))]
+                    $crate::choose! { @emit $($body)* }
+                    $crate::choose! { @scan ($(( $($previous)+ ),)* $(( $($current)+ ),)?);
+                        $($rest)*
+                    }
+                };
+                (@emit $($body:tt)*) => { $($body)* };
+            }
+        "#),
+        ("vendor/mask_defs-1.0.0/Cargo.toml", "[package]\nname = 'mask_defs'\nversion = '1.0.0'"),
+        ("vendor/mask_defs-1.0.0/src/lib.rs", r#"
+            #![no_std]
+            #[doc(hidden)]
+            pub extern crate core as _core;
+
+            #[macro_export(local_inner_macros)]
+            macro_rules! flags {
+                ($(#[$outer:meta])* $vis:vis struct $name:ident: $width:ty {
+                    $($(#[$inner:meta])* const $key:ident = $value:expr;)*
+                }) => {
+                    $(#[$outer])*
+                    $vis struct $name { bits: $width }
+                    flag_members! { $name: $width {
+                        $($(#[$inner])* $key = $value;)*
+                    } }
+                };
+            }
+
+            #[macro_export]
+            #[doc(hidden)]
+            macro_rules! flag_members {
+                ($name:ident: $width:ty { $($(#[$inner:meta])* $key:ident = $value:expr;)* }) => {
+                    impl $name { $($(#[$inner])* pub const $key: $width = $value;)* }
+                };
+            }
+        "#),
+    ] {
+        write_workspace_file(&fixture.root, path, source);
+    }
+
+    let roots = [vendor];
+    let mut handoff = fixture.handoff();
+    let mut build =
+        || handoff.build_rust_workspace_with_source_roots(&manifest, "app", &features, &roots);
+    let verify = |result: &BuildResult, expected: &[u8]| {
+        let resolved = inspect_rust_workspace(&manifest, "app", &features, &roots).unwrap();
+        let aliases: Vec<Vec<_>> = resolved
+            .iter()
+            .map(|unit| {
+                unit.dependencies
+                    .iter()
+                    .map(|(alias, owner)| (alias.as_str(), owner.as_str()))
+                    .collect()
+            })
+            .collect();
+        let sources: Vec<_> = resolved
+            .iter()
+            .zip(&aliases)
+            .map(|(unit, dependencies)| {
+                let mut config = RustConfiguration::for_target(&target);
+                config.features.clone_from(&unit.features);
+                (
+                    RustCrateSource {
+                        name: &unit.name,
+                        root: &unit.root,
+                        dependencies,
+                        entry_point: unit.entry_point,
+                    },
+                    config,
+                )
+            })
+            .collect();
+        let ir = lower_rust_crates_configured(&sources, &target).unwrap();
+        let interpreted = evaluate_lowered_workspace(ir).unwrap();
+        let interpreted_bytes = fs::read(&output).unwrap();
+        fs::remove_file(&output).unwrap();
+        assert_eq!(interpreted, 0);
+        assert_eq!(exit_code(&result.executable), interpreted);
+        assert_eq!(fs::read(&output).unwrap(), interpreted_bytes);
+        assert_eq!(interpreted_bytes, expected);
+        fs::remove_file(&output).unwrap();
+    };
+
+    let first = build().unwrap();
+    verify(&first, b"271");
+    fixture.assert_calls(4, 1);
+
+    write_workspace_file(
+        &fixture.root,
+        "checksum/src/baseline.rs",
+        &baseline.replace("+ 200", "+ 201"),
+    );
+    let changed = build().unwrap();
+    assert_eq!(
+        changed.rebuilt,
+        [("checksum".into(), DirtyReason::BodyOnly)]
+    );
+    assert!(changed.relinked);
+    verify(&changed, b"272");
+    fixture.assert_calls(1, 1);
+
+    for (source, diagnosis) in [
+        (
+            "fn main() -> i32 { let x = 1u8; let p = &x as *mut u8; 0 }",
+            "invalid as cast",
+        ),
+        (
+            "fn main() -> i32 { checksum::Flags::HIGH as i32 }",
+            "unknown or private item",
+        ),
+        (
+            "#[cfg_attr(unix, cfg(unknown_gate))] fn main() -> i32 { 0 }",
+            "unsupported cfg predicate 'unknown_gate'",
+        ),
+        (
+            "macro_rules! zip { (($($key:ident),*); ($($value:expr),*)) => { $(let $key = $value;)* }; } fn main() -> i32 { zip!((a, b); (1)); 0 }",
+            "macro repetition lengths differ",
+        ),
+    ] {
+        write_workspace_file(&fixture.root, "src/main.rs", source);
+        let error = build().unwrap_err().to_string();
+        assert!(error.contains(diagnosis), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}
