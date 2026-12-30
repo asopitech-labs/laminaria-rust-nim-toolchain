@@ -172,10 +172,7 @@ fn lower_graph<'a>(
     units: impl Iterator<Item = GraphInput<'a>>,
     target: &str,
 ) -> LoweringResult<LoweredRustGraph> {
-    let graph = &GenericGraph {
-        target: target.into(),
-        ..GenericGraph::default()
-    };
+    let graph = &GenericGraph::for_target(target);
     let mut modules: Vec<(PublicInterface, RustGraphModule)> = Vec::new();
     let mut owners = BTreeMap::new();
     let definition_scopes = std::rc::Rc::new(RefCell::new(BTreeMap::new()));
@@ -757,6 +754,16 @@ pub(super) fn pattern(
 }
 
 impl GenericGraph {
+    pub(super) fn for_target(target: &str) -> Self {
+        Self {
+            target: target.into(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn has_pending_instance(&self) -> bool {
+        !self.instantiations.borrow().arguments.is_empty()
+    }
     pub(super) fn collect_impl(
         &self,
         names: &Names,

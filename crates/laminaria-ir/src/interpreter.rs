@@ -189,10 +189,17 @@ impl Reference {
     }
 
     fn read_value(&self, consume: bool) -> Result<Value, EvalError> {
-        if consume && self.with(|value| Ok(value.owns_heap()))? {
-            self.with_mut(|value| Ok(std::mem::replace(value, Value::Released)))
-        } else {
-            self.read()
+        if !consume {
+            return self.read();
+        }
+        let copied = self.with(|value| match value {
+            Value::FormatArgs(_) => collections::clone_value(value).map(Some),
+            value if value.owns_heap() => Ok(None),
+            value => Ok(Some(value.clone())),
+        })?;
+        match copied {
+            Some(value) => Ok(value),
+            None => self.with_mut(|value| Ok(std::mem::replace(value, Value::Released))),
         }
     }
 
@@ -1058,9 +1065,15 @@ impl EvalState<'_> {
             },
             Expr::Match(value, arms, _) => self.match_expr(value, arms),
             Expr::Field(base, field, _) => match self.expr(base)? {
-                Value::Struct(_, mut fields) => fields
-                    .remove(field)
-                    .ok_or_else(|| EvalError::InvalidValue("unknown field").into()),
+                Value::Struct(_, mut fields) => {
+                    let selected = fields
+                        .remove(field)
+                        .ok_or(EvalError::InvalidValue("unknown field"))?;
+                    for value in fields.values() {
+                        collections::release(value)?;
+                    }
+                    Ok(selected)
+                }
                 _ => Err(EvalError::InvalidValue("field access requires a struct").into()),
             },
             Expr::Call(FnId(name), args, _) => {

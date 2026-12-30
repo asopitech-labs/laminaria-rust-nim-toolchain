@@ -1,6 +1,6 @@
 # Declared source subsets
 
-## Rust LLVM units (Phase 2 Steps 2.3a–2.5g)
+## Rust LLVM units (Phase 2 Steps 2.3a–2.5i)
 
 `lower_named_rust_unit` lowers an ordinary Rust source unit to owned IR and
 its A6 public interface. `lower_rust_graph` also resolves generic definitions
@@ -42,7 +42,7 @@ manifest name and version, and assigns one graph owner per `name@version`.
 | Paths and file I/O | `Path::new`, `PathBuf::from`, `join`, `as_path`, `to_str`, `fs::{read, write, remove_file}`, and `File::{open, create}` with `Read::read_to_end` and `Write::write_all` or their method forms. | Paths preserve Linux filesystem bytes and follow Linux path joining. `to_str` returns `None` for non-UTF-8 bytes. `io::Result<T>` uses the owned `Result<T, io::Error>`. Errors expose `kind` and `raw_os_error`, with unclassified errno values retained as `Other`. LLVM uses Linux libc, and file handles close at scope exit or explicit `drop`. |
 | Runtime environment | `std::env::var` returns `Result<String, VarError>`. `std::env::var_os` returns `Option<OsString>` with the original bytes and supports conversion to `PathBuf`. LLVM 14 uses libc `getenv`, and the interpreter uses the process environment. | Missing or invalid keys produce absence. Non-UTF-8 values produce a distinct error for `var` and a byte-preserving value for `var_os`. The subset uses the scalar error representation for `VarError`. Matching on `VarError` variants and recovering the bytes through the error are outside this subset. |
 | OS strings | `OsStr::new`, `OsString::{new, from}`, `as_os_str`, `as_encoded_bytes`, `to_str`, `to_string_lossy`, and `into_string`. `&OsStr` is a byte view and `OsString` owns the encoded bytes. | Both execution lanes preserve Linux filesystem bytes. `into_string` returns the original owner on invalid UTF-8. `to_string_lossy` returns an owned `String` and replaces each invalid UTF-8 sequence with U+FFFD. The borrowed variant of Rust's `Cow<str>` is outside the subset. |
-| Formatting and buffer writes | `format!`, `format_args!`, `println!`, `eprintln!`, `write!`, and `writeln!` use literal templates with `{}`, `{:?}`, positional indices, named captures and arguments, and escaped braces. Integer `x` and `X` support `#`, static width up to 255, and zero padding. Display values include integers, booleans, characters, strings, and supported native errors. | Explicit arguments evaluate once in source order. `format!` owns its string and the print macros append a line feed. `format_args!` eagerly renders a distinct owned `fmt::Arguments` value that can be passed to `fmt::format`, `write_fmt`, or another formatting macro. Borrowed argument bundles and deferred formatting are outside the subset. `write!` and `writeln!` append UTF-8 to mutable `String` and `Vec<u8>` buffers, write to a mutable `File`, or call a destination's `write_str(&mut self, &str) -> Result<(), E>` once with the rendered text. Byte vectors and files return `io::Result<()>`, and strings return the owned `fmt::Result`. A destination-only `writeln!` writes a line feed. Alignment specifiers, precision, dynamic width, and pretty-print formatting are outside the subset. |
+| Formatting and buffer writes | `format!`, `format_args!`, `println!`, `eprintln!`, `write!`, and `writeln!` use literal templates with `{}`, `{:?}`, positional indices, named captures and arguments, and escaped braces. Integer `x` and `X` support `#`, static width up to 255, and zero padding. Display values include integers, booleans, characters, strings, and supported native errors. | Explicit arguments evaluate once in source order. `format!` owns its string and the print macros append a line feed. `format_args!` eagerly renders an owned `fmt::Arguments` snapshot that can be copied and used repeatedly with `fmt::format`, `write_fmt`, and other formatting macros. Borrowed argument bundles and deferred formatting are outside the subset. `write!` and `writeln!` append UTF-8 to mutable `String` and `Vec<u8>` buffers, write to a mutable `File`, or call a destination's `write_str(&mut self, &str) -> Result<(), E>` once with the rendered text. Byte vectors and files return `io::Result<()>`, and strings return the owned `fmt::Result`. A destination-only `writeln!` writes a line feed. Alignment specifiers, precision, dynamic width, and pretty-print formatting are outside the subset. |
 | Formatting implementations | Concrete `core::fmt` and `std::fmt` implementations of `Display::fmt`, `Debug::fmt`, and `Write::write_str` on local named types. `Formatter<'_>` lowers to an owned string sink and `fmt::Result` to `Result<(), ()>`. | Rendering through a `Display` or `Debug` implementation calls the owning unit's typed function. An error returned while rendering that temporary string traps. A custom destination's `write_str` result is propagated to the caller. The subset uses buffered rendering and supports a single `write_str` method on a `fmt::Write` implementation. |
 | Assertions and panic | `assert!`, `assert_eq!`, `assert_ne!` and their `debug_assert*` forms accept optional literal messages with formatting arguments. `panic!`, `unimplemented!`, `todo!`, and `unreachable!` accept zero arguments, a literal template with arguments, or a direct `format_args!(...)` message. | Conditions and operands evaluate once when enabled. Assertion message arguments evaluate only on failure. Inactive debug assertions still pass syntax and type checking. Panic expressions diverge and can take their surrounding type in value contexts, including match arms, if branches and function tails. The native path traps with `llvm.trap` and the interpreter returns `EvalError::Trap`. Panic diagnostics on stderr and unwinding are outside the subset. |
 | Keyed collections | `BTreeMap<K, V>` and `HashMap<K, V>` support `new`, `insert`, `get`, `contains_key`, `remove`, `len`, and `is_empty`. `HashSet<T>` supports `new`, `insert`, `contains`, `remove`, `len`, and `is_empty`. | Keys use structural equality, including integers, `String`, `Vec<u8>`, and derived `PartialEq`/`Eq` records. The tree API uses sorted contiguous entries and lexicographic structural order. The hash APIs sort entries by a structural fingerprint and resolve collisions by equality. Map `get` returns `Option<&V>` tied to the receiver. Mutation can invalidate entry references. Constructors infer from an expected type or a direct, type-resolvable `insert` in the same block. |
@@ -138,6 +138,52 @@ checked scalar arithmetic, shifts and bitwise operations, comparisons,
 regular function from runtime code. Generic-dependent const expressions
 beyond direct parameter forwarding, generic const evaluation, const
 aliases, and generic trait implementations are outside this subset.
+
+### Library paths and macros in Step 2.5i
+
+The resolver recognizes operator traits and ranges in `core::ops`, unwind
+traits and panic types, iterator traits and adapters, allocation names such
+as `alloc::alloc::Layout`, and `std::io` names including `IoSlice` and
+`IoSliceMut`. Qualified names, groups, and renames use their canonical library
+paths. Recognition of a standard library name does not supply its layout,
+trait implementation, or executable operations. Lowering diagnoses uses
+that require library semantics outside the owned subset.
+
+Single-file units accept grouped imports, nested paths, aliases, inline
+modules, and supported local trait declarations and implementations. An
+external module or a generic call that requires a new A7 instance needs a
+source graph. A single-file unit needs a supplied interface for imports
+whose definitions belong to another file or crate. Selected functions load
+layouts named through tuple and unit struct constructors, including immediate
+projections such as `S(3).0`.
+
+`concat!` expands nested declarative and built-in expressions before joining
+string, character, number, and boolean literals. It also accepts expressions
+that the constant evaluator can resolve in the enclosing scope. File paths
+in `include!`, `include_str!`, and `include_bytes!` must become strings in
+preprocessing, before declaration resolution. A `concat!` format template
+can use declaration constants.
+
+`is_x86_feature_detected!` folds x86_64 baseline `sse` and `sse2` to `true`
+using the same target facts as `cfg(target_feature = ...)`. Known x86 features
+fold to `false` on other architectures. Runtime checks on x86 use CPUID and,
+for AVX features, check the OS-enabled extended register state before reporting
+availability. This covers `sse`, `sse2`, `sse3`, `ssse3`, `sse4.1`, `sse4.2`,
+`pclmulqdq`, `popcnt`, `aes`, `avx`, `avx2`, `avx512f`, `avx512bw`, `fma`,
+`bmi1`, and `bmi2`. Other feature strings and requests for runtime detection
+inside constant evaluation receive diagnostics.
+
+The owned logging fallback accepts qualified and imported `log` level macros
+and `log!`, plus `tracing` level macros with positional messages, structured
+fields, and display or debug prefixes. The frontend checks their argument
+expressions and formatting through the supported formatting subset. Without
+an installed logger, neither backend evaluates the arguments or emits a
+message. Logger registration, an explicit `logger:` argument, filtering,
+and tracing subscriber dispatch are outside the owned fallback.
+
+The LLVM handoff uses IR output version 21. Its cache identity includes the
+version so objects emitted with earlier IR semantics cannot satisfy the new
+handoff.
 
 ### Workspace build scripts
 

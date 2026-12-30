@@ -6887,3 +6887,163 @@ fn llvm_ir_backend_step_25g_debug_assertions_follow_target_cfg() {
         fixture.assert_calls(1, 1);
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn llvm_ir_backend_step_25i_macros_tuple_fields_and_relink() {
+    const TEST: &str = "llvm_ir_backend_step_25i_macros_tuple_fields_and_relink";
+    if run_with_native_tools_only(TEST) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let library = r#"
+        use ::core::ops::{self, BitAnd, Deref, RangeInclusive};
+        use std::{io::{IoSlice, IoSliceMut}, panic::{RefUnwindSafe, UnwindSafe}};
+        use core::{iter::{self, FromIterator}, panic::Location};
+        use alloc::alloc::Layout;
+        use std::arch::is_x86_feature_detected as detected;
+
+        pub fn carry<T>(value: T) -> T { value }
+        struct Pair(i32, i32);
+        pub fn seed() -> i32 { Pair(3, 10).0 + Pair(9, 20).1 }
+        const BASELINE: bool = detected!("sse2");
+        pub fn capabilities() -> i32 {
+            assert_eq!(BASELINE, cfg!(target_feature = "sse2"));
+            (detected!("pclmulqdq") as i32) + 2 * (detected!("avx2") as i32)
+                + 4 * (std::is_x86_feature_detected!("avx512bw") as i32)
+        }
+    "#;
+    let adapter = "pub fn seed() -> i32 { library::carry(library::seed()) }";
+    let app = r#"
+        use std::fmt;
+        use log::{trace, debug, info, warn as warning, error};
+        use tracing::warn as event;
+        const COUNT: u32 = 4;
+        const PREFIX: &str = "item";
+        const SHOW: &str = "[{value}]";
+        macro_rules! flag { () => { true } }
+        macro_rules! inner { () => { core::concat!(stringify!(id), '=', COUNT) } }
+        const LABEL: &str = concat!(PREFIX, ':', inner!(), '/', concat!(flag!(), -2));
+        fn side_effect() -> i32 { panic!("disabled logging called an argument") }
+        fn main() -> i32 {
+            assert_eq!(LABEL, "item:id=4/true-2");
+            let value = adapter::seed();
+            let args = format_args!(concat!("", SHOW));
+            let first = fmt::format(args);
+            let again = fmt::format(args);
+            assert_eq!(first, again);
+            assert_eq!(first.len(), 4);
+            trace!("hidden {}", side_effect());
+            debug!("hidden {result}", result = side_effect());
+            info!("hidden {value}");
+            warning!(target: "fixture", "hidden {value}");
+            error!("hidden {:?}", value);
+            log::log!(log::Level::Warn, "hidden {}", side_effect());
+            event!(value = %value, result = ?side_effect(), "hidden {value}");
+            library::carry(value) + library::capabilities()
+        }
+    "#;
+    let units = |library| {
+        [
+            ("library", &[][..], library),
+            ("adapter", &["library"][..], adapter),
+            ("app", &["library", "adapter"][..], app),
+        ]
+    };
+    write_rust_workspace_fixture(&fixture, &units(library));
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let mut build = || handoff.build_rust_workspace(&manifest, "app").unwrap();
+    let capability = i32::from(std::is_x86_feature_detected!("pclmulqdq"))
+        + 2 * i32::from(std::is_x86_feature_detected!("avx2"))
+        + 4 * i32::from(std::is_x86_feature_detected!("avx512bw"));
+    let check = |built: &BuildResult, library, seed| {
+        let native = Command::new(&built.executable).output().unwrap();
+        assert_eq!(native.status.code(), Some(seed + capability), "{native:?}");
+        assert!(
+            native.stdout.is_empty() && native.stderr.is_empty(),
+            "{native:?}"
+        );
+        assert_eq!(
+            evaluate_rust_workspace_fixture(&fixture, &units(library)),
+            Ok(seed + capability)
+        );
+    };
+    let first = build();
+    let [key] = first.instantiations.keys().collect::<Vec<_>>()[..] else {
+        panic!(
+            "expected one shared instance, got {:?}",
+            first.instantiations
+        );
+    };
+    assert_eq!(key.declaration_id, "library::carry");
+    assert_eq!(key.type_arguments, ["i32"]);
+    check(&first, library, 23);
+    fixture.assert_calls(4, 1);
+
+    let edited = library.replace("Pair(3, 10)", "Pair(4, 10)");
+    write_workspace_file(&fixture.root, "library/src/lib.rs", &edited);
+    let changed = build();
+    assert_eq!(changed.rebuilt, [("library".into(), DirtyReason::BodyOnly)]);
+    assert_eq!(changed.instantiations.len(), 1);
+    assert_eq!(
+        changed.instantiations[key].object,
+        first.instantiations[key].object
+    );
+    assert!(changed.relinked);
+    check(&changed, &edited, 24);
+    fixture.assert_calls(1, 1);
+}
+
+#[test]
+fn llvm_ir_backend_step_25i_selected_tuple_constructor_and_diagnostics() {
+    use laminaria_ir::{interpreter::eval_function, rust_frontend::lower_rust_source};
+    const TEST: &str = "llvm_ir_backend_step_25i_selected_tuple_constructor_and_diagnostics";
+    if run_with_native_tools_only(TEST) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let source = "struct S(i32); fn main() -> i32 { S(3).0 }";
+    let program = lower_rust_source(Path::new("input.rs"), source, &["main"]).unwrap();
+    assert_eq!(eval_function(&program, "main", &[]).unwrap().value, 3);
+    let prepared = rust(source, "main");
+    let result = handoff
+        .build(&[unit("app", &[], br#"{"main":0}"#, &prepared)])
+        .unwrap();
+    assert_eq!(exit_code(&result.executable), 3);
+    fixture.assert_calls(1, 1);
+
+    for (source, expected) in [
+        (
+            "fn main() { log::warn!(\"{}\"); }",
+            "missing format argument",
+        ),
+        (
+            "fn main() { tracing::info!(value = %, \"message\"); }",
+            "expected an expression",
+        ),
+        (
+            "fn main() { log::debug!(\"literal\", 1); }",
+            "unused format argument",
+        ),
+        (
+            "fn main() -> bool { is_x86_feature_detected!(\"not-a-feature\") }",
+            "unknown or unsupported x86 feature",
+        ),
+        (
+            "fn main(x: i32) -> &str { concat!(\"\", x) }",
+            "unknown or private constant",
+        ),
+        (
+            "struct S(i32); fn main() -> i32 { S(3).1 }",
+            "unknown or private field",
+        ),
+    ] {
+        let errors = lower_rust_source(Path::new("input.rs"), source, &["main"]).unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.message.contains(expected)),
+            "{errors:?}"
+        );
+    }
+}

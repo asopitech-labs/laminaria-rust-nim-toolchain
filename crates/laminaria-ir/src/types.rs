@@ -1336,6 +1336,7 @@ pub struct ForeignFunction {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LibraryOp {
+    X86Feature(crate::x86_features::X86Feature),
     Pointer(PointerOp),
     ForeignCall(ForeignFunction),
     TableNew(ValueType),

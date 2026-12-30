@@ -72,9 +72,16 @@ impl RustConfiguration {
 pub(super) type Exports = BTreeMap<String, Definition>;
 type MacroBinding = (Definition, syn::Ident);
 
+#[derive(Clone, Copy)]
+enum BuiltinMacro {
+    X86Feature,
+    Logging(logging::Logging),
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     local: BTreeMap<String, MacroBinding>,
+    builtins: BTreeMap<String, BuiltinMacro>,
     declarations_for_parent: Option<BTreeMap<String, MacroBinding>>,
 }
 
@@ -313,23 +320,114 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    fn import(&mut self, item: &syn::ItemUse) -> bool {
+    fn native_macro(&self, path: &[syn::Ident]) -> Option<BuiltinMacro> {
+        if self.lookup(path).is_some() {
+            return None;
+        }
+        match path {
+            [name] => self
+                .scope
+                .builtins
+                .get(&name.to_string())
+                .copied()
+                .or_else(|| {
+                    (name == "is_x86_feature_detected").then_some(BuiltinMacro::X86Feature)
+                }),
+            [root, name] if root == "std" && name == "is_x86_feature_detected" => {
+                Some(BuiltinMacro::X86Feature)
+            }
+            [root, arch, name]
+                if root == "std" && arch == "arch" && name == "is_x86_feature_detected" =>
+            {
+                Some(BuiltinMacro::X86Feature)
+            }
+            [root, name] => logging::Logging::named(&root.to_string(), &name.to_string())
+                .map(BuiltinMacro::Logging),
+            _ => None,
+        }
+    }
+
+    fn import(&mut self, item: &mut syn::ItemUse) -> bool {
         if !matches!(item.vis, syn::Visibility::Inherited) || !item.attrs.is_empty() {
             return false;
         }
-        let syn::UseTree::Path(path) = &item.tree else {
+        self.import_tree(&mut item.tree, &mut Vec::new())
+    }
+
+    fn import_tree(&mut self, tree: &mut syn::UseTree, path: &mut Vec<syn::Ident>) -> bool {
+        let (name, alias) = match tree {
+            syn::UseTree::Path(item) => {
+                path.push(item.ident.clone());
+                let consumed = self.import_tree(&mut item.tree, path);
+                path.pop();
+                return consumed;
+            }
+            syn::UseTree::Group(group) => {
+                group.items = std::mem::take(&mut group.items)
+                    .into_iter()
+                    .filter_map(|mut item| (!self.import_tree(&mut item, path)).then_some(item))
+                    .collect();
+                return group.items.is_empty();
+            }
+            syn::UseTree::Name(item) => (&item.ident, &item.ident),
+            syn::UseTree::Rename(item) => (&item.ident, &item.rename),
+            syn::UseTree::Glob(_) => return false,
+        };
+        if path.is_empty() || name == "self" {
             return false;
+        }
+        path.push(name.clone());
+        let imported = if let Some(binding) = self.lookup(path) {
+            self.scope.local.insert(alias.to_string(), binding);
+            true
+        } else if let Some(binding) = self.native_macro(path) {
+            self.scope.builtins.insert(alias.to_string(), binding);
+            true
+        } else {
+            false
         };
-        let (name, alias) = match path.tree.as_ref() {
-            syn::UseTree::Name(name) => (&name.ident, &name.ident),
-            syn::UseTree::Rename(rename) => (&rename.ident, &rename.rename),
-            _ => return false,
+        path.pop();
+        imported
+    }
+
+    fn invocation_kind(&self, mac: &syn::Macro) -> Option<BuiltinMacro> {
+        let path = mac
+            .path
+            .segments
+            .iter()
+            .map(|part| part.ident.clone())
+            .collect::<Vec<_>>();
+        self.native_macro(&path)
+    }
+
+    fn x86_feature(&self, mac: &syn::Macro) -> syn::Result<SynExpr> {
+        let args = Self::arguments(mac)?;
+        let [SynExpr::Lit(syn::ExprLit {
+            lit: Lit::Str(name),
+            ..
+        })] = args.as_slice()
+        else {
+            return Err(syn::Error::new(
+                mac.span(),
+                "is_x86_feature_detected! requires one feature string",
+            ));
         };
-        let Some(binding) = self.lookup(&[path.ident.clone(), name.clone()]) else {
-            return false;
-        };
-        self.scope.local.insert(alias.to_string(), binding);
-        true
+        let feature = name.value();
+        crate::x86_features::X86Feature::named(&feature).ok_or_else(|| {
+            syn::Error::new(
+                name.span(),
+                format!("unknown or unsupported x86 feature '{feature}'"),
+            )
+        })?;
+        let span = mac.span();
+        if !matches!(self.target.arch.as_str(), "x86" | "x86_64")
+            || self.target.has_baseline_feature(&feature)
+        {
+            let value = syn::LitBool::new(self.target.has_baseline_feature(&feature), span);
+            Ok(syn::parse_quote_spanned!(span=> #value))
+        } else {
+            Ok(syn::parse_quote_spanned!(span=> is_x86_feature_detected!(#name)))
+        }
     }
 
     fn expand<T>(
@@ -433,7 +531,13 @@ impl<'a> Preprocessor<'a> {
                         .collect())
                 })
                 .unwrap_or_default(),
-            Item::Use(item) if self.import(item) => Vec::new(),
+            Item::Use(import) => {
+                if self.import(import) {
+                    Vec::new()
+                } else {
+                    vec![(item, self.source_path.clone())]
+                }
+            }
             Item::ExternCrate(item) if modules::library_root(&item.ident.to_string()) => {
                 let root = &item.ident;
                 let visibility = &item.vis;
@@ -510,12 +614,14 @@ impl<'a> Preprocessor<'a> {
                 }
                 SynStmt::Macro(mac)
                     if self.argument_macro(&mac.mac)
+                        || self.invocation_kind(&mac.mac).is_some()
                         || [
                             "include_str",
                             "include_bytes",
                             "env",
                             "option_env",
                             "concat",
+                            "stringify",
                             "cfg",
                             "vec",
                         ]
@@ -615,7 +721,14 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn builtin(&self, mac: &syn::Macro, name: &str) -> bool {
-        mac.path.is_ident(name) && self.lookup(&[mac.path.segments[0].ident.clone()]).is_none()
+        (mac.path.is_ident(name) && self.lookup(&[mac.path.segments[0].ident.clone()]).is_none())
+            || (matches!(name, "concat" | "stringify" | "env" | "option_env" | "cfg")
+                && mac.path.segments.len() == 2
+                && matches!(
+                    mac.path.segments[0].ident.to_string().as_str(),
+                    "std" | "core"
+                )
+                && mac.path.segments[1].ident == name)
     }
 
     fn arguments(mac: &syn::Macro) -> syn::Result<Vec<SynExpr>> {
@@ -661,83 +774,52 @@ impl<'a> Preprocessor<'a> {
         ))
     }
 
-    fn concat(&self, mac: &syn::Macro, depth: usize) -> syn::Result<syn::LitStr> {
-        if depth >= 64 {
+    fn concat(&mut self, mac: &syn::Macro) -> syn::Result<SynExpr> {
+        if self.depth >= 64 {
             return Err(syn::Error::new(
                 mac.span(),
                 "concat! exceeded its recursion limit",
             ));
         }
-        let mut text = String::new();
-        for arg in Self::arguments(mac)? {
-            let value = match arg {
-                SynExpr::Lit(lit) => match lit.lit {
-                    Lit::Str(value) => value.value(),
-                    Lit::Int(value) => value.base10_digits().into(),
-                    Lit::Float(value) => value.base10_digits().into(),
-                    Lit::Bool(value) => value.value.to_string(),
-                    Lit::Char(value) => value.value().to_string(),
-                    _ => return Err(syn::Error::new(lit.span(), "unsupported concat! literal")),
-                },
-                SynExpr::Unary(negative) if matches!(negative.op, syn::UnOp::Neg(_)) => {
-                    let digits = match negative.expr.as_ref() {
-                        SynExpr::Lit(syn::ExprLit {
-                            lit: Lit::Int(value),
-                            ..
-                        }) => value.base10_digits(),
-                        SynExpr::Lit(syn::ExprLit {
-                            lit: Lit::Float(value),
-                            ..
-                        }) => value.base10_digits(),
-                        _ => {
-                            return Err(syn::Error::new(
-                                negative.span(),
-                                "concat! expects a numeric literal after '-'",
-                            ))
-                        }
-                    };
-                    format!("-{digits}")
-                }
-                SynExpr::Macro(nested) if self.builtin(&nested.mac, "env") => {
-                    self.environment(&nested.mac, false)?.unwrap().value()
-                }
-                SynExpr::Macro(nested) if self.builtin(&nested.mac, "concat") => {
-                    self.concat(&nested.mac, depth + 1)?.value()
-                }
-                _ => {
-                    return Err(syn::Error::new(
-                        arg.span(),
-                        "concat! expects literals, env! or concat!",
-                    ))
-                }
-            };
-            text.push_str(&value);
+        let mut args = syn::punctuated::Punctuated::<SynExpr, syn::Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())?;
+        self.depth += 1;
+        self.expressions(&mut args);
+        self.depth -= 1;
+        let pieces = args
+            .iter()
+            .map(concat_literal)
+            .collect::<syn::Result<Vec<_>>>()?;
+        let span = mac.span();
+        if pieces.iter().all(Option::is_some) {
+            let value = pieces.into_iter().flatten().collect::<String>();
+            let value = syn::LitStr::new(&value, span);
+            Ok(syn::parse_quote_spanned!(span=> #value))
+        } else {
+            // Named constants resolve after item collection, in the lexical
+            // scope where this expression will be lowered.
+            Ok(syn::parse_quote_spanned!(span=> concat!(#args)))
         }
-        Ok(syn::LitStr::new(&text, mac.span()))
     }
 
     fn include_file(&mut self, mac: &syn::Macro) -> syn::Result<PathBuf> {
         let span = mac.span();
         let name = &mac.path.segments[0].ident;
-        let args = Self::arguments(mac)?;
-        let path = match args.as_slice() {
-            [SynExpr::Lit(syn::ExprLit {
-                lit: Lit::Str(value),
-                ..
-            })] => value.value(),
-            [SynExpr::Macro(arg)] if self.builtin(&arg.mac, "concat") => {
-                self.concat(&arg.mac, 0)?.value()
-            }
-            [SynExpr::Macro(arg)] if self.builtin(&arg.mac, "env") => {
-                self.environment(&arg.mac, false)?.unwrap().value()
-            }
-            _ => {
-                return Err(syn::Error::new(
-                    span,
-                    format!("{name}! expects one literal file path"),
-                ))
-            }
+        let mut args = Self::arguments(mac)?;
+        if let [arg] = args.as_mut_slice() {
+            self.visit_expr_mut(arg);
+        }
+        let [SynExpr::Lit(syn::ExprLit {
+            lit: Lit::Str(value),
+            ..
+        })] = args.as_slice()
+        else {
+            return Err(syn::Error::new(
+                span,
+                format!("{name}! expects one literal file path"),
+            ));
         };
+        let path = value.value();
         if path.is_empty() || path.contains('\0') {
             return Err(syn::Error::new(span, format!("{name}! invalid file path")));
         }
@@ -831,8 +913,10 @@ impl<'a> Preprocessor<'a> {
                 None => syn::parse_quote_spanned!(span=> None::<&str>),
             })
         } else if self.builtin(mac, "concat") {
-            self.concat(mac, 0)
-                .map(|value| syn::parse_quote_spanned!(span=> #value))
+            self.concat(mac)
+        } else if self.builtin(mac, "stringify") {
+            let value = syn::LitStr::new(&mac.tokens.to_string(), span);
+            Ok(syn::parse_quote_spanned!(span=> #value))
         } else if self.builtin(mac, "include_str") || self.builtin(mac, "include_bytes") {
             self.include_file(mac).and_then(|path| {
                 let bytes = &self.includes[&path];
@@ -854,6 +938,34 @@ impl<'a> Preprocessor<'a> {
         };
         Some(result)
     }
+}
+
+pub(super) fn concat_literal(expr: &SynExpr) -> syn::Result<Option<String>> {
+    let value = match expr {
+        SynExpr::Paren(expr) => return concat_literal(&expr.expr),
+        SynExpr::Group(expr) => return concat_literal(&expr.expr),
+        SynExpr::Lit(expr) => match &expr.lit {
+            Lit::Str(value) => value.value(),
+            Lit::Int(value) => value.base10_digits().into(),
+            Lit::Float(value) => value.base10_digits().into(),
+            Lit::Bool(value) => value.value.to_string(),
+            Lit::Char(value) => value.value().to_string(),
+            _ => return Err(syn::Error::new(expr.span(), "unsupported concat! literal")),
+        },
+        SynExpr::Unary(expr) if matches!(expr.op, syn::UnOp::Neg(_)) => {
+            let SynExpr::Lit(literal) = expr.expr.as_ref() else {
+                return Ok(None);
+            };
+            let digits = match &literal.lit {
+                Lit::Int(value) => value.base10_digits(),
+                Lit::Float(value) => value.base10_digits(),
+                _ => return Ok(None),
+            };
+            format!("-{digits}")
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
 }
 
 impl VisitMut for Preprocessor<'_> {
@@ -889,6 +1001,22 @@ impl VisitMut for Preprocessor<'_> {
             return;
         }
         if let SynExpr::Macro(mac) = expr {
+            if let Some(kind) = self.invocation_kind(&mac.mac) {
+                let result = match kind {
+                    BuiltinMacro::X86Feature => self.x86_feature(&mac.mac),
+                    BuiltinMacro::Logging(logging) => {
+                        logging.expand(&mac.mac).map(|mut expanded| {
+                            self.visit_expr_mut(&mut expanded);
+                            expanded
+                        })
+                    }
+                };
+                match result {
+                    Ok(expanded) => *expr = expanded,
+                    Err(error) => self.error(error),
+                }
+                return;
+            }
             if self.builtin(&mac.mac, "include") {
                 if let Some(expanded) = self.expand_include(&mac.mac, |this, text| {
                     let mut inner = syn::parse_str(text)?;
@@ -1218,6 +1346,12 @@ fn expr_attrs(expr: &mut SynExpr) -> Option<&mut Vec<syn::Attribute>> {
 
 // These annotations do not change lowering in the supported language subset.
 pub(super) fn accepted_metadata(attr: &syn::Attribute) -> bool {
+    if attr.path().segments.len() == 2
+        && attr.path().segments[0].ident == "clippy"
+        && attr.path().segments[1].ident == "format_args"
+    {
+        return matches!(attr.meta, syn::Meta::Path(_));
+    }
     if attr.path().is_ident("no_std") {
         return matches!(attr.style, syn::AttrStyle::Inner(_))
             && matches!(attr.meta, syn::Meta::Path(_));

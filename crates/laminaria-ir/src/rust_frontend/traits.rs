@@ -50,7 +50,11 @@ pub(super) fn trait_id(names: &Names, path: &syn::Path) -> Result<String> {
         .cloned()
         .ok_or_else(|| {
             error(
-                format!("unknown or private trait '{path_text}'"),
+                if name.starts_with("$lib::") {
+                    format!("trait semantics for '{path_text}' are outside the owned subset")
+                } else {
+                    format!("unknown or private trait '{path_text}'")
+                },
                 path.span(),
             )
         })
@@ -455,7 +459,17 @@ impl Traits {
             return Err(vec![unsupported("trait impl arguments", item.span())]);
         }
         let id = trait_id(names, path)?;
-        let declaration = self.declarations.borrow()[&id].clone();
+        let declaration = self
+            .declarations
+            .borrow()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| {
+                error(
+                    format!("trait implementation for '{id}' requires its source graph"),
+                    item.span(),
+                )
+            })?;
         let type_id = ty.named().unwrap();
         let names = names.clone().with_receiver(ty.clone(), Some(&id));
         let mut methods = BTreeMap::new();

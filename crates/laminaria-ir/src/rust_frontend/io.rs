@@ -333,17 +333,27 @@ fn format_arguments(args: &[SynExpr], newline: bool, ctx: &mut Ctx, span: Span) 
             span,
         );
     }
-    let Some(SynExpr::Lit(syn::ExprLit {
-        lit: Lit::Str(template),
-        ..
-    })) = args.first().map(unparenthesized)
-    else {
-        return Err(vec![unsupported(
-            "format! requires a literal format string",
-            span,
-        )]);
+    let (template, template_span) = match args.first().map(unparenthesized) {
+        Some(SynExpr::Lit(syn::ExprLit {
+            lit: Lit::Str(template),
+            ..
+        })) => (template.value(), template.span()),
+        Some(SynExpr::Macro(mac)) if mac.mac.path.is_ident("concat") => {
+            let crate::types::ConstantValue::Str(template) =
+                declarations::concat(&mac.mac, ctx.names)?
+            else {
+                unreachable!("concat! returns a string")
+            };
+            (template, mac.span())
+        }
+        _ => {
+            return Err(vec![unsupported(
+                "format! requires a literal format string",
+                span,
+            )])
+        }
     };
-    let (mut fragments, placeholders) = format_placeholders(&template.value(), template.span())?;
+    let (mut fragments, placeholders) = format_placeholders(&template, template_span)?;
     if newline {
         fragments.last_mut().unwrap().push('\n');
     }

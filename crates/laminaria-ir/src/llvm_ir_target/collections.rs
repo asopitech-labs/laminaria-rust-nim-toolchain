@@ -155,6 +155,9 @@ impl Function<'_> {
 
     pub(super) fn read_slot(&mut self, slot: Operand, consume: bool) -> Operand {
         let value = self.load(slot.clone());
+        if consume && value.ty == ValueType::FormatArgs {
+            return self.clone_value(value);
+        }
         if consume && self.layouts.needs_drop(&value.ty) {
             self.store(&slot, &Operand::new(value.ty.clone(), "zeroinitializer"));
         }
@@ -787,7 +790,11 @@ impl Function<'_> {
                 let cloned = self.clone_value(original);
                 self.box_new(cloned)
             }
-            ValueType::Vec(_) | ValueType::String | ValueType::PathBuf | ValueType::OsString => {
+            ValueType::Vec(_)
+            | ValueType::String
+            | ValueType::FormatArgs
+            | ValueType::PathBuf
+            | ValueType::OsString => {
                 let ty = value.ty.clone();
                 let (source, len) = self.storage(value);
                 let empty = Operand::new(source.ty.clone(), "null");

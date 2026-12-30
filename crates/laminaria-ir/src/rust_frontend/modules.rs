@@ -30,6 +30,7 @@ pub(super) struct ModuleScopes {
     access: BTreeMap<String, Access>,
     modules: BTreeSet<String>,
     uses: BTreeMap<String, Binding>,
+    anonymous_uses: BTreeMap<String, BTreeSet<String>>,
     pub dependencies: BTreeMap<String, String>,
 }
 
@@ -45,8 +46,50 @@ struct Binding {
     access: Access,
 }
 
+// These are source names. Lowering still checks whether a referenced type,
+// operation, or trait has an implementation in the owned IR subset.
 const LIBRARY_MODULES: &[(&str, &[&str])] = &[
-    ("collections", &["BTreeMap", "HashMap", "HashSet"]),
+    (
+        "alloc",
+        &[
+            "Layout",
+            "LayoutError",
+            "LayoutErr",
+            "Allocator",
+            "Global",
+            "System",
+            "alloc",
+            "alloc_zeroed",
+            "dealloc",
+            "realloc",
+            "handle_alloc_error",
+        ],
+    ),
+    ("arch", &["x86", "x86_64", "aarch64"]),
+    ("ascii", &["AsciiExt"]),
+    ("borrow", &["Borrow", "BorrowMut", "Cow", "ToOwned"]),
+    (
+        "char",
+        &[
+            "from_u32",
+            "from_u32_unchecked",
+            "decode_utf16",
+            "MAX",
+            "REPLACEMENT_CHARACTER",
+        ],
+    ),
+    (
+        "collections",
+        &[
+            "BTreeMap",
+            "BTreeSet",
+            "BinaryHeap",
+            "HashMap",
+            "HashSet",
+            "VecDeque",
+            "LinkedList",
+        ],
+    ),
     ("cell", &["Cell", "UnsafeCell", "RefCell", "Ref", "RefMut"]),
     (
         "sync",
@@ -57,7 +100,37 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
             "MutexGuard",
             "RwLockReadGuard",
             "RwLockWriteGuard",
+            "atomic",
+            "Once",
+            "OnceLock",
         ],
+    ),
+    (
+        "sync::atomic",
+        &[
+            "AtomicBool",
+            "AtomicI8",
+            "AtomicU8",
+            "AtomicI16",
+            "AtomicU16",
+            "AtomicI32",
+            "AtomicU32",
+            "AtomicI64",
+            "AtomicU64",
+            "AtomicIsize",
+            "AtomicUsize",
+            "AtomicPtr",
+            "Ordering",
+            "fence",
+            "compiler_fence",
+            "ATOMIC_BOOL_INIT",
+            "ATOMIC_ISIZE_INIT",
+            "ATOMIC_USIZE_INIT",
+        ],
+    ),
+    (
+        "sync::atomic::Ordering",
+        &["Relaxed", "Acquire", "Release", "AcqRel", "SeqCst"],
     ),
     (
         "cmp",
@@ -69,6 +142,7 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
             "PartialOrd",
             "Eq",
             "PartialEq",
+            "Reverse",
         ],
     ),
     ("cmp::Ord", &["cmp"]),
@@ -86,6 +160,14 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
             "Error",
             "Write",
             "format",
+            "Alignment",
+            "Binary",
+            "LowerHex",
+            "UpperHex",
+            "LowerExp",
+            "UpperExp",
+            "Octal",
+            "Pointer",
         ],
     ),
     ("fmt::Write", &["write_str", "write_fmt"]),
@@ -97,15 +179,223 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
     ("serde::Deserialize", &["deserialize"]),
     ("error", &["Error"]),
     ("thiserror", &["Error"]),
-    ("mem", &["swap", "replace"]),
-    ("convert", &["From", "Into"]),
-    ("path", &["Path", "PathBuf"]),
+    (
+        "mem",
+        &[
+            "swap",
+            "replace",
+            "take",
+            "drop",
+            "forget",
+            "size_of",
+            "size_of_val",
+            "align_of",
+            "align_of_val",
+            "discriminant",
+            "needs_drop",
+            "zeroed",
+            "transmute",
+            "MaybeUninit",
+            "ManuallyDrop",
+        ],
+    ),
+    (
+        "convert",
+        &[
+            "From",
+            "Into",
+            "TryFrom",
+            "TryInto",
+            "AsRef",
+            "AsMut",
+            "Infallible",
+            "identity",
+        ],
+    ),
+    (
+        "future",
+        &[
+            "Future",
+            "IntoFuture",
+            "Ready",
+            "Pending",
+            "ready",
+            "pending",
+            "poll_fn",
+        ],
+    ),
+    ("hint", &["black_box", "unreachable_unchecked", "spin_loop"]),
+    (
+        "iter",
+        &[
+            "Iterator",
+            "IntoIterator",
+            "FromIterator",
+            "DoubleEndedIterator",
+            "ExactSizeIterator",
+            "FusedIterator",
+            "Extend",
+            "empty",
+            "once",
+            "once_with",
+            "repeat",
+            "repeat_with",
+            "from_fn",
+            "successors",
+            "zip",
+            "Chain",
+            "Cloned",
+            "Copied",
+            "Empty",
+            "Enumerate",
+            "Filter",
+            "FlatMap",
+            "Fuse",
+            "Map",
+            "Once",
+            "Peekable",
+            "Repeat",
+            "Rev",
+            "Skip",
+            "Take",
+            "Zip",
+        ],
+    ),
+    (
+        "num",
+        &[
+            "NonZero",
+            "NonZeroI8",
+            "NonZeroI16",
+            "NonZeroI32",
+            "NonZeroI64",
+            "NonZeroI128",
+            "NonZeroIsize",
+            "NonZeroU8",
+            "NonZeroU16",
+            "NonZeroU32",
+            "NonZeroU64",
+            "NonZeroU128",
+            "NonZeroUsize",
+            "Wrapping",
+            "Saturating",
+            "ParseIntError",
+            "ParseFloatError",
+            "TryFromIntError",
+            "IntErrorKind",
+        ],
+    ),
+    (
+        "ops",
+        &[
+            "Add",
+            "AddAssign",
+            "Sub",
+            "SubAssign",
+            "Mul",
+            "MulAssign",
+            "Div",
+            "DivAssign",
+            "Rem",
+            "RemAssign",
+            "BitAnd",
+            "BitAndAssign",
+            "BitOr",
+            "BitOrAssign",
+            "BitXor",
+            "BitXorAssign",
+            "Not",
+            "Neg",
+            "Shl",
+            "ShlAssign",
+            "Shr",
+            "ShrAssign",
+            "Deref",
+            "DerefMut",
+            "Index",
+            "IndexMut",
+            "Bound",
+            "Range",
+            "RangeFrom",
+            "RangeFull",
+            "RangeInclusive",
+            "RangeTo",
+            "RangeToInclusive",
+            "RangeBounds",
+            "ControlFlow",
+            "Fn",
+            "FnMut",
+            "FnOnce",
+            "Drop",
+            "Try",
+        ],
+    ),
+    ("ops::Bound", &["Included", "Excluded", "Unbounded"]),
+    ("option", &["Option"]),
+    ("option::Option", &["Some", "None"]),
+    ("result", &["Result"]),
+    ("result::Result", &["Ok", "Err"]),
+    (
+        "panic",
+        &[
+            "RefUnwindSafe",
+            "UnwindSafe",
+            "AssertUnwindSafe",
+            "PanicInfo",
+            "PanicHookInfo",
+            "Location",
+            "catch_unwind",
+            "resume_unwind",
+            "set_hook",
+            "take_hook",
+        ],
+    ),
+    (
+        "path",
+        &[
+            "Path",
+            "PathBuf",
+            "Component",
+            "Components",
+            "StripPrefixError",
+        ],
+    ),
+    ("pin", &["Pin"]),
+    ("rc", &["Rc", "Weak"]),
+    (
+        "str",
+        &[
+            "FromStr",
+            "Utf8Error",
+            "from_utf8",
+            "from_utf8_mut",
+            "from_utf8_unchecked",
+            "from_utf8_unchecked_mut",
+            "Chars",
+            "Split",
+            "Lines",
+        ],
+    ),
+    (
+        "task",
+        &[
+            "Context",
+            "Poll",
+            "Waker",
+            "RawWaker",
+            "RawWakerVTable",
+            "Wake",
+        ],
+    ),
+    ("task::Poll", &["Ready", "Pending"]),
     ("env", &["var", "var_os", "VarError"]),
     (
         "ffi",
         &[
             "OsString",
             "OsStr",
+            "CStr",
+            "CString",
             "c_void",
             "c_char",
             "c_schar",
@@ -122,20 +412,166 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
             "c_double",
         ],
     ),
-    ("ptr", &["null", "null_mut", "copy_nonoverlapping"]),
-    ("slice", &["from_raw_parts", "from_raw_parts_mut"]),
-    ("process", &["exit"]),
-    ("fs", &["File", "read", "write", "remove_file"]),
-    ("io", &["Error", "ErrorKind", "Result", "Read", "Write"]),
+    (
+        "ptr",
+        &[
+            "NonNull",
+            "null",
+            "null_mut",
+            "copy_nonoverlapping",
+            "copy",
+            "read",
+            "write",
+            "write_bytes",
+            "drop_in_place",
+            "eq",
+        ],
+    ),
+    (
+        "slice",
+        &[
+            "from_raw_parts",
+            "from_raw_parts_mut",
+            "from_ref",
+            "from_mut",
+            "Iter",
+            "IterMut",
+            "Chunks",
+            "ChunksExact",
+            "SliceIndex",
+        ],
+    ),
+    (
+        "process",
+        &["exit", "abort", "Command", "ExitStatus", "Output", "Stdio"],
+    ),
+    (
+        "fs",
+        &[
+            "File",
+            "OpenOptions",
+            "Metadata",
+            "read",
+            "write",
+            "remove_file",
+            "rename",
+            "create_dir",
+            "create_dir_all",
+            "read_dir",
+            "metadata",
+        ],
+    ),
+    (
+        "io",
+        &[
+            "Error",
+            "ErrorKind",
+            "Result",
+            "Read",
+            "Write",
+            "BufRead",
+            "Seek",
+            "SeekFrom",
+            "IoSlice",
+            "IoSliceMut",
+            "Cursor",
+            "BufReader",
+            "BufWriter",
+            "Stdout",
+            "Stderr",
+            "Stdin",
+            "stdout",
+            "stderr",
+            "stdin",
+        ],
+    ),
+    ("io::SeekFrom", &["Start", "End", "Current"]),
     ("io::Write", &["write_all", "write_fmt"]),
-    ("hash", &["Hash"]),
-    ("marker", &["Copy"]),
+    (
+        "time",
+        &[
+            "Duration",
+            "Instant",
+            "SystemTime",
+            "SystemTimeError",
+            "UNIX_EPOCH",
+        ],
+    ),
+    (
+        "thread",
+        &[
+            "Thread",
+            "ThreadId",
+            "JoinHandle",
+            "Builder",
+            "spawn",
+            "current",
+            "park",
+            "yield_now",
+            "sleep",
+            "panicking",
+        ],
+    ),
+    (
+        "net",
+        &[
+            "IpAddr",
+            "Ipv4Addr",
+            "Ipv6Addr",
+            "SocketAddr",
+            "SocketAddrV4",
+            "SocketAddrV6",
+            "ToSocketAddrs",
+            "TcpListener",
+            "TcpStream",
+            "UdpSocket",
+        ],
+    ),
+    (
+        "hash",
+        &["Hash", "Hasher", "BuildHasher", "BuildHasherDefault"],
+    ),
+    (
+        "marker",
+        &[
+            "Copy",
+            "Send",
+            "Sync",
+            "Sized",
+            "Unpin",
+            "PhantomData",
+            "PhantomPinned",
+        ],
+    ),
     ("clone", &["Clone"]),
     ("vec", &["Vec"]),
-    ("string", &["String"]),
+    (
+        "string",
+        &["String", "ToString", "FromUtf8Error", "FromUtf16Error"],
+    ),
     ("boxed", &["Box"]),
 ];
 const LIBRARY: &str = "$lib";
+
+fn library_prelude(name: &str) -> Option<String> {
+    let module = match name {
+        "AsRef" | "AsMut" | "From" | "Into" | "TryFrom" | "TryInto" => "convert",
+        "Option" => "option",
+        "Result" => "result",
+        "Default" => "default",
+        "Clone" => "clone",
+        "Eq" | "PartialEq" | "Ord" | "PartialOrd" => "cmp",
+        "ToOwned" => "borrow",
+        "Box" => "boxed",
+        "Vec" => "vec",
+        "String" | "ToString" => "string",
+        "Fn" | "FnMut" | "FnOnce" | "Drop" => "ops",
+        "Iterator" | "IntoIterator" | "FromIterator" | "Extend" => "iter",
+        "Copy" | "Send" | "Sync" | "Sized" | "Unpin" => "marker",
+        _ => return None,
+    };
+    Some(format!("{LIBRARY}::{module}::{name}"))
+}
 
 fn library_children(target: &str) -> Option<Vec<(&'static str, String)>> {
     if target == LIBRARY {
@@ -198,10 +634,18 @@ pub(super) fn flat_library_path(uses: &BTreeMap<String, String>, path: &str) -> 
             .flatten();
     }
     let (head, tail) = split(path);
-    let root = uses
-        .get(head)
-        .map(String::as_str)
-        .or_else(|| library_root(head).then_some(LIBRARY))?;
+    let prelude;
+    let root = if let Some(root) = uses.get(head) {
+        root
+    } else if library_root(head) {
+        LIBRARY
+    } else if matches!(head, "serde" | "thiserror") {
+        prelude = qualify(LIBRARY, head);
+        &prelude
+    } else {
+        prelude = library_prelude(head)?;
+        &prelude
+    };
     library_path(root, tail)
 }
 
@@ -231,15 +675,6 @@ pub(super) fn flat_library_uses(items: &[(&str, &syn::ItemUse)]) -> BTreeMap<Str
     }
 }
 
-pub(super) fn only_library_import(item: &syn::ItemUse, uses: &BTreeMap<String, String>) -> bool {
-    let mut leaves = Vec::new();
-    use_leaves(item, &mut leaves);
-    !leaves.is_empty()
-        && leaves
-            .iter()
-            .all(|(path, _)| flat_library_path(uses, path).is_some())
-}
-
 pub(super) fn qualify(module: &str, item: &str) -> String {
     if item.is_empty() {
         module.into()
@@ -249,6 +684,31 @@ pub(super) fn qualify(module: &str, item: &str) -> String {
 }
 
 impl SourceTree {
+    pub fn flat_inline(
+        path: &Path,
+        file: syn::File,
+        preprocess: &mut Preprocessor,
+    ) -> Result<Self, Vec<LoweringError>> {
+        let mut reader = ModuleReader {
+            files: Vec::new(),
+            source_files: BTreeMap::new(),
+            scopes: ModuleScopes::default(),
+            ancestors: BTreeSet::new(),
+            allow_external: false,
+        };
+        preprocess.set_source_path(path);
+        let directory = source_directory(path);
+        reader.read_module(String::new(), path, directory, directory, file, preprocess)?;
+        preprocess.take_errors()?;
+        Ok(Self {
+            root: path.to_owned(),
+            files: reader.files,
+            source_files: reader.source_files,
+            scopes: Some(Arc::new(reader.scopes)),
+            entry_point: false,
+        })
+    }
+
     pub fn flat(
         path: &Path,
         mut file: syn::File,
@@ -292,6 +752,7 @@ impl SourceTree {
             source_files: BTreeMap::new(),
             scopes,
             ancestors: BTreeSet::new(),
+            allow_external: true,
         };
         reader.read(String::new(), path, source_directory(path), preprocess)?;
         preprocess.take_errors()?;
@@ -361,6 +822,7 @@ struct ModuleReader {
     source_files: BTreeMap<PathBuf, [u8; 32]>,
     scopes: ModuleScopes,
     ancestors: BTreeSet<PathBuf>,
+    allow_external: bool,
 }
 
 impl ModuleReader {
@@ -527,6 +989,12 @@ impl ModuleReader {
                         },
                         preprocess,
                     )?;
+                } else if !self.allow_external {
+                    return Err(module_error(
+                        &origin,
+                        format!("external module '{child}' requires a disk source graph"),
+                        item.span(),
+                    ));
                 } else if let Some(custom_path) = custom_path {
                     self.read(
                         module,
@@ -701,6 +1169,7 @@ impl ModuleScopes {
             .iter()
             .filter(move |(path, _)| parent(path) == module)
             .map(|(_, binding)| &binding.target)
+            .chain(self.anonymous_uses.get(module).into_iter().flatten())
     }
 
     pub fn public(&self, mut module: &str) -> bool {
@@ -714,7 +1183,9 @@ impl ModuleScopes {
     }
 
     fn local<'a>(&self, unit: &str, target: &'a str) -> Option<&'a str> {
-        if target == unit {
+        if unit.is_empty() && self.access.contains_key(target) {
+            Some(target)
+        } else if target == unit {
             Some("")
         } else {
             target
@@ -787,10 +1258,13 @@ impl ModuleScopes {
                     (LIBRARY.into(), tail)
                 }
                 None => {
-                    return Err(vec![unsupported_shape(
-                        format!("unknown name '{path}' in module '{module}'"),
-                        span,
-                    )])
+                    let prelude = library_prelude(head).ok_or_else(|| {
+                        vec![unsupported_shape(
+                            format!("unknown name '{path}' in module '{module}'"),
+                            span,
+                        )]
+                    })?;
+                    (prelude, tail)
                 }
             },
         };
@@ -854,6 +1328,13 @@ impl ModuleScopes {
             || LIBRARY_MODULES
                 .iter()
                 .any(|(name, _)| !name.contains("::") && qualify(LIBRARY, name) == target)
+            || matches!(
+                target,
+                "$lib::sync::atomic"
+                    | "$lib::arch::x86"
+                    | "$lib::arch::x86_64"
+                    | "$lib::arch::aarch64"
+            )
         {
             true
         } else if let Some(local) = self.local(unit, target) {
@@ -965,7 +1446,19 @@ impl ModuleScopes {
                     }
                     changed |= self.bind(alias, binding.target, &import, false)?;
                 } else {
-                    if !module && target != "$lib::cmp::Ordering" {
+                    if !module
+                        && !matches!(
+                            target.as_str(),
+                            "$lib::cmp::Ordering"
+                                | "$lib::ops::Bound"
+                                | "$lib::sync::atomic::Ordering"
+                                | "$lib::option::Option"
+                                | "$lib::result::Result"
+                                | "$lib::task::Poll"
+                                | "$lib::io::SeekFrom"
+                                | "$lib::io::ErrorKind"
+                        )
+                    {
                         return Err(vec![unsupported_shape(
                             "glob requires a module",
                             import.span,
@@ -993,6 +1486,13 @@ impl ModuleScopes {
         import: &Import,
         glob: bool,
     ) -> Result<bool, Vec<LoweringError>> {
+        if alias == "_" {
+            return Ok(self
+                .anonymous_uses
+                .entry(import.module.into())
+                .or_default()
+                .insert(target));
+        }
         let key = qualify(import.module, alias);
         if glob
             && self
@@ -1027,7 +1527,7 @@ struct Import<'a> {
     span: Span,
 }
 
-fn use_leaves(item: &syn::ItemUse, leaves: &mut Vec<(String, Option<String>)>) {
+pub(super) fn use_leaves(item: &syn::ItemUse, leaves: &mut Vec<(String, Option<String>)>) {
     let start = leaves.len();
     flatten(&item.tree, "", leaves);
     if item.leading_colon.is_some() {

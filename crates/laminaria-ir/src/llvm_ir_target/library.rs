@@ -16,6 +16,7 @@ impl Function<'_> {
     pub(super) fn library(&mut self, op: &LibraryOp, values: Vec<Operand>) -> Operand {
         use LibraryOp::*;
         match op {
+            X86Feature(feature) => self.x86_feature(*feature),
             Pointer(op) => self.raw_pointer(op, &values),
             ForeignCall(function) => self.foreign_call(function, &values),
             Io(operation) => self.filesystem(*operation, &values),
@@ -159,6 +160,65 @@ impl Function<'_> {
                 self.cmp(if *success { "eq" } else { "ne" }, &tag, &i32_operand(0))
             }
         }
+    }
+
+    fn cpuid(&mut self, leaf: u32) -> Operand {
+        self.instruction(
+            ValueType::Tuple(vec![ValueType::U32; 4]),
+            format!(r#"call {{ i32, i32, i32, i32 }} asm "cpuid", "={{eax}},={{ebx}},={{ecx}},={{edx}},{{eax}},{{ecx}},~{{flags}}"(i32 {leaf}, i32 0)"#),
+        )
+    }
+
+    fn x86_feature(&mut self, feature: crate::x86_features::X86Feature) -> Operand {
+        let (leaf, register, mask, state) = feature.requirements();
+        let maximum = self.cpuid(0);
+        let maximum = self.extract(&maximum, 0, ValueType::U32);
+        let queried = self.cpuid(leaf);
+        let bits = self.extract(&queried, register, ValueType::U32);
+        let supported = self.instruction(
+            ValueType::Bool,
+            format!("icmp uge {}, {leaf}", maximum.typed()),
+        );
+        let bit = self.instruction(ValueType::U32, format!("and {}, {mask}", bits.typed()));
+        let present = self.instruction(ValueType::Bool, format!("icmp ne {}, 0", bit.typed()));
+        let usable = self.instruction(
+            ValueType::Bool,
+            format!("and {}, {}", supported.typed(), present.value),
+        );
+        if state == 0 {
+            return usable;
+        }
+
+        let leaf_one = if leaf == 1 { queried } else { self.cpuid(1) };
+        let flags = self.extract(&leaf_one, 2, ValueType::U32);
+        let mask = crate::x86_features::OSXSAVE;
+        let flags = self.instruction(ValueType::U32, format!("and {}, {mask}", flags.typed()));
+        let osxsave = self.instruction(ValueType::Bool, format!("icmp ne {}, 0", flags.typed()));
+        let check = self.instruction(
+            ValueType::Bool,
+            format!("and {}, {}", usable.typed(), osxsave.value),
+        );
+        let result = self.slot(Operand::new(ValueType::Bool, "false"));
+        let id = self.fresh();
+        let os = format!("feature_os{id}");
+        let done = format!("feature_done{id}");
+        self.branch_if(&check, &os, &done);
+        self.label(&os);
+        let xcr0 = self.instruction(
+            ValueType::Tuple(vec![ValueType::U32; 2]),
+            r#"call { i32, i32 } asm sideeffect "xgetbv", "={eax},={edx},{ecx},~{flags}"(i32 0)"#
+                .into(),
+        );
+        let xcr0 = self.extract(&xcr0, 0, ValueType::U32);
+        let enabled = self.instruction(ValueType::U32, format!("and {}, {state}", xcr0.typed()));
+        let enabled = self.instruction(
+            ValueType::Bool,
+            format!("icmp eq {}, {state}", enabled.typed()),
+        );
+        self.store(&result, &enabled);
+        self.jump(&done);
+        self.label(&done);
+        self.load(result)
     }
 
     pub(super) fn table_storage(&mut self, value: Operand) -> (Operand, Operand) {

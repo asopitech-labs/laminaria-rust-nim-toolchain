@@ -440,6 +440,7 @@ impl<'ast> Visit<'ast> for ActiveMacros<'_> {
                     | "matches"
                     | "concat"
                     | "stringify"
+                    | "is_x86_feature_detected"
             );
         let mut arguments = InputMacros::default();
         arguments.scan_arguments(

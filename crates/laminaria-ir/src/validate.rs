@@ -578,7 +578,7 @@ impl TypeContext<'_> {
 
     fn consume(&mut self, expr: &Expr) -> Result<ValueType, ProgramValidationError> {
         let ty = self.expr(expr)?;
-        if self.layouts.needs_drop(&ty) && !self.movable(expr)? {
+        if ty != ValueType::FormatArgs && self.layouts.needs_drop(&ty) && !self.movable(expr)? {
             return Err(
                 self.invalid("cannot move an owned element out of borrowed or indexed storage")
             );
@@ -1380,6 +1380,7 @@ impl TypeContext<'_> {
             }
             (FormatHex(_), [ty]) if ty.referent().is_integer() => Ok(ValueType::String),
             (MakeFormatArgs, [ValueType::String]) => Ok(ValueType::FormatArgs),
+            (X86Feature(_), []) => Ok(ValueType::Bool),
             (FormatArgsIntoString, [ValueType::FormatArgs]) => Ok(ValueType::String),
             (Format(fragments), args)
                 if fragments.len() == args.len() + 1

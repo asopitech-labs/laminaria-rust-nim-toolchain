@@ -217,7 +217,7 @@ impl CfgPredicate {
                 Ok(ctx.active_features.contains(value))
             }
             Self::KeyValue(key, value) if key == "target_feature" => {
-                Ok(target.arch == "x86_64" && matches!(value.as_str(), "sse" | "sse2"))
+                Ok(target.has_baseline_feature(value))
             }
             Self::KeyValue(key, value) if key == "target_os" => Ok(value == &target.os),
             Self::KeyValue(key, value) if key == "target_arch" => Ok(value == &target.arch),
@@ -275,6 +275,10 @@ pub(crate) struct RustTarget {
 }
 
 impl RustTarget {
+    pub fn has_baseline_feature(&self, feature: &str) -> bool {
+        self.arch == "x86_64" && matches!(feature, "sse" | "sse2")
+    }
+
     pub fn host() -> Self {
         Self {
             os: std::env::consts::OS.into(),

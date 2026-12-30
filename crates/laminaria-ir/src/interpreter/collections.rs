@@ -259,6 +259,7 @@ impl EvalState<'_> {
         let result = match (op, values.as_slice()) {
             (Library(LibraryOp::Io(op)), _) => io::operation(*op, &values)?,
             (Library(LibraryOp::Trap(_)), _) => return Err(EvalError::Trap.into()),
+            (Library(LibraryOp::X86Feature(feature)), []) => Value::Bool(feature.detected()),
             (Library(LibraryOp::WriteText), [Value::Ref(destination), text]) => {
                 let bytes = io::bytes(text)?;
                 let (sequence, error) = destination.with(|value| match value {
@@ -407,7 +408,7 @@ impl EvalState<'_> {
     }
 }
 
-fn clone_value(value: &Value) -> Result<Value, EvalError> {
+pub(super) fn clone_value(value: &Value) -> Result<Value, EvalError> {
     let children = |values: &[Value]| {
         values
             .iter()
@@ -437,6 +438,9 @@ fn clone_value(value: &Value) -> Result<Value, EvalError> {
             Sequence(Reference::root(slot(sequence.0.with(clone_value)?))),
         ),
         Value::String(sequence) => Value::String(Sequence(Reference::root(slot(
+            sequence.0.with(clone_value)?,
+        )))),
+        Value::FormatArgs(sequence) => Value::FormatArgs(Sequence(Reference::root(slot(
             sequence.0.with(clone_value)?,
         )))),
         Value::PathBuf(sequence) => Value::PathBuf(Sequence(Reference::root(slot(

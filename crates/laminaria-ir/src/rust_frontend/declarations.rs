@@ -539,6 +539,49 @@ fn truncate(value: u128, width: IntWidth) -> ConstantValue {
     ConstantValue::Integer(value as i64, width)
 }
 
+pub(super) fn concat(mac: &syn::Macro, names: &Names) -> Result<ConstantValue> {
+    use syn::parse::Parser;
+    let args = syn::punctuated::Punctuated::<SynExpr, syn::Token![,]>::parse_terminated
+        .parse2(mac.tokens.clone())
+        .map_err(|error| vec![unsupported_shape(error.to_string(), error.span())])?;
+    let mut text = String::new();
+    for arg in args {
+        if let Some(literal) = preprocess::concat_literal(&arg)
+            .map_err(|error| vec![unsupported_shape(error.to_string(), error.span())])?
+        {
+            text.push_str(&literal);
+            continue;
+        }
+        let value = evaluate(&arg, names, None)?;
+        let piece = match value {
+            ConstantValue::Str(value) => value,
+            ConstantValue::Bool(value) => value.to_string(),
+            ConstantValue::Char(value) => value.to_string(),
+            ConstantValue::Float(crate::types::FloatValue::F32(bits)) => {
+                f32::from_bits(bits).to_string()
+            }
+            ConstantValue::Float(crate::types::FloatValue::F64(bits)) => {
+                f64::from_bits(bits).to_string()
+            }
+            _ => {
+                let (bits, width) = int_value(&value).ok_or_else(|| {
+                    vec![unsupported_shape(
+                        "concat! requires scalar or string constants",
+                        arg.span(),
+                    )]
+                })?;
+                if width.signed() {
+                    (bits as i128).to_string()
+                } else {
+                    bits.to_string()
+                }
+            }
+        };
+        text.push_str(&piece);
+    }
+    Ok(ConstantValue::Str(text))
+}
+
 pub(super) fn evaluate(
     expr: &SynExpr,
     names: &Names,
@@ -548,6 +591,7 @@ pub(super) fn evaluate(
     let span = expr.span();
     let unsupported_expr = || vec![unsupported("constant expression", span)];
     match expr {
+        SynExpr::Macro(mac) if mac.mac.path.is_ident("concat") => concat(&mac.mac, names),
         SynExpr::Paren(value) => evaluate(&value.expr, names, hint),
         SynExpr::Group(value) => evaluate(&value.expr, names, hint),
         SynExpr::Lit(value) => match &value.lit {
