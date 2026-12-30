@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,10 +24,12 @@ pub(super) struct SourceModule {
 pub(super) struct ExternalNames {
     pub exports: BTreeMap<String, String>,
     pub value_exports: BTreeMap<String, String>,
+    pub ambiguous_type_exports: BTreeSet<String>,
+    pub ambiguous_value_exports: BTreeSet<String>,
     pub exported_modules: BTreeSet<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct ModuleScopes {
     types: Bindings,
     values: Bindings,
@@ -45,23 +48,25 @@ impl Namespace {
     const ALL: [Self; 2] = [Self::Type, Self::Value];
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Bindings {
     declarations: BTreeMap<String, Access>,
     imports: BTreeMap<String, Binding>,
+    // Per spelling, keep each distinct declaration and its widest visibility.
+    // None records an already ambiguous name from a dependency interface.
+    globs: BTreeMap<String, BTreeMap<Option<String>, Access>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Access {
     Public,
     Within(String),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Binding {
     target: String,
     access: Access,
-    source: usize,
 }
 
 // These are source names. Lowering still checks whether a referenced type,
@@ -1218,6 +1223,25 @@ impl ExternalNames {
             Namespace::Value => &self.value_exports,
         }
     }
+
+    fn ambiguities(&self, namespace: Namespace) -> &BTreeSet<String> {
+        match namespace {
+            Namespace::Type => &self.ambiguous_type_exports,
+            Namespace::Value => &self.ambiguous_value_exports,
+        }
+    }
+}
+
+impl From<&PublicInterface> for ExternalNames {
+    fn from(interface: &PublicInterface) -> Self {
+        Self {
+            exports: interface.exports.clone(),
+            value_exports: interface.value_exports.clone(),
+            ambiguous_type_exports: interface.ambiguous_type_exports.clone(),
+            ambiguous_value_exports: interface.ambiguous_value_exports.clone(),
+            exported_modules: interface.exported_modules.clone(),
+        }
+    }
 }
 
 impl ModuleScopes {
@@ -1262,9 +1286,29 @@ impl ModuleScopes {
                 continue;
             }
             for namespace in Namespace::ALL {
+                let mut children = BTreeMap::new();
                 for (alias, target) in
                     self.children(unit, &module, imports, &module, &Access::Public, namespace)
                 {
+                    children
+                        .entry(alias)
+                        .and_modify(|current| {
+                            if *current != target {
+                                *current = None;
+                            }
+                        })
+                        .or_insert(target);
+                }
+                for (alias, target) in children {
+                    let key = qualify(&module, &alias);
+                    let Some(target) = target else {
+                        match namespace {
+                            Namespace::Type => &mut public.ambiguous_type_exports,
+                            Namespace::Value => &mut public.ambiguous_value_exports,
+                        }
+                        .insert(key);
+                        continue;
+                    };
                     let bindings = match namespace {
                         Namespace::Type => {
                             if self.is_module(unit, imports, &target) {
@@ -1274,7 +1318,7 @@ impl ModuleScopes {
                         }
                         Namespace::Value => &mut public.value_exports,
                     };
-                    bindings.insert(qualify(&module, &alias), target);
+                    bindings.insert(key, target);
                 }
             }
         }
@@ -1287,6 +1331,13 @@ impl ModuleScopes {
             .iter()
             .filter(move |(path, _)| parent(path) == module)
             .map(|(_, binding)| &binding.target)
+            .chain(
+                self.types
+                    .globs
+                    .iter()
+                    .filter(move |(path, _)| parent(path) == module)
+                    .flat_map(|(_, targets)| targets.keys().flatten()),
+            )
             .chain(self.anonymous_uses.get(module).into_iter().flatten())
     }
 
@@ -1326,7 +1377,19 @@ impl ModuleScopes {
         namespace: Namespace,
     ) -> Result<String, Vec<LoweringError>> {
         self.binding(unit, module, imports, path, span, namespace)
+            .or_else(|error| {
+                // Owned prelude values and associated items may be catalogued
+                // with their library type.
+                if namespace == Namespace::Value && matches!(error, PathError::Unresolved(_)) {
+                    match self.binding(unit, module, imports, path, span, Namespace::Type) {
+                        Ok(binding) if binding.target.starts_with("$lib::") => return Ok(binding),
+                        _ => {}
+                    }
+                }
+                Err(error)
+            })
             .map(|binding| binding.target)
+            .map_err(Into::into)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1338,7 +1401,7 @@ impl ModuleScopes {
         spelling: &str,
         span: Span,
         namespace: Namespace,
-    ) -> Result<ResolvedPath, Vec<LoweringError>> {
+    ) -> Result<ResolvedPath, PathError> {
         let absolute = spelling.starts_with("::");
         let path = spelling.strip_prefix("::").unwrap_or(spelling);
         let (head, tail) = split(path);
@@ -1356,7 +1419,10 @@ impl ModuleScopes {
                 let mut rest = path;
                 while let ("super", tail) = split(rest) {
                     if scope.is_empty() {
-                        return Err(vec![unsupported_shape("super above crate root", span)]);
+                        return Err(PathError::Unresolved(unsupported_shape(
+                            "super above crate root",
+                            span,
+                        )));
                     }
                     scope = parent(scope);
                     rest = tail;
@@ -1365,7 +1431,8 @@ impl ModuleScopes {
             }
             _ if !absolute
                 && (bindings.declarations.contains_key(&local)
-                    || bindings.imports.contains_key(&local)) =>
+                    || bindings.imports.contains_key(&local)
+                    || bindings.globs.contains_key(&local)) =>
             {
                 (qualify(unit, module), path)
             }
@@ -1382,10 +1449,10 @@ impl ModuleScopes {
                         .then(|| library_prelude(head))
                         .flatten()
                         .ok_or_else(|| {
-                            vec![unsupported_shape(
+                            PathError::Unresolved(unsupported_shape(
                                 format!("unknown name '{spelling}' in module '{module}'"),
                                 span,
-                            )]
+                            ))
                         })?;
                     (prelude, tail)
                 }
@@ -1433,11 +1500,26 @@ impl ModuleScopes {
                         visibility = access.clone();
                         continue;
                     }
+                } else if let Some(candidates) = bindings.globs.get(&key) {
+                    let mut visible = candidates
+                        .iter()
+                        .filter(|(_, access)| access.allows(module));
+                    match visible.next() {
+                        Some((Some(candidate), access)) if visible.next().is_none() => {
+                            target.clone_from(candidate);
+                            visibility = access.clone();
+                            continue;
+                        }
+                        Some(_) => return Err(PathError::ambiguous(spelling, span)),
+                        None => {}
+                    }
                 }
             } else if let Some(export) = imports.bindings(namespace).get(&next) {
                 target.clone_from(export);
                 visibility = Access::Public;
                 continue;
+            } else if imports.ambiguities(namespace).contains(&next) {
+                return Err(PathError::ambiguous(spelling, span));
             } else if imports.exports.values().any(|id| id == &target)
                 && !imports.exported_modules.contains(&target)
             {
@@ -1446,10 +1528,10 @@ impl ModuleScopes {
                 target = next;
                 continue;
             }
-            return Err(vec![unsupported_shape(
+            return Err(PathError::Unresolved(unsupported_shape(
                 format!("unknown or private item '{spelling}'"),
                 span,
-            )]);
+            )));
         }
         Ok(ResolvedPath {
             target,
@@ -1488,7 +1570,7 @@ impl ModuleScopes {
         target: &str,
         visibility: &Access,
         namespace: Namespace,
-    ) -> Vec<(String, String)> {
+    ) -> Vec<(String, Option<String>)> {
         let permits =
             |access: &Access| access.allows(module) && access.permits_reexport(visibility);
         if let Some(children) = library_children(target) {
@@ -1497,7 +1579,7 @@ impl ModuleScopes {
             }
             children
                 .into_iter()
-                .map(|(name, id)| (name.into(), id))
+                .map(|(name, id)| (name.into(), Some(id)))
                 .collect()
         } else if let Some(local) = self.local(unit, target) {
             let bindings = self.bindings(namespace);
@@ -1505,13 +1587,27 @@ impl ModuleScopes {
                 .declarations
                 .iter()
                 .filter(|(path, access)| parent(path) == local && permits(access))
-                .map(|(path, _)| (short_name(path).into(), qualify(unit, path)))
+                .map(|(path, _)| (short_name(path).into(), Some(qualify(unit, path))))
                 .chain(
                     bindings
                         .imports
                         .iter()
                         .filter(|(path, binding)| parent(path) == local && permits(&binding.access))
-                        .map(|(path, binding)| (short_name(path).into(), binding.target.clone())),
+                        .map(|(path, binding)| {
+                            (short_name(path).into(), Some(binding.target.clone()))
+                        }),
+                )
+                .chain(
+                    bindings
+                        .globs
+                        .iter()
+                        .filter(|(path, _)| parent(path) == local)
+                        .flat_map(|(path, candidates)| {
+                            candidates
+                                .iter()
+                                .filter(|(_, access)| permits(access))
+                                .map(|(target, _)| (short_name(path).into(), target.clone()))
+                        }),
                 )
                 .collect()
         } else {
@@ -1519,7 +1615,14 @@ impl ModuleScopes {
                 .bindings(namespace)
                 .iter()
                 .filter(|(path, _)| parent(path) == target)
-                .map(|(path, id)| (short_name(path).into(), id.clone()))
+                .map(|(path, id)| (short_name(path).into(), Some(id.clone())))
+                .chain(
+                    imports
+                        .ambiguities(namespace)
+                        .iter()
+                        .filter(|path| parent(path) == target)
+                        .map(|path| (short_name(path).into(), None)),
+                )
                 .collect()
         }
     }
@@ -1550,7 +1653,6 @@ impl ModuleScopes {
             use_leaves(item, &mut leaves);
             for (path, alias) in leaves {
                 pending.push(Import {
-                    index: pending.len(),
                     module,
                     path,
                     alias,
@@ -1560,31 +1662,51 @@ impl ModuleScopes {
             }
         }
 
-        // Revisit imports as their source modules acquire bindings in either
-        // namespace. A row is idempotent when revisiting the same import.
+        if pending.is_empty() {
+            return diagnostics;
+        }
+        // Resolve each import against the same scope snapshot. Rebuild the
+        // glob closure from the new explicit bindings so a provisional glob
+        // target cannot survive a later shadow, even in a glob cycle.
+        let declarations = self.clone();
+        let mut seen = Vec::new();
         loop {
-            let bindings = self.types.imports.len() + self.values.imports.len();
+            let mut next = declarations.clone();
+            let mut globs = Vec::new();
             let mut errors = Vec::new();
             for import in &pending {
-                if let Err(error) = self.bind_import(unit, imports, import) {
-                    errors.extend(error);
+                match self.bind_import(unit, imports, import, &mut next) {
+                    Ok(Some(target)) => globs.push((import, target)),
+                    Ok(None) => {}
+                    Err(error) => errors.extend(error),
                 }
             }
-            if bindings == self.types.imports.len() + self.values.imports.len() {
+            next.expand_globs(unit, imports, &globs);
+            if next == *self {
                 diagnostics.extend(errors);
                 return diagnostics;
             }
+            if seen.contains(&next) {
+                diagnostics.extend(errors);
+                diagnostics.push(unsupported_shape(
+                    "cyclic import resolution",
+                    pending[0].span,
+                ));
+                return diagnostics;
+            }
+            seen.push(std::mem::replace(self, next));
         }
     }
 
     fn bind_import(
-        &mut self,
+        &self,
         unit: &str,
         imports: &ExternalNames,
         import: &Import,
-    ) -> Result<(), Vec<LoweringError>> {
-        let lookup = |scopes: &Self, namespace| {
-            scopes.binding(
+        next: &mut Self,
+    ) -> Result<Option<String>, Vec<LoweringError>> {
+        let lookup = |namespace| {
+            self.binding(
                 unit,
                 import.module,
                 imports,
@@ -1597,12 +1719,13 @@ impl ModuleScopes {
             let mut found = false;
             let mut lookup_error = None;
             for namespace in Namespace::ALL {
-                let binding = match lookup(self, namespace) {
+                let binding = match lookup(namespace) {
                     Ok(binding) => binding,
-                    Err(errors) => {
-                        lookup_error.get_or_insert(errors);
+                    Err(PathError::Unresolved(error)) => {
+                        lookup_error.get_or_insert(error);
                         continue;
                     }
+                    Err(error @ PathError::Ambiguous(_)) => return Err(error.into()),
                 };
                 let target = &binding.target;
                 let exists = match self.local(unit, target) {
@@ -1620,18 +1743,19 @@ impl ModuleScopes {
                     )]);
                 }
                 found = true;
-                self.bind(namespace, alias, binding.target, import)?;
+                next.bind_explicit(namespace, alias, binding.target, import)?;
             }
             if !found {
-                return Err(lookup_error.unwrap_or_else(|| {
-                    vec![unsupported_shape(
+                return Err(vec![lookup_error.unwrap_or_else(|| {
+                    unsupported_shape(
                         format!("unknown or private import '{}'", import.path),
                         import.span,
-                    )]
-                }));
+                    )
+                })]);
             }
+            Ok(None)
         } else {
-            let binding = lookup(self, Namespace::Type)?;
+            let binding = lookup(Namespace::Type)?;
             let target = &binding.target;
             if !self.is_module(unit, imports, target) && library_children(target).is_none() {
                 return Err(vec![unsupported_shape(
@@ -1639,23 +1763,11 @@ impl ModuleScopes {
                     import.span,
                 )]);
             }
-            for namespace in Namespace::ALL {
-                for (alias, target) in self.children(
-                    unit,
-                    import.module,
-                    imports,
-                    target,
-                    &import.visibility,
-                    namespace,
-                ) {
-                    self.bind(namespace, &alias, target, import)?;
-                }
-            }
+            Ok(Some(binding.target))
         }
-        Ok(())
     }
 
-    fn bind(
+    fn bind_explicit(
         &mut self,
         namespace: Namespace,
         alias: &str,
@@ -1671,14 +1783,9 @@ impl ModuleScopes {
         }
         let key = qualify(import.module, alias);
         let bindings = self.bindings_mut(namespace);
-        if bindings.imports.get(&key).is_some_and(|previous| {
-            previous.source == import.index || (import.alias.is_none() && previous.target == target)
-        }) {
-            return Ok(());
-        }
         if bindings.declarations.contains_key(&key) || bindings.imports.contains_key(&key) {
             return Err(vec![unsupported_shape(
-                format!("ambiguous or duplicate import '{alias}'"),
+                format!("duplicate import '{alias}'"),
                 import.span,
             )]);
         }
@@ -1687,10 +1794,75 @@ impl ModuleScopes {
             Binding {
                 target,
                 access: import.visibility.clone(),
-                source: import.index,
             },
         );
         Ok(())
+    }
+
+    fn expand_globs(&mut self, unit: &str, imports: &ExternalNames, globs: &[(&Import, String)]) {
+        loop {
+            let mut changed = false;
+            for (import, source) in globs {
+                for namespace in Namespace::ALL {
+                    let children = self.children(
+                        unit,
+                        import.module,
+                        imports,
+                        source,
+                        &import.visibility,
+                        namespace,
+                    );
+                    let bindings = self.bindings_mut(namespace);
+                    for (alias, target) in children {
+                        let key = qualify(import.module, &alias);
+                        if bindings.declarations.contains_key(&key)
+                            || bindings.imports.contains_key(&key)
+                        {
+                            continue;
+                        }
+                        match bindings.globs.entry(key).or_default().entry(target) {
+                            Entry::Vacant(entry) => {
+                                entry.insert(import.visibility.clone());
+                                changed = true;
+                            }
+                            Entry::Occupied(mut entry)
+                                if entry.get() != &import.visibility
+                                    && import.visibility.permits_reexport(entry.get()) =>
+                            {
+                                entry.insert(import.visibility.clone());
+                                changed = true;
+                            }
+                            Entry::Occupied(_) => {}
+                        }
+                    }
+                }
+            }
+            if !changed {
+                return;
+            }
+        }
+    }
+}
+
+enum PathError {
+    Unresolved(LoweringError),
+    Ambiguous(LoweringError),
+}
+
+impl PathError {
+    fn ambiguous(path: &str, span: Span) -> Self {
+        Self::Ambiguous(unsupported_shape(
+            format!("ambiguous glob import '{path}'"),
+            span,
+        ))
+    }
+}
+
+impl From<PathError> for Vec<LoweringError> {
+    fn from(error: PathError) -> Self {
+        match error {
+            PathError::Unresolved(error) | PathError::Ambiguous(error) => vec![error],
+        }
     }
 }
 
@@ -1700,7 +1872,6 @@ struct ResolvedPath {
 }
 
 struct Import<'a> {
-    index: usize,
     module: &'a str,
     path: String,
     alias: Option<String>,

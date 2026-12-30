@@ -3586,7 +3586,6 @@ fn llvm_ir_backend_glob_reexports_and_aliases_share_one_instantiation() {
     fixture.assert_calls(6, 1);
 
     for (invalid, expected) in [
-        ("use facade::*; mod local { pub struct SegmentId; } use local::*; pub fn run() -> u64 { 0 }", "ambiguous or duplicate import 'SegmentId'"),
         ("use facade::sub::Missing; pub fn run() -> u64 { 0 }", "unknown or private item"),
         ("pub fn run() -> u64 { core::api::measure::<facade::SegmentId>(Ok(facade::SegmentId(1))) }", "unknown name 'core"),
     ] {
@@ -3595,6 +3594,166 @@ fn llvm_ir_backend_glob_reexports_and_aliases_share_one_instantiation() {
         assert!(error.to_string().contains(expected), "{error}");
         fixture.assert_calls(0, 0);
     }
+}
+
+#[test]
+fn llvm_ir_backend_glob_shadowing_is_independent_of_import_order() {
+    const TEST: &str = "llvm_ir_backend_glob_shadowing_is_independent_of_import_order";
+    if run_with_native_tools_only(TEST) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    for (imports, definition, expected) in [
+        ("use a::*;", "fn val() -> i32 { 3 }", 3),
+        ("use a::*; use b::val;", "", 5),
+        ("use b::val; use a::*;", "", 5),
+        ("use a::*; use b::*; use c::val;", "", 9),
+    ] {
+        let source = format!(
+            "mod a {{ pub fn val() -> i32 {{ 1 }} }}
+             mod b {{ pub fn val() -> i32 {{ 5 }} }}
+             mod c {{ pub fn val() -> i32 {{ 9 }} }}
+             {imports} {definition} fn main() -> i32 {{ val() }}"
+        );
+        let units = [("app", &[][..], source.as_str())];
+        write_rust_workspace_fixture(&fixture, &units);
+        assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), expected);
+        let built = handoff.build_rust_workspace(&manifest, "app").unwrap();
+        assert_eq!(exit_code(&built.executable), expected);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_glob_reexports_follow_explicit_bindings_through_chains() {
+    const TEST: &str = "llvm_ir_backend_glob_reexports_follow_explicit_bindings_through_chains";
+    if run_with_native_tools_only(TEST) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let core = "pub mod a { pub fn v() -> i32 { 1 } }
+                pub mod b { pub fn v() -> i32 { 7 } }";
+    let downstream = "mod bridge { pub use facade::*; }
+                      pub use self::bridge::v;";
+    for facade in [
+        "pub use core2::a::*; pub use core2::b::v;",
+        "pub use core2::b::v; pub use core2::a::*;",
+        "pub use self::first::*;
+         mod first { pub use core2::a::*; pub use super::cycle::*; pub use super::second::v; }
+         mod second { pub use core2::b::*; }
+         mod cycle { pub use super::first::*; }",
+    ] {
+        let units = [
+            ("core2", &[][..], core),
+            ("facade", &["core2"][..], facade),
+            ("downstream", &["facade"][..], downstream),
+            (
+                "app",
+                &["facade", "downstream"][..],
+                "fn main() -> i32 { facade::v() + downstream::v() }",
+            ),
+        ];
+        write_rust_workspace_fixture(&fixture, &units);
+        assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 14);
+        let built = handoff.build_rust_workspace(&manifest, "app").unwrap();
+        assert_eq!(exit_code(&built.executable), 14);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_glob_ambiguity_is_reported_only_on_use() {
+    const TEST: &str = "llvm_ir_backend_glob_ambiguity_is_reported_only_on_use";
+    if run_with_native_tools_only(TEST) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let facade = "
+        mod a { pub fn v() -> i32 { 1 } pub fn same() -> i32 { 11 } pub type Mark = i32; }
+        mod b { pub fn v() -> i32 { 2 } pub use super::a::same; pub type Mark = i64; }
+        mod bridge { use super::a::*; pub use super::b::*; pub use super::a::*; }
+        pub use self::bridge::*;
+    ";
+    let app = "use facade::*; fn main() -> i32 { same() }";
+    let units = [("facade", &[][..], facade), ("app", &["facade"][..], app)];
+    write_rust_workspace_fixture(&fixture, &units);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 11);
+    let built = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&built.executable), 11);
+    fixture.assert_calls(2, 1);
+
+    for (source, expected) in [
+        (
+            "fn main() -> i32 { facade::v() }",
+            "ambiguous glob import 'facade::v'",
+        ),
+        (
+            "use facade::*; fn main() -> i32 { v() }",
+            "ambiguous glob import 'v'",
+        ),
+        (
+            "use facade::v; fn main() -> i32 { 0 }",
+            "ambiguous glob import 'facade::v'",
+        ),
+        (
+            "fn main() -> i32 { let value: facade::Mark = 3; value }",
+            "ambiguous glob import 'facade::Mark'",
+        ),
+        (
+            "mod a { pub fn v() -> i32 { 1 } } mod b { pub fn v() -> i32 { 2 } }
+             use a::*; use b::*; fn main() -> i32 { v() }",
+            "ambiguous glob import 'v'",
+        ),
+        (
+            "mod a { pub fn v() -> i32 { 1 } } mod b { pub fn v() -> i32 { 2 } }
+             use a::v; use b::v; fn main() -> i32 { 0 }",
+            "duplicate import 'v'",
+        ),
+    ] {
+        write_workspace_file(&fixture.root, "app/src/main.rs", source);
+        let error = handoff.build_rust_workspace(&manifest, "app").unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_glob_shadowing_is_per_namespace() {
+    const TEST: &str = "llvm_ir_backend_glob_shadowing_is_per_namespace";
+    if run_with_native_tools_only(TEST) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let units = [(
+        "app",
+        &[][..],
+        "
+        mod types { pub type Token = i32; }
+        mod values { pub fn Count() -> i32 { 7 } }
+        use types::*;
+        use values::*;
+        use self::explicit::Count;
+        mod explicit { pub type Count = i32; }
+        fn Token() -> i32 { 5 }
+        fn main() -> i32 {
+            let token: Token = Token();
+            let count: Count = Count();
+            token + count
+        }
+    ",
+    )];
+    write_rust_workspace_fixture(&fixture, &units);
+    assert_eq!(interpret_rust_workspace_fixture(&fixture, &units), 12);
+    let built = fixture
+        .handoff()
+        .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+        .unwrap();
+    assert_eq!(exit_code(&built.executable), 12);
+    fixture.assert_calls(1, 1);
 }
 
 #[test]

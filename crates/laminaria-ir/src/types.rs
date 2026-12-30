@@ -857,6 +857,11 @@ pub struct PublicInterface {
     /// Public functions, constants and struct constructors in the value namespace.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub value_exports: BTreeMap<String, String>,
+    /// Public glob spellings with multiple targets, diagnosed on use.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ambiguous_type_exports: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ambiguous_value_exports: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub exported_modules: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

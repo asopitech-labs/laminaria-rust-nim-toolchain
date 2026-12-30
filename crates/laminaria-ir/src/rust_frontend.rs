@@ -459,11 +459,7 @@ fn lower_file<'g>(
         }
     }
 
-    let external = ExternalNames {
-        exports: imports.exports.clone(),
-        value_exports: imports.value_exports.clone(),
-        exported_modules: imports.exported_modules.clone(),
-    };
+    let external = ExternalNames::from(imports);
     let mut interface = PublicInterface::default();
     let mut exposed = BTreeSet::new();
     let mut scopes = source.scopes.clone();
@@ -486,6 +482,8 @@ fn lower_file<'g>(
         );
         interface.exports = published.exports;
         interface.value_exports = published.value_exports;
+        interface.ambiguous_type_exports = published.ambiguous_type_exports;
+        interface.ambiguous_value_exports = published.ambiguous_value_exports;
         interface.exported_modules = published.exported_modules;
     }
     declarations.const_functions = const_functions;
@@ -1419,18 +1417,7 @@ impl Names<'_> {
                         namespace,
                     )
                 };
-                let resolved = resolve(path, namespace).or_else(|errors| {
-                    // The path may name an owned prelude value or associated
-                    // item catalogued with its library type.
-                    if namespace == Namespace::Value {
-                        match resolve(path, Namespace::Type) {
-                            Ok(target) if target.starts_with("$lib::") => Ok(target),
-                            _ => Err(errors),
-                        }
-                    } else {
-                        Err(errors)
-                    }
-                });
+                let resolved = resolve(path, namespace);
                 resolved.map(Cow::Owned).map_err(|errors| {
                     let Some((owner, member)) = path.rsplit_once("::") else {
                         return errors;

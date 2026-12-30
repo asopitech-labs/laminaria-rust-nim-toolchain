@@ -164,15 +164,7 @@ pub fn inspect_rust_crate(
         })
     });
     let mut scopes = tree.scopes.as_deref().unwrap().clone();
-    errors.extend(scopes.add_uses(
-        unit.name,
-        &ExternalNames {
-            exports: imports.exports.clone(),
-            value_exports: imports.value_exports.clone(),
-            exported_modules: imports.exported_modules.clone(),
-        },
-        uses.collect(),
-    ));
+    errors.extend(scopes.add_uses(unit.name, &ExternalNames::from(imports), uses.collect()));
     RustCrateInspection {
         modules: tree
             .files
@@ -270,6 +262,12 @@ fn lower_graph<'a>(
             imports
                 .value_exports
                 .extend(interface.value_exports.clone());
+            imports
+                .ambiguous_type_exports
+                .extend(interface.ambiguous_type_exports.clone());
+            imports
+                .ambiguous_value_exports
+                .extend(interface.ambiguous_value_exports.clone());
             imports
                 .exported_modules
                 .extend(interface.exported_modules.clone());
