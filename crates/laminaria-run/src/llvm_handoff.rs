@@ -1277,7 +1277,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"24";
+        const IR_OUTPUT_VERSION: &[u8] = b"25";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);
@@ -1448,6 +1448,12 @@ fn extend_llvm_interface(into: &mut PublicInterface, interface: PublicInterface)
     into.constructors.extend(interface.constructors);
     into.generic_functions.extend(interface.generic_functions);
     into.generic_structs.extend(interface.generic_structs);
+    for (id, impls) in interface.generic_trait_impls {
+        into.generic_trait_impls
+            .entry(id)
+            .or_default()
+            .extend(impls);
+    }
     for (name, signature) in interface.functions {
         if into.functions.contains_key(&name) {
             return Err(llvm_invalid(format!("multiple owners for symbol {name}")));

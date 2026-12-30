@@ -884,6 +884,9 @@ pub struct PublicInterface {
     pub trait_impls: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trait_impl_items: BTreeMap<String, BTreeMap<String, TraitImplItems>>,
+    /// Trait identity and receiver family index the implementation scheme.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generic_trait_impls: BTreeMap<String, BTreeMap<String, GenericTraitImplSignature>>,
     #[serde(flatten)]
     pub layouts: TypeLayouts,
 }
@@ -989,51 +992,64 @@ pub enum TypePattern {
 
 impl TypePattern {
     pub(crate) fn substitute(&self, args: &[Self]) -> Self {
+        self.substitute_with(args, &|_, _, _| None)
+    }
+
+    pub(crate) fn substitute_with(
+        &self,
+        args: &[Self],
+        project: &impl Fn(&Self, &str, &str) -> Option<Self>,
+    ) -> Self {
+        let recurse = |ty: &Self| ty.substitute_with(args, project);
         match self {
             Self::Parameter(index) => args[*index].clone(),
             Self::Const(value) => Self::Const(value.clone()),
-            Self::ConstArray(inner, length) => Self::ConstArray(
-                Box::new(inner.substitute(args)),
-                Box::new(length.substitute(args)),
-            ),
-            Self::RawPtr(inner, mutable) => {
-                Self::RawPtr(Box::new(inner.substitute(args)), *mutable)
+            Self::ConstArray(inner, length) => {
+                Self::ConstArray(Box::new(recurse(inner)), Box::new(recurse(length)))
             }
+            Self::RawPtr(inner, mutable) => Self::RawPtr(Box::new(recurse(inner)), *mutable),
             Self::Projection {
                 receiver,
                 trait_id,
                 item,
-            } => Self::Projection {
-                receiver: Box::new(receiver.substitute(args)),
-                trait_id: trait_id.clone(),
-                item: item.clone(),
-            },
-            Self::Concrete(ty) => Self::Concrete(ty.clone()),
-            Self::Struct(id, fields) => Self::Struct(
-                id.clone(),
-                fields.iter().map(|ty| ty.substitute(args)).collect(),
-            ),
-            Self::Ref(inner, mutable) => Self::Ref(Box::new(inner.substitute(args)), *mutable),
-            Self::Tuple(fields) => {
-                Self::Tuple(fields.iter().map(|ty| ty.substitute(args)).collect())
+            } => {
+                let receiver = recurse(receiver);
+                project(&receiver, trait_id, item).unwrap_or_else(|| Self::Projection {
+                    receiver: Box::new(receiver),
+                    trait_id: trait_id.clone(),
+                    item: item.clone(),
+                })
             }
-            Self::Option(inner) => Self::Option(Box::new(inner.substitute(args))),
-            Self::Result(ok, err) => Self::Result(
-                Box::new(ok.substitute(args)),
-                Box::new(err.substitute(args)),
-            ),
-            Self::Array(inner, n) => Self::Array(Box::new(inner.substitute(args)), *n),
-            Self::Slice(inner, mutable) => Self::Slice(Box::new(inner.substitute(args)), *mutable),
-            Self::Boxed(inner) => Self::Boxed(Box::new(inner.substitute(args))),
-            Self::Vec(inner) => Self::Vec(Box::new(inner.substitute(args))),
-            Self::Shared(kind, inner) => Self::Shared(*kind, Box::new(inner.substitute(args))),
-            Self::Table(kind, key, value) => Self::Table(
-                *kind,
-                Box::new(key.substitute(args)),
-                Box::new(value.substitute(args)),
-            ),
+            Self::Concrete(ty) => Self::Concrete(ty.clone()),
+            Self::Struct(id, fields) => {
+                Self::Struct(id.clone(), fields.iter().map(recurse).collect())
+            }
+            Self::Ref(inner, mutable) => Self::Ref(Box::new(recurse(inner)), *mutable),
+            Self::Tuple(fields) => Self::Tuple(fields.iter().map(recurse).collect()),
+            Self::Option(inner) => Self::Option(Box::new(recurse(inner))),
+            Self::Result(ok, err) => Self::Result(Box::new(recurse(ok)), Box::new(recurse(err))),
+            Self::Array(inner, n) => Self::Array(Box::new(recurse(inner)), *n),
+            Self::Slice(inner, mutable) => Self::Slice(Box::new(recurse(inner)), *mutable),
+            Self::Boxed(inner) => Self::Boxed(Box::new(recurse(inner))),
+            Self::Vec(inner) => Self::Vec(Box::new(recurse(inner))),
+            Self::Shared(kind, inner) => Self::Shared(*kind, Box::new(recurse(inner))),
+            Self::Table(kind, key, value) => {
+                Self::Table(*kind, Box::new(recurse(key)), Box::new(recurse(value)))
+            }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenericTraitImplSignature {
+    pub receiver: TypePattern,
+    pub parameters: usize,
+    pub const_parameters: Vec<(usize, ValueType)>,
+    pub bounds: Vec<BTreeSet<String>>,
+    pub associated_bounds: Vec<AssociatedTypeBound>,
+    pub associated_types: BTreeMap<String, TypePattern>,
+    /// The declarations that own the concrete method instances.
+    pub methods: BTreeMap<String, String>,
 }
 
 /// Scalar values that participate in generic argument identity.
@@ -1113,6 +1129,8 @@ pub struct TraitSignature {
     pub dyn_incompatible: Option<String>,
     pub methods: BTreeMap<String, GenericFunctionSignature>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub associated_functions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub supertraits: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub associated_types: BTreeSet<String>,
@@ -1149,6 +1167,10 @@ pub struct GenericStructSignature {
     pub parameters: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub const_parameters: Vec<(usize, ValueType)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: Vec<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub associated_bounds: Vec<AssociatedTypeBound>,
     pub public: bool,
     pub fields: Vec<(String, TypePattern, bool)>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]

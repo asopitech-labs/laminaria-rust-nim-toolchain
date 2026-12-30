@@ -104,10 +104,17 @@ pub(super) fn coerce(
     let graph = ctx.names.graph.unwrap();
     graph
         .traits
-        .check_bounds(concrete, &BTreeSet::from([trait_id.into()]), span)?;
+        .check_bounds(graph, concrete, &BTreeSet::from([trait_id.into()]), span)?;
     let mut methods = Vec::new();
     for (owner, method, scheme) in graph.traits.dyn_methods(trait_id) {
-        let symbol = traits::method_symbol(concrete.named().unwrap(), &owner, &method);
+        let symbol = graph.traits.method_target(
+            graph,
+            concrete,
+            &owner,
+            &method,
+            ctx.types.function,
+            span,
+        )?;
         let signature = traits::concrete_signature(graph, &scheme, concrete, span)?;
         for ty in signature.types() {
             ctx.load_layout(ty, span)?;

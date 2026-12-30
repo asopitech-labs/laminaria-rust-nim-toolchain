@@ -650,7 +650,36 @@ fn lower_file<'g>(
             }
         }
     }
+    for (trait_id, implementations) in &imports.generic_trait_impls {
+        for (family, scheme) in implementations {
+            if names.exposed.contains(trait_id) || names.exposed.contains(family) {
+                interface
+                    .generic_trait_impls
+                    .entry(trait_id.clone())
+                    .or_default()
+                    .insert(family.clone(), scheme.clone());
+                for id in scheme.methods.values() {
+                    if let Some(signature) = imports.generic_functions.get(id) {
+                        interface
+                            .generic_functions
+                            .insert(id.clone(), signature.clone());
+                    }
+                }
+            }
+        }
+    }
     if let Some(graph) = graph {
+        for (name, item) in &trait_items {
+            names.module.clone_from(&locations[name].module);
+            graph.traits.header(&names, name, item)?;
+        }
+        graph.declare_structs(&names, &generic_structs, &types, &locations, &mut interface)?;
+        for (name, item) in &trait_items {
+            names.module.clone_from(&locations[name].module);
+            graph
+                .traits
+                .declare(&names, name, item, &locations[name], &mut interface)?;
+        }
         let mut ordinary = Vec::new();
         for (location, item) in impls {
             names.module.clone_from(&location.module);
@@ -663,6 +692,7 @@ fn lower_file<'g>(
                     &location,
                     &mut generic_functions,
                     &mut locations,
+                    &mut interface,
                 )?;
             }
         }
@@ -672,21 +702,9 @@ fn lower_file<'g>(
                 .keys()
                 .map(|name| (name.clone(), owned_name(unit, name))),
         );
-        for (name, item) in &trait_items {
-            names.module.clone_from(&locations[name].module);
-            graph.traits.header(&names, name, item)?;
-        }
-        for (name, item) in &trait_items {
-            names.module.clone_from(&locations[name].module);
-            graph
-                .traits
-                .declare(&names, name, item, &locations[name], &mut interface)?;
-        }
-        graph.declare(
+        graph.declare_functions(
             &names,
-            &generic_structs,
             &generic_functions,
-            &types,
             &definitions,
             &locations,
             &mut interface,
@@ -3343,10 +3361,12 @@ fn lower_expr_inner(
                 };
                 receiver = Expr::Deref(Box::new(receiver), provenance.clone());
             }
-            if let Some(value) = generics::method(call, &receiver, &ty, expected, ctx)? {
-                return Ok(value);
-            }
             let type_parameter = ctx.type_parameter(&receiver).map(str::to_owned);
+            if type_parameter.is_none() {
+                if let Some(value) = generics::method(call, &receiver, &ty, expected, ctx)? {
+                    return Ok(value);
+                }
+            }
             let inherent = if type_parameter.is_none() {
                 ty.referent()
                     .named()
@@ -3371,6 +3391,7 @@ fn lower_expr_inner(
                         type_parameter.as_deref(),
                         ty.referent(),
                         &method,
+                        ctx.types.function,
                         span,
                     )?
                 } else {
@@ -3464,7 +3485,7 @@ fn lower_expr_inner(
                 return Err(vec![unsupported("call to a non-identifier callee", span)]);
             };
             if path.qself.is_some() {
-                return Err(vec![unsupported("call with a qualified self type", span)]);
+                return traits::qualified_call(path, &call.args, ctx);
             }
             if let Some(value) =
                 generics::associated_call(&path.path, &call.args, expected, ctx, span)?

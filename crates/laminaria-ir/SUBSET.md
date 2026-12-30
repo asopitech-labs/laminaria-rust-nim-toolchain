@@ -1,6 +1,6 @@
 # Declared source subsets
 
-## Rust LLVM units (Phase 2 Steps 2.3a–2.5j)
+## Rust LLVM units (Phase 2 Steps 2.3a–2.5k)
 
 `lower_named_rust_unit` lowers an ordinary Rust source unit to owned IR and
 its A6 public interface. `lower_rust_graph` also resolves generic definitions
@@ -30,7 +30,7 @@ manifest name and version, and assigns one graph owner per `name@version`.
 | Conversions | Concrete `impl From<A> for B` on a local named destination type, `B::from(a)`, and `a.into()` with an expected destination type. | The reflexive conversion passes its argument through. `Into` and `?` share the same conversion lookup. Conversion signatures pass through A6. Generic conversion impls and generic conversion bounds are outside the subset. |
 | `use` and qualified paths | The disk graph resolves renamed imports, nested groups with `self`, and globs over local modules and dependencies. Public and restricted re-exports use the same forms. | Explicit declarations and named imports or re-exports shadow glob bindings in the same namespace, regardless of order. Duplicate explicit bindings in one namespace are errors. Glob bindings to distinct declarations are ambiguous when used. Glob bindings to the same declaration share the widest visibility of those imports. Paths may start at the crate root, the lexical module or its ancestors, or a direct dependency alias. Re-exports preserve the declaration's owner and symbol through intermediate crates. Private and transitive layouts needed by signatures can travel through A6 as ABI data. |
 | Inherent `impl` | Associated functions, constants, `Self`, and methods with `self`, `&self`, or `&mut self` on local named types | A6 carries public method and associated function signatures and associated constant values. Generic impl blocks are outside the subset. |
-| Traits | Receiver methods with `self`, `&self`, or `&mut self`, default bodies, supertraits, associated types and constants, and constants with defaults. Concrete impls of local named types can implement traits from a dependency. | A6 records trait schemes, supertrait edges, default availability, and public impl items. Default bodies resolve lexical names in the trait's defining module and call the selected concrete methods. Generic methods and qualified trait method calls are outside the subset. |
+| Traits | Receiver methods with `self`, `&self`, or `&mut self`, associated functions, associated types and constants, and fully qualified calls such as `<T as Trait>::method(&x)`. Concrete impls also support default bodies and supertraits. | A6 records trait schemes, supertrait edges, default availability, and public impl items. Default bodies resolve lexical names in the trait's defining module and call the selected concrete methods. Trait parameters, generic methods, and explicit receiver types are outside the subset. |
 | Trait objects | Concrete coercions to `&dyn Trait`, `&mut dyn Trait`, `Box<dyn Trait>`, and `Arc<dyn Trait>`, borrowed views of owned objects, and dynamic method calls. | The declared trait and supported supertraits supply a stable method order and signatures. Object methods take `&self` or `&mut self` and use concrete types outside the receiver. A6 carries the object type and trait contract. LLVM 14 passes two pointers and dispatches method calls, owner destruction, and Arc retention through the vtable. Trait associated items, explicit object bounds, and user-defined destructors are outside this slice. |
 | References and assignment | `&T` and `&mut T` parameters and locals, `&x`, `&mut x`, `*r`, field autodereference, and assignment to mutable bindings and places | References lower to typed LLVM pointers. Named structs and enums can carry borrowed fields. Borrowed results must derive from borrowed inputs or static storage. Temporary nested references can bind iterator closure inputs. Nested references in function signatures and reference rebinding are outside this slice. |
 | Fixed arrays | `[T; N]`, `[a, b, c]`, `[value; N]`, `a[i]`, `a[i] = value`, `a.len()`, and array borrows | Lengths are constant expressions of type `usize`. Repeats evaluate their operand once. Repeating a heap-owning value more than once is diagnosed. |
@@ -49,7 +49,7 @@ manifest name and version, and assigns one graph owner per `name@version`.
 | Shared owners and locks | `Arc::new`, `Arc::clone(&a)`, `a.clone()`, and shared dereference. `Mutex::new` / `lock`, `RwLock::new` / `read` / `write`, `unwrap`, and dereference of the corresponding guards. | LLVM 14 uses libc heap storage, atomic reference counts, and spin locks with shared readers and exclusive writers. Scope exit or `drop` releases guards. The single-threaded interpreter reports an acquisition that would block. Lock poisoning and fairness are outside the subset. |
 | Interior mutability | `Cell<T>` supports `new`, `get` for `T: Copy`, `set`, `replace`, and `into_inner`. `UnsafeCell<T>` supports `new`, `get` yielding `*mut T`, and `into_inner`. `RefCell<T>` supports `new`, `borrow`, `borrow_mut`, and `into_inner`. | Cell types and guard types retain their identities in A6 and A7. Both execution lanes share the owned layout across calls and release `Ref` and `RefMut` guards at scope exit or explicit `drop`. A conflicting borrow traps. The cells use runtime storage. Constant cell initialization and full lifetime checking are outside the subset. |
 | Comparison and replacement | `cmp::Ordering` (including matches), structural `.cmp(&other)` and `.partial_cmp(&other)`, `Ord::cmp`, `PartialOrd::partial_cmp`, comparison operators, `cmp::min`, `cmp::max`, `mem::swap`, and `mem::replace`. `Option` and `Result` support `unwrap` and presence tests. | Structural ordering compares fields lexicographically and orders enum variants by declaration. A NaN in the first differing field is unordered. `swap` and `replace` transfer owned values through mutable places. `unwrap` of an absent or error value traps. |
-| Generic functions and structs | Function bounds `T: Trait` and `where T: Trait<Output = U>`, projections such as `T::Output` and `Self::Output`, unbounded named-field structs, explicit type arguments, and inference from arguments, fields, and result types | The source graph resolves projection types and checks supertrait obligations and associated type equalities before code generation. It owns each concrete function by its A7 key and shares the symbol across callers. Bound-method calls support direct parameter and local bindings, including borrows and dereferences. Default arguments, user-defined generic enums, and polymorphic recursion are outside the subset. |
+| Generic functions and structs | Function bounds `T: Trait` and `where T: Trait<Output = U>`, projections such as `T::Output` and `Self::Output`, bounded or unbounded named-field structs, explicit type arguments, and inference from arguments, fields, and result types | The source graph resolves projection types and checks supertrait obligations and associated type equalities before code generation. It owns each concrete function by its A7 key and shares the symbol across callers. Bound-method calls support direct parameter and local bindings, including borrows and dereferences. Default arguments, user-defined generic enums, and polymorphic recursion are outside the subset. |
 | Expressions and control flow | Boolean negation and short-circuit `&&` / `\|\|`, calls, returns, `let`, conditional branches, `while`, `loop`, `break`, `break value`, and `continue` | Unlabeled exits target the innermost loop. Only `loop` accepts a break value, and its breaks must agree on the result type. Value blocks support bindings, expressions, and conditional values. A unit `main` exits with status 0. `std::process::exit(i32)` terminates the native executable or returns a process-exit outcome from the interpreter. |
 | Conditional compilation | `target_os`, `target_arch`, `target_endian`, `target_pointer_width`, `target_family`, `target_env`, `target_vendor`, `target_feature`, `feature`, `test`, `debug_assertions`, `unix`, and `windows` predicates with nested `all`, `any`, and `not`. `cfg!` uses the same evaluator. `cfg_attr` can generate multiple attributes and can nest. Source cfg applies to items, statements, fields, variants, match arms, and removable expressions in argument and element lists. | Workspace dependency selection uses host target facts. The frontend uses the explicit target environment and vendor when the triple supplies them and otherwise uses the target resolver defaults. The native workspace build uses Linux GNU with vendor `unknown`. The owned x86-64 baseline enables `sse` and `sse2`. Native workspace builds leave `test`, `debug_assertions`, `doctest`, and `docsrs` inactive by default and omit zero-argument `#[test]` functions. Build-script cfg applies to the owning package's sources. Inactive custom flags and key-value pairs evaluate to false. A value outside a declared `rustc-check-cfg` set is still rejected. Configured lowering can activate `debug_assertions` by supplying the bare name in the unit's custom cfg list. Function and method `target_feature(enable = "...")` accept comma-separated feature names as metadata, including on unsafe trait methods. The baseline cfg and LLVM target stay at the unit target. Malformed source predicates and unknown combinators are diagnosed before code generation. |
 | Built-in derives | `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash`, `PartialOrd`, `Ord`, `Default`, and `Debug` on supported types. Named, tuple and unit structs and enums accept qualified paths such as `std::fmt::Debug`. | A6 carries structural capabilities. Hash keys use the existing structural fingerprint and equality scan. Default initializes fields and selects the unit variant annotated `#[default]` for enums. Debug emits named fields and active variant payloads. Recursive owned layouts are outside the subset. |
@@ -136,8 +136,8 @@ constant definitions and const arguments. Constant expressions share
 checked scalar arithmetic, shifts and bitwise operations, comparisons,
 `if`, casts and local bindings. A const function can also be called as a
 regular function from runtime code. Generic-dependent const expressions
-beyond direct parameter forwarding, generic const evaluation, const
-aliases, and generic trait implementations are outside this subset.
+beyond direct parameter forwarding, generic const evaluation, and const aliases are
+outside this subset. Step 2.5k extends this lane to trait impls.
 
 ### Library paths and macros in Step 2.5i
 
@@ -240,9 +240,45 @@ expressions on addressable places. The frontend checks the same place and
 mutability rules as for the supported pointer casts. Rust's full alignment,
 aliasing and lifetime semantics remain outside the owned pointer subset.
 
-The LLVM handoff uses IR output version 24. Explicit bindings can change which
+Step 2.5j advanced the LLVM handoff to IR output version 24. Explicit bindings can change which
 declaration a glob-shadowed name lowers to. A6 carries ambiguous public glob
 names so consumers can diagnose references to them across crate boundaries.
+
+### Generic trait implementations in Step 2.5k
+
+The graph accepts safe, positive `impl<T> Trait for Receiver<T>` for a local
+generic named-field struct or a local trait. A local trait can also use a
+blanket receiver parameter, tuple, array, `Option`, `Result`, `Box`, or
+`Vec` receiver pattern. The receiver determines all type and scalar const
+arguments. Every generic implementation supplies its associated types and an
+explicit definition of each required or default method. Associated constants
+and supertraits in generic impls, reference receivers in impl headers,
+type arguments on the trait itself, and specialization remain outside this
+slice. The graph diagnoses potential overlaps conservatively within a
+receiver family.
+
+Generic named-field structs and impls accept the existing type-parameter
+trait bounds and associated type equalities. Layout construction checks a
+generic struct's bounds for its concrete arguments. `Sized` and `?Sized` on
+type parameters admit the concrete sized types represented in the owned
+subset. Associated type declarations can specify `Sized`. Unsized values in
+generic type arguments and other associated type declaration bounds remain
+outside this slice.
+
+A6 publishes the receiver pattern, parameter obligations, associated type
+definitions, and method schemes, with the original implementation owner
+retained through re-exports. Static dispatch and supported vtables request
+the same A7 method instance for the same concrete arguments. The shared
+graph checks implementation signatures, resolves associated types, and
+rejects unsatisfied bounds before LLVM. Editing a method body can regenerate
+its native instance and relink while retaining the caller objects.
+
+The resolver recognizes `std::sync::Condvar` in qualified imports and
+aliases. Types and operations that require its runtime representation are
+outside the owned subset and are diagnosed during lowering.
+
+The LLVM handoff uses IR output version 25. Persisted version 24 handoff
+state is invalidated.
 
 ### Workspace build scripts
 

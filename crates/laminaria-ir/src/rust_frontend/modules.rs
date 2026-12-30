@@ -120,6 +120,7 @@ const LIBRARY_MODULES: &[(&str, &[&str])] = &[
             "Arc",
             "Mutex",
             "RwLock",
+            "Condvar",
             "MutexGuard",
             "RwLockReadGuard",
             "RwLockWriteGuard",

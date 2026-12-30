@@ -609,9 +609,14 @@ fn custom_write(
         .names
         .graph
         .map(|graph| {
-            graph
-                .traits
-                .dispatch(ctx.names, None, ty.referent(), "write_str", span)
+            graph.traits.dispatch(
+                ctx.names,
+                None,
+                ty.referent(),
+                "write_str",
+                ctx.types.function,
+                span,
+            )
         })
         .transpose()?
         .flatten()

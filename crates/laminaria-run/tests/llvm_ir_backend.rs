@@ -4561,7 +4561,7 @@ fn llvm_ir_backend_step_24d_dyn_dispatch_and_body_only_relink() {
     for method in [
         "fn duplicate(&self) -> Self;",
         "fn generic<T>(&self, x: T);",
-        "fn construct() -> Self;",
+        "fn construct() -> Self { panic!() }",
     ] {
         let invalid = core.replace(
             "pub trait Engine {",
@@ -7539,4 +7539,272 @@ fn llvm_ir_backend_step_25j_parameterized_library_type_diagnostic() {
         );
         fixture.assert_calls(0, 0);
     }
+}
+
+#[test]
+fn llvm_ir_backend_generic_trait_impl_reexports_share_instances_and_relink() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_generic_trait_impl_reexports_share_instances_and_relink",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let contract = "
+        pub trait Read {
+            type Output: Sized;
+            fn read(&self) -> (Self::Output, i32);
+            fn add(value: Self::Output) -> Self::Output;
+        }
+    ";
+    let owner = "
+        use contract::Read;
+        pub struct Cell<T: Copy> { pub value: T }
+        impl<T: Copy> Read for Cell<T> {
+            type Output = T;
+            fn read(&self) -> (Self::Output, i32) { (self.value, 1) }
+            fn add(value: T) -> T { value }
+        }
+    ";
+    // Use the qualified form through the facade and receiver dispatch through
+    // a direct import. Both consumers demand the same implementation.
+    let facade = "pub use contract::Read; pub use owner::Cell;";
+    let left = "
+        use contract::Read;
+        pub fn run() -> i32 {
+            let x = owner::Cell::<i32> { value: 14 };
+            let (value, extra) = x.read();
+            value + extra
+        }
+    ";
+    let right = "
+        use facade::{Cell, Read};
+        pub fn run() -> i32 {
+            let x = Cell::<i32> { value: 20 };
+            let (value, extra) = <Cell<i32> as Read>::read(&x);
+            value + extra + <Cell<i32> as Read>::add(3)
+        }
+    ";
+    let app = "fn main() -> i32 { left::run() + right::run() }";
+    let units = [
+        ("contract", &[][..], contract),
+        ("owner", &["contract"][..], owner),
+        ("facade", &["contract", "owner"][..], facade),
+        ("left", &["contract", "owner"][..], left),
+        ("right", &["facade"][..], right),
+        ("app", &["left", "right"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let graph = lower_workspace_fixture(&fixture, &units, &[]);
+    let owner_interface = &graph.units[1].0;
+    let facade_interface = &graph.units[2].0;
+    assert_eq!(
+        owner_interface.generic_structs["owner::Cell"].bounds[0].len(),
+        1
+    );
+    let scheme = &owner_interface.generic_trait_impls["contract::Read"]["owner::Cell"];
+    assert_eq!(
+        scheme,
+        &facade_interface.generic_trait_impls["contract::Read"]["owner::Cell"]
+    );
+    assert_eq!(
+        scheme.associated_types["Output"],
+        laminaria_ir::types::TypePattern::Parameter(0)
+    );
+    assert!(facade_interface
+        .generic_functions
+        .contains_key(&scheme.methods["read"]));
+    let read_requests = graph
+        .requests
+        .iter()
+        .filter(|request| request.key.declaration_id == scheme.methods["read"])
+        .collect::<Vec<_>>();
+    assert_eq!(read_requests.len(), 2);
+    assert_eq!(read_requests[0].key, read_requests[1].key);
+    assert_eq!(read_requests[0].key.type_arguments, ["i32"]);
+    assert!(read_requests[0].key.declaration_id.starts_with("owner::"));
+
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let first = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&first.executable), 39);
+    assert_eq!(first.llvm_invocations, 2);
+    fixture.assert_calls(8, 1);
+
+    let changed = owner.replace("(self.value, 1)", "(self.value, 2)");
+    write_workspace_file(&fixture.root, "owner/src/lib.rs", &changed);
+    let rebuilt = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&rebuilt.executable), 41);
+    assert!(rebuilt.rebuilt.is_empty());
+    assert_eq!(rebuilt.llvm_invocations, 1);
+    assert!(rebuilt.relinked);
+    fixture.assert_calls(1, 1);
+    assert!(
+        !handoff
+            .build_rust_workspace(&manifest, "app")
+            .unwrap()
+            .relinked
+    );
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_const_generic_trait_impl_for_arrays() {
+    if run_with_native_tools_only("llvm_ir_backend_const_generic_trait_impl_for_arrays") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let source = "
+        trait ArrayLength { fn length(&self) -> usize; }
+        impl<T: ?Sized, const N: usize> ArrayLength for [T; N] {
+            fn length(&self) -> usize { N }
+        }
+        fn size<T: ArrayLength>(value: &T) -> usize { value.length() }
+        fn main() -> i32 {
+            let values = [2i32, 3, 4];
+            let erased: &dyn ArrayLength = &values;
+            (size(&values) + <[i32; 3] as ArrayLength>::length(&values) + erased.length()) as i32
+        }
+    ";
+    write_rust_workspace_fixture(&fixture, &[("app", &[], source)]);
+    let result = fixture
+        .handoff()
+        .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+        .unwrap();
+    assert_eq!(exit_code(&result.executable), 9);
+    assert_eq!(result.llvm_invocations, 2);
+    let key = result
+        .instantiations
+        .keys()
+        .find(|key| key.declaration_id.ends_with("::length"))
+        .unwrap();
+    assert_eq!(key.type_arguments, ["i32"]);
+    assert_eq!(key.const_generic_values, ["3"]);
+    fixture.assert_calls(3, 1);
+}
+
+#[test]
+fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let declarations = "
+        struct Data<T> { value: T }
+        trait Read { fn read(&self) -> i32; }
+        fn read<T: Read>(value: &T) -> i32 { value.read() }
+    ";
+    for (implementation, main, diagnostic) in [
+        (
+            "impl<T> Read for Data<T> { fn read(&self) -> bool { false } }",
+            "fn main() -> i32 { 0 }",
+            "signature mismatch for trait method",
+        ),
+        (
+            "impl<T> Read for Data<T> { fn read(&self) -> i32 { 1 } }
+             impl Read for Data<i32> { fn read(&self) -> i32 { 2 } }",
+            "fn main() -> i32 { 0 }",
+            "potentially overlapping impl",
+        ),
+        (
+            "impl<T: Copy> Read for Data<T> { fn read(&self) -> i32 { 1 } }",
+            "fn main() -> i32 { let x = Data { value: String::new() }; read(&x) }",
+            "does not implement Copy",
+        ),
+        (
+            "impl<T> Read for &T { fn read(&self) -> i32 { 1 } }",
+            "fn main() -> i32 { 0 }",
+            "generic trait impl receiver",
+        ),
+        (
+            "impl<T, U> Read for Data<T> { fn read(&self) -> i32 { 1 } }",
+            "fn main() -> i32 { 0 }",
+            "parameters inferable from its receiver",
+        ),
+        (
+            "struct Limited<T: Copy> { value: T }",
+            "fn main() -> i32 { let x = Limited { value: String::new() }; 0 }",
+            "does not implement Copy",
+        ),
+        (
+            "trait Cycle { type Item; }
+             impl<T> Cycle for Data<T> { type Item = <Data<T> as Cycle>::Item; }
+             pub fn demand(x: <Data<i32> as Cycle>::Item) -> i32 { 0 }",
+            "fn main() -> i32 { 0 }",
+            "recursive associated type",
+        ),
+        (
+            "use std::sync::Condvar as Signal; pub fn wait(_signal: Signal) {}",
+            "fn main() -> i32 { 0 }",
+            "standard library type 'sync::Condvar' is outside the owned subset",
+        ),
+    ] {
+        let source = format!("{declarations} {implementation} {main}");
+        write_rust_workspace_fixture(&fixture, &[("app", &[], &source)]);
+        let error = fixture
+            .handoff()
+            .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+            .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_ir_version_25_invalidates_v24_cache() {
+    use laminaria_run::llvm_handoff::NativeBackend;
+    use sha2::{Digest, Sha256};
+
+    if run_with_native_tools_only("llvm_ir_backend_ir_version_25_invalidates_v24_cache") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut handoff = fixture.handoff();
+    let source = rust("fn main() -> i32 { 24 }", "main");
+    let build = |handoff: &mut LlvmHandoff<LlvmIrBackend>| {
+        handoff
+            .build(&[unit("app", &[], br#"{"main":0}"#, &source)])
+            .unwrap()
+    };
+    let first = build(&mut handoff);
+    assert_eq!(exit_code(&first.executable), 24);
+    fixture.assert_calls(1, 1);
+    drop(handoff);
+    assert!(!build(&mut fixture.handoff()).relinked);
+    fixture.assert_calls(0, 0);
+
+    let fingerprint = |version: &[u8]| {
+        let mut digest = Sha256::new();
+        let mut field = |value: &[u8]| {
+            digest.update((value.len() as u64).to_le_bytes());
+            digest.update(value);
+        };
+        let backend = fixture.backend();
+        field(std::any::type_name::<LlvmIrBackend>().as_bytes());
+        field(version);
+        field(backend.llvm_bin.as_os_str().as_encoded_bytes());
+        for tool in ["llvm-as", "opt", "llc", "clang", "ld.lld"] {
+            field(&Sha256::digest(
+                fs::read(backend.llvm_bin.join(tool)).unwrap(),
+            ));
+        }
+        format!("{:x}", digest.finalize())
+    };
+    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"25"));
+    let path = fixture.cas().join("handoff-state.v1.json");
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    envelope["payload"]["backend"] = fingerprint(b"24").into();
+    // Keep the ledger checksummed and leave the previous objects on disk.
+    let checksum: [u8; 32] =
+        Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();
+    envelope["checksum"] = serde_json::to_value(checksum).unwrap();
+    fs::write(path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+    let rebuilt = build(&mut fixture.handoff());
+    assert_eq!(rebuilt.rebuilt, [("app".into(), DirtyReason::NewUnit)]);
+    assert!(rebuilt.relinked);
+    assert_eq!(exit_code(&rebuilt.executable), 24);
+    fixture.assert_calls(1, 1);
 }
