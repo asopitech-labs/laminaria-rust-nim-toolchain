@@ -727,6 +727,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "ra_ap_base_db",
+ "ra_ap_cfg",
  "ra_ap_hir",
  "ra_ap_hir-ide",
  "ra_ap_hir_def",

@@ -37,6 +37,50 @@ pub struct RustItem {
 }
 
 impl RustItemGraph {
+    pub(crate) fn from_typed_bodies(
+        program: Program,
+        instances: BTreeMap<String, InstantiationKey>,
+        requests: Vec<InstantiationRequest>,
+        facts: Vec<RustItemFact>,
+    ) -> io::Result<Self> {
+        let mut graph = Self {
+            items: BTreeMap::new(),
+            signatures: BTreeMap::new(),
+            layouts: TypeLayouts::default(),
+            statics: BTreeMap::new(),
+            foreign_abi: BTreeMap::new(),
+            facts,
+            requests,
+        };
+        let signatures: BTreeMap<_, _> = program
+            .functions
+            .iter()
+            .map(|(symbol, body)| (symbol.clone(), body.signature()))
+            .collect();
+        for (symbol, body) in program.functions {
+            let (imports, layouts) = project_inputs(
+                std::iter::once(&body),
+                |callee| callee == symbol,
+                &signatures,
+                &program.layouts,
+            )
+            .map_err(invalid)?;
+            graph.items.insert(
+                symbol.clone(),
+                RustItem {
+                    body,
+                    callees: imports.into_keys().collect(),
+                    layouts: layouts.types().collect(),
+                    instance: instances.get(&symbol).cloned(),
+                    statics: BTreeSet::new(),
+                },
+            );
+        }
+        graph.signatures = signatures;
+        graph.layouts = program.layouts;
+        Ok(graph)
+    }
+
     pub fn items(&self) -> &BTreeMap<String, RustItem> {
         &self.items
     }

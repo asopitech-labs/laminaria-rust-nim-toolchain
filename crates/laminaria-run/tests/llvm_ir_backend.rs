@@ -19,6 +19,9 @@ struct Fixture {
     root: PathBuf,
 }
 
+#[path = "llvm_ir_backend/typed.rs"]
+mod typed;
+
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);

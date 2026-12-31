@@ -2,8 +2,9 @@ use std::{collections::BTreeMap, fmt};
 
 use ra_ap_base_db::{
     self as base, AbsPathBuf, Crate, CrateGraphBuilder, CrateName, CrateOrigin, CrateWorkspaceData,
-    CratesMap, DependencyBuilder, EditionedFileId, FileId, FileSet, FileSourceRootInput, FileText,
-    Nonce, SourceDatabase, SourceRoot, SourceRootId, SourceRootInput, TargetKind, VfsPath,
+    CratesMap, DependencyBuilder, EditionedFileId, Env, FileId, FileSet, FileSourceRootInput,
+    FileText, Nonce, SourceDatabase, SourceRoot, SourceRootId, SourceRootInput, TargetKind,
+    VfsPath,
 };
 use ra_ap_hir_expand::{change::ChangeWithProcMacros, proc_macro::ProcMacrosBuilder};
 use ra_ap_syntax::{Edition, TextSize};
@@ -12,6 +13,7 @@ use triomphe::Arc;
 
 use super::derives::RustDeriveCrate;
 use super::CrateInput;
+use ra_ap_cfg::CfgOptions;
 
 // SourceDatabase storage follows ra_ap_hir-ide's standalone TestDB. Its
 // exported macro supplies the HIR queries on top of this source storage.
@@ -122,16 +124,35 @@ pub(super) fn build<'a>(
     inputs: &[CrateInput<'a>],
     derives: &BTreeMap<&str, RustDeriveCrate>,
 ) -> Result<Closure<'a>, String> {
+    build_configured(inputs, derives, &BTreeMap::new(), None)
+}
+
+#[derive(Default)]
+pub(super) struct CrateSettings {
+    pub cfg: CfgOptions,
+    pub env: Env,
+    pub sysroot: bool,
+    pub generated: bool,
+}
+
+pub(super) fn build_configured<'a>(
+    inputs: &[CrateInput<'a>],
+    derives: &BTreeMap<&str, RustDeriveCrate>,
+    settings: &BTreeMap<&str, CrateSettings>,
+    target: Option<&str>,
+) -> Result<Closure<'a>, String> {
     // A6 has no sysroot yet. Supply the builtin attribute that RA's derive
     // collector normally finds in the edition prelude.
-    let prelude = (!derives.is_empty()).then(|| CrateInput {
-        key: DERIVE_PRELUDE_KEY,
-        name: "core",
-        edition: "2021",
-        root: "lib.rs",
-        files: [(
-            "lib.rs",
-            "
+    let prelude =
+        (!derives.is_empty() && !settings.values().any(|setting| setting.sysroot)).then(|| {
+            CrateInput {
+                key: DERIVE_PRELUDE_KEY,
+                name: "core",
+                edition: "2021",
+                root: "lib.rs",
+                files: [(
+                    "lib.rs",
+                    "
             #[rustc_builtin_macro]
             pub macro derive($item:item) {}
             pub mod prelude {
@@ -141,10 +162,11 @@ pub(super) fn build<'a>(
                 pub mod rust_2024 { pub use crate::derive; }
             }
         ",
-        )]
-        .into(),
-        dependencies: BTreeMap::new(),
-    });
+                )]
+                .into(),
+                dependencies: BTreeMap::new(),
+            }
+        });
     let mut db = Database::new();
     let mut graph = CrateGraphBuilder::default();
     let mut builder_ids = BTreeMap::new();
@@ -162,10 +184,19 @@ pub(super) fn build<'a>(
         .ok_or("current directory must be an absolute UTF-8 path")?;
     let cwd = Arc::new(cwd);
     let workspace = Arc::new(CrateWorkspaceData {
-        target: Err("no target layout supplied to the frontend experiment".into()),
+        target: target.map_or_else(
+            || Err("no target layout supplied".into()),
+            |data_layout| {
+                Ok(base::target::TargetData {
+                    data_layout: data_layout.into(),
+                    arch: base::target::Arch::Other,
+                })
+            },
+        ),
         toolchain: None,
     });
 
+    let defaults = CrateSettings::default();
     for (index, input) in inputs.iter().chain(&prelude).enumerate() {
         if input.key.is_empty() || builder_ids.contains_key(input.key) {
             return Err(format!("empty or duplicate crate key `{}`", input.key));
@@ -175,6 +206,11 @@ pub(super) fn build<'a>(
             .parse()
             .map_err(|_| format!("unsupported Rust edition `{}`", input.edition))?;
         let name = CrateName::normalize_dashes(input.name);
+        let setting = settings.get(input.key).unwrap_or(&defaults);
+        let mut env = setting.env.clone();
+        if setting.generated {
+            env.set("OUT_DIR", format!("/__laminaria_snapshot/{index}/$out"));
+        }
         let mut file_set = FileSet::default();
         let mut root = None;
         for (&path, &source) in &input.files {
@@ -193,7 +229,17 @@ pub(super) fn build<'a>(
                 .filter(|&id| id <= ra_ap_span::EditionedFileId::MAX_FILE_ID)
                 .ok_or("too many source files in Rust closure")?;
             let id = FileId::from_raw(raw);
-            file_set.insert(id, VfsPath::new_virtual_path(format!("/{index}/{path}")));
+            let vfs_path = if setting.generated {
+                // Absolute VFS paths let RA resolve include!(concat!(env!("OUT_DIR"), ...)).
+                // FileLoader only resolves names against this snapshot's FileSet.
+                let absolute: AbsPathBuf = format!("/__laminaria_snapshot/{index}/{path}")
+                    .parse()
+                    .map_err(|_| format!("invalid absolute source path {path}"))?;
+                VfsPath::from(absolute)
+            } else {
+                VfsPath::new_virtual_path(format!("/{index}/{path}"))
+            };
+            file_set.insert(id, vfs_path);
             change.change_file(id, Some(source.to_owned()));
             files.push(InputFile {
                 crate_key: input.key,
@@ -218,12 +264,16 @@ pub(super) fn build<'a>(
             edition,
             Some(name.clone().into()),
             None,
-            Default::default(),
+            setting.cfg.clone(),
             None,
-            Default::default(),
-            CrateOrigin::Local {
-                repo: None,
-                name: Some(name.symbol().clone()),
+            env,
+            if setting.sysroot {
+                CrateOrigin::Lang(input.name.into())
+            } else {
+                CrateOrigin::Local {
+                    repo: None,
+                    name: Some(name.symbol().clone()),
+                }
             },
             Vec::new(),
             TargetKind::Lib {
@@ -248,7 +298,13 @@ pub(super) fn build<'a>(
             graph
                 .add_dep(
                     builder_ids[input.key],
-                    DependencyBuilder::new(name, *dependency),
+                    DependencyBuilder::with_prelude(
+                        name,
+                        *dependency,
+                        !settings.get(key).is_some_and(|setting| setting.sysroot)
+                            || matches!(alias, "std" | "core"),
+                        settings.get(key).is_some_and(|setting| setting.sysroot),
+                    ),
                 )
                 .map_err(|error| error.to_string())?;
         }

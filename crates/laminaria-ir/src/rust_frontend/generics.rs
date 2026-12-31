@@ -2151,7 +2151,7 @@ pub(super) fn type_id(ty: &ValueType) -> String {
     }
 }
 
-fn instance_symbol(key: &InstantiationKey) -> String {
+pub(crate) fn instance_symbol(key: &InstantiationKey) -> String {
     let arguments = key
         .type_arguments
         .iter()

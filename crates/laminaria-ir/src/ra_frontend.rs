@@ -4,6 +4,7 @@
 mod database;
 pub(crate) mod derives;
 mod resolution;
+pub mod typed;
 
 pub(crate) use resolution::{DeriveItem, DeriveOutput, DeriveOutputs, Resolution};
 
@@ -31,7 +32,9 @@ pub struct DefinitionPath {
     pub segments: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Namespace {
     Type,
     Value,

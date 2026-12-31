@@ -5,9 +5,11 @@ CONSTANT Fault
 
 Consumers == {"sql", "cli"}
 Only(s) == CHOOSE f \in s : TRUE
+SnapshotMode == Fault \in {"snapshot", "omit-snapshot-check"}
 
 VARIABLES inputs, body, epoch, pending, published, cached, instances
 state == <<inputs, body, epoch, pending, published, cached, instances>>
+SameSnapshot(p) == ~SnapshotMode \/ p.body = body
 
 \* The empty inherent-method scope is also a dependency of a trait dispatch.
 Choice(i) == IF i.inherent THEN "inherent::read"
@@ -31,7 +33,7 @@ Capture(c) ==
     /\ pending[c] = {}
     /\ pending' = [pending EXCEPT ![c] = {
            [reads |-> ActionKey(inputs), raw |-> <<epoch, Choice(inputs)>>,
-            args |-> Arguments(inputs), feature |-> inputs.feature]}]
+            args |-> Arguments(inputs), feature |-> inputs.feature, body |-> body]}]
     /\ UNCHANGED <<inputs, body, epoch, published, cached, instances>>
 
 Publish(c) ==
@@ -39,10 +41,12 @@ Publish(c) ==
         declaration == IF Fault = "publish-ra-id"
                        THEN IF p.raw[1] = 0 THEN "ra0" ELSE "ra1"
                        ELSE p.raw[2]
-        fact == [reads |-> p.reads, key |-> <<declaration, p.args, p.feature>>]
+        fact == [reads |-> p.reads, key |-> <<declaration, p.args, p.feature>>,
+                 body |-> p.body]
     IN
     /\ pending[c] # {}
     /\ p.reads = ActionKey(inputs) \/ Fault = "publish-stale"
+    /\ SameSnapshot(p) \/ Fault = "omit-snapshot-check"
     /\ pending' = [pending EXCEPT ![c] = {}]
     /\ published' = {fact}
     /\ cached' = {fact}
@@ -57,6 +61,7 @@ Replay ==
     /\ published = {}
     /\ cached # {}
     /\ Only(cached).reads = ActionKey(inputs)
+    /\ SameSnapshot(Only(cached))
     /\ published' = cached
     /\ UNCHANGED <<inputs, body, epoch, pending, cached, instances>>
 
@@ -77,7 +82,10 @@ Edit(field) ==
 PrivateEdit ==
     /\ ~body
     /\ body' = TRUE
-    /\ UNCHANGED <<inputs, epoch, pending, published, cached, instances>>
+    /\ IF SnapshotMode
+       THEN /\ published' = {} /\ instances' = {}
+       ELSE UNCHANGED <<published, instances>>
+    /\ UNCHANGED <<inputs, epoch, pending, cached>>
 
 Recreate ==
     /\ epoch = 0
@@ -102,6 +110,7 @@ CurrentOwnedFact ==
     \A f \in published :
         /\ f.reads = ActionKey(inputs)
         /\ f.key = OwnedKey(inputs)
+        /\ SameSnapshot(f)
 
 CanonicalCache ==
     \A f \in cached : f.key[1] \in

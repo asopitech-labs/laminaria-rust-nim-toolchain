@@ -1,0 +1,1215 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io;
+
+use ra_ap_base_db::Crate;
+use ra_ap_hir::{
+    AsAssocItem, AssocItem, AssocItemContainer, Function, HasVisibility, Impl, Local, ModuleDef,
+    PathResolution, Semantics, Type,
+};
+use ra_ap_syntax::{
+    ast::{self, HasArgList, HasGenericParams, HasName},
+    AstNode, Edition, SyntaxNode,
+};
+
+use super::super::{database, Namespace};
+use super::{invalid, Dependency, DependencySet, OwnedCrate, RejectedDemand, TARGET};
+use crate::monomorphization::{
+    AdmissionOutcome, InstantiationKey, InstantiationRequest, MonomorphizationWorklist,
+};
+use crate::rust_frontend::{generics::instance_symbol, item_graph::RustItemFact, RustItemGraph};
+use crate::types::{
+    Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, Program, Provenance, SourceLanguage,
+    SourcePosition, SourceSpan, Stmt, ValueType,
+};
+
+struct Demand<'db> {
+    function: Function,
+    symbol: String,
+    signature: FnSignature,
+    arguments: BTreeMap<String, Type<'db>>,
+}
+
+struct Lowerer<'a, 'db> {
+    sem: &'a Semantics<'db, database::Database>,
+    db: &'db database::Database,
+    closure: &'a database::Closure<'db>,
+    crates: &'a BTreeMap<&'db str, &'db OwnedCrate>,
+    program: Program,
+    facts: Vec<RustItemFact>,
+    pending: VecDeque<Demand<'db>>,
+    generic_pending: BTreeMap<InstantiationKey, Demand<'db>>,
+    instances: BTreeMap<String, InstantiationKey>,
+    scheduled: BTreeSet<String>,
+    definitions: BTreeMap<String, (Function, FnSignature)>,
+    worklist: MonomorphizationWorklist,
+    requests: Vec<InstantiationRequest>,
+}
+
+pub(super) fn lower<'a, 'db>(
+    sem: &'a Semantics<'db, database::Database>,
+    closure: &'db database::Closure<'db>,
+    crates: &'a BTreeMap<&'db str, &'db OwnedCrate>,
+    entry_crate: &str,
+) -> io::Result<(RustItemGraph, usize)> {
+    let db = &closure.db;
+    let krate = closure
+        .keys
+        .iter()
+        .find_map(|(id, key)| (*key == entry_crate).then_some(*id))
+        .ok_or_else(|| invalid(format!("unknown entry crate {entry_crate}")))?;
+    let main = ra_ap_hir::Crate::from(krate)
+        .root_module(db)
+        .declarations(db)
+        .into_iter()
+        .find_map(|item| match item {
+            ModuleDef::Function(function) if function.name(db).as_str() == "main" => Some(function),
+            _ => None,
+        })
+        .ok_or_else(|| invalid("entry crate has no main"))?;
+    let mut this = Lowerer {
+        sem,
+        db,
+        closure,
+        crates,
+        program: Program::default(),
+        pending: Default::default(),
+        generic_pending: Default::default(),
+        instances: Default::default(),
+        scheduled: Default::default(),
+        definitions: Default::default(),
+        worklist: MonomorphizationWorklist::new(),
+        facts: Vec::new(),
+        requests: Vec::new(),
+    };
+    let signature = this.signature(
+        main.params_without_self(db)
+            .into_iter()
+            .map(|param| param.ty().clone()),
+        main.ret_type(db),
+    )?;
+    if !signature.params.is_empty() || !matches!(signature.result, ValueType::Unit | ValueType::I32)
+    {
+        return Err(invalid("entry ABI must be fn() or fn() -> i32"));
+    }
+    this.scheduled.insert("main".into());
+    this.pending.push_back(Demand {
+        function: main,
+        symbol: "main".into(),
+        signature,
+        arguments: BTreeMap::new(),
+    });
+    loop {
+        if let Some(demand) = this.pending.pop_front() {
+            this.body(demand)?;
+        } else if let Some(request) = this.worklist.pop_pending() {
+            let demand = this
+                .generic_pending
+                .remove(&request.key)
+                .ok_or_else(|| invalid("A7 demand has no body projection"))?;
+            this.body(demand)?;
+            this.worklist.mark_visited(&request.key);
+        } else {
+            break;
+        }
+    }
+    let bodies = this.program.functions.len();
+    let graph =
+        RustItemGraph::from_typed_bodies(this.program, this.instances, this.requests, this.facts)?;
+    Ok((graph, bodies))
+}
+
+impl<'db> Lowerer<'_, 'db> {
+    fn path(&self, def: ModuleDef) -> io::Result<String> {
+        if let ModuleDef::Module(module) = def {
+            let owner = self.closure.keys[&Crate::from(module.krate(self.db))];
+            let path = module.path_segments(self.db);
+            return Ok(std::iter::once(owner.to_owned())
+                .chain(path.map(|name| name.as_str().to_owned()))
+                .collect::<Vec<_>>()
+                .join("::"));
+        }
+        let module = def
+            .module(self.db)
+            .ok_or_else(|| invalid("definition has no owning module"))?;
+        let key = self.closure.keys[&Crate::from(module.krate(self.db))];
+        let path = def
+            .canonical_path(self.db, Edition::Edition2024)
+            .ok_or_else(|| invalid("definition has no canonical path"))?;
+        if path.is_empty() {
+            Ok(key.into())
+        } else {
+            Ok(format!("{key}::{path}"))
+        }
+    }
+
+    fn identity(&self, ty: &Type<'db>) -> io::Result<String> {
+        self.identity_with(ty, &BTreeMap::new())
+    }
+
+    fn identity_with(
+        &self,
+        ty: &Type<'db>,
+        arguments: &BTreeMap<String, Type<'db>>,
+    ) -> io::Result<String> {
+        if let Some(param) = ty.as_type_param(self.db) {
+            let ty = arguments
+                .get(param.name(self.db).as_str())
+                .ok_or_else(|| invalid("unsubstituted type argument"))?;
+            return self.identity(ty);
+        }
+        if let Some(builtin) = ty.as_builtin() {
+            return Ok(builtin.name().as_str().into());
+        }
+        if ty.is_unit() {
+            return Ok("()".into());
+        }
+        if let Some((adt, type_arguments)) = ty.as_adt_with_args() {
+            let head = self.path(ModuleDef::Adt(adt))?;
+            let args = type_arguments
+                .into_iter()
+                .map(|argument| {
+                    self.identity_with(
+                        &argument.ok_or_else(|| invalid("missing type argument"))?,
+                        arguments,
+                    )
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            return Ok(if args.is_empty() {
+                head
+            } else {
+                format!("{head}<{}>", args.join(","))
+            });
+        }
+        if let Some((inner, mutability)) = ty.as_reference() {
+            return Ok(format!(
+                "&{}{}",
+                if mutability.is_mut() { "mut " } else { "" },
+                self.identity_with(&inner, arguments)?
+            ));
+        }
+        Err(invalid("type has no supported concrete identity"))
+    }
+
+    fn head(&self, ty: &Type<'db>) -> io::Result<String> {
+        if let Some(adt) = ty.as_adt() {
+            return self.path(ModuleDef::Adt(adt));
+        }
+        self.identity(ty)
+    }
+
+    fn value_type(&mut self, ty: &Type<'db>) -> io::Result<ValueType> {
+        if let Some(builtin) = ty.as_builtin() {
+            let name = builtin.name();
+            return match name.as_str() {
+                "bool" => Ok(ValueType::Bool),
+                name => IntWidth::from_name(name)
+                    .map(ValueType::from)
+                    .ok_or_else(|| invalid(format!("unsupported builtin ABI {name}"))),
+            };
+        }
+        if ty.is_unit() {
+            return Ok(ValueType::Unit);
+        }
+        if ty.as_dyn_trait().is_some() {
+            return Err(invalid("dyn dispatch requires an owned vtable"));
+        }
+        if let Some((inner, mutability)) = ty.as_reference() {
+            if mutability.is_mut() {
+                return Err(invalid("mutable-reference ABI is outside typed A6"));
+            }
+            return Ok(ValueType::Ref {
+                target: Box::new(self.value_type(&inner)?),
+                mutable: false,
+            });
+        }
+        if matches!(ty.as_adt(), Some(ra_ap_hir::Adt::Struct(_)))
+            && ty
+                .layout(self.db)
+                .is_ok_and(|layout| layout.size() == 0 && layout.align() == 1)
+            && ty.drop_glue(self.db) == ra_ap_hir::DropGlue::None
+        {
+            let id = self.identity(ty)?;
+            self.program.layouts.structs.entry(id.clone()).or_default();
+            return Ok(ValueType::Struct(id));
+        }
+        Err(invalid(
+            "type is outside the admitted scalar and zero-sized ABI",
+        ))
+    }
+
+    fn signature(
+        &mut self,
+        params: impl IntoIterator<Item = Type<'db>>,
+        result: Type<'db>,
+    ) -> io::Result<FnSignature> {
+        Ok(FnSignature {
+            params: params
+                .into_iter()
+                .map(|ty| self.value_type(&ty))
+                .collect::<io::Result<_>>()?,
+            result: self.value_type(&result)?,
+        })
+    }
+
+    fn symbol(
+        &mut self,
+        work: &Demand<'db>,
+        function: Function,
+        owner: Option<String>,
+        arguments: BTreeMap<String, Type<'db>>,
+        type_ids: Vec<String>,
+        signature: FnSignature,
+    ) -> io::Result<String> {
+        let declaration = match owner {
+            Some(owner) => format!("{owner}::{}", function.name(self.db).as_str()),
+            None => self.path(ModuleDef::Function(function))?,
+        };
+        let krate = Crate::from(function.module(self.db).krate(self.db));
+        let features = &self.crates[self.closure.keys[&krate]]
+            .configuration
+            .features;
+        let instance = (!type_ids.is_empty()).then(|| InstantiationKey {
+            declaration_id: declaration.clone(),
+            type_arguments: type_ids,
+            const_generic_values: Vec::new(),
+            abi_target: TARGET.into(),
+            enabled_features: features.iter().cloned().collect(),
+        });
+        let symbol = instance.as_ref().map_or(declaration, instance_symbol);
+        if self
+            .definitions
+            .get(&symbol)
+            .is_some_and(|(previous, abi)| *previous != function || *abi != signature)
+        {
+            return Err(invalid(format!("multiple typed producers of {symbol}")));
+        }
+        self.definitions
+            .entry(symbol.clone())
+            .or_insert_with(|| (function, signature.clone()));
+        let demand = Demand {
+            function,
+            symbol: symbol.clone(),
+            signature,
+            arguments,
+        };
+        if let Some(key) = instance {
+            let request = InstantiationRequest {
+                key: key.clone(),
+                requesting_declaration: work.symbol.clone(),
+            };
+            if self.worklist.admit(request.clone()) == AdmissionOutcome::NewlyQueued {
+                self.instances.insert(symbol.clone(), key.clone());
+                self.generic_pending.insert(key, demand);
+            }
+            self.requests.push(request);
+        } else if self.scheduled.insert(symbol.clone()) {
+            self.pending.push_back(demand);
+        }
+        Ok(symbol)
+    }
+
+    fn provenance(&self, syntax: &SyntaxNode) -> io::Result<Provenance> {
+        let range = self
+            .sem
+            .original_range_opt(syntax)
+            .ok_or_else(|| invalid("source span unavailable"))?;
+        let file = self
+            .closure
+            .files
+            .iter()
+            .find(|file| file.id.file_id(self.db) == range.file_id.file_id(self.db))
+            .ok_or_else(|| invalid("source span left the closure"))?;
+        let content = &self.crates[file.crate_key].files[file.path];
+        let position = |offset| -> io::Result<SourcePosition> {
+            let prefix = content
+                .get(..usize::from(offset))
+                .ok_or_else(|| invalid("invalid source offset"))?;
+            Ok(SourcePosition {
+                line: prefix.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1,
+                column: prefix
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count() as u32
+                    + 1,
+            })
+        };
+        Ok(Provenance {
+            source_file: std::path::Path::new(file.crate_key).join(file.path),
+            span: SourceSpan {
+                start: position(range.range.start())?,
+                end: position(range.range.end())?,
+            },
+            language: SourceLanguage::Rust,
+        })
+    }
+
+    fn body(&mut self, demand: Demand<'db>) -> io::Result<()> {
+        let id = demand.function;
+        let syntax = self
+            .sem
+            .source(id)
+            .ok_or_else(|| invalid(format!("body source unavailable: {}", demand.symbol)))?
+            .value;
+        if id.is_unsafe(self.db)
+            || id.is_async(self.db)
+            || syntax.abi().is_some()
+            || matches!(demand.signature.result, ValueType::Ref { .. })
+            || syntax.generic_param_list().is_some_and(|list| {
+                list.generic_params()
+                    .any(|param| matches!(param, ast::GenericParam::ConstParam(_)))
+            })
+        {
+            return Err(invalid(format!(
+                "unsupported qualifiers on {}",
+                demand.symbol
+            )));
+        }
+        if !unconstrained_generics(&syntax) {
+            return Err(invalid(format!(
+                "generic bounds require a proven substitution: {}",
+                demand.symbol
+            )));
+        }
+        let body_id = ra_ap_hir_def::FunctionId::try_from(id)
+            .map_err(|_| invalid("body is supplied by an unsupported compiler builtin"))?;
+        let inference = ra_ap_hir_ty::InferenceResult::of(self.db, body_id);
+        let mut bindings = HashMap::new();
+        let mut names = Vec::new();
+        let params = syntax
+            .param_list()
+            .ok_or_else(|| invalid("missing parameter list"))?;
+        if params.self_param().is_some() {
+            names.push("self".into());
+        }
+        for param in params.params() {
+            let Some(ast::Pat::IdentPat(pattern)) = param.pat() else {
+                return Err(invalid(
+                    "only simple typed parameter bindings are supported",
+                ));
+            };
+            let (local, name) = self.binding(&pattern)?;
+            bindings.insert(local, Place::Param(names.len()));
+            names.push(name);
+        }
+        if names.len() != demand.signature.params.len() {
+            return Err(invalid("inferred ABI has wrong arity"));
+        }
+        let mut reads = DependencySet::default();
+        let tokens = syntax
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(|node| node.into_token())
+            .filter(|token| !token.kind().is_trivia())
+            .map(|token| token.text().to_owned())
+            .collect::<Vec<_>>();
+        reads.record(
+            Dependency::Tokens(demand.symbol.clone()),
+            Some(&serde_json::to_vec(&tokens)?),
+        );
+        let krate = Crate::from(id.module(self.db).krate(self.db));
+        let source = self.crates[self.closure.keys[&krate]];
+        if let Some(digest) = source.source_digest {
+            reads.record(
+                Dependency::StandardSource(source.key.clone()),
+                Some(digest.as_bytes()),
+            );
+        }
+        let cfg = source.settings()?.cfg;
+        for predicate in syntax
+            .syntax()
+            .descendants()
+            .filter_map(ast::CfgPredicate::cast)
+        {
+            if predicate
+                .syntax()
+                .parent()
+                .and_then(ast::Meta::cast)
+                .is_none()
+            {
+                continue;
+            }
+            read_cfg(
+                &mut reads,
+                source,
+                &cfg,
+                &ra_ap_cfg::CfgExpr::parse_from_ast(predicate),
+            );
+        }
+        let provenance = self.provenance(syntax.syntax())?;
+        if let Ok(path) = provenance.source_file.strip_prefix(&source.key) {
+            if let Some(generated) = path.to_str().filter(|path| path.starts_with("$out/")) {
+                reads.record(
+                    Dependency::Generated {
+                        owner: source.key.clone(),
+                        path: generated.into(),
+                    },
+                    source.files.get(generated).map(|text| text.as_bytes()),
+                );
+                reads.record(
+                    Dependency::Environment {
+                        owner: source.key.clone(),
+                        name: "OUT_DIR".into(),
+                    },
+                    Some(b"$out"),
+                );
+            }
+        }
+        let block = syntax
+            .body()
+            .ok_or_else(|| invalid(format!("missing body: {}", demand.symbol)))?;
+        let body = match self.block(&demand, &block, &mut bindings, &mut reads) {
+            Ok(body) => body,
+            Err(cause) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    RejectedDemand {
+                        symbol: demand.symbol,
+                        reads,
+                        cause,
+                    },
+                ))
+            }
+        };
+        if inference.has_errors
+            || inference.has_type_mismatches()
+            || !inference.diagnostics().is_empty()
+        {
+            return Err(invalid(format!(
+                "{}: invalid inference result",
+                demand.symbol
+            )));
+        }
+        let fact = FnFact {
+            name: demand.symbol.clone(),
+            params: names.into_iter().zip(demand.signature.params).collect(),
+            return_type: demand.signature.result,
+            body,
+            provenance,
+        };
+        // RA does not expose all reads (e.g. expansions and trait obligations).
+        // These rows explain selection, but only the canonical body/ABI can
+        // feed A9. The action address alone cannot replay this A6 analysis.
+        self.facts.push(RustItemFact {
+            kind: "typed-observations",
+            declaration: demand.symbol,
+            payload: serde_json::to_vec(&(reads.action(), reads.rows()))?,
+        });
+        self.program.insert(fact);
+        Ok(())
+    }
+
+    fn binding(&self, pattern: &ast::IdentPat) -> io::Result<(Local<'db>, String)> {
+        if pattern.ref_token().is_some() || pattern.mut_token().is_some() || pattern.pat().is_some()
+        {
+            return Err(invalid("reference, mutable or nested binding"));
+        }
+        let local = self
+            .sem
+            .to_def(pattern)
+            .ok_or_else(|| invalid("unresolved binding"))?;
+        let name = pattern
+            .name()
+            .ok_or_else(|| invalid("binding lacks name"))?
+            .text()
+            .to_string();
+        Ok((local, name))
+    }
+
+    fn block(
+        &mut self,
+        work: &Demand<'db>,
+        block: &ast::BlockExpr,
+        bindings: &mut HashMap<Local<'db>, Place>,
+        reads: &mut DependencySet,
+    ) -> io::Result<Stmt> {
+        let list = block
+            .stmt_list()
+            .ok_or_else(|| invalid("missing statement list"))?;
+        let mut prefix = Vec::new();
+        for statement in list.statements() {
+            let ast::Stmt::LetStmt(let_) = statement else {
+                return Err(invalid("only immutable let statements are supported"));
+            };
+            let Some(ast::Pat::IdentPat(pattern)) = let_.pat() else {
+                return Err(invalid("only simple let bindings are supported"));
+            };
+            let (local, _) = self.binding(&pattern)?;
+            let id = LocalId(u32::try_from(bindings.len()).map_err(invalid)?);
+            let value = let_
+                .initializer()
+                .ok_or_else(|| invalid("let binding lacks initializer"))?;
+            let value = self.expression(work, &value, bindings, reads)?;
+            bindings.insert(local, Place::Local(id));
+            prefix.push((id, value, self.provenance(let_.syntax())?));
+        }
+        let provenance = self.provenance(block.syntax())?;
+        let mut result = match list.tail_expr() {
+            Some(ast::Expr::IfExpr(if_)) => Stmt::If {
+                cond: self.expression(
+                    work,
+                    &if_.condition()
+                        .ok_or_else(|| invalid("if lacks condition"))?,
+                    bindings,
+                    reads,
+                )?,
+                then: Box::new(
+                    self.block(
+                        work,
+                        &if_.then_branch()
+                            .ok_or_else(|| invalid("if lacks branch"))?,
+                        &mut bindings.clone(),
+                        reads,
+                    )?,
+                ),
+                els: Box::new(match if_.else_branch() {
+                    Some(ast::ElseBranch::Block(block)) => {
+                        self.block(work, &block, &mut bindings.clone(), reads)?
+                    }
+                    _ => return Err(invalid("typed if requires an else block")),
+                }),
+                provenance,
+            },
+            Some(value) => {
+                Stmt::Return(self.expression(work, &value, bindings, reads)?, provenance)
+            }
+            None if work.signature.result == ValueType::Unit => Stmt::ReturnUnit(provenance),
+            None => return Err(invalid("missing tail expression")),
+        };
+        for (local, value, provenance) in prefix.into_iter().rev() {
+            result = Stmt::Let {
+                local,
+                value,
+                body: Box::new(result),
+                provenance,
+            };
+        }
+        Ok(result)
+    }
+
+    fn expression(
+        &mut self,
+        work: &Demand<'db>,
+        expression: &ast::Expr,
+        bindings: &HashMap<Local<'db>, Place>,
+        reads: &mut DependencySet,
+    ) -> io::Result<Expr> {
+        let p = self.provenance(expression.syntax())?;
+        if let ast::Expr::MethodCallExpr(call) = expression {
+            let receiver = call
+                .receiver()
+                .ok_or_else(|| invalid("method lacks receiver"))?;
+            let ty = self.expr_type(work, &receiver)?;
+            let callable = self.sem.resolve_method_call_as_callable(call);
+            let (function, owner, type_ids) = self.dispatch(
+                call,
+                &ty,
+                callable.as_ref().and_then(|c| c.as_function()),
+                reads,
+            )?;
+            let callable = callable.ok_or_else(|| invalid("unresolved method signature"))?;
+            let receiver_param = callable
+                .receiver_param(self.db)
+                .ok_or_else(|| invalid("method lacks receiver parameter"))?
+                .1;
+            let signature = self.signature(
+                std::iter::once(receiver_param.clone()).chain(
+                    callable
+                        .params(self.db)
+                        .into_iter()
+                        .map(|param| param.ty().clone()),
+                ),
+                callable.return_type(self.db),
+            )?;
+            let first = if receiver_param.as_reference().is_some() && ty.as_reference().is_none() {
+                let ast::Expr::PathExpr(path) = &receiver else {
+                    return Err(invalid("auto-borrow of a temporary"));
+                };
+                let path = path
+                    .path()
+                    .ok_or_else(|| invalid("missing receiver path"))?;
+                let (resolved, _) = self.resolve_path(work, &path, reads)?;
+                let PathResolution::Local(local) = resolved else {
+                    return Err(invalid("auto-borrow requires a local place"));
+                };
+                let place = place_expression(bindings.get(&local), p.clone())?;
+                Expr::Borrow(Box::new(place), false, p.clone())
+            } else {
+                self.expression(work, &receiver, bindings, reads)?
+            };
+            let mut lowered = vec![first];
+            for argument in call
+                .arg_list()
+                .ok_or_else(|| invalid("missing method arguments"))?
+                .args()
+            {
+                lowered.push(self.expression(work, &argument, bindings, reads)?);
+            }
+            let symbol = self.symbol(
+                work,
+                function,
+                Some(owner),
+                BTreeMap::new(),
+                type_ids,
+                signature,
+            )?;
+            return Ok(Expr::Call(FnId(symbol), lowered, p));
+        }
+        match expression {
+            ast::Expr::Literal(literal) => match literal.kind() {
+                ast::LiteralKind::Bool(value) => Ok(Expr::BoolLit(value, p)),
+                ast::LiteralKind::IntNumber(value) => {
+                    let ty = self.expr_type(work, expression)?;
+                    let width = self
+                        .value_type(&ty)?
+                        .integer()
+                        .ok_or_else(|| invalid("invalid literal type"))?;
+                    let value = value.value().map_err(invalid)?;
+                    if value > width.max() {
+                        return Err(invalid("integer literal is out of range"));
+                    }
+                    let value = u64::try_from(value).map_err(invalid)?;
+                    Ok(Expr::IntLit(value as i64, width, p))
+                }
+                _ => Err(invalid("unsupported literal")),
+            },
+            ast::Expr::PathExpr(path) => {
+                let path = path
+                    .path()
+                    .ok_or_else(|| invalid("missing expression path"))?;
+                let resolved = self.resolve_path(work, &path, reads)?;
+                let ty = self.expr_type(work, expression)?;
+                match resolved.0 {
+                    PathResolution::Local(local)
+                        if ty.as_builtin().is_some()
+                            || ty.is_unit()
+                            || ty.as_reference().is_some()
+                            || ty.is_copy(self.db) =>
+                    {
+                        place_expression(bindings.get(&local), p)
+                    }
+                    PathResolution::Local(_) => {
+                        Err(invalid("cannot move a non-Copy binding in typed A6"))
+                    }
+                    PathResolution::Def(ModuleDef::Adt(ra_ap_hir::Adt::Struct(s)))
+                        if s.fields(self.db).is_empty() =>
+                    {
+                        let ValueType::Struct(id) = self.value_type(&ty)? else {
+                            return Err(invalid("unsupported unit struct"));
+                        };
+                        Ok(Expr::Struct(id, Vec::new(), p))
+                    }
+                    _ => Err(invalid("unsupported path expression")),
+                }
+            }
+            ast::Expr::RecordExpr(record) => {
+                let ty = self.expr_type(work, expression)?;
+                self.zero_record(record, &ty, &work.arguments, p)
+            }
+            ast::Expr::TupleExpr(tuple) if tuple.fields().next().is_none() => Ok(Expr::Unit(p)),
+            ast::Expr::ParenExpr(paren) => self.expression(
+                work,
+                &paren.expr().ok_or_else(|| invalid("empty parentheses"))?,
+                bindings,
+                reads,
+            ),
+            ast::Expr::CallExpr(call) => {
+                let Some(ast::Expr::PathExpr(callee)) = call.expr() else {
+                    return Err(invalid("only declared direct calls are supported"));
+                };
+                let path = callee
+                    .path()
+                    .ok_or_else(|| invalid("missing callee path"))?;
+                let (resolved, substitution) = self.resolve_path(work, &path, reads)?;
+                let PathResolution::Def(ModuleDef::Function(function)) = resolved else {
+                    return Err(invalid("call did not resolve to a function declaration"));
+                };
+                if !function.is_visible_from(self.db, work.function.module(self.db)) {
+                    return Err(invalid("call targets a private function"));
+                }
+                let callee = ast::Expr::PathExpr(callee);
+                let callable = self
+                    .sem
+                    .resolve_expr_as_callable(&callee)
+                    .ok_or_else(|| invalid("missing callable signature"))?;
+                let signature = self.signature(
+                    callable
+                        .params(self.db)
+                        .into_iter()
+                        .map(|param| param.ty().clone()),
+                    callable.return_type(self.db),
+                )?;
+                let mut lowered = Vec::new();
+                for argument in call
+                    .arg_list()
+                    .ok_or_else(|| invalid("missing call arguments"))?
+                    .args()
+                {
+                    lowered.push(self.expression(work, &argument, bindings, reads)?);
+                }
+                let type_ids = substitution
+                    .as_ref()
+                    .map(|subst| subst.all_types(self.db))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|ty| self.identity(ty))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let arguments = substitution
+                    .map(|subst| subst.types(self.db))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, ty)| (name.as_str().into(), ty))
+                    .collect();
+                let owner = match function
+                    .as_assoc_item(self.db)
+                    .map(|item| item.container(self.db))
+                {
+                    Some(AssocItemContainer::Impl(impl_)) if impl_.trait_(self.db).is_none() => {
+                        self.check_inherent_impl(impl_)?;
+                        Some(self.head(&impl_.self_ty(self.db))?)
+                    }
+                    Some(_) => {
+                        return Err(invalid(
+                            "trait associated calls require a selected implementation",
+                        ))
+                    }
+                    None => None,
+                };
+                let symbol = self.symbol(work, function, owner, arguments, type_ids, signature)?;
+                Ok(Expr::Call(FnId(symbol), lowered, p))
+            }
+            _ => Err(invalid(format!(
+                "unsupported typed expression {:?}",
+                expression.syntax().kind()
+            ))),
+        }
+    }
+
+    fn expr_type(&self, work: &Demand<'db>, expression: &ast::Expr) -> io::Result<Type<'db>> {
+        let ty = self
+            .sem
+            .type_of_expr(expression)
+            .ok_or_else(|| invalid("missing expression type"))?
+            .original;
+        if let Some(param) = ty.as_type_param(self.db) {
+            return work
+                .arguments
+                .get(param.name(self.db).as_str())
+                .cloned()
+                .ok_or_else(|| invalid("unsubstituted type parameter"));
+        }
+        if ty.is_unknown() {
+            return Err(invalid(format!(
+                "expression has a recovery type: {}",
+                expression.syntax().text()
+            )));
+        }
+        Ok(ty)
+    }
+
+    fn zero_record(
+        &mut self,
+        record: &ast::RecordExpr,
+        ty: &Type<'db>,
+        arguments: &BTreeMap<String, Type<'db>>,
+        p: Provenance,
+    ) -> io::Result<Expr> {
+        // The value is erased only for a fully initialized, inert, drop-free
+        // ZST. Expressions capable of evaluating code are rejected here.
+        let list = record
+            .record_expr_field_list()
+            .ok_or_else(|| invalid("missing record fields"))?;
+        if list.spread().is_some() {
+            return Err(invalid("record update is outside typed A6"));
+        }
+        let mut fields = BTreeSet::new();
+        for field in list.fields() {
+            let Some(ast::Expr::PathExpr(value)) = field.expr() else {
+                return Err(invalid("non-inert zero-sized initializer"));
+            };
+            let path = value
+                .path()
+                .ok_or_else(|| invalid("missing zero-sized initializer path"))?;
+            let Some(PathResolution::Def(ModuleDef::Adt(ra_ap_hir::Adt::Struct(ctor)))) =
+                self.sem.resolve_path(&path)
+            else {
+                return Err(invalid("zero-sized initializer must name a unit struct"));
+            };
+            let declaration = self
+                .sem
+                .source(ctor)
+                .ok_or_else(|| invalid("missing unit struct source"))?
+                .value;
+            if !matches!(declaration.kind(), ast::StructKind::Unit) {
+                return Err(invalid("zero-sized initializer is not a unit constructor"));
+            }
+            let (field, _, field_ty) = self
+                .sem
+                .resolve_record_field_with_substitution(&field)
+                .map(|(field, local, ty, _)| (field, local, ty))
+                .ok_or_else(|| invalid("unresolved record field"))?;
+            if field_ty.as_adt() != Some(ra_ap_hir::Adt::Struct(ctor))
+                || !fields.insert(field.name(self.db).as_str().to_owned())
+            {
+                return Err(invalid("invalid zero-sized record initializer"));
+            }
+        }
+        let expected: BTreeSet<_> = ty
+            .fields(self.db)
+            .into_iter()
+            .map(|(field, _)| field.name(self.db).as_str().to_owned())
+            .collect();
+        if fields != expected {
+            return Err(invalid("incomplete zero-sized initializer"));
+        }
+        let id = self.identity_with(ty, arguments)?;
+        if !self
+            .program
+            .layouts
+            .structs
+            .get(&id)
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(invalid("record ABI is not a zero-sized struct"));
+        }
+        Ok(Expr::Struct(id, Vec::new(), p))
+    }
+
+    fn resolve_path(
+        &self,
+        work: &Demand<'db>,
+        path: &ast::Path,
+        reads: &mut DependencySet,
+    ) -> io::Result<(
+        PathResolution<'db>,
+        Option<ra_ap_hir::GenericSubstitution<'db>>,
+    )> {
+        let name = path
+            .segment()
+            .and_then(|segment| segment.name_ref())
+            .ok_or_else(|| invalid("missing path name"))?;
+        let module = path
+            .qualifier()
+            .and_then(|prefix| match self.sem.resolve_path(&prefix) {
+                Some(PathResolution::Def(ModuleDef::Module(module))) => Some(module),
+                _ => None,
+            })
+            .unwrap_or_else(|| work.function.module(self.db));
+        let key = Dependency::Name {
+            module: self.path(ModuleDef::Module(module))?,
+            namespace: Namespace::Value,
+            name: name.text().to_string(),
+        };
+        let result = self.sem.resolve_path_with_subst(path);
+        if matches!(result, Some((PathResolution::Local(_), _))) {
+            return result.ok_or_else(|| invalid("missing local binding"));
+        }
+        let target = match &result {
+            Some((PathResolution::Def(def), _)) => self.path(*def).ok(),
+            _ => None,
+        };
+        reads.record(key, target.as_deref().map(str::as_bytes));
+        result.ok_or_else(|| invalid(format!("unresolved name {}", name.text())))
+    }
+
+    fn dispatch(
+        &self,
+        call: &ast::MethodCallExpr,
+        receiver: &Type<'db>,
+        candidate: Option<Function>,
+        reads: &mut DependencySet,
+    ) -> io::Result<(Function, String, Vec<String>)> {
+        let mut self_ty = receiver.clone();
+        while let Some(inner) = self_ty.as_reference_inner() {
+            self_ty = inner;
+        }
+        if self_ty.as_dyn_trait().is_some() {
+            return Err(invalid("dyn dispatch requires an owned vtable"));
+        }
+        let receiver_head = self.head(&self_ty)?;
+        let same_head = |impl_: &Impl| {
+            self.head(&impl_.self_ty(self.db))
+                .is_ok_and(|head| head == receiver_head)
+        };
+        let inherent: Vec<_> = Impl::all_for_type(self.db, self_ty.clone())
+            .into_iter()
+            .filter(|impl_| impl_.trait_(self.db).is_none() && same_head(impl_))
+            .collect();
+        self.record_impls(
+            reads,
+            Dependency::Inherent {
+                self_head: receiver_head.clone(),
+            },
+            inherent.into_iter(),
+        )?;
+        let function = candidate
+            .or_else(|| {
+                let method_name = call.name_ref()?.text().to_string();
+                let scope = self.sem.scope(call.syntax())?;
+                let mut candidates = Vec::new();
+                scope.process_all_names(&mut |_, def| {
+                    if let ra_ap_hir::ScopeDef::ModuleDef(ModuleDef::Trait(trait_)) = def {
+                        candidates.extend(trait_.items(self.db).into_iter().filter_map(|item| {
+                            match item {
+                                AssocItem::Function(function)
+                                    if function.name(self.db).as_str() == method_name =>
+                                {
+                                    Some(function)
+                                }
+                                _ => None,
+                            }
+                        }));
+                    }
+                });
+                let [function] = candidates.as_slice() else {
+                    return None;
+                };
+                Some(*function)
+            })
+            .ok_or_else(|| invalid("unresolved method selection"))?;
+        let syntax = self
+            .sem
+            .source(function)
+            .ok_or_else(|| invalid("method source unavailable"))?
+            .value;
+        if syntax.generic_param_list().is_some_and(|list| {
+            list.generic_params()
+                .any(|param| !matches!(param, ast::GenericParam::LifetimeParam(_)))
+        }) {
+            return Err(invalid(
+                "method type or const parameters are outside typed A6",
+            ));
+        }
+        let method = function
+            .as_assoc_item(self.db)
+            .ok_or_else(|| invalid("method is not an associated item"))?;
+        let trait_ = match method.container(self.db) {
+            AssocItemContainer::Trait(trait_) => trait_,
+            AssocItemContainer::Impl(impl_) => {
+                let Some(trait_) = impl_.trait_(self.db) else {
+                    self.check_inherent_impl(impl_)?;
+                    let owner = self.head(&impl_.self_ty(self.db))?;
+                    if self.identity(&self_ty)? != receiver_head {
+                        return Err(invalid(
+                            "generic inherent methods require argument substitution",
+                        ));
+                    }
+                    return Ok((function, owner, Vec::new()));
+                };
+                trait_
+            }
+        };
+        let trait_id = self.path(ModuleDef::Trait(trait_))?;
+        let trait_source = self
+            .sem
+            .source(trait_)
+            .ok_or_else(|| invalid("trait declaration unavailable"))?
+            .value;
+        if trait_source.generic_param_list().is_some_and(|list| {
+            list.generic_params()
+                .any(|param| !matches!(param, ast::GenericParam::LifetimeParam(_)))
+        }) {
+            return Err(invalid(
+                "trait type or const arguments require a projected substitution",
+            ));
+        }
+        let all = Impl::all_for_trait(self.db, trait_);
+        let matching: Vec<_> = all.iter().copied().filter(same_head).collect();
+        let blankets: Vec<_> = all
+            .iter()
+            .filter(|impl_| impl_.self_ty(self.db).as_type_param(self.db).is_some())
+            .collect();
+        self.record_impls(
+            reads,
+            Dependency::Impl {
+                trait_id: trait_id.clone(),
+                self_head: receiver_head.clone(),
+            },
+            matching.iter().copied(),
+        )?;
+        self.record_impls(
+            reads,
+            Dependency::Blanket {
+                trait_id: trait_id.clone(),
+            },
+            blankets.iter().copied().copied(),
+        )?;
+        let [implementation] = matching.as_slice() else {
+            return Err(invalid("missing or ambiguous concrete impl"));
+        };
+        if !blankets.is_empty()
+            || implementation.is_negative(self.db)
+            || !implementation.check_orphan_rules(self.db)
+            || !self_ty.impls_trait(self.db, trait_, &[])
+        {
+            return Err(invalid("trait selection has an unproven obligation"));
+        }
+        let selected = self
+            .sem
+            .resolve_method_call(call)
+            .ok_or_else(|| invalid("unresolved concrete method"))?;
+        let items = implementation.items(self.db);
+        for item in trait_.items(self.db) {
+            let required = match item {
+                AssocItem::Function(function) => !function.has_body(self.db),
+                AssocItem::Const(constant) => !constant.has_body(self.db),
+                AssocItem::TypeAlias(alias) => !alias.has_type(self.db),
+            };
+            if required
+                && !items.iter().any(|found| {
+                    std::mem::discriminant(found) == std::mem::discriminant(&item)
+                        && found.name(self.db) == item.name(self.db)
+                })
+            {
+                return Err(invalid("impl is missing a required associated item"));
+            }
+        }
+        let has_override = items.into_iter().find_map(|item| match item {
+            AssocItem::Function(function) if function.name(self.db) == selected.name(self.db) => {
+                Some(function)
+            }
+            _ => None,
+        });
+        if has_override != Some(selected)
+            && (has_override.is_some()
+                || !selected.has_body(self.db)
+                || !matches!(AssocItem::Function(selected).container(self.db), AssocItemContainer::Trait(owner) if owner == trait_))
+        {
+            return Err(invalid("method selection does not prove a default body"));
+        }
+        let owner = format!("impl<{trait_id} for {receiver_head}>");
+        Ok((selected, owner, vec![self.identity(&self_ty)?]))
+    }
+
+    fn check_inherent_impl(&self, implementation: Impl) -> io::Result<()> {
+        let source = self
+            .sem
+            .source(implementation)
+            .ok_or_else(|| invalid("inherent impl source unavailable"))?;
+        if !unconstrained_generics(&source.value) {
+            return Err(invalid(
+                "inherent impl bounds require a proven substitution",
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_impls(
+        &self,
+        reads: &mut DependencySet,
+        key: Dependency,
+        impls: impl Iterator<Item = Impl>,
+    ) -> io::Result<()> {
+        let mut headers = Vec::new();
+        for implementation in impls {
+            let source = self
+                .sem
+                .source(implementation)
+                .ok_or_else(|| invalid("impl header unavailable"))?
+                .value;
+            let item_range = source
+                .assoc_item_list()
+                .map(|list| list.syntax().text_range());
+            let tokens = source
+                .syntax()
+                .descendants_with_tokens()
+                .filter_map(|node| node.into_token())
+                .filter(|token| {
+                    !token.kind().is_trivia()
+                        && item_range.is_none_or(|range| !range.contains_range(token.text_range()))
+                })
+                .map(|token| token.text().to_owned())
+                .collect::<Vec<_>>();
+            let mut members = implementation
+                .items(self.db)
+                .into_iter()
+                .filter_map(|item| item.name(self.db))
+                .map(|name| name.as_str().to_owned())
+                .collect::<Vec<_>>();
+            members.sort();
+            headers.push((
+                self.path(ModuleDef::Module(implementation.module(self.db)))?,
+                tokens,
+                members,
+            ));
+        }
+        headers.sort();
+        let digest_input = (!headers.is_empty())
+            .then(|| serde_json::to_vec(&headers))
+            .transpose()?;
+        reads.record(key, digest_input.as_deref());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Param(usize),
+    Local(LocalId),
+}
+
+fn place_expression(place: Option<&Place>, provenance: Provenance) -> io::Result<Expr> {
+    match place {
+        Some(Place::Param(index)) => Ok(Expr::Param(*index, provenance)),
+        Some(Place::Local(id)) => Ok(Expr::Local(*id, provenance)),
+        None => Err(invalid("expression uses an unsupported binding")),
+    }
+}
+
+fn unconstrained_generics(item: &impl HasGenericParams) -> bool {
+    use ra_ap_syntax::ast::HasTypeBounds;
+    item.where_clause().is_none()
+        && item.generic_param_list().is_none_or(|list| {
+            list.generic_params().all(|param| match param {
+                ast::GenericParam::TypeParam(param) => param.type_bound_list().is_none(),
+                ast::GenericParam::LifetimeParam(param) => param.type_bound_list().is_none(),
+                ast::GenericParam::ConstParam(_) => false,
+            })
+        })
+}
+
+fn read_cfg(
+    reads: &mut DependencySet,
+    source: &OwnedCrate,
+    cfg: &ra_ap_cfg::CfgOptions,
+    expression: &ra_ap_cfg::CfgExpr,
+) {
+    use ra_ap_cfg::{CfgAtom, CfgExpr};
+    match expression {
+        CfgExpr::Atom(atom) => {
+            let (name, value) = match atom {
+                CfgAtom::Flag(key) => (key.as_str().to_owned(), None),
+                CfgAtom::KeyValue { key, value } => {
+                    (key.as_str().to_owned(), Some(value.as_str().to_owned()))
+                }
+            };
+            reads.record(
+                Dependency::Cfg {
+                    owner: source.key.clone(),
+                    name,
+                    value,
+                },
+                cfg.check_atom(atom).then_some(b"enabled"),
+            );
+        }
+        CfgExpr::All(items) => {
+            for item in items {
+                read_cfg(reads, source, cfg, item);
+                if item.fold(&|atom| cfg.check_atom(atom)) == Some(false) {
+                    break;
+                }
+            }
+        }
+        CfgExpr::Any(items) => {
+            for item in items {
+                read_cfg(reads, source, cfg, item);
+                if item.fold(&|atom| cfg.check_atom(atom)) == Some(true) {
+                    break;
+                }
+            }
+        }
+        CfgExpr::Not(item) => read_cfg(reads, source, cfg, item),
+        CfgExpr::Invalid => {}
+    }
+}

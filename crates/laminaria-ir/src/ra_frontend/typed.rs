@@ -1,0 +1,272 @@
+//! Demand-driven A6 projection from one immutable, caller-resolved Rust view.
+//! Only owned values can cross the publication boundary.
+
+mod lowering;
+mod reads;
+pub mod sources;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ra_ap_cfg::CfgOptions;
+use ra_ap_hir::{Semantics, Symbol};
+
+use super::{database, CrateInput};
+use crate::rust_frontend::{RustConfiguration, RustItemGraph};
+
+pub use reads::{Dependency, DependencySet, RejectedDemand};
+
+pub const TARGET: &str = "x86_64-unknown-linux-gnu";
+pub const DATA_LAYOUT: &str = "e-m:e-p270:32:32-p271:32:32-p272:64:64-f80:128-n8:16:32:64-S128";
+
+#[derive(Clone)]
+pub struct OwnedCrate {
+    key: String,
+    name: String,
+    root: String,
+    files: BTreeMap<String, String>,
+    dependencies: BTreeMap<String, String>,
+    configuration: RustConfiguration,
+    sysroot: bool,
+    source_digest: Option<&'static str>,
+}
+
+impl OwnedCrate {
+    pub fn from_input(input: CrateInput<'_>, configuration: RustConfiguration) -> Self {
+        Self {
+            key: input.key.into(),
+            name: input.name.into(),
+            root: input.root.into(),
+            files: input
+                .files
+                .into_iter()
+                .map(|(path, text)| (path.into(), text.into()))
+                .collect(),
+            dependencies: input
+                .dependencies
+                .into_iter()
+                .map(|(alias, key)| (alias.into(), key.into()))
+                .collect(),
+            configuration: RustConfiguration {
+                edition: input.edition.into(),
+                ..configuration
+            },
+            sysroot: false,
+            source_digest: None,
+        }
+    }
+
+    fn input(&self) -> CrateInput<'_> {
+        CrateInput {
+            key: &self.key,
+            name: &self.name,
+            edition: &self.configuration.edition,
+            root: &self.root,
+            files: self
+                .files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect(),
+            dependencies: self
+                .dependencies
+                .iter()
+                .map(|(alias, key)| (alias.as_str(), key.as_str()))
+                .collect(),
+        }
+    }
+
+    fn cfg_atoms(&self) -> io::Result<BTreeSet<(String, Option<String>)>> {
+        let mut cfg = BTreeSet::new();
+        for (key, value) in RustConfiguration::target_cfg_environment(TARGET) {
+            let key = key["CARGO_CFG_".len()..].to_ascii_lowercase();
+            if value.is_empty() && matches!(key.as_str(), "unix" | "windows") {
+                cfg.insert((key, None));
+            } else {
+                cfg.extend(
+                    value
+                        .split(',')
+                        .map(|value| (key.clone(), Some(value.into()))),
+                );
+            }
+        }
+        cfg.extend(
+            self.configuration
+                .features
+                .iter()
+                .map(|feature| ("feature".into(), Some(feature.clone()))),
+        );
+        for cfg_arg in &self.configuration.custom_cfg {
+            let atom = match cfg_arg.split_once('=') {
+                Some((key, value)) => (
+                    key.trim().to_owned(),
+                    Some(
+                        serde_json::from_str(value.trim())
+                            .map_err(|_| invalid("invalid cfg value"))?,
+                    ),
+                ),
+                None => (cfg_arg.trim().to_owned(), None),
+            };
+            cfg.insert(atom);
+        }
+        if self.configuration.test {
+            cfg.insert(("test".into(), None));
+        }
+        Ok(cfg)
+    }
+
+    fn settings(&self) -> io::Result<database::CrateSettings> {
+        if self.configuration.target_os != "linux" {
+            return Err(invalid("typed frontend only supports the Linux GNU view"));
+        }
+        let mut cfg = CfgOptions::default();
+        for (key, value) in self.cfg_atoms()? {
+            match value {
+                Some(value) => cfg.insert_key_value(Symbol::intern(&key), Symbol::intern(&value)),
+                None => cfg.insert_atom(Symbol::intern(&key)),
+            }
+        }
+        let mut env = ra_ap_base_db::Env::default();
+        for (key, value) in &self.configuration.environment {
+            env.set(key, value.clone());
+        }
+        Ok(database::CrateSettings {
+            cfg,
+            env,
+            sysroot: self.sysroot,
+            generated: self.files.keys().any(|path| path.starts_with("$out/")),
+        })
+    }
+}
+
+/// The snapshot is the authority for source, cfg and generated effects. An
+/// analysis result retains the snapshot identity only until publication.
+#[derive(Clone)]
+pub struct Snapshot(Arc<Revision>);
+
+struct Revision {
+    crates: Box<[OwnedCrate]>,
+    published: Mutex<BTreeMap<String, Arc<RustItemGraph>>>,
+}
+
+pub struct Pending {
+    input: Snapshot,
+    entry: String,
+    graph: Arc<RustItemGraph>,
+    pub metrics: Metrics,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub name_tables: Duration,
+    pub bodies: usize,
+}
+
+impl Snapshot {
+    pub fn new(crates: Vec<OwnedCrate>) -> Self {
+        Self(Arc::new(Revision {
+            crates: crates.into(),
+            published: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    /// Only demanded definitions and their transitive callees request body
+    /// inference. DefMap creation and signature queries may read other items.
+    pub fn analyze(&self, entry_crate: &str, budget_bytes: u64) -> io::Result<Pending> {
+        if let Some(graph) = self
+            .0
+            .published
+            .lock()
+            .map_err(invalid)?
+            .get(entry_crate)
+            .cloned()
+        {
+            return Ok(Pending {
+                input: self.clone(),
+                entry: entry_crate.into(),
+                graph,
+                metrics: Metrics {
+                    name_tables: Duration::ZERO,
+                    bodies: 0,
+                },
+            });
+        }
+        require_memory_limit(budget_bytes)?;
+        let inputs: Vec<_> = self.0.crates.iter().map(OwnedCrate::input).collect();
+        let configs = self
+            .0
+            .crates
+            .iter()
+            .map(|source| Ok((source.key.as_str(), source.settings()?)))
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let started = Instant::now();
+        let closure =
+            database::build_configured(&inputs, &BTreeMap::new(), &configs, Some(DATA_LAYOUT))
+                .map_err(invalid)?;
+        let db = &closure.db;
+        for &krate in closure.keys.keys() {
+            // Construct the shared crate-level name table without module diagnostics
+            // (those walk bodies and trigger inference).
+            let _ = ra_ap_hir_def::nameres::crate_def_map(db, krate);
+        }
+        let name_tables = started.elapsed();
+        let source_by_key = self
+            .0
+            .crates
+            .iter()
+            .map(|item| (item.key.as_str(), item))
+            .collect();
+        let sem = Semantics::new(db);
+        let (graph, bodies) = lowering::lower(&sem, &closure, &source_by_key, entry_crate)?;
+        Ok(Pending {
+            input: self.clone(),
+            entry: entry_crate.into(),
+            graph: Arc::new(graph),
+            metrics: Metrics {
+                name_tables,
+                bodies,
+            },
+        })
+    }
+
+    /// Called with the current snapshot under the owner's publication claim.
+    /// Untracked RA queries make any intervening snapshot edit a retry.
+    pub fn publish(&self, pending: Pending) -> io::Result<Arc<RustItemGraph>> {
+        if !Arc::ptr_eq(&self.0, &pending.input.0) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "typed analysis snapshot changed",
+            ));
+        }
+        Ok(self
+            .0
+            .published
+            .lock()
+            .map_err(invalid)?
+            .entry(pending.entry)
+            .or_insert(pending.graph)
+            .clone())
+    }
+}
+
+fn require_memory_limit(budget_bytes: u64) -> io::Result<()> {
+    let limits = std::fs::read_to_string("/proc/self/limits")?;
+    let hard_limit = limits.lines().find_map(|line| {
+        line.strip_prefix("Max address space")?
+            .split_whitespace()
+            .nth(1)?
+            .parse::<u64>()
+            .ok()
+    });
+    if hard_limit.is_some_and(|limit| limit <= budget_bytes) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "typed analysis requires a hard RLIMIT_AS of at most {budget_bytes} bytes"
+    )))
+}
+
+fn invalid(message: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}
