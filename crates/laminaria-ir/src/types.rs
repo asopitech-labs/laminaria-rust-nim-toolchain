@@ -1506,7 +1506,7 @@ impl IoOp {
         ) && ty
             .referent()
             .element()
-            .map_or(true, |element| *element == ValueType::U8)
+            .is_none_or(|element| *element == ValueType::U8)
     }
 
     pub(crate) fn path(ty: &ValueType) -> bool {

@@ -354,7 +354,7 @@ pub(super) fn coerce_slice(
         } if !mutable || *writable => target.element(),
         _ => None,
     };
-    if compatible.is_some_and(|inner| element.map_or(true, |expected| expected == inner)) {
+    if compatible.is_some_and(|inner| element.is_none_or(|expected| expected == inner)) {
         return op(
             CollectionOp::View {
                 mutable,

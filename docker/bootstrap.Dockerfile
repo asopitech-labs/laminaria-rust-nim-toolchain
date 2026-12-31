@@ -59,10 +59,16 @@ RUN curl https://nim-lang.org/choosenim/init.sh -sSf | sh -s -- -y \
 
 RUN cargo install wasm-tools --version 1.255.0
 
+RUN rustup component add rustfmt clippy
+
 WORKDIR /workspace
 COPY --chown=laminaria:laminaria . .
 
-RUN cargo build --workspace
+# Keep the locked host dependencies in the image's Cargo registry. The
+# unpacked source can be recreated from the cached archives inside an offline
+# container, including when running local-ci.sh against a fresh checkout.
+RUN cargo fetch --locked \
+    && cargo build --locked --offline --workspace
 
 # Actually build #11's first two committed "Core workloads" fixtures here,
 # not just run doctor — this is the real evidence for #18's acceptance

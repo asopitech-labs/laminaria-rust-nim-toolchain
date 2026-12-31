@@ -16,7 +16,7 @@
   6. `InvCasEvictionSafety`: Pull-driven CAS eviction never removes any live artifact materialized by A10, referenced by A11, or required by the active closure for A12 (#62/#67).
   7. Deadlock freedom (checked by TLC with deadlock detection enabled).
 - **Tool choice and reason**: TLA+ (TLC) because the core risks are concurrent phase ordering (A0/A1/N1/F1), incremental edit interleavings, A11 idempotence, and CAS eviction racing with A10/A12.
-- **Model files**: `formal/tla/compiler/LlvmHandoffBoundary.tla`
+- **Model files**: `formal/tla/compiler/LlvmHandoffBoundary.tla` and `formal/tla/compiler/CompilerClosure.tla` (closure and ownership shared with [FM-compiler-salsa-frontend](FM-compiler-salsa-frontend.md)).
 - **Scenario/config files**: `formal/scenarios/LlvmHandoffBoundary.cfg`
 - **Verification command**:
   ```bash

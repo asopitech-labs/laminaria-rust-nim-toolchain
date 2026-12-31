@@ -1147,9 +1147,7 @@ pub fn validate_physical_work_contract(
     }
     if by_id
         .get(&WorkUnitId::Logical(LogicalActivity::A12FinalLink))
-        .map_or(true, |unit| {
-            unit.ready.scope != ReadyScope::DemandedArtifactClosure
-        })
+        .is_none_or(|unit| unit.ready.scope != ReadyScope::DemandedArtifactClosure)
     {
         violations.push(PhysicalWorkViolation::FinalLinkIsNotGlobalBarrier);
     }

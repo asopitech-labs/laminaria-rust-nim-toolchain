@@ -121,7 +121,7 @@ impl RustDependencyNames {
             .extend(interface.layouts.types().filter_map(|ty| {
                 let id = ty.named().unwrap();
                 (interface.exports.values().any(|target| target == id)
-                    || id.split_once("::").map_or(true, |(owner, _)| owner == unit))
+                    || id.split_once("::").is_none_or(|(owner, _)| owner == unit))
                 .then(|| id.to_owned())
             }));
         self.types.extend(
@@ -519,7 +519,7 @@ fn lower_file<'g>(
             .filter_map(|ty| {
                 let id = ty.named().unwrap().to_owned();
                 ((!imports.layouts.private.contains(&id)
-                    && dependency_names.map_or(true, |scope| scope.types.contains(&id)))
+                    && dependency_names.is_none_or(|scope| scope.types.contains(&id)))
                     || imports.exports.values().any(|target| target == &id))
                 .then_some((id, ty))
             })
@@ -548,7 +548,7 @@ fn lower_file<'g>(
             unit,
             generic_structs.keys(),
             imports.generic_structs.iter().filter_map(|(id, scheme)| {
-                (scheme.public && dependency_names.map_or(true, |scope| scope.types.contains(id)))
+                (scheme.public && dependency_names.is_none_or(|scope| scope.types.contains(id)))
                     .then_some(id)
             }),
         ),
@@ -1394,7 +1394,7 @@ impl Names<'_> {
 
     fn published(&self, name: &str, visibility: &syn::Visibility) -> bool {
         is_public(visibility)
-            && self.scopes.as_ref().map_or(true, |scopes| {
+            && self.scopes.as_ref().is_none_or(|scopes| {
                 scopes.public(&self.module) || self.exposed.contains(&owned_name(&self.unit, name))
             })
     }
@@ -1749,7 +1749,7 @@ impl Names<'_> {
             || self
                 .method_access
                 .get(symbol)
-                .map_or(true, |access| access.allows(&self.module))
+                .is_none_or(|access| access.allows(&self.module))
     }
 
     fn local_const_function(&self, name: &str) -> Option<String> {

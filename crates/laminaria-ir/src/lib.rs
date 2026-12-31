@@ -63,6 +63,7 @@ pub mod nim_export_discover;
 pub mod nim_frontend;
 pub mod nimble_lock_discover;
 pub mod nimble_manifest_discover;
+pub mod ra_frontend;
 pub mod rust_cluster_semantics;
 pub mod rust_dependency_discover;
 pub mod rust_fixture_main_semantics;

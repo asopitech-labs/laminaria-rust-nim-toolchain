@@ -112,7 +112,7 @@ impl Lock {
         let mut found = self.package.iter().filter(|package| {
             package.name == name
                 && package.source.is_none()
-                && version.map_or(true, |version| package.version == version)
+                && version.is_none_or(|version| package.version == version)
         });
         let unique = found.next().filter(|_| found.next().is_none());
         unique.ok_or_else(|| {
@@ -156,8 +156,8 @@ impl Lock {
             }
             let mut candidates = self.package.iter().filter(|p| {
                 p.name == name
-                    && version.map_or(true, |v| v == p.version)
-                    && source.map_or(true, |s| Some(s) == p.source.as_deref())
+                    && version.is_none_or(|v| v == p.version)
+                    && source.is_none_or(|s| Some(s) == p.source.as_deref())
             });
             let package = candidates
                 .next()

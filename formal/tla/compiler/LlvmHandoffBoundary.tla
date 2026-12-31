@@ -1,5 +1,5 @@
 ---- MODULE LlvmHandoffBoundary ----
-EXTENDS Integers, FiniteSets
+EXTENDS Integers, FiniteSets, CompilerClosure
 
 (*
  * Formal TLA+ model of LAMINARIA's #71/#74/#83 LLVM Handoff Boundary.
@@ -16,21 +16,6 @@ EXTENDS Integers, FiniteSets
  *  - Incremental edits: BodyOnly (non-inlined body) vs Interface (public sig / #[inline] / generic)
  *  - Pull-driven CAS eviction of non-live (superseded) artifacts
  *)
-
-Crates == {"core", "sql", "cli"}
-
-Deps(c) ==
-    CASE c = "core" -> {}
-      [] c = "sql"  -> {"core"}
-      [] c = "cli"  -> {"core", "sql"}
-
-Keys == {"k_core_body", "k_shared", "k_sql", "k_cli"}
-
-Owner(k) ==
-    CASE k = "k_core_body" -> "core"
-      [] k = "k_shared"    -> "core"
-      [] k = "k_sql"       -> "sql"
-      [] k = "k_cli"       -> "cli"
 
 ExtChains == {"nim", "foreign"}
 

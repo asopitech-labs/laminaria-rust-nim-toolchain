@@ -425,6 +425,8 @@ impl PrimeSemanticsIr {
 }
 
 #[cfg(test)]
+// The same source is compiled by the owned frontend as a reference workload.
+#[allow(clippy::manual_is_multiple_of)]
 #[path = "../../../fixtures/rust-heavy-workspace/crates/fixture-core/src/lib.rs"]
 mod reference;
 

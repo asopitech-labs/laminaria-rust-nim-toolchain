@@ -1,6 +1,7 @@
 target/
 .git/
 .reference/
+.spec-workflow/
 debug/
 **/*.rs.bk
 *.pdb

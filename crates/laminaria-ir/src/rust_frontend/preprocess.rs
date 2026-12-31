@@ -629,7 +629,7 @@ impl<'a> Preprocessor<'a> {
             let active = match &mut stmt {
                 SynStmt::Local(local) => self.configured(&mut local.attrs),
                 SynStmt::Expr(expr, _) => {
-                    expr_attrs(expr).map_or(true, |attrs| self.configured(attrs))
+                    expr_attrs(expr).is_none_or(|attrs| self.configured(attrs))
                 }
                 SynStmt::Macro(mac) => self.configured(&mut mac.attrs),
                 SynStmt::Item(_) => true,
