@@ -6,6 +6,54 @@ use syn::{Fields, Ident, LitStr};
 
 type Result<T> = std::result::Result<T, Vec<LoweringError>>;
 
+pub(super) fn resolve_native_paths(
+    unit: &str,
+    source: &mut SourceTree,
+    resolution: &modules::ResolvedCrates,
+) -> Result<()> {
+    use quote::ToTokens;
+    for module in &mut source.files {
+        for item in &mut module.file.items {
+            let attrs = match item {
+                Item::Struct(item) => &mut item.attrs,
+                Item::Enum(item) => &mut item.attrs,
+                Item::Union(item) => &mut item.attrs,
+                _ => continue,
+            };
+            for attr in attrs
+                .iter_mut()
+                .filter(|attr| attr.path().is_ident("derive"))
+            {
+                let mut paths = attr
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                    )
+                    .map_err(syn_error)?;
+                let mut changed = false;
+                for path in &mut paths {
+                    let spelling = path_name(path)?;
+                    let Some(name) =
+                        resolution.native_derive(unit, &module.name, &spelling, path.span())?
+                    else {
+                        continue;
+                    };
+                    if spelling != name {
+                        let ident = Ident::new(&name, path.span());
+                        *path = syn::parse_quote!(#ident);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let syn::Meta::List(list) = &mut attr.meta {
+                        list.tokens = paths.into_token_stream();
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Derives {
     traits: BTreeSet<BuiltinTrait>,

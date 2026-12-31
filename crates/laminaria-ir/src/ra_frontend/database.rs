@@ -2,14 +2,15 @@ use std::{collections::BTreeMap, fmt};
 
 use ra_ap_base_db::{
     self as base, AbsPathBuf, Crate, CrateGraphBuilder, CrateName, CrateOrigin, CrateWorkspaceData,
-    CratesMap, DependencyBuilder, EditionedFileId, FileChange, FileId, FileSet,
-    FileSourceRootInput, FileText, Nonce, SourceDatabase, SourceRoot, SourceRootId,
-    SourceRootInput, TargetKind, VfsPath,
+    CratesMap, DependencyBuilder, EditionedFileId, FileId, FileSet, FileSourceRootInput, FileText,
+    Nonce, SourceDatabase, SourceRoot, SourceRootId, SourceRootInput, TargetKind, VfsPath,
 };
+use ra_ap_hir_expand::{change::ChangeWithProcMacros, proc_macro::ProcMacrosBuilder};
 use ra_ap_syntax::{Edition, TextSize};
 use salsa::Durability;
 use triomphe::Arc;
 
+use super::derives::RustDeriveCrate;
 use super::CrateInput;
 
 // SourceDatabase storage follows ra_ap_hir-ide's standalone TestDB. Its
@@ -115,14 +116,44 @@ pub(super) struct Closure<'a> {
     pub(super) files: Vec<InputFile<'a>>,
 }
 
-pub(super) fn build<'a>(inputs: &[CrateInput<'a>]) -> Result<Closure<'a>, String> {
+const DERIVE_PRELUDE_KEY: &str = "$laminaria-derive-prelude";
+
+pub(super) fn build<'a>(
+    inputs: &[CrateInput<'a>],
+    derives: &BTreeMap<&str, RustDeriveCrate>,
+) -> Result<Closure<'a>, String> {
+    // A6 has no sysroot yet. Supply the builtin attribute that RA's derive
+    // collector normally finds in the edition prelude.
+    let prelude = (!derives.is_empty()).then(|| CrateInput {
+        key: DERIVE_PRELUDE_KEY,
+        name: "core",
+        edition: "2021",
+        root: "lib.rs",
+        files: [(
+            "lib.rs",
+            "
+            #[rustc_builtin_macro]
+            pub macro derive($item:item) {}
+            pub mod prelude {
+                pub mod rust_2015 { pub use crate::derive; }
+                pub mod rust_2018 { pub use crate::derive; }
+                pub mod rust_2021 { pub use crate::derive; }
+                pub mod rust_2024 { pub use crate::derive; }
+            }
+        ",
+        )]
+        .into(),
+        dependencies: BTreeMap::new(),
+    });
     let mut db = Database::new();
     let mut graph = CrateGraphBuilder::default();
     let mut builder_ids = BTreeMap::new();
-    let mut change = FileChange::default();
+    let mut change = ChangeWithProcMacros::default();
+    let mut proc_macros = ProcMacrosBuilder::default();
+    let mut root_keys = BTreeMap::new();
     let mut roots = Vec::new();
     let mut files = Vec::new();
-    // Required by the upstream API. The experiment does not load proc macros.
+    // Required by the upstream API. The in-process expanders do not read it.
     let cwd =
         std::env::current_dir().map_err(|err| format!("cannot read current directory: {err}"))?;
     let cwd: AbsPathBuf = cwd
@@ -135,7 +166,7 @@ pub(super) fn build<'a>(inputs: &[CrateInput<'a>]) -> Result<Closure<'a>, String
         toolchain: None,
     });
 
-    for (index, input) in inputs.iter().enumerate() {
+    for (index, input) in inputs.iter().chain(&prelude).enumerate() {
         if input.key.is_empty() || builder_ids.contains_key(input.key) {
             return Err(format!("empty or duplicate crate key `{}`", input.key));
         }
@@ -179,6 +210,8 @@ pub(super) fn build<'a>(inputs: &[CrateInput<'a>]) -> Result<Closure<'a>, String
                 input.key, input.root
             )
         })?;
+        root_keys.insert(root, input.key);
+        let derive = derives.get(input.key);
         roots.push(SourceRoot::new_local(file_set));
         let id = graph.add_crate_root(
             root,
@@ -194,11 +227,14 @@ pub(super) fn build<'a>(inputs: &[CrateInput<'a>]) -> Result<Closure<'a>, String
             },
             Vec::new(),
             TargetKind::Lib {
-                is_proc_macro: false,
+                is_proc_macro: derive.is_some(),
             },
             cwd.clone(),
             workspace.clone(),
         );
+        if let Some(derive) = derive {
+            proc_macros.insert(id, Ok(derive.expansions()));
+        }
         builder_ids.insert(input.key, id);
     }
 
@@ -216,16 +252,29 @@ pub(super) fn build<'a>(inputs: &[CrateInput<'a>]) -> Result<Closure<'a>, String
                 )
                 .map_err(|error| error.to_string())?;
         }
+        if prelude.is_some()
+            && !derives.contains_key(input.key)
+            && !input.dependencies.contains_key("core")
+        {
+            graph
+                .add_dep(
+                    builder_ids[input.key],
+                    DependencyBuilder::new(
+                        CrateName::normalize_dashes("core"),
+                        builder_ids[DERIVE_PRELUDE_KEY],
+                    ),
+                )
+                .map_err(|error| error.to_string())?;
+        }
     }
 
     change.set_roots(roots);
     change.set_crate_graph(graph);
-    let crates = change
-        .apply(&mut db)
-        .expect("file change contains the crate graph");
-    let keys = builder_ids
-        .into_iter()
-        .map(|(key, id)| (crates[&id], key))
+    change.set_proc_macros(proc_macros);
+    change.apply(&mut db);
+    let keys = base::all_crates(&db)
+        .iter()
+        .map(|&id| (id, root_keys[&id.data(&db).root_file_id]))
         .collect();
     Ok(Closure { db, keys, files })
 }

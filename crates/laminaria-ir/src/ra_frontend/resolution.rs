@@ -6,11 +6,14 @@ use ra_ap_hir_def::{
     nameres::{crate_def_map, diagnostics::DefDiagnosticKind, ModuleSource},
     per_ns::PerNs,
     resolver::HasResolver,
-    src::HasChildSource,
-    visibility::{visibility_from_ast, Visibility},
+    src::{use_tree_to_ast, HasChildSource},
+    visibility::{visibility_from_ast, Visibility, VisibilityExplicitness},
     Intern, ItemLoc, Lookup, ModuleDefId, ModuleId, UseId,
 };
-use ra_ap_syntax::ast::{self, AstNode, HasModuleItem, HasVisibility};
+use ra_ap_syntax::{
+    ast::{self, AstNode, HasModuleItem, HasVisibility},
+    TextRange,
+};
 
 use super::*;
 
@@ -96,10 +99,19 @@ pub(crate) struct Resolution {
     roots: Vec<ModuleId>,
     imports: BTreeMap<ImportId, Import>,
     globs: BTreeMap<ModuleId, Vec<ModuleDefId>>,
+    derive_crates: HashSet<Crate>,
 }
 
 impl Resolution {
-    pub(super) fn new(db: database::Database, keys: BTreeMap<Crate, &str>) -> Self {
+    pub(super) fn new(
+        db: database::Database,
+        keys: BTreeMap<Crate, &str>,
+        derives: &BTreeMap<&str, derives::RustDeriveCrate>,
+    ) -> Self {
+        let derive_crates = keys
+            .iter()
+            .filter_map(|(&id, key)| derives.contains_key(key).then_some(id))
+            .collect();
         let mut resolution = Self {
             db,
             keys: keys
@@ -110,6 +122,7 @@ impl Resolution {
             roots: Vec::new(),
             imports: BTreeMap::new(),
             globs: BTreeMap::new(),
+            derive_crates,
         };
         for &krate in resolution.keys.keys() {
             let db = &resolution.db;
@@ -210,6 +223,22 @@ impl Resolution {
         })
     }
 
+    pub(crate) fn native_derive(
+        &self,
+        unit: &str,
+        module: &str,
+        spelling: &str,
+    ) -> Result<Option<DefinitionPath>, LookupError> {
+        let Some(path) = self.lookup(unit, module, spelling, Namespace::Macro)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .derive_crates
+            .iter()
+            .any(|id| path.crate_key.as_ref() == self.keys.get(id))
+            .then_some(path))
+    }
+
     pub(crate) fn exports(&self) -> (BTreeMap<DefinitionPath, Vec<Export>>, Vec<AmbiguousExport>) {
         let db = &self.db;
         let mut exports = BTreeMap::new();
@@ -257,39 +286,92 @@ impl Resolution {
         (exports, ambiguous)
     }
 
+    pub(super) fn diagnosed_imports(
+        &self,
+    ) -> impl Iterator<Item = (ImportId, FrontendDiagnostic)> + '_ {
+        self.imports.iter().filter_map(|(&id, import)| {
+            let error = self.import_issue(import)?;
+            let path = import.path.display_verbatim(&self.db).to_string();
+            Some((id, self.diagnostic(import.module, error, &path)))
+        })
+    }
+
+    pub(super) fn import_site(&self, id: ImportId) -> (HirFileId, TextRange) {
+        let loc = id.use_.lookup(&self.db);
+        let leaf = use_tree_to_ast(&self.db, loc.id, id.idx);
+        (loc.id.file_id, leaf.syntax().text_range())
+    }
+
     pub(crate) fn import_diagnostics(&self) -> Vec<FrontendDiagnostic> {
+        let mut diagnostics: Vec<_> = self.diagnosed_imports().map(|(_, error)| error).collect();
+        diagnostics.sort();
+        diagnostics
+    }
+
+    fn import_issue(&self, import: &Import) -> Option<LookupError> {
+        let mut failure = None;
+        let mut valid = false;
+        for namespace in Namespace::ALL {
+            if namespace != Namespace::Type && (import.type_only || import.glob) {
+                continue;
+            }
+            match self.path(import.module, &import.path, namespace, true) {
+                Ok(Some(binding))
+                    if import.glob || permits(&self.db, binding.visibility, import.visibility) =>
+                {
+                    valid = true;
+                }
+                Ok(Some(_)) => {
+                    failure.get_or_insert(LookupError::Reexport);
+                }
+                Err(LookupError::Ambiguous) => return Some(LookupError::Ambiguous),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+                Ok(None) => {}
+            }
+        }
+        failure.filter(|_| !valid)
+    }
+
+    pub(crate) fn derives_diagnostics(&self) -> Vec<FrontendDiagnostic> {
         let mut diagnostics = Vec::new();
+        if self.derive_crates.is_empty() {
+            return diagnostics;
+        }
         let db = &self.db;
-        for import in self.imports.values() {
-            let mut failure = None;
-            let mut valid = false;
-            for namespace in Namespace::ALL {
-                if namespace != Namespace::Type && (import.type_only || import.glob) {
+        for (path, module) in self.modules() {
+            for call in module.def_map(db)[module].scope.all_macro_calls() {
+                if !self.derive_crates.contains(&call.loc(db).def.krate) {
                     continue;
                 }
-                match self.path(import.module, &import.path, namespace, true) {
-                    Ok(Some(binding))
-                        if import.glob || permits(db, binding.visibility, import.visibility) =>
-                    {
-                        valid = true
-                    }
-                    Ok(Some(_)) => {
-                        failure.get_or_insert(LookupError::Reexport);
-                    }
-                    Err(LookupError::Ambiguous) => {
-                        failure = Some(LookupError::Ambiguous);
-                        break;
-                    }
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                    }
-                    Ok(None) => {}
-                }
-            }
-            if let Some(error) = failure.filter(|error| !valid || *error == LookupError::Ambiguous)
-            {
-                let path = import.path.display_verbatim(db).to_string();
-                diagnostics.push(self.diagnostic(import.module, error, &path));
+                let result = call.parse_macro_expansion(db);
+                let syntax = &result.value.0;
+                let syntax_errors = syntax.errors();
+                let errors = result
+                    .err
+                    .iter()
+                    .map(|error| error.render_to_string(db).message)
+                    .chain(syntax_errors.iter().map(ToString::to_string))
+                    .chain(
+                        syntax
+                            .syntax_node()
+                            .descendants()
+                            .filter_map(ast::MacroCall::cast)
+                            .filter_map(|item| {
+                                if item.path()?.segment()?.name_ref()?.text() == "compile_error" {
+                                    Some(item.token_tree()?.syntax().text().to_string())
+                                } else {
+                                    None
+                                }
+                            }),
+                    );
+                diagnostics.extend(errors.map(|message| FrontendDiagnostic {
+                    site: DiagnosticSite::Module(path.clone()),
+                    code: "derive-expansion",
+                    message,
+                    is_error: true,
+                }));
             }
         }
         diagnostics.sort();
@@ -556,6 +638,9 @@ impl Resolution {
 fn permits(db: &database::Database, actual: Visibility, requested: Visibility) -> bool {
     match (actual, requested) {
         (Visibility::Public, _) => true,
+        // DefMap caps this binding at the explicit module restriction.
+        // The path lookup has already checked visibility at the use site.
+        (Visibility::Module(_, VisibilityExplicitness::Explicit), Visibility::Public) => true,
         (_, Visibility::Public) => false,
         (actual, Visibility::Module(module, _)) => module.resolver(db).is_visible(db, actual),
         (Visibility::PubCrate(owner), Visibility::PubCrate(requester)) => owner == requester,

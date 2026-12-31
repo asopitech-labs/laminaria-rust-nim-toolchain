@@ -17,6 +17,9 @@ pub struct RustConfiguration {
     pub environment: BTreeMap<String, String>,
     pub custom_cfg: Vec<String>,
     pub check_cfg: Vec<String>,
+    /// Extern aliases for resolved, host-side derives. These edges participate
+    /// in name resolution but have no target objects or build scripts.
+    pub derive_dependencies: BTreeMap<String, (String, RustDeriveCrate)>,
 }
 
 impl RustConfiguration {
@@ -29,6 +32,7 @@ impl RustConfiguration {
             environment: BTreeMap::new(),
             custom_cfg: Vec::new(),
             check_cfg: Vec::new(),
+            derive_dependencies: BTreeMap::new(),
         }
     }
 

@@ -1259,11 +1259,18 @@ pub(super) struct ResolvedCrates {
 }
 
 impl ResolvedCrates {
-    pub fn new(inputs: &[ra::CrateInput<'_>]) -> Result<Self, Vec<LoweringError>> {
-        let resolution = ra::Resolution::for_sources(inputs)
+    pub fn new(
+        inputs: &[ra::CrateInput<'_>],
+        derives: &BTreeMap<&str, RustDeriveCrate>,
+    ) -> Result<Self, Vec<LoweringError>> {
+        let resolution = ra::Resolution::for_sources(inputs, derives)
             .map_err(|error| vec![unsupported_shape(error, Span::call_site())])?;
         let mut import_errors = BTreeMap::<_, Vec<_>>::new();
-        for diagnostic in resolution.import_diagnostics() {
+        for diagnostic in resolution
+            .import_diagnostics()
+            .into_iter()
+            .chain(resolution.derives_diagnostics())
+        {
             if let ra::DiagnosticSite::Module(path) = diagnostic.site {
                 if let Some(unit) = path.crate_key {
                     import_errors
@@ -1313,6 +1320,27 @@ impl ResolvedCrates {
             .lookup(unit, module, spelling, namespace)
             .map(|path| path.map(|path| canonical(&path)))
             .map_err(|error| vec![unsupported_shape(error.message(spelling), span)])
+    }
+
+    fn imports_macro(&self, unit: &str, module: &str, path: &str) -> bool {
+        matches!(
+            self.resolution
+                .lookup(unit, module, path, ra::Namespace::Macro),
+            Ok(Some(_))
+        )
+    }
+
+    pub fn native_derive(
+        &self,
+        unit: &str,
+        module: &str,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<String>, Vec<LoweringError>> {
+        self.resolution
+            .native_derive(unit, module, name)
+            .map(|target| target.and_then(|path| path.segments.into_iter().last()))
+            .map_err(|error| vec![unsupported_shape(error.message(name), span)])
     }
 
     pub fn exported(&self, unit: &str, legacy: ExternalNames) -> ExternalNames {
@@ -1920,7 +1948,9 @@ impl ModuleScopes {
                 found = true;
                 next.bind_explicit(namespace, alias, binding.target, import)?;
             }
-            if !found {
+            if !found
+                && !resolution.is_some_and(|ra| ra.imports_macro(unit, import.module, &import.path))
+            {
                 return Err(vec![lookup_error.unwrap_or_else(|| {
                     unsupported_shape(
                         format!("unknown or private import '{}'", import.path),

@@ -42,6 +42,7 @@ mod stringify;
 mod traits;
 mod values;
 
+pub use crate::ra_frontend::derives::RustDeriveCrate;
 pub use generics::{
     inspect_rust_crate, inspect_rust_crate_closure, lower_rust_crates,
     lower_rust_crates_configured, lower_rust_graph, LoweredRustGraph, RustCrateInspection,

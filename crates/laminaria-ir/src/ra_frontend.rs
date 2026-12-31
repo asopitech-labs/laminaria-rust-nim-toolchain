@@ -2,6 +2,7 @@
 //! Each analysis builds a fresh database and returns only LAMINARIA-owned values.
 
 mod database;
+pub(crate) mod derives;
 mod resolution;
 
 pub(crate) use resolution::Resolution;
@@ -109,10 +110,13 @@ impl Analysis {
 /// Resolve a supplied closure in one Salsa database. This prototype takes
 /// source text and edition as inputs and uses empty cfg/env and no sysroot.
 pub fn analyze(crates: &[CrateInput<'_>]) -> Result<Analysis, String> {
-    let database::Closure { db, keys, files } = database::build(crates)?;
-    let resolution = Resolution::new(db, keys);
+    let database::Closure { db, keys, files } = database::build(crates, &BTreeMap::new())?;
+    let resolution = Resolution::new(db, keys, &BTreeMap::new());
     let db = resolution.database();
-    let mut diagnostics = resolution.import_diagnostics();
+    let (reported, mut diagnostics): (std::collections::HashSet<_>, Vec<_>) = resolution
+        .diagnosed_imports()
+        .map(|(id, error)| (resolution.import_site(id), error))
+        .unzip();
     for file in &files {
         for error in file.id.parse(db).errors() {
             diagnostics.push(FrontendDiagnostic {
@@ -132,7 +136,14 @@ pub fn analyze(crates: &[CrateInput<'_>]) -> Result<Analysis, String> {
     for (path, id) in resolution.modules() {
         let mut found = Vec::new();
         Module::from(id).diagnostics(db, &mut found, false);
-        diagnostics.extend(found.into_iter().map(|item| diagnostic(path, item)));
+        diagnostics.extend(found.into_iter().filter_map(|item| {
+            if let AnyDiagnostic::UnresolvedImport(import) = &item {
+                if reported.contains(&(import.decl.file_id, import.decl.value.text_range())) {
+                    return None;
+                }
+            }
+            Some(diagnostic(path, item))
+        }));
     }
     diagnostics.extend(resolution.ambiguity_diagnostics(&files));
     diagnostics.sort();
@@ -145,9 +156,12 @@ pub fn analyze(crates: &[CrateInput<'_>]) -> Result<Analysis, String> {
 }
 
 impl Resolution {
-    pub(crate) fn for_sources(crates: &[CrateInput<'_>]) -> Result<Self, String> {
-        let database::Closure { db, keys, .. } = database::build(crates)?;
-        Ok(Self::new(db, keys))
+    pub(crate) fn for_sources(
+        crates: &[CrateInput<'_>],
+        derives: &BTreeMap<&str, derives::RustDeriveCrate>,
+    ) -> Result<Self, String> {
+        let database::Closure { db, keys, .. } = database::build(crates, derives)?;
+        Ok(Self::new(db, keys, derives))
     }
 }
 

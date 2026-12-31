@@ -18,10 +18,14 @@ object = { version = "=0.32.2", default-features = false, features = ["write"] }
 ra_ap_base_db = "=0.0.374"
 ra_ap_hir = "=0.0.374"
 ra_ap_hir_def = "=0.0.374"
+ra_ap_hir_expand = "=0.0.374"
 ra_ap_hir-ide = "=0.0.374"
 ra_ap_hir_ty = "=0.0.374"
 ra_ap_span = "=0.0.374"
 ra_ap_syntax = "=0.0.374"
+ra_ap_syntax-bridge = "=0.0.374"
+laminaria-serde-derive = { path = "vendor/serde_derive" }
+laminaria-thiserror-derive = { path = "vendor/thiserror_impl" }
 salsa = { version = "=0.28.7", default-features = false, features = ["macros"] }
 triomphe = { version = "=0.1.17", default-features = false, features = ["std"] }
 

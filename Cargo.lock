@@ -721,6 +721,8 @@ dependencies = [
 name = "laminaria-ir"
 version = "0.1.0"
 dependencies = [
+ "laminaria-serde-derive",
+ "laminaria-thiserror-derive",
  "object 0.32.2",
  "proc-macro2",
  "quote",
@@ -728,9 +730,11 @@ dependencies = [
  "ra_ap_hir",
  "ra_ap_hir-ide",
  "ra_ap_hir_def",
+ "ra_ap_hir_expand",
  "ra_ap_hir_ty",
  "ra_ap_span",
  "ra_ap_syntax",
+ "ra_ap_syntax-bridge",
  "salsa",
  "serde",
  "serde_json",
@@ -766,6 +770,24 @@ dependencies = [
  "sha2",
  "syn 2.0.119",
  "toml",
+]
+
+[[package]]
+name = "laminaria-serde-derive"
+version = "1.0.228"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "laminaria-thiserror-derive"
+version = "1.0.69"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

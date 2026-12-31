@@ -200,6 +200,19 @@ pub struct RustWorkspaceCrate {
     pub package_version: String,
 }
 
+impl RustWorkspaceCrate {
+    /// Native expansion is tied to the resolved registry package identity.
+    pub fn derive_provider(&self) -> Option<laminaria_ir::rust_frontend::RustDeriveCrate> {
+        if self.proc_macro_boundary != RustProcMacroBoundary::Native || !self.name.contains('@') {
+            return None;
+        }
+        laminaria_ir::rust_frontend::RustDeriveCrate::for_registry_package(
+            &self.package_name,
+            &self.package_version,
+        )
+    }
+}
+
 struct Loader {
     root: PathBuf,
     workspace: Workspace,

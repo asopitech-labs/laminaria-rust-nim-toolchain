@@ -5811,6 +5811,64 @@ fn llvm_ir_backend_step_25c_build_script_and_macro_diagnostics() {
 }
 
 #[test]
+fn llvm_ir_backend_registered_derive_aliases_reach_owned_lowering() {
+    if run_with_native_tools_only("llvm_ir_backend_registered_derive_aliases_reach_owned_lowering")
+    {
+        return;
+    }
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    let source = r#"
+        use wire_macros::Deserialize as Decode;
+
+        #[derive(wire_macros::Serialize, Decode)]
+        struct Packet { number: i32 }
+
+        fn main() -> i32 {
+            let bytes = Packet { number: 42 }.serialize().unwrap();
+            Packet::deserialize(bytes.as_slice()).unwrap().number
+        }
+    "#;
+    write_rust_workspace_fixture(&fixture, &[("app", &[], source)]);
+    write_workspace_file(
+        &fixture.root,
+        "app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+         [dependencies]\nwire_macros = { package = 'serde_derive', version = '=1.0.228' }\n",
+    );
+    write_workspace_file(
+        &fixture.root,
+        "Cargo.lock",
+        "version = 4\n\
+         [[package]]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['serde_derive']\n\
+         [[package]]\nname = 'serde_derive'\nversion = '1.0.228'\n\
+         source = 'registry+https://github.com/rust-lang/crates.io-index'\n",
+    );
+    write_workspace_file(
+        &registry,
+        "serde_derive-1.0.228/Cargo.toml",
+        "[package]\nname = 'serde_derive'\nversion = '1.0.228'\n[lib]\nproc-macro = true\n",
+    );
+    write_workspace_file(
+        &registry,
+        "serde_derive-1.0.228/src/lib.rs",
+        "The target compiler must never read this as Rust source.",
+    );
+    let result = fixture
+        .handoff()
+        .build_rust_workspace_with_source_roots(
+            &fixture.root.join("Cargo.toml"),
+            "app",
+            &RustWorkspaceFeatures::default(),
+            &[registry],
+        )
+        .unwrap();
+    assert_eq!(result.rebuilt, [("app".into(), DirtyReason::NewUnit)]);
+    assert_eq!(result.build_script_executions, 0);
+    assert_eq!(exit_code(&result.executable), 42);
+}
+
+#[test]
 fn llvm_ir_backend_step_25d_native_derives_and_body_only_relink() {
     use laminaria_run::llvm_handoff::{inspect_rust_workspace, RustProcMacroBoundary};
 
@@ -7836,11 +7894,11 @@ fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
 }
 
 #[test]
-fn llvm_ir_backend_ir_version_27_invalidates_v26_cache() {
+fn llvm_ir_backend_ir_version_28_invalidates_v27_cache() {
     use laminaria_run::llvm_handoff::NativeBackend;
     use sha2::{Digest, Sha256};
 
-    if run_with_native_tools_only("llvm_ir_backend_ir_version_27_invalidates_v26_cache") {
+    if run_with_native_tools_only("llvm_ir_backend_ir_version_28_invalidates_v27_cache") {
         return;
     }
     let fixture = Fixture::new();
@@ -7875,11 +7933,11 @@ fn llvm_ir_backend_ir_version_27_invalidates_v26_cache() {
         }
         format!("{:x}", digest.finalize())
     };
-    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"27"));
+    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"28"));
     let path = fixture.cas().join("handoff-state.v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    envelope["payload"]["backend"] = fingerprint(b"26").into();
+    envelope["payload"]["backend"] = fingerprint(b"27").into();
     // Keep the ledger checksummed and leave the previous objects on disk.
     let checksum: [u8; 32] =
         Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();

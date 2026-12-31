@@ -115,7 +115,7 @@ fn missing_field_blocks_analysis_even_when_inference_is_not_erroneous() {
         item.code == "unresolved-field" && item.message.contains("`missing`") && item.is_error
     }));
 
-    let database::Closure { db, keys, .. } = database::build(&inputs).unwrap();
+    let database::Closure { db, keys, .. } = database::build(&inputs, &BTreeMap::new()).unwrap();
     let (&app, _) = keys.iter().find(|(_, key)| **key == "app@1").unwrap();
     let root = Module::from(crate_def_map(&db, app).crate_root(&db));
     let def = root
@@ -157,6 +157,174 @@ fn private_external_intermediate_module_cannot_be_reexported() {
             .any(|row| row.name == "Legitimate"
                 && row.target == path("wire@2", &["hidden", "Secret"]))
     );
+}
+
+#[test]
+fn private_import_replaces_only_its_unresolved_leaf() {
+    let mut inputs = closure("use upstream::inner::{Secret, Missing};", DEP_MODULE);
+    inputs[1].files = [("src/lib.rs", "pub mod inner { pub(self) struct Secret; }")].into();
+    let analysis = analyze(&inputs).unwrap();
+    let errors = analysis
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.is_error)
+        .map(|diagnostic| diagnostic.code)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        errors,
+        ["private-import", "unresolved-import"],
+        "{:?}",
+        analysis.diagnostics
+    );
+}
+
+#[test]
+fn accessible_module_restrictions_cap_public_reexports() {
+    let inputs = closure(
+        "mod domain {
+             mod outer {
+                 mod inner {
+                     pub(super) struct Parent;
+                     pub(in crate::domain) struct Domain;
+                 }
+                 pub use inner::{Parent as ParentAlias, Domain as DomainAlias};
+                 pub(super) fn allowed(_: ParentAlias) {}
+             }
+             use outer::DomainAlias;
+             use outer::ParentAlias as Escaped;
+         }
+         pub use domain::outer::DomainAlias as Outside;",
+        DEP_MODULE,
+    );
+    let resolution = Resolution::for_sources(&inputs, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        resolution.lookup("app@1", "domain::outer", "ParentAlias", Namespace::Type),
+        Ok(Some(path("app@1", &["domain", "outer", "inner", "Parent"])))
+    );
+    assert_eq!(
+        resolution.lookup("app@1", "domain", "DomainAlias", Namespace::Type),
+        Ok(Some(path("app@1", &["domain", "outer", "inner", "Domain"])))
+    );
+    let diagnostics = resolution.import_diagnostics();
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert!(diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.code == "private-import"));
+    assert!(!resolution.exports().0[&path("app@1", &[])]
+        .iter()
+        .any(|row| row.name == "Outside"));
+}
+
+#[test]
+fn registered_derives_expand_through_reexports_and_aliases() {
+    let providers = BTreeMap::from([
+        ("serde_derive@1.0.228", derives::RustDeriveCrate::Serde),
+        ("thiserror-impl@1.0.69", derives::RustDeriveCrate::Thiserror),
+    ]);
+    let mut inputs: Vec<_> = providers
+        .iter()
+        .map(|(&key, kind)| kind.source(key))
+        .collect();
+    inputs.push(CrateInput {
+        key: "facade",
+        name: "facade",
+        edition: "2021",
+        root: "lib.rs",
+        files: [(
+            "lib.rs",
+            "pub use derive_impl::{Deserialize as Read, Serialize}; pub use error_impl::*;",
+        )]
+        .into(),
+        dependencies: [
+            ("derive_impl", "serde_derive@1.0.228"),
+            ("error_impl", "thiserror-impl@1.0.69"),
+        ]
+        .into(),
+    });
+    inputs.push(CrateInput {
+        key: "app",
+        name: "app",
+        edition: "2021",
+        root: "lib.rs",
+        files: [(
+            "lib.rs",
+            r#"
+            use facade::{Read as Decode, Serialize as Encode, Error as Failure};
+            #[derive(Encode, Decode)]
+            #[serde(crate = "crate::wire")]
+            struct Packet<T> { #[serde(rename = "wire_value")] value: T }
+
+            #[derive(Failure)]
+            #[error("broken packet")]
+            struct Broken { #[from] cause: Cause }
+        "#,
+        )]
+        .into(),
+        dependencies: [("facade", "facade")].into(),
+    });
+    let resolution = Resolution::for_sources(&inputs, &providers).unwrap();
+    assert!(resolution.import_diagnostics().is_empty());
+    assert!(
+        resolution.derives_diagnostics().is_empty(),
+        "{:?}",
+        resolution.derives_diagnostics()
+    );
+    let db = resolution.database();
+    let (_, app) = resolution
+        .modules()
+        .find(|(path, _)| path.crate_key.as_deref() == Some("app"))
+        .unwrap();
+    let outputs: Vec<_> = app.def_map(db)[app]
+        .scope
+        .all_macro_calls()
+        .filter(|call| call.loc(db).def.is_proc_macro())
+        .map(|call| {
+            call.parse_macro_expansion(db)
+                .value
+                .0
+                .syntax_node()
+                .text()
+                .to_string()
+        })
+        .map(|text| text.split_whitespace().collect::<String>())
+        .collect();
+    assert_eq!(outputs.len(), 3, "{outputs:?}");
+    assert!(
+        outputs.iter().any(|out| out.contains("T:_serde::Serialize")
+            && out.contains("_serde::SerializeforPacket<T>")
+            && out.contains("\"wire_value\"")),
+        "{outputs:?}"
+    );
+    assert!(outputs
+        .iter()
+        .any(|out| out.contains("_serde::Deserialize<'de>forPacket<T>")
+            && out.contains("\"wire_value\"")));
+    assert!(outputs.iter().any(|out| out.contains("ErrorforBroken")
+        && out.contains("From<Cause>forBroken")
+        && out.contains("\"brokenpacket\"")));
+
+    inputs.last_mut().unwrap().files = [(
+        "lib.rs",
+        r#"
+        #[derive(facade::Serialize)]
+        #[serde(nonexistent)]
+        struct InvalidSerde;
+        #[derive(facade::Error)]
+        #[error(transparent)]
+        struct InvalidError;
+    "#,
+    )]
+    .into();
+    let resolution = Resolution::for_sources(&inputs, &providers).unwrap();
+    assert!(resolution.import_diagnostics().is_empty());
+    let diagnostics = resolution.derives_diagnostics();
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert!(diagnostics
+        .iter()
+        .any(|error| error.message.contains("unknown serde container attribute")));
+    assert!(diagnostics
+        .iter()
+        .any(|error| error.message.contains("requires exactly one field")));
 }
 
 #[test]

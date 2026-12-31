@@ -190,16 +190,12 @@ pub fn inspect_rust_crate_closure(
         .map_err(diagnostics)?;
         prepared.push((source, errors));
     }
-    let resolution = resolve_source_trees(units.iter().zip(&prepared).map(
-        |((unit, config), (source, _))| {
-            (
-                unit.name,
-                config.edition.as_str(),
-                unit.dependencies,
-                source,
-            )
-        },
-    ))
+    let resolution = resolve_source_trees(
+        units
+            .iter()
+            .zip(&prepared)
+            .map(|((unit, config), (source, _))| (unit.name, config, unit.dependencies, source)),
+    )
     .map_err(diagnostics)?;
     let (tree, mut errors) = prepared.pop().unwrap();
     errors.extend(resolution.import_errors(root.name));
@@ -283,9 +279,30 @@ struct GraphInput<'a> {
 }
 
 fn resolve_source_trees<'a>(
-    sources: impl Iterator<Item = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a SourceTree)>,
+    sources: impl Iterator<
+        Item = (
+            &'a str,
+            &'a RustConfiguration,
+            &'a [(&'a str, &'a str)],
+            &'a SourceTree,
+        ),
+    >,
 ) -> LoweringResult<modules::ResolvedCrates> {
     let sources: Vec<_> = sources.collect();
+    let mut derives = BTreeMap::new();
+    for (_, config, _, _) in &sources {
+        for (key, kind) in config.derive_dependencies.values() {
+            if derives
+                .insert(key.as_str(), *kind)
+                .is_some_and(|prev| prev != *kind)
+            {
+                return Err(vec![unsupported_shape(
+                    format!("conflicting native derive providers for '{key}'"),
+                    Span::call_site(),
+                )]);
+            }
+        }
+    }
     let texts: Vec<_> = sources
         .iter()
         .map(|(_, _, _, source)| source.resolver_source())
@@ -294,17 +311,27 @@ fn resolve_source_trees<'a>(
         .iter()
         .zip(&texts)
         .map(
-            |((name, edition, aliases, _), text)| crate::ra_frontend::CrateInput {
+            |((name, config, aliases, _), text)| crate::ra_frontend::CrateInput {
                 key: name,
                 name,
-                edition,
+                edition: &config.edition,
                 root: "lib.rs",
                 files: BTreeMap::from([("lib.rs", text.as_str())]),
-                dependencies: aliases.iter().copied().collect(),
+                dependencies: aliases
+                    .iter()
+                    .copied()
+                    .chain(
+                        config
+                            .derive_dependencies
+                            .iter()
+                            .map(|(alias, (key, _))| (alias.as_str(), key.as_str())),
+                    )
+                    .collect(),
             },
         )
+        .chain(derives.iter().map(|(&key, &kind)| kind.source(key)))
         .collect();
-    modules::ResolvedCrates::new(&inputs)
+    modules::ResolvedCrates::new(&inputs, &derives)
 }
 
 fn lower_graph<'a>(
@@ -361,17 +388,23 @@ fn lower_graph<'a>(
     // A disk build supplies the dependency-first runtime closure. Build one
     // DefMap database before publishing or lowering any of its units.
     if prepared.iter().all(|(unit, _, _)| unit.source.is_none()) && !prepared.is_empty() {
+        let has_native_derives = prepared
+            .iter()
+            .any(|(unit, _, _)| !unit.configuration.derive_dependencies.is_empty());
         let resolution = std::rc::Rc::new(resolve_source_trees(prepared.iter().map(
             |(unit, source, _)| {
                 (
                     unit.name,
-                    unit.configuration.edition.as_str(),
+                    unit.configuration,
                     unit.aliases.as_slice(),
                     source,
                 )
             },
         ))?);
-        for (_, source, _) in &mut prepared {
+        for (unit, source, _) in &mut prepared {
+            if has_native_derives {
+                derives::resolve_native_paths(unit.name, source, &resolution)?;
+            }
             source.resolution = Some(resolution.clone());
         }
     }

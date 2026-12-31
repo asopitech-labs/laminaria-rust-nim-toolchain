@@ -2,7 +2,7 @@
 
 use super::*;
 use laminaria_ir::rust_frontend::{
-    lower_rust_crates_configured, RustConfiguration, RustCrateSource,
+    lower_rust_crates_configured, RustConfiguration, RustCrateSource, RustDeriveCrate,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -141,12 +141,13 @@ impl<'a> Source<'a> {
         unit: &'a RustWorkspaceCrate,
         output: Option<&ScriptOutput>,
         target: &str,
-        native: &BTreeSet<&str>,
+        native: &BTreeMap<&str, Option<RustDeriveCrate>>,
     ) -> Self {
         let mut config = RustConfiguration::for_target(target);
         config.edition.clone_from(&unit.edition);
         config.features.clone_from(&unit.features);
         config.environment = package_environment(unit);
+        config.derive_dependencies = derive_dependencies(&unit.dependencies, native);
         if let Some(output) = output {
             output.apply(&mut config);
         }
@@ -156,7 +157,7 @@ impl<'a> Source<'a> {
             aliases: unit
                 .dependencies
                 .iter()
-                .filter(|(_, owner)| !native.contains(owner.as_str()))
+                .filter(|(_, owner)| !native.contains_key(owner.as_str()))
                 .map(|(alias, owner)| (alias.clone(), owner.clone()))
                 .collect(),
             entry_point: unit.entry_point,
@@ -164,6 +165,19 @@ impl<'a> Source<'a> {
             generated: output.map(|output| output.receipt.output),
         }
     }
+}
+
+fn derive_dependencies(
+    dependencies: &BTreeMap<String, String>,
+    native: &BTreeMap<&str, Option<RustDeriveCrate>>,
+) -> BTreeMap<String, (String, RustDeriveCrate)> {
+    dependencies
+        .iter()
+        .filter_map(|(alias, owner)| {
+            let kind = native.get(owner.as_str()).copied().flatten()?;
+            Some((alias.clone(), (owner.clone(), kind)))
+        })
+        .collect()
 }
 
 fn lower(sources: &[Source<'_>], target: &str) -> io::Result<LoweredRustGraph> {
@@ -291,7 +305,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         let native = crates
             .iter()
             .filter(|unit| unit.proc_macro_boundary == RustProcMacroBoundary::Native)
-            .map(|unit| unit.name.as_str())
+            .map(|unit| (unit.name.as_str(), unit.derive_provider()))
             .collect();
         let mut outputs = BTreeMap::new();
         let mut work = ScriptWork::default();
@@ -304,7 +318,8 @@ impl LlvmHandoff<LlvmIrBackend> {
                     let libs = closure(crates, unit.build_dependencies.values(), false)
                         .map(|lib| Source::new(lib, outputs.get(&lib.manifest), &target, &native))
                         .collect();
-                    let output = self.run_build_script(unit, script, libs, &target, &mut work)?;
+                    let output =
+                        self.run_build_script(unit, script, libs, &target, &native, &mut work)?;
                     outputs.insert(unit.manifest.clone(), output);
                 }
             }
@@ -325,6 +340,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         script: &'a Path,
         mut sources: Vec<Source<'a>>,
         target: &str,
+        native: &BTreeMap<&str, Option<RustDeriveCrate>>,
         work: &mut ScriptWork,
     ) -> io::Result<ScriptOutput> {
         let manifest_dir = unit.manifest.parent().unwrap();
@@ -339,6 +355,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         let mut config = RustConfiguration::for_target(target);
         config.features.clone_from(&unit.features);
         config.environment.clone_from(&fixed);
+        config.derive_dependencies = derive_dependencies(&unit.build_dependencies, native);
         sources.push(Source {
             name: SCRIPT_UNIT,
             path: script,
@@ -380,6 +397,10 @@ impl LlvmHandoff<LlvmIrBackend> {
         for (source, (_, module)) in sources.iter().zip(&graph.units) {
             add_field(&mut input, source.name.as_bytes());
             add_field(&mut input, &serde_json::to_vec(&source.aliases)?);
+            for (alias, (owner, _)) in &source.config.derive_dependencies {
+                add_field(&mut input, alias.as_bytes());
+                add_field(&mut input, owner.as_bytes());
+            }
             add_field(&mut input, &serde_json::to_vec(&source.config.features)?);
             add_field(&mut input, &serde_json::to_vec(&source.config.environment)?);
             add_field(&mut input, &serde_json::to_vec(&source.generated)?);

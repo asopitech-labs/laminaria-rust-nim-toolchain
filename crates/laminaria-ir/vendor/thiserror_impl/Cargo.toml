@@ -1,0 +1,12 @@
+[package]
+name = "laminaria-thiserror-derive"
+version = "1.0.69"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits", "visit", "visit-mut"] }

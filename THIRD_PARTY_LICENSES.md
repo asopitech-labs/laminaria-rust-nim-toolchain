@@ -21,3 +21,11 @@ The table records the published license declarations of the packages and package
 The source database storage in `crates/laminaria-ir/src/ra_frontend/database.rs` adapts rust-analyzer's `hir-ide` `TestDB`. The upstream project offers the [MIT license](https://github.com/rust-lang/rust-analyzer/blob/28ea28964d5e8630bceedf6edb1bc86b325add4a/LICENSE-MIT) and the [Apache License 2.0](https://github.com/rust-lang/rust-analyzer/blob/28ea28964d5e8630bceedf6edb1bc86b325add4a/LICENSE-APACHE). The adapter uses the MIT option for the adapted code. The corresponding permission and warranty text is in [LICENSE-MIT](LICENSE-MIT).
 
 The additional Unicode licenses are included in the `unicode-ident` and `unicode-properties` archives. The `rustc_apfloat` archive contains the LLVM exception. For a release, use the dependency set of the actual artifact and include the licenses and notices required for that distribution, including those of any redistributed toolchain components.
+
+## Step 2.6c derive sources
+
+The host-side expansion libraries adapt the published Rust sources of
+`serde_derive 1.0.228` and `thiserror-impl 1.0.69`. Both are available under
+`MIT OR Apache-2.0`. The original licenses are in
+[`vendor/serde_derive`](crates/laminaria-ir/vendor/serde_derive/) and
+[`vendor/thiserror_impl`](crates/laminaria-ir/vendor/thiserror_impl/).
