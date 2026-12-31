@@ -8,6 +8,57 @@ use std::os::unix::fs::symlink;
 pub(super) struct Receipt {
     pub(super) output: Fingerprint,
     pub(super) directives: Directives,
+    pub(super) compiler_inputs: CompilerInputs,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct CompilerInputs {
+    pub(super) files: BTreeMap<PathBuf, Fingerprint>,
+    pub(super) paths: BTreeMap<PathBuf, PathBuf>,
+    pub(super) absent_modules: BTreeSet<PathBuf>,
+}
+
+impl CompilerInputs {
+    fn current(&self) -> bool {
+        self.same_paths()
+            && self
+                .files
+                .iter()
+                .all(|(path, digest)| matches_digest(path, digest))
+            && self.absent_modules.iter().all(|path| !path.is_file())
+    }
+
+    fn same_paths(&self) -> bool {
+        self.paths
+            .iter()
+            .all(|(path, expected)| path.canonicalize().is_ok_and(|actual| actual == *expected))
+    }
+
+    fn observe(&self) -> io::Result<Self> {
+        if !self.same_paths() {
+            return Err(llvm_invalid(
+                "a compiler input resolved to a different file",
+            ));
+        }
+        Ok(Self {
+            paths: self.paths.clone(),
+            files: self
+                .files
+                .keys()
+                .map(|path| {
+                    let mut digest = Sha256::new();
+                    io::copy(&mut fs::File::open(path)?, &mut digest)?;
+                    Ok((path.clone(), digest.finalize().into()))
+                })
+                .collect::<io::Result<_>>()?,
+            absent_modules: self
+                .absent_modules
+                .iter()
+                .filter(|path| !path.is_file())
+                .cloned()
+                .collect(),
+        })
+    }
 }
 
 impl Receipt {
@@ -76,13 +127,96 @@ impl Cache {
         &self.root
     }
 
-    fn action(&self, input: &Fingerprint, watched: &Fingerprint) -> PathBuf {
+    pub(super) fn evict(cas: &Path, roots: Option<&[ScriptRoot]>) -> io::Result<()> {
+        if !cas.join("build-scripts-v1").is_dir() {
+            return Ok(());
+        }
+        let cache = Self::open(cas)?;
+        let actions = cache.root.join("actions");
+        let trees = cache.root.join("trees");
+        let mut live_actions = BTreeSet::new();
+        let mut live_trees = BTreeSet::new();
+        let views = cache.root.join("views");
+        let live_views = roots.map(|roots| {
+            roots
+                .iter()
+                .filter_map(|root| {
+                    let view = root.view.parent()?;
+                    if view.parent() != Some(views.as_path()) {
+                        return None;
+                    }
+                    if root.action.parent() == Some(actions.as_path()) {
+                        live_actions.insert(root.action.clone());
+                    }
+                    if root.tree.parent() == Some(trees.as_path()) {
+                        live_trees.insert(root.tree.clone());
+                    }
+                    Some(view.to_owned())
+                })
+                .collect::<BTreeSet<_>>()
+        });
+        for view in fs::read_dir(&views)? {
+            let view = view?;
+            if !view.file_type()?.is_dir() {
+                continue;
+            }
+            let view = view.path();
+            if live_views
+                .as_ref()
+                .is_some_and(|active| !active.contains(&view))
+            {
+                fs::remove_dir_all(view)?;
+                continue;
+            }
+            if let Some(tree) = child_link(&view.join("out"), &trees)? {
+                live_trees.insert(tree);
+            }
+            if let Some(action) = child_link(&view.join("action"), &actions)? {
+                if let Some(receipt) = Receipt::load(&action) {
+                    live_actions.insert(action);
+                    live_trees.insert(cache.tree(&receipt.output));
+                }
+            }
+        }
+        let observations = cache.root.join("observations");
+        for entry in fs::read_dir(&observations)? {
+            let entry = entry?;
+            if entry.file_type()?.is_symlink()
+                && !child_link(&entry.path(), &actions)?
+                    .is_some_and(|action| live_actions.contains(&action))
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        for entry in fs::read_dir(&actions)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() && !live_actions.contains(&entry.path()) {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        for entry in fs::read_dir(&trees)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && !live_trees.contains(&entry.path()) {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn action(
+        &self,
+        input: &Fingerprint,
+        watched: &Fingerprint,
+        compiler: &CompilerInputs,
+    ) -> io::Result<PathBuf> {
         let mut digest = Sha256::new();
         add_field(&mut digest, input);
         add_field(&mut digest, watched);
-        self.root
+        add_field(&mut digest, &serde_json::to_vec(compiler)?);
+        Ok(self
+            .root
             .join("actions")
-            .join(format!("{:x}.json", digest.finalize()))
+            .join(format!("{:x}.json", digest.finalize())))
     }
 
     fn tree(&self, output: &Fingerprint) -> PathBuf {
@@ -94,24 +228,37 @@ impl Cache {
         input: Fingerprint,
         out_dir: PathBuf,
         watch: impl Fn(&Directives) -> io::Result<Fingerprint>,
-        run: impl FnOnce(&Path) -> io::Result<(Directives, Fingerprint)>,
+        run: impl FnOnce(&Path) -> io::Result<(Directives, Fingerprint, CompilerInputs)>,
     ) -> io::Result<ScriptOutput> {
         let observations = self.root.join("observations");
         let index = observations.join(hex(&input));
         let prior = Receipt::load(&index);
-        if let Some(watched) = prior
-            .as_ref()
-            .and_then(|prior| watch(&prior.directives).ok())
-        {
-            let action = self.action(&input, &watched);
+        if let Some((watched, compiler)) = prior.as_ref().and_then(|prior| {
+            Some((
+                watch(&prior.directives).ok()?,
+                prior.compiler_inputs.observe().ok()?,
+            ))
+        }) {
+            let action = self.action(&input, &watched, &compiler)?;
             if let Some(receipt) = Receipt::load(&action) {
                 let tree = self.tree(&receipt.output);
                 if watch(&receipt.directives)
-                    .is_ok_and(|watched| self.action(&input, &watched) == action)
+                    .and_then(|watched| self.action(&input, &watched, &receipt.compiler_inputs))
+                    .is_ok_and(|current| current == action)
+                    && receipt.compiler_inputs.current()
                     && generated_input(&tree, &receipt.directives).ok() == Some(receipt.output)
                 {
+                    point_view(&index, &action)?;
                     point_view(&out_dir, &tree)?;
-                    return Ok(ScriptOutput { out_dir, receipt });
+                    point_view(&out_dir.with_file_name("action"), &action)?;
+                    return Ok(ScriptOutput {
+                        root: ScriptRoot {
+                            view: out_dir,
+                            action,
+                            tree,
+                        },
+                        receipt,
+                    });
                 }
             }
         }
@@ -121,11 +268,20 @@ impl Cache {
         fs::create_dir(&staged_out)?;
         let previous = fs::read_link(&out_dir).ok();
         point_view(&out_dir, &staged_out)?;
-        let result: io::Result<Receipt> = (|| {
-            let (directives, observed) = run(&staged_out)?;
+        let result: io::Result<ScriptOutput> = (|| {
+            let (directives, observed, compiler_inputs) = run(&staged_out)?;
+            if !compiler_inputs.current() {
+                return Err(llvm_invalid(
+                    "compiler inputs changed while building the script",
+                ));
+            }
             let output = generated_input(&staged_out, &directives)?;
-            let receipt = Receipt { output, directives };
-            let action = self.action(&input, &observed);
+            let receipt = Receipt {
+                output,
+                directives,
+                compiler_inputs,
+            };
+            let action = self.action(&input, &observed, &receipt.compiler_inputs)?;
             let tree = self.tree(&receipt.output);
             if generated_input(&tree, &receipt.directives).ok() != Some(receipt.output) {
                 match fs::symlink_metadata(&tree) {
@@ -139,7 +295,15 @@ impl Cache {
             point_view(&out_dir, &tree)?;
             receipt.save(&action)?;
             point_view(&index, &action)?;
-            Ok(receipt)
+            point_view(&out_dir.with_file_name("action"), &action)?;
+            Ok(ScriptOutput {
+                root: ScriptRoot {
+                    view: out_dir.clone(),
+                    action,
+                    tree,
+                },
+                receipt,
+            })
         })();
         if result.is_err() {
             if let Some(path) = previous {
@@ -148,10 +312,15 @@ impl Cache {
                 fs::remove_file(&out_dir)?;
             }
         }
-        Ok(ScriptOutput {
-            out_dir,
-            receipt: result?,
-        })
+        result
+    }
+}
+
+fn child_link(path: &Path, parent: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::read_link(path) {
+        Ok(target) => Ok((target.parent() == Some(parent)).then_some(target)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -407,7 +576,7 @@ mod tests {
                 ..Directives::default()
             };
             let digest = watched(&directives)?;
-            Ok((directives, digest))
+            Ok((directives, digest, CompilerInputs::default()))
         };
         let key = [42; 32];
         fs::write(&path, "A").unwrap();
@@ -430,5 +599,65 @@ mod tests {
             })
             .unwrap();
         assert_eq!(first.receipt.output, third.receipt.output);
+    }
+    #[test]
+    fn step28b_gc_preserves_all_current_views_and_prunes_history() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let cas = scratch.0.join("cas");
+        let cache = Cache::open(&cas).unwrap();
+        let first = cache.root.join("views/first/out");
+        let second = cache.root.join("views/second/out");
+        let removed = cache.root.join("views/removed/out");
+        fs::create_dir(first.parent().unwrap()).unwrap();
+        fs::create_dir(second.parent().unwrap()).unwrap();
+        fs::create_dir(removed.parent().unwrap()).unwrap();
+        let save = |key, view: &Path, bytes: &[u8]| {
+            cache
+                .materialize(
+                    [key; 32],
+                    view.to_owned(),
+                    |_| Ok([0; 32]),
+                    |stage| {
+                        fs::write(stage.join("file"), bytes)?;
+                        Ok((Directives::default(), [0; 32], CompilerInputs::default()))
+                    },
+                )
+                .unwrap()
+                .root
+        };
+        let retired = save(1, &first, b"retired");
+        let current_first = save(2, &first, b"retained");
+        let current_second = save(3, &second, b"retained");
+        let unreachable = save(4, &removed, b"package removed");
+        let shared = current_first.tree.clone();
+        assert_eq!(current_second.tree, shared);
+        drop(cache);
+
+        Cache::evict(&cas, Some(&[current_first, current_second])).unwrap();
+        assert!(!retired.tree.exists());
+        assert!(!unreachable.tree.exists());
+        assert!(!removed.parent().unwrap().exists());
+        assert_eq!(fs::read(first.join("file")).unwrap(), b"retained");
+        assert_eq!(fs::read(second.join("file")).unwrap(), b"retained");
+        let cache = Cache::open(&cas).unwrap();
+        assert_eq!(fs::read_dir(cache.root.join("actions")).unwrap().count(), 2);
+        assert_eq!(
+            fs::read_dir(cache.root.join("observations"))
+                .unwrap()
+                .count(),
+            2
+        );
+        assert_eq!(fs::read_dir(cache.root.join("trees")).unwrap().count(), 1);
+        for (key, view) in [(2, first), (3, second)] {
+            let hit = cache
+                .materialize(
+                    [key; 32],
+                    view,
+                    |_| Ok([0; 32]),
+                    |_| panic!("GC removed a current action"),
+                )
+                .unwrap();
+            assert_eq!(hit.root.tree, shared);
+        }
     }
 }

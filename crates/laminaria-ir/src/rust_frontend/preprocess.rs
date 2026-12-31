@@ -17,6 +17,9 @@ pub struct RustConfiguration {
     pub environment: BTreeMap<String, String>,
     pub custom_cfg: Vec<String>,
     pub check_cfg: Vec<String>,
+    /// Canonical roots allowed for disk reads during frontend expansion.
+    /// The host-script caller sets this for package and generated inputs.
+    pub source_roots: Option<Vec<PathBuf>>,
     /// Extern aliases for resolved, host-side derives. These edges participate
     /// in name resolution but have no target objects or build scripts.
     pub derive_dependencies: BTreeMap<String, (String, RustDeriveCrate)>,
@@ -32,6 +35,7 @@ impl RustConfiguration {
             environment: BTreeMap::new(),
             custom_cfg: Vec::new(),
             check_cfg: Vec::new(),
+            source_roots: None,
             derive_dependencies: BTreeMap::new(),
         }
     }
@@ -122,7 +126,9 @@ pub(super) struct Preprocessor<'a> {
     depth: usize,
     errors: Vec<LoweringError>,
     source_path: PathBuf,
+    source_roots: Option<Vec<PathBuf>>,
     includes: BTreeMap<PathBuf, Vec<u8>>,
+    include_aliases: BTreeMap<PathBuf, PathBuf>,
     stringify_spacing: stringify::Spacing,
 }
 
@@ -170,13 +176,25 @@ impl<'a> Preprocessor<'a> {
             depth: 0,
             errors,
             source_path: PathBuf::new(),
+            source_roots: configuration.source_roots.clone(),
             includes: BTreeMap::new(),
+            include_aliases: BTreeMap::new(),
             stringify_spacing: stringify::Spacing::default(),
         }
     }
 
     pub fn set_source_path(&mut self, path: &Path) {
         self.source_path = path.to_owned();
+    }
+
+    pub fn can_read(&self, canonical: &Path) -> bool {
+        self.source_roots
+            .as_ref()
+            .is_none_or(|roots| roots.iter().any(|root| canonical.starts_with(root)))
+    }
+
+    pub fn include_paths(&self) -> &BTreeMap<PathBuf, PathBuf> {
+        &self.include_aliases
     }
 
     pub fn included_files(&self) -> BTreeMap<PathBuf, [u8; 32]> {
@@ -896,6 +914,15 @@ impl<'a> Preprocessor<'a> {
             )
         };
         let canonical = path.canonicalize().map_err(|cause| error(&cause))?;
+        if !self.can_read(&canonical) {
+            return Err(syn::Error::new(
+                span,
+                format!(
+                    "{name}! path is outside the compiler input roots: {}",
+                    path.display()
+                ),
+            ));
+        }
         if !self.includes.contains_key(&canonical) {
             if !canonical.is_file() {
                 return Err(syn::Error::new(
@@ -908,6 +935,7 @@ impl<'a> Preprocessor<'a> {
                 std::fs::read(&canonical).map_err(|cause| error(&cause))?,
             );
         }
+        self.include_aliases.insert(path, canonical.clone());
         Ok(canonical)
     }
 

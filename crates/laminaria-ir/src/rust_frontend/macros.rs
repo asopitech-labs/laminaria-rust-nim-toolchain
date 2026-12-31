@@ -4,7 +4,7 @@ use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 
-use super::stringify::Spacing;
+use super::stringify::{token_len, Spacing};
 
 #[derive(Clone)]
 pub(super) struct Definition(Vec<Arm>);
@@ -20,7 +20,7 @@ enum Pattern {
     Token(TokenTree),
     Group(Delimiter, Vec<Pattern>),
     Capture(String, Fragment),
-    Repeat(Vec<Pattern>, Option<TokenTree>, Repetition),
+    Repeat(Vec<Pattern>, Vec<TokenTree>, Repetition),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,24 +146,35 @@ fn same(left: &TokenTree, right: &TokenTree) -> bool {
     }
 }
 
-fn repetition(tokens: &mut Tokens, group: &Group) -> syn::Result<(Option<TokenTree>, Repetition)> {
+fn repetition(tokens: &mut Tokens, group: &Group) -> syn::Result<(Vec<TokenTree>, Repetition)> {
     let error = || syn::Error::new(group.span(), "macro repetition requires '*', '+' or '?'");
     let first = tokens.next().ok_or_else(error)?;
     if let Some(op) = Repetition::parse(&first) {
-        return Ok((None, op));
+        return Ok((Vec::new(), op));
+    }
+    // Like rustc's quoted MBE parser, read one logical token. proc_macro2
+    // represents glued punctuation as separate trees, as does rust-analyzer.
+    let lookahead = std::iter::once(first)
+        .chain(tokens.clone().take(2))
+        .collect::<Vec<_>>();
+    let len = token_len(&lookahead, |_, _| true);
+    let mut separator = lookahead;
+    separator.truncate(len);
+    for _ in 1..len {
+        tokens.next();
     }
     let op = tokens
         .next()
         .as_ref()
         .and_then(Repetition::parse)
         .ok_or_else(error)?;
-    if op == Repetition::Optional || matches!(first, TokenTree::Group(_)) {
+    if op == Repetition::Optional || matches!(separator[0], TokenTree::Group(_)) {
         return Err(syn::Error::new(
-            first.span(),
+            separator[0].span(),
             "invalid macro repetition separator",
         ));
     }
-    Ok((Some(first), op))
+    Ok((separator, op))
 }
 
 fn parse_pattern(stream: TokenStream, names: &mut BTreeSet<String>) -> syn::Result<Vec<Pattern>> {
@@ -328,11 +339,20 @@ impl Matcher {
                         continue;
                     }
                     let mut start = end;
-                    if let Some(separator) = separator.as_ref().filter(|_| iterations != 0) {
-                        if !input.get(end).is_some_and(|actual| same(separator, actual)) {
+                    if iterations != 0 && !separator.is_empty() {
+                        let rest = &input[end..];
+                        let len = token_len(rest, |_, _| true);
+                        if len != separator.len()
+                            || !rest.get(..len).is_some_and(|actual| {
+                                separator
+                                    .iter()
+                                    .zip(actual)
+                                    .all(|(left, right)| same(left, right))
+                            })
+                        {
                             continue;
                         }
-                        start += 1;
+                        start += len;
                     }
                     for (count, captured) in
                         self.candidates(inner, &input[start..], Captures::new())?
@@ -490,8 +510,8 @@ fn transcribe(
                     let mut repeated = TokenStream::new();
                     for i in 0..count {
                         if i != 0 {
-                            if let Some(separator) = &separator {
-                                spacing.set_after(separator.span(), false);
+                            for (index, token) in separator.iter().enumerate() {
+                                spacing.set_after(token.span(), index + 1 < separator.len());
                             }
                             repeated.extend(separator.iter().cloned());
                         }
@@ -580,3 +600,35 @@ fn qualify_inner_macros(stream: TokenStream) -> TokenStream {
 }
 
 use syn::spanned::Spanned;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repetition_matches_one_glued_punctuation_token() {
+        let definition =
+            syn::parse_str::<Definition>("($($part:ident)::+) => { $($part)::+ };").unwrap();
+        let mut spelling = Spacing::default();
+        let expand = |input: &str, spacing: &mut Spacing| {
+            definition.expand(
+                &syn::parse_str(input).unwrap(),
+                syn::parse_quote!(owner),
+                spacing,
+            )
+        };
+        let expanded = expand("path!(first::second::last)", &mut spelling).unwrap();
+        let actual: syn::Path = syn::parse2(expanded).unwrap();
+        assert_eq!(
+            actual
+                .segments
+                .into_iter()
+                .map(|part| part.ident.to_string())
+                .collect::<Vec<_>>(),
+            ["first", "second", "last"]
+        );
+        assert!(expand("path!(first : : second)", &mut spelling).is_err());
+        assert!(expand("path!(first::)", &mut spelling).is_err());
+        assert!(syn::parse_str::<Definition>("($($part:ident)::?) => { () };").is_err());
+    }
+}

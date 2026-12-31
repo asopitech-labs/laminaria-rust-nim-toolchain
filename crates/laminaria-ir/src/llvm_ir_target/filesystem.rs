@@ -100,6 +100,15 @@ impl Function<'_> {
         let first = args[0].clone();
         match operation {
             PathView => self.byte_view(first, ValueType::Path),
+            PathDisplay => {
+                let text = self.lossy_utf8(first);
+                self.aggregate(ValueType::Struct(IoOp::PATH_DISPLAY.into()), &[text])
+            }
+            ExitSucceeded => {
+                let status = self.read_scalar(first);
+                let code = self.extract(&status, 0, ValueType::I32);
+                self.cmp("eq", &code, &i32_value(0))
+            }
             OsView => self.byte_view(first, ValueType::OsStr),
             OsBytes => self.byte_view(first, ValueType::Slice(Box::new(ValueType::U8), false)),
             PathOwned | OsOwned => {
@@ -142,6 +151,62 @@ impl Function<'_> {
                 self.select(&valid, &ok, &err)
             }
             EnvVar { os } => self.env_var(first, os),
+            CommandNew => {
+                let program = self.filesystem(OsOwned, &[first]);
+                let arguments = Operand::new(
+                    ValueType::Vec(Box::new(ValueType::OsString)),
+                    "zeroinitializer",
+                );
+                self.aggregate(IoOp::command_type(), &[program, arguments])
+            }
+            CommandArg => {
+                let argument = self.filesystem(OsOwned, &[args[1].clone()]);
+                let arguments = self.field_pointer(first.clone(), "args");
+                self.push(arguments, argument, false);
+                first
+            }
+            CompilerQuery => self.compiler_query(first),
+            StrStartsWith => self.text_prefix(first, args[1].clone()),
+            StrReplace => self.text_replace(first, args[1].clone(), args[2].clone()),
+            StrSplit => {
+                let text = self.byte_view(first, ValueType::Str);
+                let separator = self.byte_view(args[1].clone(), ValueType::Str);
+                self.aggregate(
+                    IoOp::split_type(),
+                    &[
+                        text,
+                        separator,
+                        Operand::new(ValueType::Bool, "false"),
+                        Operand::new(ValueType::Bool, "true"),
+                    ],
+                )
+            }
+            SplitNext | SplitNth => {
+                let cursor = if matches!(first.ty, ValueType::Ref { .. }) {
+                    first
+                } else {
+                    self.slot(first)
+                };
+                let skip = args.get(1).cloned().unwrap_or_else(|| usize_operand(0));
+                self.text_split_nth(cursor, skip)
+            }
+            StrFromUtf8 => {
+                let (data, len) = self.storage(first);
+                let text = self.aggregate(ValueType::Str, &[data.clone(), len.clone()]);
+                let valid = self.valid_utf8(&data, &len);
+                let ty = IoOp::text_result(ValueType::Str, IoOp::UTF8_ERROR);
+                let ok = self.variant(ty.clone(), 0, &[text]);
+                let err = self.variant(
+                    ty,
+                    1,
+                    &[Operand::new(
+                        ValueType::Struct(IoOp::UTF8_ERROR.into()),
+                        "zeroinitializer",
+                    )],
+                );
+                self.select(&valid, &ok, &err)
+            }
+            ParseU32 => self.text_parse_u32(first),
             Exit => {
                 self.runtime.fs = true;
                 writeln!(self.output, "  call void @exit({})", first.typed()).unwrap();
@@ -388,6 +453,364 @@ impl Function<'_> {
             ),
         );
         self.instruction(ValueType::Bool, format!("icmp ne {}, null", found.typed()))
+    }
+
+    fn text_prefix(&mut self, text: Operand, pattern: Operand) -> Operand {
+        let (data, len) = self.storage(text);
+        let (pattern_data, pattern_len) = self.storage(pattern);
+        let fits = self.cmp("ule", &pattern_len, &len);
+        let prefix_len = self.select(&fits, &pattern_len, &len);
+        let prefix = self.aggregate(ValueType::Str, &[data, prefix_len]);
+        let pattern = self.aggregate(ValueType::Str, &[pattern_data, pattern_len]);
+        self.equal_value(prefix, pattern)
+    }
+
+    fn text_at(&mut self, data: &Operand, start: &Operand, len: &Operand) -> Operand {
+        let start = self.pointer_offset(data, start);
+        self.aggregate(ValueType::Str, &[start, len.clone()])
+    }
+
+    // Return the byte offset of the next non-overlapping match, or len on miss.
+    fn text_find(&mut self, data: &Operand, len: &Operand, pattern: &Operand) -> Operand {
+        let cursor = self.slot(usize_operand(0));
+        let id = self.fresh();
+        let scan = format!("text_find{id}");
+        let test = format!("text_test{id}");
+        let advance = format!("text_advance{id}");
+        let done = format!("text_found{id}");
+        self.jump(&scan);
+        self.label(&scan);
+        let offset = self.load(cursor.clone());
+        let remaining = self.instruction(
+            ValueType::Usize,
+            format!("sub {}, {}", len.typed(), offset.value),
+        );
+        let in_range = self.cmp("ne", &remaining, &usize_operand(0));
+        self.branch_if(&in_range, &test, &done);
+        self.label(&test);
+        let suffix = self.text_at(data, &offset, &remaining);
+        let matches = self.text_prefix(suffix, pattern.clone());
+        self.branch_if(&matches, &done, &advance);
+        self.label(&advance);
+        let next = self.instruction(ValueType::Usize, format!("add {}, 1", offset.typed()));
+        self.store(&cursor, &next);
+        self.jump(&scan);
+        self.label(&done);
+        self.load(cursor)
+    }
+
+    fn text_replace(&mut self, text: Operand, pattern: Operand, replacement: Operand) -> Operand {
+        let text = self.byte_view(text, ValueType::Str);
+        let pattern = self.byte_view(pattern, ValueType::Str);
+        let replacement = self.byte_view(replacement, ValueType::Str);
+        let (data, len) = self.storage(text);
+        let (_, pattern_len) = self.storage(pattern.clone());
+        let out = self.empty_owner(ValueType::String);
+        let id = self.fresh();
+        let empty = format!("replace_empty{id}");
+        let with_pattern = format!("replace_pattern{id}");
+        let scan = format!("replace_scan{id}");
+        let append = format!("replace_match{id}");
+        let done = format!("replace_done{id}");
+        let pattern_empty = self.cmp("eq", &pattern_len, &usize_operand(0));
+        self.branch_if(&pattern_empty, &empty, &with_pattern);
+        self.label(&empty);
+        self.each(&len, |function, index| {
+            let byte_ptr = function.pointer_offset(&data, &index);
+            let byte = function.load(byte_ptr);
+            let hi = function.instruction(ValueType::U8, format!("and {}, 192", byte.typed()));
+            let boundary = function.cmp("ne", &hi, &Operand::new(ValueType::U8, "128"));
+            let insert = format!("replace_boundary{id}");
+            let copy = format!("replace_byte{id}");
+            function.branch_if(&boundary, &insert, &copy);
+            function.label(&insert);
+            function.push(out.clone(), replacement.clone(), true);
+            function.jump(&copy);
+            function.label(&copy);
+            let byte = function.text_at(&data, &index, &usize_operand(1));
+            function.push(out.clone(), byte, true);
+        });
+        self.push(out.clone(), replacement.clone(), true);
+        self.jump(&done);
+        self.label(&with_pattern);
+        let cursor = self.slot(usize_operand(0));
+        self.jump(&scan);
+        self.label(&scan);
+        let offset = self.load(cursor.clone());
+        let remaining = self.instruction(
+            ValueType::Usize,
+            format!("sub {}, {}", len.typed(), offset.value),
+        );
+        let suffix = self.pointer_offset(&data, &offset);
+        let prefix_len = self.text_find(&suffix, &remaining, &pattern);
+        let prefix = self.text_at(&suffix, &usize_operand(0), &prefix_len);
+        self.push(out.clone(), prefix, true);
+        let found = self.cmp("ne", &prefix_len, &remaining);
+        self.branch_if(&found, &append, &done);
+        self.label(&append);
+        self.push(out.clone(), replacement, true);
+        let match_end = self.instruction(
+            ValueType::Usize,
+            format!("add {}, {}", prefix_len.typed(), pattern_len.value),
+        );
+        let next = self.instruction(
+            ValueType::Usize,
+            format!("add {}, {}", offset.typed(), match_end.value),
+        );
+        self.store(&cursor, &next);
+        self.jump(&scan);
+        self.label(&done);
+        self.load(out)
+    }
+
+    fn text_split_nth(&mut self, cursor: Operand, skip: Operand) -> Operand {
+        let rest = self.field_pointer(cursor.clone(), "rest");
+        let separator = self.field_pointer(cursor.clone(), "separator");
+        let finished = self.field_pointer(cursor.clone(), "done");
+        let leading = self.field_pointer(cursor, "leading");
+        let separator = self.load(separator);
+        let (_, separator_len) = self.storage(separator.clone());
+        let count = self.slot(skip);
+        let ty = ValueType::option(ValueType::Str);
+        let result = self.allocate(&ty);
+        let none = self.variant(ty.clone(), 1, &[]);
+        self.store(&result, &none);
+        let id = self.fresh();
+        let scan = format!("split_scan{id}");
+        let step = format!("split_step{id}");
+        let empty = format!("split_empty{id}");
+        let scalar = format!("split_scalar{id}");
+        let separated = format!("split_separated{id}");
+        let update = format!("split_update{id}");
+        let count_down = format!("split_count{id}");
+        let take = format!("split_take{id}");
+        let done = format!("split_done{id}");
+        self.jump(&scan);
+        self.label(&scan);
+        let already_done = self.load(finished.clone());
+        self.branch_if(&already_done, &done, &step);
+        self.label(&step);
+        let text = self.load(rest.clone());
+        let (data, len) = self.storage(text);
+        let prefix_len = self.slot(usize_operand(0));
+        let consumed = self.slot(usize_operand(0));
+        let empty_separator = self.cmp("eq", &separator_len, &usize_operand(0));
+        self.branch_if(&empty_separator, &empty, &separated);
+        self.label(&empty);
+        let is_leading = self.load(leading.clone());
+        self.store(&leading, &Operand::new(ValueType::Bool, "false"));
+        let no_bytes = self.cmp("eq", &len, &usize_operand(0));
+        let at_end = self.select(
+            &is_leading,
+            &Operand::new(ValueType::Bool, "false"),
+            &no_bytes,
+        );
+        self.store(&finished, &at_end);
+        let skip_scalar = self.instruction(
+            ValueType::Bool,
+            format!("or {}, {}", is_leading.typed(), no_bytes.value),
+        );
+        self.branch_if(&skip_scalar, &update, &scalar);
+        self.label(&scalar);
+        let byte = self.load(data.clone());
+        let ascii = self.cmp("ult", &byte, &Operand::new(ValueType::U8, "128"));
+        let two = self.cmp("ult", &byte, &Operand::new(ValueType::U8, "224"));
+        let three = self.cmp("ult", &byte, &Operand::new(ValueType::U8, "240"));
+        let wide = self.select(&three, &usize_operand(3), &usize_operand(4));
+        let wide = self.select(&two, &usize_operand(2), &wide);
+        let width = self.select(&ascii, &usize_operand(1), &wide);
+        self.store(&prefix_len, &width);
+        self.store(&consumed, &width);
+        self.jump(&update);
+        self.label(&separated);
+        let part = self.text_find(&data, &len, &separator);
+        let last = self.cmp("eq", &part, &len);
+        self.store(&finished, &last);
+        let after = self.instruction(
+            ValueType::Usize,
+            format!("add {}, {}", part.typed(), separator_len.value),
+        );
+        let after = self.select(&last, &len, &after);
+        self.store(&prefix_len, &part);
+        self.store(&consumed, &after);
+        self.jump(&update);
+        self.label(&update);
+        let prefix_len = self.load(prefix_len);
+        let consumed = self.load(consumed);
+        let remainder_len = self.instruction(
+            ValueType::Usize,
+            format!("sub {}, {}", len.typed(), consumed.value),
+        );
+        let remainder = self.text_at(&data, &consumed, &remainder_len);
+        self.store(&rest, &remainder);
+        let left = self.load(count.clone());
+        let take_this = self.cmp("eq", &left, &usize_operand(0));
+        self.branch_if(&take_this, &take, &count_down);
+        self.label(&count_down);
+        let left = self.instruction(ValueType::Usize, format!("sub {}, 1", left.typed()));
+        self.store(&count, &left);
+        self.jump(&scan);
+        self.label(&take);
+        let value = self.text_at(&data, &usize_operand(0), &prefix_len);
+        let some = self.variant(ty, 0, &[value]);
+        self.store(&result, &some);
+        self.jump(&done);
+        self.label(&done);
+        self.load(result)
+    }
+
+    fn text_parse_u32(&mut self, text: Operand) -> Operand {
+        let (data, len) = self.storage(text);
+        let first = self.edge_byte(&data, &len, false);
+        let plus = self.cmp("eq", &first, &Operand::new(ValueType::U8, "43"));
+        let start = self.select(&plus, &usize_operand(1), &usize_operand(0));
+        let chars = self.instruction(
+            ValueType::Usize,
+            format!("sub {}, {}", len.typed(), start.value),
+        );
+        let has_digits = self.cmp("ne", &chars, &usize_operand(0));
+        let valid = self.slot(has_digits);
+        let acc = self.slot(usize_operand(0));
+        self.each(&chars, |function, index| {
+            let offset = function.instruction(
+                ValueType::Usize,
+                format!("add {}, {}", start.typed(), index.value),
+            );
+            let ptr = function.pointer_offset(&data, &offset);
+            let byte = function.load(ptr);
+            let digit = function.instruction(ValueType::U8, format!("sub {}, 48", byte.typed()));
+            let decimal = function.cmp("ult", &digit, &Operand::new(ValueType::U8, "10"));
+            let digit =
+                function.instruction(ValueType::Usize, format!("zext {} to i64", digit.typed()));
+            let previous = function.load(acc.clone());
+            let times_ten =
+                function.instruction(ValueType::Usize, format!("mul {}, 10", previous.typed()));
+            let next = function.instruction(
+                ValueType::Usize,
+                format!("add {}, {}", times_ten.typed(), digit.value),
+            );
+            let fits = function.cmp("ule", &next, &usize_operand(u32::MAX as usize));
+            let okay = function.instruction(
+                ValueType::Bool,
+                format!("and {}, {}", decimal.typed(), fits.value),
+            );
+            let previous_valid = function.load(valid.clone());
+            let okay = function.instruction(
+                ValueType::Bool,
+                format!("and {}, {}", okay.typed(), previous_valid.value),
+            );
+            function.store(&valid, &okay);
+            let next = function.select(&okay, &next, &usize_operand(0));
+            function.store(&acc, &next);
+        });
+        let acc = self.load(acc);
+        let value = self.instruction(ValueType::U32, format!("trunc {} to i32", acc.typed()));
+        let ty = IoOp::text_result(ValueType::U32, IoOp::PARSE_INT_ERROR);
+        let ok = self.variant(ty.clone(), 0, &[value]);
+        let err = self.variant(
+            ty,
+            1,
+            &[Operand::new(
+                ValueType::Struct(IoOp::PARSE_INT_ERROR.into()),
+                "zeroinitializer",
+            )],
+        );
+        let valid = self.load(valid);
+        self.select(&valid, &ok, &err)
+    }
+
+    fn query_environment(&mut self, key: &str) -> (Operand, Operand) {
+        self.runtime.fs = true;
+        let mut key = key.as_bytes().to_vec();
+        key.push(0);
+        let key = self.bytes(&key, false);
+        let (key, _) = self.storage(key);
+        let found = self.instruction(byte_pointer(), format!("call i8* @getenv({})", key.typed()));
+        let present = self.instruction(ValueType::Bool, format!("icmp ne {}, null", found.typed()));
+        let empty = self.bytes(&[0], false);
+        let (empty, _) = self.storage(empty);
+        let data = self.select(&present, &found, &empty);
+        let len = self.instruction(
+            ValueType::Usize,
+            format!("call i64 @strlen({})", data.typed()),
+        );
+        (present, self.aggregate(ValueType::Str, &[data, len]))
+    }
+
+    fn compiler_query(&mut self, command: Operand) -> Operand {
+        use crate::compiler_query::{ENABLE_ENV, PROGRAM, QUERIES, TARGET_ENV};
+
+        let ty = IoOp::query_result();
+        let result = self.allocate(&ty);
+        let denied = self.variant(ty.clone(), 1, &[error(13)]);
+        self.store(&result, &denied);
+        let program = self.bytes(PROGRAM.as_bytes(), false);
+        let supplied = self.field_pointer(command.clone(), "program");
+        let supplied = self.byte_view(supplied, ValueType::Str);
+        let arguments = self.field_pointer(command, "args");
+        let (argv, argc) = self.storage(arguments);
+        let is_query = self.equal_value(supplied, program);
+        let (enabled, _) = self.query_environment(ENABLE_ENV);
+        let accepted = self.instruction(
+            ValueType::Bool,
+            format!("and {}, {}", is_query.typed(), enabled.value),
+        );
+        let id = self.fresh();
+        let dispatch = format!("query_dispatch{id}");
+        let done = format!("query_done{id}");
+        self.branch_if(&accepted, &dispatch, &done);
+        self.label(&dispatch);
+
+        for (index, query) in QUERIES.iter().enumerate() {
+            let check = format!("query_check{id}_{index}");
+            let reply = format!("query_reply{id}_{index}");
+            let copy = format!("query_copy{id}_{index}");
+            let next = format!("query_next{id}_{index}");
+            let arity = self.cmp("eq", &argc, &usize_operand(query.args.len()));
+            self.branch_if(&arity, &check, &next);
+            self.label(&check);
+            let mut condition = Operand::new(ValueType::Bool, "true");
+            for (position, expected) in query.args.iter().enumerate() {
+                let expected = if expected.is_empty() {
+                    self.query_environment(TARGET_ENV).1
+                } else {
+                    self.bytes(expected.as_bytes(), false)
+                };
+                let actual = self.pointer_offset(&argv, &usize_operand(position));
+                let actual = self.byte_view(actual, ValueType::Str);
+                let same = self.equal_value(actual, expected);
+                condition = self.instruction(
+                    ValueType::Bool,
+                    format!("and {}, {}", condition.typed(), same.value),
+                );
+            }
+            self.branch_if(&condition, &reply, &next);
+            self.label(&reply);
+            let (present, text) = self.query_environment(query.env);
+            self.branch_if(&present, &copy, &done);
+            self.label(&copy);
+            let stdout = self.empty_owner(ValueType::String);
+            self.push(stdout.clone(), text, true);
+            let stdout = self.load(stdout);
+            let bytes = ValueType::Vec(Box::new(ValueType::U8));
+            let status =
+                self.aggregate(ValueType::Struct(IoOp::EXIT_STATUS.into()), &[i32_value(0)]);
+            let output = self.aggregate(
+                ValueType::Struct(IoOp::COMMAND_OUTPUT.into()),
+                &[
+                    status,
+                    Operand::new(bytes.clone(), stdout.value),
+                    Operand::new(bytes, "zeroinitializer"),
+                ],
+            );
+            let output = self.variant(ty.clone(), 0, &[output]);
+            self.store(&result, &output);
+            self.jump(&done);
+            self.label(&next);
+        }
+        self.jump(&done);
+        self.label(&done);
+        self.load(result)
     }
 
     fn env_var(&mut self, key: Operand, os: bool) -> Operand {

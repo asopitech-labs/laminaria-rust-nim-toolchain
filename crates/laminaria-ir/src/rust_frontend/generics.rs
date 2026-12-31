@@ -48,6 +48,8 @@ pub struct RustGraphModule {
     pub included_files: BTreeMap<std::path::PathBuf, [u8; 32]>,
     /// Rust module sources read while lowering a disk crate.
     pub source_files: BTreeMap<std::path::PathBuf, [u8; 32]>,
+    pub absent_modules: BTreeSet<std::path::PathBuf>,
+    pub source_paths: BTreeMap<std::path::PathBuf, std::path::PathBuf>,
 }
 
 pub struct LoweredRustGraph {
@@ -411,6 +413,7 @@ fn lower_graph<'a>(
             None => SourceTree::read(unit.path, &unit.aliases, unit.entry_point, &mut preprocess)?,
         };
         let included_files = preprocess.included_files();
+        let include_paths = preprocess.include_paths().clone();
         graph.features.borrow_mut().insert(
             name.into(),
             unit.configuration.features.iter().cloned().collect(),
@@ -418,7 +421,7 @@ fn lower_graph<'a>(
         let macros = preprocess.exports;
         exported_macros.insert(name.to_owned(), macros);
         positions.insert(name, prepared.len());
-        prepared.push((unit, source, included_files));
+        prepared.push((unit, source, included_files, include_paths));
     }
     if prepared.is_empty() {
         return Ok(LoweredRustGraph {
@@ -432,7 +435,7 @@ fn lower_graph<'a>(
         });
     }
     let (resolution, expansions) =
-        resolve_source_trees(prepared.iter().map(|(unit, source, _)| {
+        resolve_source_trees(prepared.iter().map(|(unit, source, ..)| {
             (
                 unit.name,
                 unit.configuration,
@@ -441,7 +444,7 @@ fn lower_graph<'a>(
             )
         }))?
         .into_lowering();
-    for (unit, mut source, included_files) in prepared {
+    for (unit, mut source, included_files, include_paths) in prepared {
         let name = unit.name;
         if let Some(error) = resolution.import_errors(name).next() {
             return Err(vec![error]);
@@ -517,6 +520,9 @@ fn lower_graph<'a>(
         let mut module = project_module(lowered.program, &owner.signatures)?;
         module.included_files = included_files;
         module.source_files = source.source_files;
+        module.absent_modules = source.absent_modules;
+        module.source_paths = source.source_paths;
+        module.source_paths.extend(include_paths);
         for (id, template) in owner.templates {
             let location = owner.locations[&id].clone();
             templates.insert(owned_name(name, &id), (name, location, template));
@@ -646,6 +652,8 @@ fn project_module(
         imports,
         included_files: BTreeMap::new(),
         source_files: BTreeMap::new(),
+        absent_modules: BTreeSet::new(),
+        source_paths: BTreeMap::new(),
     })
 }
 
@@ -672,6 +680,9 @@ pub(super) fn project_inputs<'a>(
                 types.push(ty.clone());
             }
             Expr::Collection(CollectionOp::StaticRef(_, value), ..) => types.push(value.ty()),
+            Expr::Collection(CollectionOp::Library(crate::types::LibraryOp::Io(op)), ..) => {
+                types.extend(op.layout_type());
+            }
             Expr::Collection(
                 CollectionOp::Library(crate::types::LibraryOp::ForeignCall(function)),
                 _,

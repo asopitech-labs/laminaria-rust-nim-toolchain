@@ -120,6 +120,8 @@ struct FactRow(String, String, #[serde(with = "digest_text")] Fingerprint);
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Snapshot {
     facts: Vec<FactRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_scripts: Option<Vec<super::build_script::ScriptRoot>>,
     symbols: BTreeMap<String, Symbol>,
     #[serde(with = "digest_text")]
     link: Fingerprint,
@@ -212,7 +214,7 @@ impl ItemHandoff {
         let graph = lower_rust_graph_configured(sources, configurations, TARGET)
             .map_err(super::llvm_diagnostics)?
             .into_items()?;
-        self.build_snapshot(&graph)
+        self.build_snapshot(&graph, None)
     }
 
     pub fn build_workspace(
@@ -224,7 +226,15 @@ impl ItemHandoff {
     ) -> io::Result<ItemBuild> {
         let _claim = self.lock()?;
         let crates = super::inspect_rust_workspace(manifest, binary, features, source_roots)?;
-        let host = super::LlvmHandoff {
+        let (graph, roots) = self
+            .host_handoff()
+            .prepare_workspace(&crates, Some(self))?
+            .into_items()?;
+        self.build_snapshot(&graph, Some(roots))
+    }
+
+    pub(super) fn host_handoff(&self) -> super::LlvmHandoff<LlvmIrBackend> {
+        super::LlvmHandoff {
             backend: self.backend.clone(),
             fingerprint: Some(hex(&address(
                 b"host",
@@ -232,8 +242,7 @@ impl ItemHandoff {
             ))),
             cas: self.root.join("host"),
             state: super::GraphState::default(),
-        };
-        self.build_snapshot(&host.prepare_workspace(&crates, Some(self))?.into_items()?)
+        }
     }
 
     pub(super) fn with_cas(&self, cas: &Path) -> Self {
@@ -245,10 +254,14 @@ impl ItemHandoff {
 
     pub fn build(&self, graph: &RustItemGraph) -> io::Result<ItemBuild> {
         let _claim = self.lock()?;
-        self.build_snapshot(graph)
+        self.build_snapshot(graph, None)
     }
 
-    fn build_snapshot(&self, graph: &RustItemGraph) -> io::Result<ItemBuild> {
+    fn build_snapshot(
+        &self,
+        graph: &RustItemGraph,
+        host_scripts: Option<Vec<super::build_script::ScriptRoot>>,
+    ) -> io::Result<ItemBuild> {
         if !graph.items().contains_key("main") {
             return Err(invalid("native item graph has no main"));
         }
@@ -259,6 +272,7 @@ impl ItemHandoff {
         };
         let mut next = Snapshot {
             llvm: self.llvm,
+            host_scripts,
             ..Snapshot::default()
         };
         let mut metrics = ItemMetrics::default();
@@ -478,7 +492,10 @@ impl ItemHandoff {
     pub fn evict_stale(&self) -> io::Result<()> {
         let _claim = self.lock()?;
         let active = self.snapshot()?;
-        Packs::open(&self.root)?.evict(active, &mut ItemMetrics::default())
+        let host = active.host_scripts.clone();
+        Packs::open(&self.root)?.evict(active, &mut ItemMetrics::default())?;
+        self.host_handoff()
+            .evict_workspace_build_scripts(host.as_deref())
     }
 
     fn lock(&self) -> io::Result<File> {

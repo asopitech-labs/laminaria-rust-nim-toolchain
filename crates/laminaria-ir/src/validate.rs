@@ -1410,6 +1410,14 @@ impl TypeContext<'_> {
         let file = ValueType::reference(ValueType::File, true);
         Some(match (op, args) {
             (PathView, [path]) if IoOp::path(path) => ValueType::Path,
+            (PathDisplay, [path])
+                if matches!(path.referent(), ValueType::Path | ValueType::PathBuf) =>
+            {
+                ValueType::Struct(IoOp::PATH_DISPLAY.into())
+            }
+            (ExitSucceeded, [status]) if matches!(status.referent(), ValueType::Struct(id) if id == IoOp::EXIT_STATUS) => {
+                ValueType::Bool
+            }
             (PathOwned, [path]) if IoOp::path(path) => ValueType::PathBuf,
             (PathJoin, [base, path])
                 if matches!(base.referent(), ValueType::Path | ValueType::PathBuf)
@@ -1422,6 +1430,42 @@ impl TypeContext<'_> {
                     || IoOp::os(path) =>
             {
                 ValueType::option(ValueType::Str)
+            }
+            (StrStartsWith | StrReplace | StrSplit, values)
+                if values.len() == if op == StrReplace { 3 } else { 2 }
+                    && values.iter().all(|value| {
+                        matches!(value.referent(), ValueType::Str | ValueType::String)
+                    }) =>
+            {
+                match op {
+                    StrStartsWith => ValueType::Bool,
+                    StrReplace => ValueType::String,
+                    _ => IoOp::split_type(),
+                }
+            }
+            (SplitNext, [receiver]) | (SplitNth, [receiver, ValueType::Usize])
+                if receiver == &ValueType::reference(IoOp::split_type(), true)
+                    || (op == SplitNth && *receiver == IoOp::split_type()) =>
+            {
+                ValueType::option(ValueType::Str)
+            }
+            (StrFromUtf8, [ValueType::Slice(element, false)]) if **element == ValueType::U8 => {
+                IoOp::text_result(ValueType::Str, IoOp::UTF8_ERROR)
+            }
+            (ParseU32, [text]) if matches!(text.referent(), ValueType::Str | ValueType::String) => {
+                IoOp::text_result(ValueType::U32, IoOp::PARSE_INT_ERROR)
+            }
+            (CommandNew, [program]) if IoOp::path(program) => IoOp::command_type(),
+            (CommandArg, [receiver, value])
+                if receiver == &ValueType::reference(IoOp::command_type(), true)
+                    && IoOp::path(value) =>
+            {
+                receiver.clone()
+            }
+            (CompilerQuery, [receiver])
+                if receiver == &ValueType::reference(IoOp::command_type(), true) =>
+            {
+                IoOp::query_result()
             }
             (OsView | OsOwned, [text]) if IoOp::path(text) => {
                 if op == OsView {

@@ -324,6 +324,18 @@ pub(super) fn binary(
     let left_type = ctx.type_of(&left, expr.left.span())?;
     if let Some(op @ (IntOp::Eq | IntOp::Ne)) = op {
         if !left_type.is_integer() && !left_type.is_float() && left_type != ValueType::Char {
+            let right_type = ctx.type_of(&right, expr.right.span())?;
+            let (left, right) = match (left_type.referent(), right_type.referent()) {
+                (ValueType::String, ValueType::Str) => (
+                    collections::op(CollectionOp::AsStr, vec![left], ctx, span)?,
+                    right,
+                ),
+                (ValueType::Str, ValueType::String) => (
+                    left,
+                    collections::op(CollectionOp::AsStr, vec![right], ctx, span)?,
+                ),
+                _ => (left, right),
+            };
             let equal = derives::operation(CollectionOp::Equal, vec![left, right], ctx, span)?;
             return Ok(if op == IntOp::Ne {
                 Expr::BoolNot(Box::new(equal), provenance)

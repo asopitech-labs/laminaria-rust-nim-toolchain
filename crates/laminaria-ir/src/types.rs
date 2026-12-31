@@ -1482,9 +1482,123 @@ pub enum IoOp {
     OsBytes,
     OsLossy,
     OsIntoString,
+    CommandNew,
+    CommandArg,
+    CompilerQuery,
+    ExitSucceeded,
+    PathDisplay,
+    StrStartsWith,
+    StrReplace,
+    StrSplit,
+    SplitNext,
+    SplitNth,
+    StrFromUtf8,
+    ParseU32,
 }
 
 impl IoOp {
+    pub(crate) const COMMAND: &str = "$lib::process::Command";
+    pub(crate) const EXIT_STATUS: &str = "$lib::process::ExitStatus";
+    pub(crate) const PATH_DISPLAY: &str = "$lib::path::Display";
+    pub(crate) const COMMAND_OUTPUT: &str = "$lib::process::Output";
+
+    pub(crate) const SPLIT: &str = "$lib::str::Split";
+    pub(crate) const UTF8_ERROR: &str = "$lib::str::Utf8Error";
+    pub(crate) const PARSE_INT_ERROR: &str = "$lib::num::ParseIntError";
+
+    pub(crate) fn builtin_layout(name: &str) -> Option<Vec<StructField>> {
+        match name {
+            Self::COMMAND_OUTPUT => Some(Self::query_layout()),
+            Self::EXIT_STATUS => Some(vec![StructField {
+                name: "code".into(),
+                ty: ValueType::I32,
+                public: false,
+            }]),
+            Self::PATH_DISPLAY => Some(vec![StructField {
+                name: "text".into(),
+                ty: ValueType::String,
+                public: false,
+            }]),
+            Self::COMMAND => Some(
+                [
+                    ("program", ValueType::OsString),
+                    ("args", ValueType::Vec(Box::new(ValueType::OsString))),
+                ]
+                .into_iter()
+                .map(|(name, ty)| StructField {
+                    name: name.into(),
+                    ty,
+                    public: false,
+                })
+                .collect(),
+            ),
+            Self::SPLIT => Some(
+                [
+                    ("rest", ValueType::Str),
+                    ("separator", ValueType::Str),
+                    ("done", ValueType::Bool),
+                    ("leading", ValueType::Bool),
+                ]
+                .into_iter()
+                .map(|(name, ty)| StructField {
+                    name: name.into(),
+                    ty,
+                    public: false,
+                })
+                .collect(),
+            ),
+            Self::UTF8_ERROR | Self::PARSE_INT_ERROR => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn layout_type(self) -> Option<ValueType> {
+        match self {
+            Self::CommandNew | Self::CommandArg => Some(Self::command_type()),
+            Self::ExitSucceeded => Some(ValueType::Struct(Self::EXIT_STATUS.into())),
+            Self::PathDisplay => Some(ValueType::Struct(Self::PATH_DISPLAY.into())),
+            Self::CompilerQuery => Some(ValueType::Tuple(vec![
+                Self::command_type(),
+                Self::query_result(),
+            ])),
+            Self::StrSplit | Self::SplitNext | Self::SplitNth => Some(Self::split_type()),
+            Self::StrFromUtf8 => Some(Self::text_result(ValueType::Str, Self::UTF8_ERROR)),
+            Self::ParseU32 => Some(Self::text_result(ValueType::U32, Self::PARSE_INT_ERROR)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn command_type() -> ValueType {
+        ValueType::Struct(Self::COMMAND.into())
+    }
+
+    pub(crate) fn split_type() -> ValueType {
+        ValueType::Struct(Self::SPLIT.into())
+    }
+
+    pub(crate) fn text_result(ty: ValueType, error: &str) -> ValueType {
+        ValueType::Result(Box::new(ty), Box::new(ValueType::Struct(error.into())))
+    }
+
+    pub(crate) fn query_result() -> ValueType {
+        Self::result(ValueType::Struct(Self::COMMAND_OUTPUT.into()))
+    }
+
+    pub(crate) fn query_layout() -> Vec<StructField> {
+        [
+            ("status", ValueType::Struct(Self::EXIT_STATUS.into())),
+            ("stdout", ValueType::Vec(Box::new(ValueType::U8))),
+            ("stderr", ValueType::Vec(Box::new(ValueType::U8))),
+        ]
+        .into_iter()
+        .map(|(name, ty)| StructField {
+            name: name.into(),
+            ty,
+            public: true,
+        })
+        .collect()
+    }
+
     pub(crate) fn result(ty: ValueType) -> ValueType {
         ValueType::Result(Box::new(ty), Box::new(ValueType::IoError))
     }
@@ -1544,6 +1658,13 @@ impl CollectionOp {
                         | LibraryOp::EnumField(..)
                         | LibraryOp::StringFromUtf8
                         | LibraryOp::QuoteDebug
+                        | LibraryOp::Io(
+                            IoOp::StrStartsWith
+                                | IoOp::StrReplace
+                                | IoOp::StrSplit
+                                | IoOp::StrFromUtf8
+                                | IoOp::ParseU32
+                        )
                 )
         ) || (index == 0
             && matches!(
@@ -1560,6 +1681,8 @@ impl CollectionOp {
                     )
                     | Self::Library(LibraryOp::Io(
                         IoOp::PathView
+                            | IoOp::PathDisplay
+                            | IoOp::ExitSucceeded
                             | IoOp::PathToStr
                             | IoOp::PathJoin
                             | IoOp::OsView

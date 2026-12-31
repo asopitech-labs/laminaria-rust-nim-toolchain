@@ -1,6 +1,6 @@
 use syn::parse::Parser;
 
-use super::*;
+use super::{control::ungroup, *};
 use crate::types::{HexFormat, IoOp, LibraryOp, IO_ERROR_KINDS};
 
 type Result<T> = std::result::Result<T, Vec<LoweringError>>;
@@ -105,6 +105,9 @@ pub(super) fn error_kind(path: &syn::Path, names: &Names) -> Option<usize> {
 }
 
 fn emit(operation: IoOp, args: Vec<Expr>, ctx: &mut Ctx, span: Span) -> Result<Option<Expr>> {
+    if let Some(ty) = operation.layout_type() {
+        ctx.load_layout(&ty, span)?;
+    }
     collections::op(
         CollectionOp::Library(LibraryOp::Io(operation)),
         args,
@@ -122,6 +125,12 @@ pub(super) fn call(path: &syn::Path, args: &Args, ctx: &mut Ctx) -> Result<Optio
     let name = member.ident.to_string();
     let resolved = scoped(path, ctx.names);
     match resolved.as_deref() {
+        Some("$lib::str::from_utf8") => {
+            generics::check_arity(&name, args.len(), 1, span)?;
+            let input = lower_expr(&args[0], ctx, None)?;
+            let bytes = collections::coerce_slice(input, Some(&ValueType::U8), false, ctx, span)?;
+            return emit(IoOp::StrFromUtf8, vec![bytes], ctx, span);
+        }
         Some(
             "$lib::fmt::Write::write_str"
             | "$lib::fmt::Write::write_fmt"
@@ -160,6 +169,7 @@ pub(super) fn call(path: &syn::Path, args: &Args, ctx: &mut Ctx) -> Result<Optio
                 return Ok(None);
             }
             match (scoped(&owner, ctx.names).as_deref(), name.as_str()) {
+                (Some(IoOp::COMMAND), "new") => IoOp::CommandNew,
                 (Some("$lib::path::Path"), "new") => IoOp::PathView,
                 (Some("$lib::path::PathBuf"), "from") => IoOp::PathOwned,
                 (Some("$lib::ffi::OsStr"), "new") => IoOp::OsView,
@@ -196,6 +206,191 @@ pub(super) fn call(path: &syn::Path, args: &Args, ctx: &mut Ctx) -> Result<Optio
         values.push(lower_expr(&args[1], ctx, None)?);
     }
     emit(operation, values, ctx, span)
+}
+
+pub(super) fn command_method(
+    call: &syn::ExprMethodCall,
+    receiver: &Expr,
+    ty: &ValueType,
+    ctx: &mut Ctx,
+) -> Result<Option<Expr>> {
+    if ty.referent() != &IoOp::command_type() {
+        return Ok(None);
+    }
+    let operation = match call.method.to_string().as_str() {
+        "arg" => IoOp::CommandArg,
+        "output" => IoOp::CompilerQuery,
+        _ => return Ok(None),
+    };
+    let span = call.span();
+    let arity = usize::from(operation == IoOp::CommandArg);
+    generics::check_arity(&call.method.to_string(), call.args.len(), arity, span)?;
+    if call.turbofish.is_some() {
+        return Err(vec![unsupported(
+            "explicit Command method type arguments",
+            span,
+        )]);
+    }
+    let mut args = Vec::new();
+    args.push(collections::borrow(receiver.clone(), true, ctx, span)?);
+    if arity == 1 {
+        args.push(lower_expr(&call.args[0], ctx, None)?);
+    }
+    emit(operation, args, ctx, span)
+}
+
+/// Rust permits a mutable Command temporary to live for the entire chained
+/// call. Materialize its owner before lowering the ordinary method calls.
+pub(super) fn command_temporary(call: &syn::ExprMethodCall, ctx: &mut Ctx) -> Result<Option<Expr>> {
+    if call.method != "output" {
+        return Ok(None);
+    }
+    let mut base = ungroup(&call.receiver);
+    let mut methods = vec![call.clone()];
+    while let SynExpr::MethodCall(method) = base {
+        base = ungroup(&method.receiver);
+        methods.push(method.clone());
+    }
+    let SynExpr::Call(constructor) = base else {
+        return Ok(None);
+    };
+    let SynExpr::Path(path) = ungroup(&constructor.func) else {
+        return Ok(None);
+    };
+    let mut owner = path.path.clone();
+    let Some(member) = owner.segments.pop() else {
+        return Ok(None);
+    };
+    owner.segments.pop_punct();
+    if member.value().ident != "new"
+        || owner.segments.is_empty()
+        || scoped(&owner, ctx.names).as_deref() != Some(IoOp::COMMAND)
+    {
+        return Ok(None);
+    }
+    let arg = lower_expr(base, ctx, None)?;
+    let span = call.span();
+    let p = ctx.prov(span);
+    let id = ctx.fresh_local();
+    ctx.types.locals.insert(id, IoOp::command_type());
+    ctx.mutable_locals.insert(id);
+    let result = (|| {
+        let mut value = Expr::Local(id, p.clone());
+        let mut ty = IoOp::command_type();
+        for method in methods.iter().rev() {
+            if let Some(next) = command_method(method, &value, &ty, ctx)? {
+                ty = ctx.type_of(&next, span)?;
+                value = next;
+            } else {
+                return Err(vec![unsupported(
+                    "Command method outside the query protocol",
+                    method.span(),
+                )]);
+            }
+        }
+        Ok(Some(control::bind(id, arg, value, &p)))
+    })();
+    ctx.mutable_locals.remove(&id);
+    ctx.types.locals.remove(&id);
+    result
+}
+
+pub(super) fn text_method(
+    call: &syn::ExprMethodCall,
+    receiver: &Expr,
+    ty: &ValueType,
+    expected: Option<&ValueType>,
+    ctx: &mut Ctx,
+) -> Result<Option<Expr>> {
+    let name = call.method.to_string();
+    let span = call.span();
+    match (ty.referent(), name.as_str()) {
+        (ValueType::Str | ValueType::String, "starts_with" | "replace" | "split") => {
+            let (op, arity) = match name.as_str() {
+                "starts_with" => (IoOp::StrStartsWith, 1),
+                "replace" => (IoOp::StrReplace, 2),
+                _ => (IoOp::StrSplit, 1),
+            };
+            generics::check_arity(&name, call.args.len(), arity, span)?;
+            if call.turbofish.is_some() {
+                return Err(vec![unsupported(
+                    "explicit type arguments for a string pattern",
+                    span,
+                )]);
+            }
+            let pattern = if let SynExpr::Lit(syn::ExprLit {
+                lit: Lit::Char(value),
+                ..
+            }) = &call.args[0]
+            {
+                let text = syn::LitStr::new(&value.value().to_string(), value.span());
+                lower_expr(&syn::parse_quote_spanned!(value.span() => #text), ctx, None)?
+            } else {
+                lower_expr(&call.args[0], ctx, None)?
+            };
+            let mut args = vec![receiver.clone(), pattern];
+            if arity == 2 {
+                args.push(lower_expr(&call.args[1], ctx, None)?);
+            }
+            emit(op, args, ctx, span)
+        }
+        (ValueType::Struct(id), "next" | "nth") if id == IoOp::SPLIT => {
+            let nth = name == "nth";
+            generics::check_arity(&name, call.args.len(), usize::from(nth), span)?;
+            let iterator = if ctx.place(receiver, true, span).is_ok() {
+                collections::borrow(receiver.clone(), true, ctx, span)?
+            } else if matches!(ungroup(&call.receiver), SynExpr::MethodCall(_)) {
+                return emit(
+                    IoOp::SplitNth,
+                    vec![
+                        receiver.clone(),
+                        if nth {
+                            lower_expr(&call.args[0], ctx, Some(&ValueType::Usize))?
+                        } else {
+                            Expr::IntLit(0, IntWidth::Usize, ctx.prov(span))
+                        },
+                    ],
+                    ctx,
+                    span,
+                );
+            } else {
+                return Err(vec![unsupported("mutable split iterator", span)]);
+            };
+            let mut args = vec![iterator];
+            if nth {
+                args.push(lower_expr(&call.args[0], ctx, Some(&ValueType::Usize))?);
+            }
+            emit(
+                if nth { IoOp::SplitNth } else { IoOp::SplitNext },
+                args,
+                ctx,
+                span,
+            )
+        }
+        (ValueType::Str | ValueType::String, "parse") => {
+            generics::check_arity(&name, call.args.len(), 0, span)?;
+            let target = if let Some(args) = &call.turbofish {
+                let [syn::GenericArgument::Type(ty)] =
+                    args.args.iter().collect::<Vec<_>>().as_slice()
+                else {
+                    return Err(vec![unsupported("expected one parse target type", span)]);
+                };
+                lower_type(ty, ctx.names)?
+            } else if let Some(ValueType::Result(target, _)) = expected {
+                target.as_ref().clone()
+            } else {
+                return Err(vec![unsupported("cannot infer parse target type", span)]);
+            };
+            if target != ValueType::U32 {
+                return Err(vec![unsupported(
+                    "string parse target other than u32",
+                    span,
+                )]);
+            }
+            emit(IoOp::ParseU32, vec![receiver.clone()], ctx, span)
+        }
+        _ => Ok(None),
+    }
 }
 
 pub(super) fn method(
@@ -246,6 +441,8 @@ pub(super) fn method(
         (ValueType::OsStr | ValueType::OsString, "to_string_lossy") => (IoOp::OsLossy, 0),
         (ValueType::OsString, "into_string") => (IoOp::OsIntoString, 0),
         (ValueType::PathBuf, "as_path") => (IoOp::PathView, 0),
+        (ValueType::Path | ValueType::PathBuf, "display") => (IoOp::PathDisplay, 0),
+        (ValueType::Struct(id), "success") if id == IoOp::EXIT_STATUS => (IoOp::ExitSucceeded, 0),
         (ValueType::File, "read_to_end") => (IoOp::FileRead, 1),
         (ValueType::File, "write_all") => (IoOp::FileWrite, 1),
         (ValueType::IoError, "raw_os_error") => (IoOp::ErrorCode, 0),
@@ -507,6 +704,11 @@ fn format_capture(name: &str, ctx: &mut Ctx, span: Span) -> Result<Expr> {
 }
 
 fn render_field(value: Expr, style: FormatStyle, ctx: &mut Ctx, span: Span) -> Result<Expr> {
+    if matches!(style, FormatStyle::Display)
+        && matches!(ctx.type_of(&value, span)?.referent(), ValueType::Struct(id) if id == IoOp::PATH_DISPLAY)
+    {
+        return Ok(Expr::Field(Box::new(value), "text".into(), ctx.prov(span)));
+    }
     match style {
         FormatStyle::Hex(spec) => collections::op(
             CollectionOp::Library(LibraryOp::FormatHex(spec)),
@@ -764,6 +966,11 @@ pub(super) fn panic(mac: &syn::Macro, ctx: &mut Ctx, expected: Option<&ValueType
 pub(super) fn diverges(expr: &Expr) -> bool {
     match expr {
         Expr::Collection(CollectionOp::Library(LibraryOp::Trap(_)), _, _) => true,
+        Expr::Loop {
+            condition: None,
+            body,
+            ..
+        } => matches!(body.as_ref(), Stmt::Return(..) | Stmt::ReturnUnit(..)),
         Expr::Let { body, .. } => diverges(body),
         Expr::Match(_, arms, _) => arms.iter().all(|arm| diverges(&arm.body)),
         _ => false,
@@ -773,6 +980,14 @@ pub(super) fn diverges(expr: &Expr) -> bool {
 pub(super) fn coerce_never(expr: &mut Expr, ty: &ValueType) {
     match expr {
         Expr::Collection(CollectionOp::Library(LibraryOp::Trap(result)), _, _) => {
+            result.clone_from(ty);
+        }
+        Expr::Loop {
+            condition: None,
+            body,
+            result,
+            ..
+        } if matches!(body.as_ref(), Stmt::Return(..) | Stmt::ReturnUnit(..)) => {
             result.clone_from(ty);
         }
         Expr::Let { body, .. } => coerce_never(body, ty),

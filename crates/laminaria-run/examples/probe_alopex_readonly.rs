@@ -12,8 +12,8 @@ use laminaria_ir::{
     },
 };
 use laminaria_run::llvm_handoff::{
-    inspect_rust_workspace, project_rust_build_script_inputs, RustProcMacroBoundary,
-    RustWorkspaceFeatures,
+    inspect_rust_workspace, items::ItemHandoff, project_rust_build_script_inputs, LlvmIrBackend,
+    RustProcMacroBoundary, RustWorkspaceFeatures,
 };
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -29,7 +29,12 @@ fn report(label: &str, errors: &[Diagnostic]) {
     }
 }
 
-fn probe(manifest: &Path, registry: &Path, core: bool) -> (&'static str, usize) {
+fn probe(
+    manifest: &Path,
+    registry: &Path,
+    core: bool,
+    host: &ItemHandoff,
+) -> (&'static str, usize) {
     let label = if core {
         "alopex-core"
     } else {
@@ -41,7 +46,7 @@ fn probe(manifest: &Path, registry: &Path, core: bool) -> (&'static str, usize) 
             .to_str()
             .unwrap()
     };
-    let units = match inspect_rust_workspace(
+    let resolved = match inspect_rust_workspace(
         manifest,
         "step-probe",
         &RustWorkspaceFeatures::default(),
@@ -54,24 +59,24 @@ fn probe(manifest: &Path, registry: &Path, core: bool) -> (&'static str, usize) 
         }
     };
     if !core
-        && units
+        && resolved
             .iter()
             .any(|unit| unit.proc_macro_boundary == RustProcMacroBoundary::Unsupported)
     {
         println!("RESULT\t{label}\ttarget-boundary");
         return ("target-boundary", 0);
     }
-    let providers: BTreeMap<_, _> = units
+    let providers: BTreeMap<_, _> = resolved
         .iter()
         .filter_map(|unit| Some((unit.name.as_str(), unit.derive_provider()?)))
         .collect();
-    let mut runtime = BTreeSet::from([units.last().unwrap().name.as_str()]);
-    for unit in units.iter().rev() {
+    let mut runtime = BTreeSet::from([resolved.last().unwrap().name.as_str()]);
+    for unit in resolved.iter().rev() {
         if !unit.proc_macro && runtime.contains(unit.name.as_str()) {
             runtime.extend(unit.dependencies.values().map(String::as_str));
         }
     }
-    let units: Vec<_> = units
+    let units: Vec<_> = resolved
         .iter()
         .filter(|unit| !unit.proc_macro && runtime.contains(unit.name.as_str()))
         .collect();
@@ -151,20 +156,21 @@ fn probe(manifest: &Path, registry: &Path, core: bool) -> (&'static str, usize) 
     let mut config = config;
     config.truncate(closure_end);
     let runtime_units = &units[..closure_end];
-    let projected = project_rust_build_script_inputs(
-        runtime_units,
-        &mut config,
-        Path::new("/generated"),
-        TARGET,
-    )
-    .expect("reviewed build script effect");
+    let projected = project_rust_build_script_inputs(&resolved, &mut config, host, TARGET)
+        .expect("build script projection");
     let scripts = runtime_units
         .iter()
         .filter(|unit| unit.build_script.is_some())
         .map(|unit| unit.name.as_str())
         .collect::<Vec<_>>();
     if !scripts.is_empty() {
-        println!("SCRIPTS\t{label}\tactive={scripts:?}\tprojected={projected:?}");
+        println!(
+            "SCRIPTS\t{label}\tactive={scripts:?}\tprojected={:?}\texecutions={}",
+            projected.applied, projected.executions
+        );
+    }
+    for (unit, error) in projected.failures {
+        println!("SCRIPT-FAIL\t{label}\t{unit}\t{}", error.escape_default());
     }
     let errors = lower_rust_crates_configured(&config, TARGET)
         .err()
@@ -181,8 +187,17 @@ fn probe(manifest: &Path, registry: &Path, core: bool) -> (&'static str, usize) 
 
 fn main() {
     let root = PathBuf::from("/probe/inputs");
+    let scratch = Path::new("/generated");
+    let host = ItemHandoff::new(
+        LlvmIrBackend {
+            llvm_bin: "/usr/lib/llvm-14/bin".into(),
+            scratch: scratch.join("scratch"),
+        },
+        scratch,
+    )
+    .expect("initialize LLVM host handoff");
     let core = root.join("core-closure/Cargo.toml");
-    let (status, _) = probe(&core, &root.join("core-registry"), true);
+    let (status, _) = probe(&core, &root.join("core-registry"), true, &host);
     assert!(
         matches!(status, "pass" | "frontend"),
         "core probe failed: {status}"
@@ -196,6 +211,7 @@ fn main() {
             &root.join(candidate).join("Cargo.toml"),
             &root.join("external-registry"),
             false,
+            &host,
         );
         *totals.entry(status).or_insert(0) += 1;
         diagnostics += count;

@@ -10,7 +10,7 @@
 #[cfg(target_os = "linux")]
 mod build_script;
 #[cfg(target_os = "linux")]
-pub use build_script::project_rust_build_script_inputs;
+pub use build_script::{project_rust_build_script_inputs, BuildScriptProjection};
 #[cfg(target_os = "linux")]
 pub mod cargo;
 #[cfg(target_os = "linux")]
@@ -1126,7 +1126,7 @@ pub struct LlvmIrBackend {
 }
 
 #[cfg(target_os = "linux")]
-const IR_OUTPUT_VERSION: &[u8] = b"33";
+const IR_OUTPUT_VERSION: &[u8] = b"34";
 
 #[cfg(target_os = "linux")]
 impl LlvmIrBackend {

@@ -121,6 +121,30 @@ pub(super) fn operation(op: IoOp, values: &[Value]) -> Result<Value, EvalError> 
     let value = &values[0];
     Ok(match op {
         PathView => Value::Path(view(value.clone())?),
+        PathDisplay => Value::Struct(
+            IoOp::PATH_DISPLAY.into(),
+            BTreeMap::from([(
+                "text".into(),
+                Value::String(sequence(
+                    String::from_utf8_lossy(&bytes(value)?)
+                        .into_owned()
+                        .into_bytes(),
+                )),
+            )]),
+        ),
+        ExitSucceeded => {
+            let owned;
+            let status = if let Value::Ref(reference) = value {
+                owned = reference.read()?;
+                &owned
+            } else {
+                value
+            };
+            let Value::Struct(_, fields) = status else {
+                return Err(EvalError::InvalidValue("expected exit status"));
+            };
+            Value::Bool(fields["code"] == Value::I32(0))
+        }
         PathOwned | OsOwned => {
             let storage = match value {
                 Value::String(storage) | Value::PathBuf(storage) | Value::OsString(storage) => {
@@ -164,6 +188,193 @@ pub(super) fn operation(op: IoOp, values: &[Value]) -> Result<Value, EvalError> 
                 Value::Prelude(ty, 0, vec![Value::Str(view(value.clone())?)])
             } else {
                 Value::Prelude(ty, 1, Vec::new())
+            }
+        }
+        StrStartsWith => Value::Bool(utf8(value)?.starts_with(utf8(&values[1])?.as_str())),
+        StrReplace => Value::String(sequence(
+            utf8(value)?
+                .replace(utf8(&values[1])?.as_str(), &utf8(&values[2])?)
+                .into_bytes(),
+        )),
+        StrSplit => Value::Struct(
+            IoOp::SPLIT.into(),
+            BTreeMap::from([
+                ("rest".into(), Value::Str(view(value.clone())?)),
+                ("separator".into(), Value::Str(view(values[1].clone())?)),
+                ("done".into(), Value::Bool(false)),
+                ("leading".into(), Value::Bool(true)),
+            ]),
+        ),
+        SplitNext | SplitNth => {
+            let cursor = match value {
+                Value::Ref(cursor) => cursor.clone(),
+                _ => Reference::root(slot(value.clone())),
+            };
+            let skip = if let Some(Value::Usize(skip)) = values.get(1) {
+                *skip
+            } else {
+                0
+            };
+            let ty = ValueType::option(ValueType::Str);
+            cursor.with_mut(|value| {
+                let Value::Struct(id, fields) = value else {
+                    return Err(EvalError::InvalidValue("expected split iterator"));
+                };
+                if id != IoOp::SPLIT {
+                    return Err(EvalError::InvalidValue("expected split iterator"));
+                }
+                let separator = utf8(&fields["separator"])?;
+                for index in 0..=skip {
+                    if fields["done"] == Value::Bool(true) {
+                        break;
+                    }
+                    let text = utf8(&fields["rest"])?;
+                    let leading = fields["leading"] == Value::Bool(true);
+                    let (end, consumed, done) = if separator.is_empty() {
+                        let first = if leading { None } else { text.chars().next() };
+                        let width = first.map_or(0, char::len_utf8);
+                        (width, width, !leading && first.is_none())
+                    } else if let Some(end) = text.find(&separator) {
+                        (end, end + separator.len(), false)
+                    } else {
+                        (text.len(), text.len(), true)
+                    };
+                    let rest = view(fields["rest"].clone())?;
+                    fields.insert(
+                        "rest".into(),
+                        Value::Str(rest.clone().subview(consumed, text.len(), false)?),
+                    );
+                    fields.insert("done".into(), Value::Bool(done));
+                    fields.insert("leading".into(), Value::Bool(false));
+                    if index == skip {
+                        return Ok(Value::Prelude(
+                            ty,
+                            0,
+                            vec![Value::Str(rest.subview(0, end, false)?)],
+                        ));
+                    }
+                }
+                Ok(Value::Prelude(ty, 1, Vec::new()))
+            })?
+        }
+        StrFromUtf8 => {
+            let ty = IoOp::text_result(ValueType::Str, IoOp::UTF8_ERROR);
+            if std::str::from_utf8(&bytes(value)?).is_ok() {
+                Value::Prelude(ty, 0, vec![Value::Str(view(value.clone())?)])
+            } else {
+                Value::Prelude(
+                    ty,
+                    1,
+                    vec![Value::Struct(IoOp::UTF8_ERROR.into(), BTreeMap::new())],
+                )
+            }
+        }
+        ParseU32 => {
+            let ty = IoOp::text_result(ValueType::U32, IoOp::PARSE_INT_ERROR);
+            match utf8(value)?.parse() {
+                Ok(number) => Value::Prelude(ty, 0, vec![Value::U32(number)]),
+                Err(_) => Value::Prelude(
+                    ty,
+                    1,
+                    vec![Value::Struct(IoOp::PARSE_INT_ERROR.into(), BTreeMap::new())],
+                ),
+            }
+        }
+        CommandNew => {
+            let program = Value::OsString(sequence(bytes(value)?));
+            release(value)?;
+            Value::Struct(
+                IoOp::COMMAND.into(),
+                BTreeMap::from([
+                    ("program".into(), program),
+                    ("args".into(), Value::Vec(ValueType::OsString, sequence([]))),
+                ]),
+            )
+        }
+        CommandArg => {
+            let Value::Ref(command) = value else {
+                return Err(EvalError::InvalidValue("expected borrowed Command"));
+            };
+            let arg = Value::OsString(sequence(bytes(&values[1])?));
+            release(&values[1])?;
+            command.with(|value| {
+                let Value::Struct(_, fields) = value else {
+                    return Err(EvalError::InvalidValue("expected Command"));
+                };
+                let Value::Vec(_, arguments) = &fields["args"] else {
+                    return Err(EvalError::InvalidValue("expected Command arguments"));
+                };
+                arguments.edit(|args| args.push(arg))
+            })?;
+            value.clone()
+        }
+        CompilerQuery => {
+            use crate::compiler_query::{ENABLE_ENV, PROGRAM, QUERIES, TARGET_ENV};
+            let target = std::env::var(TARGET_ENV).unwrap_or_default();
+            let Value::Ref(command) = value else {
+                return Err(EvalError::InvalidValue("expected borrowed Command"));
+            };
+            let (program, args) = command.with(|command| {
+                let Value::Struct(_, fields) = command else {
+                    return Err(EvalError::InvalidValue("expected Command"));
+                };
+                let Value::Vec(_, args) = &fields["args"] else {
+                    return Err(EvalError::InvalidValue("expected Command arguments"));
+                };
+                let args = args.0.with(|value| {
+                    let Value::Array(args) = value else {
+                        return Err(EvalError::InvalidValue("expected Command argument storage"));
+                    };
+                    args.iter().map(bytes).collect::<Result<Vec<_>, _>>()
+                })?;
+                Ok((bytes(&fields["program"])?, args))
+            })?;
+            let response =
+                if program == PROGRAM.as_bytes() && std::env::var_os(ENABLE_ENV).is_some() {
+                    QUERIES
+                        .iter()
+                        .find(|query| {
+                            query.args.len() == args.len()
+                                && query.args.iter().zip(&args).all(|(expected, actual)| {
+                                    let expected = if expected.is_empty() {
+                                        target.as_str()
+                                    } else {
+                                        expected
+                                    };
+                                    expected.as_bytes() == actual
+                                })
+                        })
+                        .and_then(|query| std::env::var(query.env).ok())
+                } else {
+                    None
+                };
+            let ty = IoOp::query_result();
+            match response {
+                Some(response) => Value::Prelude(
+                    ty,
+                    0,
+                    vec![Value::Struct(
+                        IoOp::COMMAND_OUTPUT.into(),
+                        BTreeMap::from([
+                            (
+                                "status".into(),
+                                Value::Struct(
+                                    IoOp::EXIT_STATUS.into(),
+                                    BTreeMap::from([("code".into(), Value::I32(0))]),
+                                ),
+                            ),
+                            (
+                                "stdout".into(),
+                                Value::Vec(ValueType::U8, sequence(response.into_bytes())),
+                            ),
+                            (
+                                "stderr".into(),
+                                Value::Vec(ValueType::U8, sequence(Vec::new())),
+                            ),
+                        ]),
+                    )],
+                ),
+                None => Value::Prelude(ty, 1, vec![Value::IoError(13)]),
             }
         }
         EnvVar { os } => {

@@ -1240,6 +1240,7 @@ fn lower_fact(
         mutable_locals: BTreeSet::new(),
         next_local: 0,
         unsafe_context: function.sig.unsafety.is_some(),
+        function_return: true,
         loops: Vec::new(),
         names,
         types: crate::validate::TypeContext {
@@ -2225,6 +2226,7 @@ struct Ctx<'a, 'g> {
     types: crate::validate::TypeContext<'a>,
     loops: Vec<LoopContext>,
     unsafe_context: bool,
+    function_return: bool,
 }
 
 struct LoopContext {
@@ -2269,6 +2271,20 @@ impl Ctx<'_, '_> {
     fn load_layout(&mut self, ty: &ValueType, span: Span) -> Result<(), Vec<LoweringError>> {
         for child in ty.referent().structural_children() {
             self.load_layout(child, span)?;
+        }
+        if let Some(id) = ty.referent().named() {
+            if let Some(layout) = crate::types::IoOp::builtin_layout(id) {
+                for field in &layout {
+                    self.load_layout(&field.ty, span)?;
+                }
+                self.types
+                    .layouts
+                    .to_mut()
+                    .structs
+                    .entry(id.to_owned())
+                    .or_insert(layout);
+                return Ok(());
+            }
         }
         if let (Some(graph), Some(id)) = (self.names.graph, ty.referent().named()) {
             if !self.types.layouts.structs.contains_key(id)
@@ -2774,14 +2790,20 @@ fn lower_block(
                 tail = Some(Stmt::Continue(ctx.prov(expr.span())));
             }
             SynStmt::Expr(SynExpr::Return(ret), _) => {
-                if matches!(end, BlockEnd::Value(_)) {
-                    return Err(vec![unsupported("return in a value block", ret.span())]);
+                if !ctx.function_return {
+                    return Err(vec![unsupported("return inside a closure", ret.span())]);
                 }
                 if !last {
                     return Err(vec![unsupported_shape(
                         "statement after an unconditional return",
                         ret.span(),
                     )]);
+                }
+                if let BlockEnd::Value(expected) = end {
+                    let span = ret.span();
+                    let expr = lower_return_expr(ret, ctx, expected)?;
+                    tail = Some(Stmt::Return(expr, ctx.prov(span)));
+                    continue;
                 }
                 let return_type = ctx.types.signature.result.clone();
                 let provenance = ctx.prov(ret.span());
@@ -3281,6 +3303,7 @@ fn lower_expr_inner(
             span,
         ),
         SynExpr::ForLoop(expr) => control::for_loop(expr, ctx),
+        SynExpr::Return(ret) => lower_return_expr(ret, ctx, expected),
         SynExpr::Try(expr) => lower_try(&expr.expr, false, ctx, provenance, span),
         SynExpr::Macro(mac) if mac.mac.path.is_ident("__laminaria_try") => {
             lower_try_macro(&mac.mac, ctx, provenance, span)
@@ -3348,189 +3371,7 @@ fn lower_expr_inner(
             ctx,
             span,
         ),
-        SynExpr::MethodCall(call) => {
-            if let Some(value) = iterators::lower(call, expected, ctx)? {
-                return Ok(value);
-            }
-            let method = call.method.to_string();
-            let receiver_hint = numeric::receiver_hint(&method, expected);
-            let inferred_receiver = control::receiver_hint(call, expected, ctx)?;
-            let mut receiver = lower_expr(
-                &call.receiver,
-                ctx,
-                receiver_hint.or(inferred_receiver.as_ref()),
-            )?;
-            let mut ty = ctx.type_of(&receiver, call.receiver.span())?;
-            if let Some(value) = pointers::method(call, &receiver, &ty, ctx)? {
-                return Ok(value);
-            }
-            if let Some(value) = control::combinator(call, &receiver, &ty, expected, ctx)? {
-                return Ok(value);
-            }
-            let into = (method == "into" && call.args.is_empty() && call.turbofish.is_none())
-                .then(|| (receiver.clone(), ty.clone()));
-            if method == "clone"
-                && call.args.is_empty()
-                && call.turbofish.is_none()
-                && !ty
-                    .referent()
-                    .named()
-                    .is_some_and(|id| ctx.names.methods.contains(&format!("{id}::clone")))
-            {
-                if matches!(ty, ValueType::Ref { .. })
-                    && ctx
-                        .types
-                        .layouts
-                        .supports(ty.referent(), crate::types::BuiltinTrait::Clone)
-                {
-                    receiver = Expr::Deref(Box::new(receiver), provenance.clone());
-                }
-                return derives::operation(CollectionOp::CloneValue, vec![receiver], ctx, span);
-            }
-            loop {
-                if let Some(op) = io::method(call, &receiver, &ty, ctx)? {
-                    return Ok(op);
-                }
-                if matches!(ty.referent(), ValueType::Dyn(..)) {
-                    if into.is_some() && !objects::has_method(&ty, &method, ctx.names) {
-                        break;
-                    }
-                    return objects::method(call, receiver, &ty, ctx);
-                }
-                if let Some(op) = library::method(call, &receiver, &ty, ctx)? {
-                    return Ok(op);
-                }
-                if let Some(op) = collections::method(call, &receiver, &ty, ctx)? {
-                    return Ok(op);
-                }
-                ty = match ty {
-                    ValueType::Boxed(inner) => *inner,
-                    ValueType::Shared(kind, inner) if kind.deref_mutability().is_some() => *inner,
-                    ValueType::Ref { ref target, .. }
-                        if matches!(**target, ValueType::Boxed(_) | ValueType::Shared(..)) =>
-                    {
-                        target.as_ref().clone()
-                    }
-                    _ => break,
-                };
-                receiver = Expr::Deref(Box::new(receiver), provenance.clone());
-            }
-            let type_parameter = ctx.type_parameter(&receiver).map(str::to_owned);
-            if type_parameter.is_none() {
-                if let Some(value) = generics::method(call, &receiver, &ty, expected, ctx)? {
-                    return Ok(value);
-                }
-            }
-            let inherent = if type_parameter.is_none() {
-                ty.referent()
-                    .named()
-                    .map(|id| format!("{id}::{method}"))
-                    .filter(|symbol| ctx.names.methods.contains(symbol))
-            } else {
-                None
-            };
-            if call.turbofish.is_none() {
-                let resolved = if let Some(symbol) = inherent {
-                    if !ctx.names.method_is_accessible(&symbol) {
-                        return Err(vec![unsupported_shape(
-                            format!("private method '{symbol}'"),
-                            span,
-                        )]);
-                    }
-                    let signature = ctx.signature(&symbol, span)?;
-                    Some((symbol, signature, false))
-                } else if let Some(graph) = ctx.names.graph {
-                    graph.traits.dispatch(
-                        ctx.names,
-                        type_parameter.as_deref(),
-                        ty.referent(),
-                        &method,
-                        ctx.types.function,
-                        span,
-                    )?
-                } else {
-                    None
-                };
-                if let Some((symbol, signature, unsafe_call)) = resolved {
-                    if unsafe_call {
-                        ctx.require_unsafe(&format!("call to unsafe method '{symbol}'"), span)?;
-                    }
-                    ctx.check_call_safety(&symbol, span)?;
-                    for ty in signature.types() {
-                        ctx.load_layout(ty, span)?;
-                    }
-                    ctx.types
-                        .signatures
-                        .to_mut()
-                        .insert(symbol.clone(), signature.clone());
-                    let Some((receiver_type, params)) = signature.params.split_first() else {
-                        return Err(vec![unsupported_shape(
-                            format!("missing receiver for '{symbol}'"),
-                            span,
-                        )]);
-                    };
-                    let mut temporary = None;
-                    let receiver = match receiver_type {
-                        ValueType::Ref { mutable, .. } if *receiver_type != ty => {
-                            let place = if matches!(ty, ValueType::Ref { .. }) {
-                                let place = Expr::Deref(Box::new(receiver), provenance.clone());
-                                ctx.place(&place, *mutable, span)?;
-                                place
-                            } else if !mutable && ctx.place(&receiver, false, span).is_err() {
-                                let local = LocalId(ctx.next_local);
-                                ctx.next_local += 1;
-                                temporary = Some((local, receiver));
-                                Expr::Local(local, provenance.clone())
-                            } else {
-                                ctx.place(&receiver, *mutable, span)?;
-                                receiver
-                            };
-                            Expr::Borrow(Box::new(place), *mutable, provenance.clone())
-                        }
-                        _ => receiver,
-                    };
-                    let mut args = vec![receiver];
-                    args.extend(lower_call_args(&call.args, params, ctx)?);
-                    let call = Expr::Call(FnId(symbol), args, provenance.clone());
-                    return Ok(if let Some((local, value)) = temporary {
-                        Expr::Let {
-                            local,
-                            value: Box::new(value),
-                            body: Box::new(call),
-                            provenance,
-                        }
-                    } else {
-                        call
-                    });
-                }
-            }
-            if let Some((receiver, ty)) = into {
-                let target = expected.ok_or_else(|| {
-                    vec![unsupported_shape(
-                        "cannot infer Into target; specify the result type",
-                        span,
-                    )]
-                })?;
-                return conversions::convert(receiver, &ty, target, ctx, span);
-            }
-            if let Some(param) = type_parameter {
-                return Err(vec![unsupported_shape(
-                    format!("no trait bound on '{param}' provides method '{method}'"),
-                    span,
-                )]);
-            }
-            if method == "to_string" && call.args.is_empty() && call.turbofish.is_none() {
-                if let Some(value) =
-                    derives::borrowed_call(receiver.clone(), "__laminaria_display", ctx, span)?
-                {
-                    return Ok(value);
-                }
-            }
-            if let Some(value) = numeric::method(call, &receiver, &ty, ctx)? {
-                return Ok(value);
-            }
-            Err(vec![unsupported(format!("method call '{method}'"), span)])
-        }
+        SynExpr::MethodCall(call) => lower_method_call(call, ctx, expected),
         SynExpr::Call(call) => {
             if let Some(value) = control::closure_call(call, expected, ctx)? {
                 return Ok(value);
@@ -3852,6 +3693,236 @@ fn struct_constructor(
         fields.push((field.name, value));
     }
     Ok(Some(Expr::Struct(name.into(), fields, provenance.clone())))
+}
+
+fn lower_return_expr(
+    ret: &syn::ExprReturn,
+    ctx: &mut Ctx,
+    expected: Option<&ValueType>,
+) -> Result<Expr, Vec<LoweringError>> {
+    let provenance = ctx.prov(ret.span());
+    if !ctx.function_return {
+        return Err(vec![unsupported("return inside a closure", ret.span())]);
+    }
+    let return_ty = ctx.types.signature.result.clone();
+    let body = if let Some(expr) = &ret.expr {
+        Stmt::Return(lower_expr(expr, ctx, Some(&return_ty))?, provenance.clone())
+    } else {
+        Stmt::ReturnUnit(provenance.clone())
+    };
+    // An expression-position return has no local exit. Its result
+    // type is supplied by the expression that contains it.
+    Ok(Expr::Loop {
+        condition: None,
+        body: Box::new(body),
+        result: expected.cloned().unwrap_or(ValueType::Unit),
+        provenance,
+    })
+}
+
+fn lower_method_call(
+    call: &syn::ExprMethodCall,
+    ctx: &mut Ctx,
+    expected: Option<&ValueType>,
+) -> Result<Expr, Vec<LoweringError>> {
+    let span = call.span();
+    let provenance = ctx.prov(span);
+    if let Some(value) = io::command_temporary(call, ctx)? {
+        return Ok(value);
+    }
+    if let Some(value) = iterators::lower(call, expected, ctx)? {
+        return Ok(value);
+    }
+    let method = call.method.to_string();
+    let result_hint = match (method.as_str(), expected) {
+        ("ok", Some(ValueType::Option(payload))) if payload.as_ref() == &ValueType::U32 => Some(
+            crate::types::IoOp::text_result(ValueType::U32, crate::types::IoOp::PARSE_INT_ERROR),
+        ),
+        _ => None,
+    };
+    let receiver_hint = numeric::receiver_hint(&method, expected).or(result_hint.as_ref());
+    let inferred_receiver = control::receiver_hint(call, expected, ctx)?;
+    let mut receiver = lower_expr(
+        &call.receiver,
+        ctx,
+        receiver_hint.or(inferred_receiver.as_ref()),
+    )?;
+    let mut ty = ctx.type_of(&receiver, call.receiver.span())?;
+    if let Some(value) = pointers::method(call, &receiver, &ty, ctx)? {
+        return Ok(value);
+    }
+    if let Some(value) = control::combinator(call, &receiver, &ty, expected, ctx)? {
+        return Ok(value);
+    }
+    let into = (method == "into" && call.args.is_empty() && call.turbofish.is_none())
+        .then(|| (receiver.clone(), ty.clone()));
+    if method == "clone"
+        && call.args.is_empty()
+        && call.turbofish.is_none()
+        && !ty
+            .referent()
+            .named()
+            .is_some_and(|id| ctx.names.methods.contains(&format!("{id}::clone")))
+    {
+        if matches!(ty, ValueType::Ref { .. })
+            && ctx
+                .types
+                .layouts
+                .supports(ty.referent(), crate::types::BuiltinTrait::Clone)
+        {
+            receiver = Expr::Deref(Box::new(receiver), provenance.clone());
+        }
+        return derives::operation(CollectionOp::CloneValue, vec![receiver], ctx, span);
+    }
+    loop {
+        if let Some(op) = io::command_method(call, &receiver, &ty, ctx)? {
+            return Ok(op);
+        }
+        if let Some(op) = io::text_method(call, &receiver, &ty, expected, ctx)? {
+            return Ok(op);
+        }
+        if let Some(op) = io::method(call, &receiver, &ty, ctx)? {
+            return Ok(op);
+        }
+        if matches!(ty.referent(), ValueType::Dyn(..)) {
+            if into.is_some() && !objects::has_method(&ty, &method, ctx.names) {
+                break;
+            }
+            return objects::method(call, receiver, &ty, ctx);
+        }
+        if let Some(op) = library::method(call, &receiver, &ty, ctx)? {
+            return Ok(op);
+        }
+        if let Some(op) = collections::method(call, &receiver, &ty, ctx)? {
+            return Ok(op);
+        }
+        ty = match ty {
+            ValueType::Boxed(inner) => *inner,
+            ValueType::Shared(kind, inner) if kind.deref_mutability().is_some() => *inner,
+            ValueType::Ref { ref target, .. }
+                if matches!(**target, ValueType::Boxed(_) | ValueType::Shared(..)) =>
+            {
+                target.as_ref().clone()
+            }
+            _ => break,
+        };
+        receiver = Expr::Deref(Box::new(receiver), provenance.clone());
+    }
+    let type_parameter = ctx.type_parameter(&receiver).map(str::to_owned);
+    if type_parameter.is_none() {
+        if let Some(value) = generics::method(call, &receiver, &ty, expected, ctx)? {
+            return Ok(value);
+        }
+    }
+    let inherent = if type_parameter.is_none() {
+        ty.referent()
+            .named()
+            .map(|id| format!("{id}::{method}"))
+            .filter(|symbol| ctx.names.methods.contains(symbol))
+    } else {
+        None
+    };
+    if call.turbofish.is_none() {
+        let resolved = if let Some(symbol) = inherent {
+            if !ctx.names.method_is_accessible(&symbol) {
+                return Err(vec![unsupported_shape(
+                    format!("private method '{symbol}'"),
+                    span,
+                )]);
+            }
+            let signature = ctx.signature(&symbol, span)?;
+            Some((symbol, signature, false))
+        } else if let Some(graph) = ctx.names.graph {
+            graph.traits.dispatch(
+                ctx.names,
+                type_parameter.as_deref(),
+                ty.referent(),
+                &method,
+                ctx.types.function,
+                span,
+            )?
+        } else {
+            None
+        };
+        if let Some((symbol, signature, unsafe_call)) = resolved {
+            if unsafe_call {
+                ctx.require_unsafe(&format!("call to unsafe method '{symbol}'"), span)?;
+            }
+            ctx.check_call_safety(&symbol, span)?;
+            for ty in signature.types() {
+                ctx.load_layout(ty, span)?;
+            }
+            ctx.types
+                .signatures
+                .to_mut()
+                .insert(symbol.clone(), signature.clone());
+            let Some((receiver_type, params)) = signature.params.split_first() else {
+                return Err(vec![unsupported_shape(
+                    format!("missing receiver for '{symbol}'"),
+                    span,
+                )]);
+            };
+            let mut temporary = None;
+            let receiver = match receiver_type {
+                ValueType::Ref { mutable, .. } if *receiver_type != ty => {
+                    let place = if matches!(ty, ValueType::Ref { .. }) {
+                        let place = Expr::Deref(Box::new(receiver), provenance.clone());
+                        ctx.place(&place, *mutable, span)?;
+                        place
+                    } else if !mutable && ctx.place(&receiver, false, span).is_err() {
+                        let local = LocalId(ctx.next_local);
+                        ctx.next_local += 1;
+                        temporary = Some((local, receiver));
+                        Expr::Local(local, provenance.clone())
+                    } else {
+                        ctx.place(&receiver, *mutable, span)?;
+                        receiver
+                    };
+                    Expr::Borrow(Box::new(place), *mutable, provenance.clone())
+                }
+                _ => receiver,
+            };
+            let mut args = vec![receiver];
+            args.extend(lower_call_args(&call.args, params, ctx)?);
+            let call = Expr::Call(FnId(symbol), args, provenance.clone());
+            return Ok(if let Some((local, value)) = temporary {
+                Expr::Let {
+                    local,
+                    value: Box::new(value),
+                    body: Box::new(call),
+                    provenance,
+                }
+            } else {
+                call
+            });
+        }
+    }
+    if let Some((receiver, ty)) = into {
+        let target = expected.ok_or_else(|| {
+            vec![unsupported_shape(
+                "cannot infer Into target; specify the result type",
+                span,
+            )]
+        })?;
+        return conversions::convert(receiver, &ty, target, ctx, span);
+    }
+    if let Some(param) = type_parameter {
+        return Err(vec![unsupported_shape(
+            format!("no trait bound on '{param}' provides method '{method}'"),
+            span,
+        )]);
+    }
+    if method == "to_string" && call.args.is_empty() && call.turbofish.is_none() {
+        if let Some(value) =
+            derives::borrowed_call(receiver.clone(), "__laminaria_display", ctx, span)?
+        {
+            return Ok(value);
+        }
+    }
+    if let Some(value) = numeric::method(call, &receiver, &ty, ctx)? {
+        return Ok(value);
+    }
+    Err(vec![unsupported(format!("method call '{method}'"), span)])
 }
 
 fn lower_call_args(

@@ -404,7 +404,9 @@ pub(super) fn lower_closure(
         closure_pattern(pat, local(*id, &p), ty, origin, &mut inputs, &mut seen, ctx)?;
     }
     let outer_loops = std::mem::take(&mut ctx.loops);
+    let outer_return = std::mem::replace(&mut ctx.function_return, false);
     let body = lower_expr(&closure.body, ctx, result_hint);
+    ctx.function_return = outer_return;
     ctx.loops = outer_loops;
     let body = body?;
     let ty = ctx.type_of(&body, span)?;
@@ -538,6 +540,7 @@ pub(super) fn closure_call(
 enum Combinator {
     Map,
     MapErr,
+    AndThen,
     UnwrapOr,
     UnwrapOrElse,
 }
@@ -545,6 +548,7 @@ enum Combinator {
 fn combinator_kind(method: &syn::Ident, is_option: bool) -> Option<Combinator> {
     match method.to_string().as_str() {
         "map" => Some(Combinator::Map),
+        "and_then" if is_option => Some(Combinator::AndThen),
         "map_err" if !is_option => Some(Combinator::MapErr),
         "unwrap_or" if is_option => Some(Combinator::UnwrapOr),
         "unwrap_or_else" => Some(Combinator::UnwrapOrElse),
@@ -584,7 +588,7 @@ pub(super) fn receiver_hint(
     let (mut ok, mut err) = match (&op, expected) {
         (Combinator::Map, Some(ValueType::Result(_, err))) => (annotated, Some((**err).clone())),
         (Combinator::MapErr, Some(ValueType::Result(ok, _))) => (Some((**ok).clone()), annotated),
-        (Combinator::Map, _) => (annotated, None),
+        (Combinator::Map | Combinator::AndThen, _) => (annotated, None),
         (Combinator::MapErr, _) => (None, annotated),
         (Combinator::UnwrapOr | Combinator::UnwrapOrElse, _) => (expected.cloned(), annotated),
     };
@@ -640,6 +644,29 @@ pub(super) fn combinator(
         ValueType::Result(ok, err) => (ok.as_ref(), Some(err.as_ref())),
         _ => return Ok(None),
     };
+    if call.method == "ok" && err.is_some() && call.args.is_empty() && call.turbofish.is_none() {
+        let p = ctx.prov(call.span());
+        let output = ValueType::option(ok.clone());
+        let value = ctx.fresh_local();
+        let success = MatchArm {
+            pattern: MatchPattern::Variant {
+                index: 0,
+                fields: vec![MatchPattern::Binding(value)],
+            },
+            guard: None,
+            body: Expr::PreludeVariant(output.clone(), 0, vec![local(value, &p)], p.clone()),
+        };
+        let failure = MatchArm {
+            pattern: MatchPattern::Wildcard,
+            guard: None,
+            body: Expr::PreludeVariant(output, 1, Vec::new(), p.clone()),
+        };
+        return Ok(Some(Expr::Match(
+            Box::new(receiver.clone()),
+            vec![success, failure],
+            p,
+        )));
+    }
     let Some(op) = combinator_kind(&call.method, err.is_none()) else {
         return Ok(None);
     };
@@ -681,6 +708,7 @@ pub(super) fn combinator(
                         _ => None,
                     },
                 ),
+                Combinator::AndThen => (0, Some(ok), expected),
                 Combinator::MapErr => (
                     1,
                     err,
@@ -703,6 +731,15 @@ pub(super) fn combinator(
                     Some(err) => ValueType::Result(Box::new(lowered.ty), Box::new(err.clone())),
                     None => ValueType::Option(Box::new(lowered.ty)),
                 }),
+                Combinator::AndThen if matches!(lowered.ty, ValueType::Option(_)) => {
+                    Some(lowered.ty)
+                }
+                Combinator::AndThen => {
+                    return Err(vec![unsupported_shape(
+                        "and_then callback must return Option",
+                        arg.span(),
+                    )])
+                }
                 Combinator::MapErr => Some(ValueType::Result(
                     Box::new(ok.clone()),
                     Box::new(lowered.ty),
@@ -720,7 +757,9 @@ pub(super) fn combinator(
             } else {
                 payload.map(|id| local(id, &p))
             };
-            let body = if let Some(output) = &output {
+            let body = if matches!(op, Combinator::AndThen) && index == 0 {
+                body.unwrap()
+            } else if let Some(output) = &output {
                 Expr::PreludeVariant(output.clone(), index, body.into_iter().collect(), p.clone())
             } else {
                 body.unwrap()

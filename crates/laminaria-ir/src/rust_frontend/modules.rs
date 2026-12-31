@@ -11,6 +11,8 @@ pub(super) struct SourceTree {
     pub root: PathBuf,
     pub files: Vec<SourceModule>,
     pub source_files: BTreeMap<PathBuf, [u8; 32]>,
+    pub absent_modules: BTreeSet<PathBuf>,
+    pub source_paths: BTreeMap<PathBuf, PathBuf>,
     pub scopes: Option<Rc<ModuleScopes>>,
     pub entry_point: bool,
     pub resolution: Option<Rc<ResolvedCrates>>,
@@ -765,6 +767,8 @@ impl SourceTree {
         let mut reader = ModuleReader {
             files: Vec::new(),
             source_files: BTreeMap::new(),
+            absent_modules: BTreeSet::new(),
+            source_paths: BTreeMap::new(),
             scopes: ModuleScopes::with_dependencies(dependencies),
             ancestors: BTreeSet::new(),
             allow_external: false,
@@ -778,6 +782,8 @@ impl SourceTree {
             root: path.to_owned(),
             files: reader.files,
             source_files: reader.source_files,
+            absent_modules: reader.absent_modules,
+            source_paths: reader.source_paths,
             scopes: Some(Rc::new(reader.scopes)),
             entry_point: false,
             resolution: None,
@@ -805,6 +811,8 @@ impl SourceTree {
                 file,
             }],
             source_files: BTreeMap::new(),
+            absent_modules: BTreeSet::new(),
+            source_paths: BTreeMap::new(),
             scopes: None,
             entry_point: true,
             resolution: None,
@@ -832,6 +840,8 @@ impl SourceTree {
         let mut reader = ModuleReader {
             files: Vec::new(),
             source_files: BTreeMap::new(),
+            absent_modules: BTreeSet::new(),
+            source_paths: BTreeMap::new(),
             scopes: ModuleScopes::with_dependencies(dependencies),
             ancestors: BTreeSet::new(),
             allow_external: true,
@@ -845,6 +855,8 @@ impl SourceTree {
                 root: path.to_owned(),
                 files: reader.files,
                 source_files: reader.source_files,
+                absent_modules: reader.absent_modules,
+                source_paths: reader.source_paths,
                 scopes: Some(Rc::new(reader.scopes)),
                 entry_point,
                 resolution: None,
@@ -909,6 +921,8 @@ fn module_path(
 struct ModuleReader {
     files: Vec<SourceModule>,
     source_files: BTreeMap<PathBuf, [u8; 32]>,
+    absent_modules: BTreeSet<PathBuf>,
+    source_paths: BTreeMap<PathBuf, PathBuf>,
     scopes: ModuleScopes,
     ancestors: BTreeSet<PathBuf>,
     allow_external: bool,
@@ -936,6 +950,14 @@ impl ModuleReader {
         let canonical = path
             .canonicalize()
             .map_err(|error| module_error(path, error.to_string(), Span::call_site()))?;
+        if !preprocess.can_read(&canonical) {
+            return Err(module_error(
+                path,
+                "path is outside the compiler input roots".into(),
+                Span::call_site(),
+            ));
+        }
+        self.source_paths.insert(path.to_owned(), canonical.clone());
         if !self.ancestors.insert(canonical.clone()) {
             return Err(module_error(
                 path,
@@ -1134,8 +1156,14 @@ impl ModuleReader {
                 let sibling = child_directory.with_extension("rs");
                 let nested = child_directory.join("mod.rs");
                 let child_path = match (file_exists(&sibling)?, file_exists(&nested)?) {
-                    (true, false) => sibling,
-                    (false, true) => nested,
+                    (true, false) => {
+                        self.absent_modules.insert(nested);
+                        sibling
+                    }
+                    (false, true) => {
+                        self.absent_modules.insert(sibling);
+                        nested
+                    }
                     (true, true) => {
                         return Err(module_error(
                             &origin,

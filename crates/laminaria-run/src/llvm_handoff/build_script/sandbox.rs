@@ -166,6 +166,10 @@ fn filter(arch: u32) -> Vec<libc::sock_filter> {
         deny,
         instruction(load_word, 0, 0),
     ];
+    // Compiler queries are answered inside the generated script process.
+    // They require no child setup or ambient kernel identity, time or entropy
+    // calls. Keep clone/fork, uname, getpid, clock_gettime and getrandom out
+    // of the syscall table until a supported host operation needs one.
     let permitted = [
         libc::SYS_execve,
         libc::SYS_exit,
@@ -256,11 +260,16 @@ mod tests {
             r#"
 #include <errno.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 int main(void) {
     if (socket(AF_INET, SOCK_STREAM, 0) != -1 || errno != EPERM) return 1;
     if (socket(AF_UNIX, SOCK_STREAM, 0) != -1 || errno != EPERM) return 2;
     if (fork() != -1 || errno != EPERM) return 3;
+    if (syscall(SYS_getpid) != -1 || errno != EPERM) return 4;
+    if (syscall(SYS_uname, 0) != -1 || errno != EPERM) return 5;
+    if (syscall(SYS_getrandom, 0, 0, 0) != -1 || errno != EPERM) return 6;
+    if (syscall(SYS_clock_gettime, 0, 0) != -1 || errno != EPERM) return 7;
     return 0;
 }
 "#,

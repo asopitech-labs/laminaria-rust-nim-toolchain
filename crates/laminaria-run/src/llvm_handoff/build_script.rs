@@ -9,10 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 mod cache;
 mod sandbox;
-mod serde_recipe;
 
-use cache::{observe_execution, watch, Cache, Receipt};
-use serde_recipe::Recipe;
+use cache::{observe_execution, watch, Cache, CompilerInputs, Receipt};
 
 const SCRIPT_UNIT: &str = "[build-script]";
 
@@ -28,7 +26,7 @@ struct Directives {
 }
 
 impl Directives {
-    fn read(stdout: &str) -> io::Result<Self> {
+    fn read(stdout: &str, exports_metadata: bool) -> io::Result<Self> {
         let mut result = Self::default();
         for line in stdout.lines() {
             let Some((name, value)) = line
@@ -59,8 +57,21 @@ impl Directives {
                     result.variables.insert(value.to_owned());
                 }
                 "error" => return Err(llvm_invalid(format!("cargo:error={value}"))),
+                "metadata" => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "build script metadata requires DEP_* projection",
+                    ))
+                }
                 _ if name.starts_with("rustc-link-") || name == "rustc-flags" => {
                     result.link.push(line.into());
+                }
+                "warning" => {}
+                _ if exports_metadata => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("build script metadata '{name}' requires DEP_* projection"),
+                    ));
                 }
                 _ => (),
             }
@@ -76,8 +87,15 @@ fn validate_env_key(key: &str, line: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ScriptRoot {
+    view: PathBuf,
+    action: PathBuf,
+    tree: PathBuf,
+}
+
 struct ScriptOutput {
-    out_dir: PathBuf,
+    root: ScriptRoot,
     receipt: Receipt,
 }
 
@@ -85,7 +103,7 @@ impl ScriptOutput {
     fn apply(&self, configuration: &mut RustConfiguration) {
         configuration.environment.insert(
             "OUT_DIR".into(),
-            self.out_dir.to_string_lossy().into_owned(),
+            self.root.tree.to_string_lossy().into_owned(),
         );
         configuration
             .environment
@@ -109,11 +127,12 @@ pub(super) struct PreparedWorkspace<'a> {
     sources: Vec<Source<'a>>,
     graph: LoweredRustGraph,
     work: ScriptWork,
+    roots: Vec<ScriptRoot>,
 }
 
 impl PreparedWorkspace<'_> {
-    pub(super) fn into_items(self) -> io::Result<RustItemGraph> {
-        into_items(self.graph, &self.sources)
+    pub(super) fn into_items(self) -> io::Result<(RustItemGraph, Vec<ScriptRoot>)> {
+        Ok((into_items(self.graph, &self.sources)?, self.roots))
     }
 }
 
@@ -169,6 +188,16 @@ impl<'a> Source<'a> {
             generated: output.map(|output| output.receipt.output),
         }
     }
+}
+
+fn derive_providers<'a>(
+    crates: &[&'a RustWorkspaceCrate],
+) -> BTreeMap<&'a str, Option<RustDeriveCrate>> {
+    crates
+        .iter()
+        .filter(|unit| unit.proc_macro_boundary == RustProcMacroBoundary::Native)
+        .map(|unit| (unit.name.as_str(), unit.derive_provider()))
+        .collect()
 }
 
 fn derive_dependencies(
@@ -268,13 +297,13 @@ fn compile(
 /// Select units in dependency order. Native expansions terminate executable
 /// dependencies, so their helper crates do not enter the build closure.
 fn closure<'a>(
-    crates: &'a [RustWorkspaceCrate],
+    crates: &[&'a RustWorkspaceCrate],
     roots: impl Iterator<Item = &'a String>,
     include_build: bool,
 ) -> impl Iterator<Item = &'a RustWorkspaceCrate> {
     let mut wanted: BTreeSet<_> = roots.map(String::as_str).collect();
     let mut selected = Vec::new();
-    for unit in crates.iter().rev() {
+    for &unit in crates.iter().rev() {
         if wanted.contains(unit.name.as_str())
             && unit.proc_macro_boundary != RustProcMacroBoundary::Native
         {
@@ -289,6 +318,17 @@ fn closure<'a>(
 }
 
 impl LlvmHandoff<LlvmIrBackend> {
+    pub fn evict_build_script_cas(&self) -> io::Result<()> {
+        Cache::evict(&self.cas, None)
+    }
+
+    pub(super) fn evict_workspace_build_scripts(
+        &self,
+        roots: Option<&[ScriptRoot]>,
+    ) -> io::Result<()> {
+        Cache::evict(&self.cas, roots)
+    }
+
     pub(super) fn build_resolved_workspace(
         &mut self,
         crates: &[RustWorkspaceCrate],
@@ -297,6 +337,7 @@ impl LlvmHandoff<LlvmIrBackend> {
             sources,
             graph,
             work,
+            ..
         } = self.prepare_workspace(crates, None)?;
         let mut result = compile(self, &sources, graph, false)?;
         result.build_script_executions = work.executions;
@@ -335,39 +376,21 @@ impl LlvmHandoff<LlvmIrBackend> {
             }
         }
         let target = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
-        let native = crates
-            .iter()
-            .filter(|unit| unit.proc_macro_boundary == RustProcMacroBoundary::Native)
-            .map(|unit| (unit.name.as_str(), unit.derive_provider()))
-            .collect();
-        let mut outputs = BTreeMap::new();
-        let mut work = ScriptWork::default();
+        let crates = crates.iter().collect::<Vec<_>>();
         let entry_point = crates
             .last()
             .expect("resolver supplies the selected binary");
-        let mut cache = None;
-        for unit in closure(crates, std::iter::once(&entry_point.name), true) {
-            let Some(script) = &unit.build_script else {
-                continue;
-            };
-            if outputs.contains_key(&unit.manifest) {
-                continue;
-            }
-            if cache.is_none() {
-                cache = Some(Cache::open(&self.cas)?);
-            }
-            let cache = cache.as_ref().unwrap();
-            let libs = closure(crates, unit.build_dependencies.values(), false)
-                .map(|lib| Source::new(lib, outputs.get(&lib.manifest), &target, &native))
-                .collect();
-            let output = self
-                .run_build_script(
-                    cache, unit, script, libs, &target, &native, &mut work, item_path,
-                )
-                .map_err(|error| script_error(unit, script, error))?;
-            outputs.insert(unit.manifest.clone(), output);
-        }
-        let sources = closure(crates, std::iter::once(&entry_point.name), false)
+        let mut work = ScriptWork::default();
+        let outputs = self.prepare_scripts(
+            &crates,
+            std::iter::once(&entry_point.name),
+            &target,
+            item_path,
+            &mut work,
+            |_, error| Err(error),
+        )?;
+        let native = derive_providers(&crates);
+        let sources = closure(&crates, std::iter::once(&entry_point.name), false)
             .map(|unit| Source::new(unit, outputs.get(&unit.manifest), &target, &native))
             .collect::<Vec<_>>();
         let graph = lower(&sources, &target)?;
@@ -375,7 +398,80 @@ impl LlvmHandoff<LlvmIrBackend> {
             sources,
             graph,
             work,
+            roots: outputs.into_values().map(|output| output.root).collect(),
         })
+    }
+
+    fn prepare_scripts<'a>(
+        &self,
+        crates: &[&'a RustWorkspaceCrate],
+        roots: impl Iterator<Item = &'a String>,
+        target: &str,
+        item_path: Option<&items::ItemHandoff>,
+        work: &mut ScriptWork,
+        mut failed: impl FnMut(&RustWorkspaceCrate, io::Error) -> io::Result<()>,
+    ) -> io::Result<BTreeMap<PathBuf, ScriptOutput>> {
+        let native = derive_providers(crates);
+        let mut outputs = BTreeMap::new();
+        let mut blocked = BTreeSet::new();
+        let mut cache = None;
+        for unit in closure(crates, roots, true) {
+            let Some(script) = &unit.build_script else {
+                continue;
+            };
+            if outputs.contains_key(&unit.manifest) || blocked.contains(&unit.manifest) {
+                continue;
+            }
+            let libraries =
+                closure(crates, unit.build_dependencies.values(), false).collect::<Vec<_>>();
+            let result = if let Some(dependency) = libraries
+                .iter()
+                .find(|dependency| blocked.contains(&dependency.manifest))
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "build dependency {} has unavailable build effects",
+                        dependency.package_name,
+                    ),
+                ))
+            } else {
+                if cache.is_none() {
+                    cache = Some(Cache::open(&self.cas)?);
+                }
+                let libs = libraries
+                    .into_iter()
+                    .map(|lib| {
+                        let output = outputs.get(&lib.manifest);
+                        let mut source = Source::new(lib, output, target, &native);
+                        let mut roots = vec![lib.manifest.parent().unwrap().to_owned()];
+                        roots.extend(output.map(|output| output.root.tree.clone()));
+                        source.config.source_roots = Some(roots);
+                        source
+                    })
+                    .collect();
+                self.run_build_script(
+                    cache.as_ref().unwrap(),
+                    unit,
+                    script,
+                    libs,
+                    target,
+                    &native,
+                    work,
+                    item_path,
+                )
+            };
+            match result {
+                Ok(output) => {
+                    outputs.insert(unit.manifest.clone(), output);
+                }
+                Err(error) => {
+                    blocked.insert(unit.manifest.clone());
+                    failed(unit, script_error(unit, script, error))?;
+                }
+            }
+        }
+        Ok(outputs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -392,17 +488,13 @@ impl LlvmHandoff<LlvmIrBackend> {
     ) -> io::Result<ScriptOutput> {
         let source_bytes = fs::read(script)?;
         let out_dir = cache.view(unit, target)?;
-        let fixed = script_environment(unit, &out_dir, target);
-        if let Some(recipe) = Recipe::select(unit, &source_bytes)? {
-            let output =
-                materialize_recipe(cache, unit, script, out_dir, &fixed, &source_bytes, recipe)?;
-            return Ok(output);
-        }
-
+        let mut fixed = script_environment(unit, &out_dir, target);
+        fixed.insert("RUSTC".into(), laminaria_ir::compiler_query::PROGRAM.into());
         let mut config = RustConfiguration::for_target(target);
         config.edition.clone_from(&unit.edition);
         config.features.clone_from(&unit.features);
         config.environment.clone_from(&fixed);
+        config.source_roots = Some(vec![unit.manifest.parent().unwrap().to_owned()]);
         config.derive_dependencies = derive_dependencies(&unit.build_dependencies, native);
         sources.push(Source {
             name: SCRIPT_UNIT,
@@ -417,11 +509,14 @@ impl LlvmHandoff<LlvmIrBackend> {
             config,
             generated: None,
         });
-        let mut graph = lower(&sources, target)?;
-        validate_host_effects(&mut graph)?;
-
-        let environment = runtime_environment(&fixed)?;
-        let mut input = script_identity(b"host-executable", unit, &fixed, &source_bytes)?;
+        let mut environment = runtime_environment(&fixed)?;
+        environment.extend(
+            laminaria_ir::compiler_query::environment(target)
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        );
+        let manifest = fs::read_to_string(&unit.manifest)?;
+        let mut input = script_identity(&manifest, &fixed, &source_bytes)?;
         add_field(
             &mut input,
             self.fingerprint.as_deref().unwrap_or_default().as_bytes(),
@@ -430,7 +525,7 @@ impl LlvmHandoff<LlvmIrBackend> {
             add_field(&mut input, key.as_encoded_bytes());
             add_field(&mut input, value.as_encoded_bytes());
         }
-        for (source, (_, module)) in sources.iter().zip(&graph.units) {
+        for source in &sources {
             add_field(&mut input, source.name.as_bytes());
             add_field(&mut input, &serde_json::to_vec(&source.aliases)?);
             for (alias, (owner, provider)) in &source.config.derive_dependencies {
@@ -442,9 +537,13 @@ impl LlvmHandoff<LlvmIrBackend> {
             add_field(&mut input, &serde_json::to_vec(&source.config.features)?);
             add_field(&mut input, &serde_json::to_vec(&source.config.environment)?);
             add_field(&mut input, &serde_json::to_vec(&source.generated)?);
-            for files in [&module.source_files, &module.included_files] {
-                add_field(&mut input, &serde_json::to_vec(files)?);
-            }
+            add_field(&mut input, source.path.as_os_str().as_encoded_bytes());
+            add_field(&mut input, &serde_json::to_vec(&source.config.custom_cfg)?);
+            add_field(&mut input, &serde_json::to_vec(&source.config.check_cfg)?);
+            add_field(
+                &mut input,
+                &serde_json::to_vec(&source.config.source_roots)?,
+            );
         }
 
         let manifest_dir = unit.manifest.parent().unwrap();
@@ -455,6 +554,27 @@ impl LlvmHandoff<LlvmIrBackend> {
             |directives: &Directives| watch(directives, manifest_dir, &environment, &exclude);
         let native_cas = out_dir.parent().unwrap().join("native");
         cache.materialize(input.finalize().into(), out_dir, watched, |staged_out| {
+            let manifest = toml::from_str::<toml::Value>(&manifest)
+                .map_err(|error| llvm_invalid(error.to_string()))?;
+            let exports_metadata = manifest
+                .get("package")
+                .and_then(|package| package.get("links"))
+                .is_some();
+            let mut graph = lower(&sources, target)?;
+            validate_foreign_calls(&mut graph)?;
+            let mut compiler_inputs = CompilerInputs::default();
+            for (_, module) in &graph.units {
+                compiler_inputs.files.extend(module.source_files.clone());
+                compiler_inputs.files.extend(module.included_files.clone());
+                compiler_inputs
+                    .absent_modules
+                    .extend(module.absent_modules.clone());
+                compiler_inputs.paths.extend(module.source_paths.clone());
+            }
+            let initial_digest = Fingerprint::from(Sha256::digest(&source_bytes));
+            if compiler_inputs.files.get(script) != Some(&initial_digest) {
+                return Err(llvm_invalid("build script changed before lowering"));
+            }
             let executable = if let Some(items) = item_path {
                 let native = items.with_cas(&self.cas.join("host-items"));
                 let build = native.build(&into_items(graph, &sources)?)?;
@@ -469,7 +589,7 @@ impl LlvmHandoff<LlvmIrBackend> {
                 build.executable
             };
 
-            observe_execution(watched, || {
+            let (directives, observed) = observe_execution(watched, || {
                 let result = sandbox::command(
                     &executable,
                     manifest_dir,
@@ -489,7 +609,7 @@ impl LlvmHandoff<LlvmIrBackend> {
                 }
                 let stdout = std::str::from_utf8(&result.stdout)
                     .map_err(|error| llvm_invalid(format!("stdout is not UTF-8: {error}")))?;
-                let directives = Directives::read(stdout)?;
+                let directives = Directives::read(stdout, exports_metadata)?;
                 if !directives.link.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -497,12 +617,15 @@ impl LlvmHandoff<LlvmIrBackend> {
                     ));
                 }
                 Ok(directives)
-            })
+            })?;
+            Ok((directives, observed, compiler_inputs))
         })
     }
 }
 
-fn validate_host_effects(graph: &mut LoweredRustGraph) -> io::Result<()> {
+// The Command query is an owned runtime operation. Raw FFI has no declared
+// capability or observation and must be rejected before creating the host ELF.
+fn validate_foreign_calls(graph: &mut LoweredRustGraph) -> io::Result<()> {
     use laminaria_ir::types::{CollectionOp, Expr, LibraryOp};
 
     for module in graph
@@ -543,89 +666,73 @@ fn script_error(unit: &RustWorkspaceCrate, script: &Path, error: io::Error) -> i
 }
 
 fn script_identity(
-    provider: &[u8],
-    unit: &RustWorkspaceCrate,
+    manifest: &str,
     fixed: &BTreeMap<String, String>,
     source: &[u8],
 ) -> io::Result<Sha256> {
     let mut digest = Sha256::new();
     add_field(&mut digest, IR_OUTPUT_VERSION);
-    add_field(&mut digest, provider);
-    add_field(&mut digest, &fs::read(&unit.manifest)?);
+    add_field(&mut digest, b"host-executable");
+    add_field(&mut digest, manifest.as_bytes());
     add_field(&mut digest, &serde_json::to_vec(fixed)?);
     add_field(&mut digest, source);
     Ok(digest)
 }
 
-fn materialize_recipe(
-    cache: &Cache,
-    unit: &RustWorkspaceCrate,
-    script: &Path,
-    out_dir: PathBuf,
-    fixed: &BTreeMap<String, String>,
-    source: &[u8],
-    recipe: Recipe,
-) -> io::Result<ScriptOutput> {
-    let input = script_identity(b"reviewed-effect", unit, fixed, source)?
-        .finalize()
-        .into();
-    let environment = BTreeMap::new();
-    let watched = |directives: &Directives| {
-        watch(
-            directives,
-            unit.manifest.parent().unwrap(),
-            &environment,
-            &|_| false,
-        )
-    };
-    cache.materialize(input, out_dir, watched, |stage| {
-        let directives = recipe.run(stage, script, unit, fixed)?;
-        let observed = watched(&directives)?;
-        Ok((directives, observed))
-    })
+/// The same host compilation and sandbox as workspace builds, with per-script
+/// diagnostics so a frontend probe can still inspect independent candidates.
+#[derive(Debug)]
+pub struct BuildScriptProjection {
+    pub applied: Vec<String>,
+    pub failures: BTreeMap<String, String>,
+    pub executions: usize,
 }
 
-/// Apply reviewed generation effects without compiling or starting host scripts.
-/// The caller owns the scratch CAS and uses the resulting configuration for
-/// frontend-only inspection.
 pub fn project_rust_build_script_inputs(
-    crates: &[&RustWorkspaceCrate],
+    crates: &[RustWorkspaceCrate],
     sources: &mut [(RustCrateSource<'_>, RustConfiguration)],
-    cas: &Path,
+    host: &items::ItemHandoff,
     target: &str,
-) -> io::Result<Vec<String>> {
-    let mut cache = None;
-    let mut projected = Vec::new();
-    for (source_unit, config) in sources {
+) -> io::Result<BuildScriptProjection> {
+    let crates = crates.iter().collect::<Vec<_>>();
+    let selected = sources
+        .iter()
+        .map(|(source, _)| source.name)
+        .collect::<BTreeSet<_>>();
+    let roots = crates
+        .iter()
+        .filter(|unit| selected.contains(unit.name.as_str()))
+        .map(|unit| &unit.name);
+    let mut work = ScriptWork::default();
+    let mut failures = BTreeMap::new();
+    let outputs = host.host_handoff().prepare_scripts(
+        &crates,
+        roots,
+        target,
+        Some(host),
+        &mut work,
+        |unit, error| {
+            failures.insert(unit.name.clone(), error.to_string());
+            Ok(())
+        },
+    )?;
+    let mut applied = Vec::new();
+    for (source, config) in sources {
         let unit = crates
             .iter()
-            .find(|unit| unit.name == source_unit.name)
-            .ok_or_else(|| llvm_invalid(format!("unknown source unit {}", source_unit.name)))?;
-        let Some(script) = &unit.build_script else {
-            continue;
-        };
-        let result = (|| {
-            let source = fs::read(script)?;
-            let Some(recipe) = Recipe::select(unit, &source)? else {
-                return Ok(None);
-            };
-            if cache.is_none() {
-                cache = Some(Cache::open(cas)?);
-            }
-            let cache = cache.as_ref().unwrap();
-            let out_dir = cache.view(unit, target)?;
-            let fixed = script_environment(unit, &out_dir, target);
-            let output = materialize_recipe(cache, unit, script, out_dir, &fixed, &source, recipe)?;
-            Ok(Some(output))
-        })()
-        .map_err(|error| script_error(unit, script, error))?;
-        if let Some(output) = result {
-            config.environment.extend(package_environment(unit));
+            .find(|unit| unit.name == source.name)
+            .ok_or_else(|| llvm_invalid(format!("unknown source unit {}", source.name)))?;
+        config.environment.extend(package_environment(unit));
+        if let Some(output) = outputs.get(&unit.manifest) {
             output.apply(config);
-            projected.push(unit.name.clone());
+            applied.push(unit.name.clone());
         }
     }
-    Ok(projected)
+    Ok(BuildScriptProjection {
+        applied,
+        failures,
+        executions: work.executions,
+    })
 }
 
 fn runtime_environment(
@@ -645,9 +752,18 @@ fn runtime_environment(
     for name in names.split_ascii_whitespace() {
         validate_env_key(name, "LAMINARIA_BUILD_ENV")?;
         if environment.contains_key(OsStr::new(name))
-            || ["CARGO", "RUSTC", "LD_", "GLIBC_", "PATH", "HOME", "DEP_"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
+            || [
+                "CARGO",
+                "RUSTC",
+                "LD_",
+                "GLIBC_",
+                "PATH",
+                "HOME",
+                "DEP_",
+                "LAMINARIA_QUERY_",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
         {
             return Err(llvm_invalid(format!(
                 "reserved build environment variable '{name}'"

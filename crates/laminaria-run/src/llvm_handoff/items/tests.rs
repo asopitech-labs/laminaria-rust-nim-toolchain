@@ -289,7 +289,7 @@ fn step27c_vtable_dispatch_through_cross_scope_item_groups() {
 }
 
 #[test]
-fn step28a_v32_receipt_cannot_satisfy_v33() {
+fn step28b_old_item_namespace_cannot_satisfy_current_build() {
     if !Path::new(TOOLS).is_dir() {
         return;
     }
@@ -302,7 +302,6 @@ fn step28a_v32_receipt_cannot_satisfy_v33() {
     fs::rename(&item.root, &old).unwrap();
 
     let first = item.build_sources(&source, &BTreeMap::new()).unwrap();
-    assert_eq!(IR_OUTPUT_VERSION, b"33");
     assert_eq!(first.object_hits, 0);
     assert!(first.relinked);
     assert_eq!(exit(&first.executable), Some(42));
@@ -335,26 +334,7 @@ fn step28a_rename_measures_group_only_rebuilds() {
             .unwrap()
     };
     let first = build(&input);
-    let anchored =
-        |symbol: &str| address(b"cluster-anchor", &[symbol.as_bytes()])[0].is_multiple_of(8);
-    let member = first
-        .groups
-        .iter()
-        .filter(|group| group.len() >= 3)
-        .flatten()
-        .find(|symbol| {
-            symbol.starts_with("app::f")
-                && !anchored(symbol)
-                && !symbol.ends_with("f00")
-                && !symbol.ends_with("f31")
-        })
-        .unwrap();
-    let local = member.rsplit("::").next().unwrap();
-    let new_name = (0..)
-        .map(|i| format!("renamed{i}"))
-        .find(|name| anchored(&format!("app::{name}")))
-        .unwrap();
-    let changed = build(&input.replace(local, &new_name));
+    let changed = build(&input.replace("f01", "renamed1"));
     assert_eq!(exit(&first.executable), Some(33));
     assert_eq!(exit(&changed.executable), Some(33));
     let group_only = changed
@@ -363,13 +343,8 @@ fn step28a_rename_measures_group_only_rebuilds() {
         .filter(|(_, reason)| **reason == DirtyReason::GroupChanged)
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>();
-    assert!(!group_only.is_empty());
-    assert!(group_only.len() < 16, "{group_only:?}");
-    println!(
-        "rename {local} to {new_name}: {} rebuilt, {} group-only {group_only:?}",
-        changed.rebuilt.len(),
-        group_only.len()
-    );
+    assert_eq!(changed.rebuilt.len(), 3, "{:?}", changed.rebuilt);
+    assert_eq!(group_only, ["app::f00"]);
 }
 
 #[test]
@@ -397,17 +372,30 @@ fn main() -> i32 {
     .unwrap();
     let script = package.join("build.rs");
     let generator = r#"
-use std::{fs, env, path::PathBuf};
+use std::{fs, env, path::PathBuf, process::Command};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let data = fs::read("input").unwrap();
     if fs::write("forbidden", "changed").is_ok()
         || fs::read("/etc/passwd").is_ok()
         || env::var_os("PATH").is_some()
-        || env::var_os("RUSTC").is_some()
         || env::var("CARGO_CFG_TARGET_HAS_ATOMIC").unwrap().as_str() != "8,16,32,64,ptr"
     {
         std::process::exit(91);
+    }
+    let compiler = env::var("RUSTC").unwrap();
+    let version = Command::new(&compiler).arg("--version").output().unwrap();
+    let mut query = Command::new(&compiler);
+    query.arg("-vV");
+    let verbose = query.output().unwrap();
+    let cfg = Command::new(&compiler).arg("--print").arg("cfg").output().unwrap();
+    if version.stdout[0] != b'r' || verbose.stdout.len() <= version.stdout.len()
+        || cfg.stdout.len() == 0
+        || Command::new(&compiler).arg("--print").arg("cfg").arg("--target").arg("other").output().is_ok()
+        || Command::new(&compiler).arg("build.rs").output().is_ok()
+        || Command::new("/bin/sh").arg("--version").output().is_ok()
+    {
+        std::process::exit(92);
     }
     fs::write(out.join("generated.rs"), format!("fn generated() -> i32 {{ {} }}", data.len())).unwrap();
     println!("cargo:rerun-if-changed=input");
@@ -439,6 +427,14 @@ fn main() {
         (
             r#"println!("cargo::rustc-link-lib=foreign");"#,
             "unsupported link input",
+        ),
+        (
+            r#"println!("cargo::rustc-link-search=native={}", out.join("lib").display());"#,
+            "rustc-link-search=native=",
+        ),
+        (
+            r#"println!("cargo::metadata=include=headers");"#,
+            "requires DEP_* projection",
         ),
         (
             r#"eprintln!("partial output"); std::process::exit(7);"#,

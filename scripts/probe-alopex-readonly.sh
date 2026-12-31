@@ -14,7 +14,7 @@ libc_archive=$(realpath "$3")
 revision=ff4148c2a906bfa221a1123a209549f22ee32088
 image=${LAMINARIA_BOOTSTRAP_IMAGE:-laminaria-bootstrap:latest}
 if [[ $(git -C "$alopex" rev-parse HEAD) != "$revision" ]] ||
-   [[ -n $(git -C "$alopex" status --porcelain --untracked-files=no) ]]; then
+   [[ -n $(GIT_OPTIONAL_LOCKS=0 git -C "$alopex" status --porcelain --untracked-files=no) ]]; then
   echo "Expected clean tracked alopexDB sources at $revision" >&2
   exit 2
 fi
@@ -33,6 +33,7 @@ docker run --rm --network none --platform linux/amd64 \
 mounts=(--rm --network none --read-only --platform linux/amd64
   -v "$alopex:/alopex:ro" -v "$registry:/registry:ro")
 docker run "${mounts[@]}" -i -v "$scratch:/probe" -v "$libc_archive:/libc.crate:ro" \
+  -v "$repo/scripts/research/alopex-probe-external-candidates.txt:/candidates:ro" \
   --entrypoint python3 "$image" - <<'PY'
 import hashlib
 from pathlib import Path, PurePosixPath
@@ -47,28 +48,12 @@ by_name = {}
 for package in packages:
     by_name.setdefault(package['name'], []).append(package)
 
-def identity(package):
-    return package['name'], package['version']
-
-def visit(package):
-    key = identity(package)
-    if key in closure:
-        return
-    closure[key] = package
-    for edge in package.get('dependencies', ()):
-        name, *version = edge.split()
-        dependency, = [p for p in by_name[name] if not version or version[0] == p['version']]
-        visit(dependency)
-
-closure = {}
-for package in by_name['alopex-core']:
-    visit(package)
-requested = {'cfg-if', 'hex', 'crc32fast', 'bitflags', 'once_cell', 'smallvec', 'bytes'}
-candidates = {
-    key for key, package in closure.items()
-    if package.get('source', '').startswith('registry+') and not package.get('dependencies')
-}
-candidates.update(identity(package) for package in packages if package['name'] in requested)
+# Replay the exact external workload from the Step 2.8a transcript.
+# The core closure is resolved separately below.
+candidates = [name.rsplit('@', 1) for name in Path('/candidates').read_text().splitlines()]
+for name, version in candidates:
+    if version not in [p['version'] for p in by_name.get(name, ())]:
+        raise SystemExit(f'External candidate is absent from the lock: {name}@{version}')
 
 def workspace(directory, dependencies, edge, workspace_fields=''):
     directory.mkdir(parents=True)
@@ -136,4 +121,4 @@ workspace(
 PY
 
 docker run "${mounts[@]}" -v "$scratch:/probe:ro" \
-  --tmpfs /generated:rw,nosuid,nodev,noexec,mode=1777 --entrypoint /probe/probe "$image"
+  --tmpfs /generated:rw,nosuid,nodev,exec,mode=1777 --entrypoint /probe/probe "$image"

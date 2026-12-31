@@ -47,6 +47,7 @@
 
 pub mod c_header_discover;
 pub mod cfg_predicate;
+pub mod compiler_query;
 pub mod diagnostics;
 pub mod discover;
 pub mod ffi_reachability;

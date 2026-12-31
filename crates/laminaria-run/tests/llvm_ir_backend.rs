@@ -8052,11 +8052,11 @@ fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
 }
 
 #[test]
-fn llvm_ir_backend_ir_version_33_invalidates_v32_cache() {
+fn llvm_ir_backend_stale_ir_version_rebuilds() {
     use laminaria_run::llvm_handoff::NativeBackend;
     use sha2::{Digest, Sha256};
 
-    if run_with_native_tools_only("llvm_ir_backend_ir_version_33_invalidates_v32_cache") {
+    if run_with_native_tools_only("llvm_ir_backend_stale_ir_version_rebuilds") {
         return;
     }
     let fixture = Fixture::new();
@@ -8091,11 +8091,11 @@ fn llvm_ir_backend_ir_version_33_invalidates_v32_cache() {
         }
         format!("{:x}", digest.finalize())
     };
-    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"33"));
+    assert_ne!(fixture.backend().cache_fingerprint(), fingerprint(b"33"));
     let path = fixture.cas().join("handoff-state.v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    envelope["payload"]["backend"] = fingerprint(b"32").into();
+    envelope["payload"]["backend"] = fingerprint(b"33").into();
     // Keep the ledger checksummed and leave the previous objects on disk.
     let checksum: [u8; 32] =
         Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();

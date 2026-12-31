@@ -91,7 +91,12 @@ impl SliceValue {
         Ok(())
     }
 
-    fn subview(mut self, start: usize, end: usize, mutable: bool) -> Result<Self, EvalError> {
+    pub(super) fn subview(
+        mut self,
+        start: usize,
+        end: usize,
+        mutable: bool,
+    ) -> Result<Self, EvalError> {
         if start > end || end > self.len {
             return Err(EvalError::InvalidValue("slice range out of bounds"));
         }

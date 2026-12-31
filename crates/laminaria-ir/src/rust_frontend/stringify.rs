@@ -51,7 +51,7 @@ impl Spacing {
         let mut previous: Option<(&[TokenTree], Span)> = None;
         let mut rest = tokens.as_slice();
         while !rest.is_empty() {
-            let (token, next) = rest.split_at(token_len(rest));
+            let (token, next) = rest.split_at(token_len(rest, adjacent));
             let first = &token[0];
             if let Some((last, end)) = previous {
                 if !self.joint(end, first.span()) && space_between(last, token) {
@@ -104,7 +104,7 @@ fn adjacent(left: Span, right: Span) -> bool {
 
 // proc_macro2 splits punctuation that rustc's lexer glues before pretty
 // printing. Treat those pieces as one token when applying spacing rules.
-fn token_len(tokens: &[TokenTree]) -> usize {
+pub(super) fn token_len(tokens: &[TokenTree], adjacent: impl Fn(Span, Span) -> bool) -> usize {
     let [TokenTree::Punct(first), second, ..] = tokens else {
         return 1;
     };
