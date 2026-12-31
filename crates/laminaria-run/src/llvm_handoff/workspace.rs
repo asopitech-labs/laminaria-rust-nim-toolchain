@@ -854,12 +854,22 @@ impl Loader {
                 .lib
                 .as_ref()
                 .is_some_and(|lib| lib.proc_macro);
-        let proc_macro_boundary = match (proc_macro, package.name.as_str()) {
-            (true, "thiserror-impl" | "serde_derive" | "serde_core") => {
-                RustProcMacroBoundary::Native
-            }
-            (true, _) => RustProcMacroBoundary::Unsupported,
-            (false, _) => RustProcMacroBoundary::Ordinary,
+        let package_version = package
+            .version(self.workspace.package.as_ref())
+            .unwrap_or("0.0.0")
+            .to_owned();
+        let proc_macro_boundary = if !proc_macro {
+            RustProcMacroBoundary::Ordinary
+        } else if self.registry_sources.contains_key(manifest)
+            && laminaria_ir::rust_frontend::RustDeriveCrate::for_registry_package(
+                &package.name,
+                &package_version,
+            )
+            .is_some()
+        {
+            RustProcMacroBoundary::Native
+        } else {
+            RustProcMacroBoundary::Unsupported
         };
         RustWorkspaceCrate {
             name,
@@ -885,10 +895,7 @@ impl Loader {
             build_script: package.build_script(manifest),
             build_dependencies,
             package_name: package.name.clone(),
-            package_version: package
-                .version(self.workspace.package.as_ref())
-                .unwrap_or("0.0.0")
-                .to_owned(),
+            package_version,
         }
     }
 }

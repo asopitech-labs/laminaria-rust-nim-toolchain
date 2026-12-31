@@ -391,25 +391,27 @@ fn lower_graph<'a>(
         let has_native_derives = prepared
             .iter()
             .any(|(unit, _, _)| !unit.configuration.derive_dependencies.is_empty());
-        let resolution = std::rc::Rc::new(resolve_source_trees(prepared.iter().map(
-            |(unit, source, _)| {
-                (
-                    unit.name,
-                    unit.configuration,
-                    unit.aliases.as_slice(),
-                    source,
-                )
-            },
-        ))?);
-        for (unit, source, _) in &mut prepared {
-            if has_native_derives {
-                derives::resolve_native_paths(unit.name, source, &resolution)?;
-            }
+        let mut resolution = resolve_source_trees(prepared.iter().map(|(unit, source, _)| {
+            (
+                unit.name,
+                unit.configuration,
+                unit.aliases.as_slice(),
+                source,
+            )
+        }))?;
+        if has_native_derives {
+            resolution.collect_derive_blocks();
+        }
+        let resolution = std::rc::Rc::new(resolution);
+        for (_, source, _) in &mut prepared {
             source.resolution = Some(resolution.clone());
         }
     }
-    for (unit, source, included_files) in prepared {
+    for (unit, mut source, included_files) in prepared {
         let name = unit.name;
+        if let Some(resolution) = source.resolution.clone() {
+            derives::apply_native_expansions(name, &mut source, &resolution)?;
+        }
         let dependencies = unit.aliases.iter().map(|(_, owner)| *owner);
         let mut imports = PublicInterface::default();
         let mut names = RustDependencyNames::default();

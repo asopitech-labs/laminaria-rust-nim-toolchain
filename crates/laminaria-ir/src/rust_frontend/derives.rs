@@ -6,52 +6,192 @@ use syn::{Fields, Ident, LitStr};
 
 type Result<T> = std::result::Result<T, Vec<LoweringError>>;
 
-pub(super) fn resolve_native_paths(
+pub(super) fn apply_native_expansions(
     unit: &str,
     source: &mut SourceTree,
     resolution: &modules::ResolvedCrates,
 ) -> Result<()> {
-    use quote::ToTokens;
+    use crate::ra_frontend::{DeriveItem, DeriveOutput};
+    use syn::punctuated::Punctuated;
+
+    let outputs = resolution.derive_outputs(unit);
+    if let Some(error) = resolution
+        .import_errors(unit)
+        .next()
+        .filter(|_| !outputs.is_empty())
+    {
+        return Err(vec![error]);
+    }
+
+    let mut by_item = BTreeMap::<_, BTreeMap<_, DeriveOutput>>::new();
+    for (module, output) in outputs {
+        by_item
+            .entry((module, output.owner.clone()))
+            .or_default()
+            .insert((output.attribute, output.index as usize), output);
+    }
+    let mut generated = Vec::new();
     for module in &mut source.files {
         for item in &mut module.file.items {
-            let attrs = match item {
-                Item::Struct(item) => &mut item.attrs,
-                Item::Enum(item) => &mut item.attrs,
-                Item::Union(item) => &mut item.attrs,
+            let span = item.span();
+            let (ident, attrs, fields, variants) = match item {
+                Item::Struct(item) => (&item.ident, &mut item.attrs, Some(&mut item.fields), None),
+                Item::Enum(item) => (&item.ident, &mut item.attrs, None, Some(&mut item.variants)),
+                Item::Union(item) => (&item.ident, &mut item.attrs, None, None),
                 _ => continue,
             };
-            for attr in attrs
-                .iter_mut()
-                .filter(|attr| attr.path().is_ident("derive"))
-            {
-                let mut paths = attr
-                    .parse_args_with(
-                        syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-                    )
-                    .map_err(syn_error)?;
-                let mut changed = false;
-                for path in &mut paths {
-                    let spelling = path_name(path)?;
-                    let Some(name) =
-                        resolution.native_derive(unit, &module.name, &spelling, path.span())?
-                    else {
-                        continue;
-                    };
-                    if spelling != name {
-                        let ident = Ident::new(&name, path.span());
-                        *path = syn::parse_quote!(#ident);
-                        changed = true;
-                    }
+            if !attrs.iter().any(|attr| attr.path().is_ident("derive")) {
+                continue;
+            }
+            let mut outputs = by_item
+                .remove(&(module.name.clone(), ident.to_string()))
+                .unwrap_or_default();
+            let mut serde = false;
+            let mut thiserror = false;
+            for (attribute, attr) in std::mem::take(attrs).into_iter().enumerate() {
+                if !attr.path().is_ident("derive") {
+                    attrs.push(attr);
+                    continue;
                 }
-                if changed {
-                    if let syn::Meta::List(list) = &mut attr.meta {
-                        list.tokens = paths.into_token_stream();
+                let paths = attr
+                    .parse_args_with(Punctuated::<syn::Path, syn::Token![,]>::parse_terminated)
+                    .map_err(syn_error)?;
+                let mut remaining = Punctuated::<syn::Path, syn::Token![,]>::new();
+                for (index, path) in paths.into_iter().enumerate() {
+                    if let Some(output) = outputs.remove(&(attribute, index)) {
+                        match output.provider {
+                            RustDeriveCrate::Serde => serde = true,
+                            RustDeriveCrate::Thiserror => thiserror = true,
+                        }
+                        generated.push((module.name.clone(), module.path.clone(), span, output));
+                        continue;
                     }
+                    let spelling = path_name(&path)?;
+                    if resolution
+                        .native_derive(unit, &module.name, &spelling, path.span())?
+                        .is_some()
+                    {
+                        return Err(error(
+                            format!("resolved derive '{spelling}' has no expansion"),
+                            path.span(),
+                        ));
+                    }
+                    if matches!(
+                        spelling.rsplit("::").next(),
+                        Some("Serialize" | "Deserialize" | "Error")
+                    ) {
+                        return Err(error(
+                            format!("unresolved procedural derive '{spelling}'"),
+                            path.span(),
+                        ));
+                    }
+                    remaining.push(path);
+                }
+                if !remaining.is_empty() {
+                    attrs.push(syn::parse_quote_spanned!(attr.span()=> #[derive(#remaining)]));
+                }
+            }
+            if !outputs.is_empty() {
+                return Err(error(
+                    "derive expansion has no matching attribute entry",
+                    span,
+                ));
+            }
+            if !(serde || thiserror) {
+                continue;
+            }
+            let strip_helpers = |attrs: &mut Vec<syn::Attribute>| {
+                attrs.retain(|attr| {
+                    !((serde && attr.path().is_ident("serde"))
+                        || (thiserror
+                            && ["error", "from", "source", "backtrace"]
+                                .iter()
+                                .any(|name| attr.path().is_ident(name))))
+                });
+            };
+            strip_helpers(attrs);
+            for field in fields.into_iter().flatten() {
+                strip_helpers(&mut field.attrs);
+            }
+            for variant in variants.into_iter().flatten() {
+                strip_helpers(&mut variant.attrs);
+                for field in &mut variant.fields {
+                    strip_helpers(&mut field.attrs);
                 }
             }
         }
     }
+
+    if !by_item.is_empty() {
+        return Err(error(
+            "derive expansion has no owning item",
+            Span::call_site(),
+        ));
+    }
+    for (module, path, span, output) in generated {
+        for item in output.items {
+            let (name, items) = match item {
+                DeriveItem::Item(text) => {
+                    (module.clone(), vec![parse_generated::<Item>(&text, span)?])
+                }
+                DeriveItem::Block { module, text } => {
+                    let block = parse_generated::<syn::Block>(&text, span)?;
+                    let items = block
+                        .stmts
+                        .into_iter()
+                        .map(|statement| match statement {
+                            // The corresponding RA block resolves extern aliases.
+                            syn::Stmt::Item(Item::ExternCrate(_)) => Ok(None),
+                            syn::Stmt::Item(item) => Ok(Some(item)),
+                            syn::Stmt::Macro(mac) => Ok(Some(Item::Macro(syn::ItemMacro {
+                                attrs: mac.attrs,
+                                ident: None,
+                                mac: mac.mac,
+                                semi_token: mac.semi_token,
+                            }))),
+                            _ => Err(error(
+                                "executable statement in generated anonymous const",
+                                span,
+                            )),
+                        })
+                        .filter_map(std::result::Result::transpose)
+                        .collect::<Result<Vec<_>>>()?;
+                    (module, items)
+                }
+            };
+            source.files.push(modules::SourceModule {
+                name,
+                path: path.clone(),
+                file: syn::File {
+                    shebang: None,
+                    attrs: Vec::new(),
+                    items,
+                },
+            });
+        }
+    }
     Ok(())
+}
+
+fn parse_generated<T: syn::parse::Parse>(text: &str, span: Span) -> Result<T> {
+    fn anchor(tokens: TokenStream, span: Span) -> TokenStream {
+        tokens
+            .into_iter()
+            .map(|mut token| {
+                if let proc_macro2::TokenTree::Group(group) = &mut token {
+                    *group =
+                        proc_macro2::Group::new(group.delimiter(), anchor(group.stream(), span));
+                }
+                token.set_span(span);
+                token
+            })
+            .collect()
+    }
+
+    let tokens = text
+        .parse()
+        .map_err(|detail| error(format!("invalid derive output: {detail}"), span))?;
+    syn::parse2(anchor(tokens, span)).map_err(syn_error)
 }
 
 #[derive(Default)]

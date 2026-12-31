@@ -5811,47 +5811,104 @@ fn llvm_ir_backend_step_25c_build_script_and_macro_diagnostics() {
 }
 
 #[test]
-fn llvm_ir_backend_registered_derive_aliases_reach_owned_lowering() {
-    if run_with_native_tools_only("llvm_ir_backend_registered_derive_aliases_reach_owned_lowering")
-    {
+fn llvm_ir_backend_rejects_a_locked_derive_version_mismatch() {
+    if run_with_native_tools_only("llvm_ir_backend_rejects_a_locked_derive_version_mismatch") {
         return;
     }
     let fixture = Fixture::new();
     let registry = fixture.root.join("registry");
-    let source = r#"
-        use wire_macros::Deserialize as Decode;
-
-        #[derive(wire_macros::Serialize, Decode)]
-        struct Packet { number: i32 }
-
-        fn main() -> i32 {
-            let bytes = Packet { number: 42 }.serialize().unwrap();
-            Packet::deserialize(bytes.as_slice()).unwrap().number
-        }
-    "#;
-    write_rust_workspace_fixture(&fixture, &[("app", &[], source)]);
+    write_rust_workspace_fixture(&fixture, &[("app", &[], "fn main() -> i32 { 42 }")]);
     write_workspace_file(
         &fixture.root,
         "app/Cargo.toml",
         "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
-         [dependencies]\nwire_macros = { package = 'serde_derive', version = '=1.0.228' }\n",
+         [dependencies]\nwire_macros = { package = 'serde_derive', version = '=1.0.227' }\n",
     );
     write_workspace_file(
         &fixture.root,
         "Cargo.lock",
         "version = 4\n\
          [[package]]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['serde_derive']\n\
-         [[package]]\nname = 'serde_derive'\nversion = '1.0.228'\n\
+         [[package]]\nname = 'serde_derive'\nversion = '1.0.227'\n\
          source = 'registry+https://github.com/rust-lang/crates.io-index'\n",
     );
     write_workspace_file(
         &registry,
-        "serde_derive-1.0.228/Cargo.toml",
-        "[package]\nname = 'serde_derive'\nversion = '1.0.228'\n[lib]\nproc-macro = true\n",
+        "serde_derive-1.0.227/Cargo.toml",
+        "[package]\nname = 'serde_derive'\nversion = '1.0.227'\n[lib]\nproc-macro = true\n",
     );
     write_workspace_file(
         &registry,
-        "serde_derive-1.0.228/src/lib.rs",
+        "serde_derive-1.0.227/src/lib.rs",
+        "The target compiler must never read this as Rust source.",
+    );
+    let error = fixture
+        .handoff()
+        .build_rust_workspace_with_source_roots(
+            &fixture.root.join("Cargo.toml"),
+            "app",
+            &RustWorkspaceFeatures::default(),
+            &[registry],
+        )
+        .expect_err("a different release cannot use the registered expander");
+    assert!(
+        error.to_string().contains(
+            "proc-macro version mismatch for serde_derive: resolved 1.0.227, supported 1.0.228"
+        ),
+        "{error}"
+    );
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
+fn llvm_ir_backend_lowers_an_impl_from_the_registered_thiserror_expansion() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_lowers_an_impl_from_the_registered_thiserror_expansion",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    // Supply the trait namespace to isolate the impl handoff from sysroot
+    // loading. The generic call requires the impl produced by the derive.
+    let contract = "pub mod error { pub trait Error {} }";
+    let app = r#"
+        #![no_std]
+        use error_macros::Error as Failure;
+
+        mod packet {
+            use super::Failure;
+            #[doc = "A card with a registered derive alias."]
+            #[derive(Debug, Failure)]
+            pub struct Broken;
+        }
+
+        fn test<T: std::error::Error>(_input: &T) -> i32 { 42 }
+        fn main() -> i32 { let broken = packet::Broken; test(&broken) }
+    "#;
+    write_rust_workspace_fixture(&fixture, &[("std", &[], contract), ("app", &["std"], app)]);
+    write_workspace_file(
+        &fixture.root,
+        "app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+         [dependencies]\nstd = { path = '../std' }\nerror_macros = { package = 'thiserror-impl', version = '=1.0.69' }\n",
+    );
+    write_workspace_file(
+        &fixture.root,
+        "Cargo.lock",
+        "version = 4\n\
+         [[package]]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['std', 'thiserror-impl']\n\
+         [[package]]\nname = 'thiserror-impl'\nversion = '1.0.69'\n\
+         source = 'registry+https://github.com/rust-lang/crates.io-index'\n",
+    );
+    write_workspace_file(
+        &registry,
+        "thiserror-impl-1.0.69/Cargo.toml",
+        "[package]\nname = 'thiserror-impl'\nversion = '1.0.69'\n[lib]\nproc-macro = true\n",
+    );
+    write_workspace_file(
+        &registry,
+        "thiserror-impl-1.0.69/src/lib.rs",
         "The target compiler must never read this as Rust source.",
     );
     let result = fixture
@@ -5863,24 +5920,78 @@ fn llvm_ir_backend_registered_derive_aliases_reach_owned_lowering() {
             &[registry],
         )
         .unwrap();
-    assert_eq!(result.rebuilt, [("app".into(), DirtyReason::NewUnit)]);
+    assert_eq!(result.rebuilt.len(), 2);
     assert_eq!(result.build_script_executions, 0);
     assert_eq!(exit_code(&result.executable), 42);
 }
 
 #[test]
+fn llvm_ir_backend_macro_generated_external_module_and_inner_expr_binding() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_macro_generated_external_module_and_inner_expr_binding",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let frontend = r#"
+        #[macro_use]
+        mod crate_root;
+        crate_root!();
+        macro_rules! value {
+            ($ty:ident $(<$lifetime:tt>)*) => { 21 };
+            ($($token:tt)*) => { 0 };
+        }
+        pub fn answer() -> i32 { inner!((value!(Input<'a>)) * 2) }
+    "#;
+    let facade = "pub use serde_core::{answer, de};";
+    let app = r#"
+        use serde::de::DeserializeOwned;
+        struct Packet;
+        impl DeserializeOwned for Packet {}
+        fn answer<T: DeserializeOwned>(_input: &T) -> i32 { serde::answer() }
+        fn main() -> i32 { let packet = Packet; answer(&packet) }
+    "#;
+    write_rust_workspace_fixture(
+        &fixture,
+        &[
+            ("serde_core", &[], frontend),
+            ("serde", &["serde_core"], facade),
+            ("app", &["serde"], app),
+        ],
+    );
+    write_workspace_file(
+        &fixture.root,
+        "serde_core/src/crate_root.rs",
+        r#"
+            macro_rules! crate_root {
+                () => {
+                    macro_rules! inner { ($expr:expr) => { $expr } }
+                    pub mod de;
+                };
+            }
+        "#,
+    );
+    write_workspace_file(
+        &fixture.root,
+        "serde_core/src/de/mod.rs",
+        "pub trait DeserializeOwned {}",
+    );
+    let result = fixture
+        .handoff()
+        .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+        .unwrap();
+    assert_eq!(exit_code(&result.executable), 42);
+}
+
+#[test]
 fn llvm_ir_backend_step_25d_native_derives_and_body_only_relink() {
-    use laminaria_run::llvm_handoff::{inspect_rust_workspace, RustProcMacroBoundary};
+    use laminaria_ir::rust_frontend::{lower_rust_graph, RustGraphUnit};
 
     if run_with_native_tools_only("llvm_ir_backend_step_25d_native_derives_and_body_only_relink") {
         return;
     }
     let fixture = Fixture::new();
-    let registry = fixture.root.join("registry");
-    let roots = [registry.clone()];
-    let manifest = fixture.root.join("Cargo.toml");
     let rendered = fixture.root.join("rendered");
-    let checksum = "7b".repeat(32);
     let engine = r#"
         use serde::{Deserialize, Serialize};
 
@@ -6006,82 +6117,28 @@ fn llvm_ir_backend_step_25d_native_derives_and_body_only_relink() {
             engine::bonus() + 2
         }
     "#.replace("OUTPUT", rendered.to_str().unwrap());
-    let units = [
-        ("engine", &[][..], engine),
-        ("app", &["engine"][..], app.as_str()),
-    ];
-    write_rust_workspace_fixture(&fixture, &units);
-    write_workspace_file(
-        &fixture.root,
-        "engine/Cargo.toml",
-        r#"
-[package]
-name = "engine"
-version = "0.1.0"
-[dependencies]
-thiserror-impl = "0.1"
-serde_derive = "0.1"
-"#,
-    );
-    let mut lock = String::from(
-        r#"
-version = 4
-[[package]]
-name = "engine"
-version = "0.1.0"
-dependencies = ["thiserror-impl", "serde_derive"]
-"#,
-    );
-    for name in ["thiserror-impl", "serde_derive"] {
-        lock.push_str(&format!(
-            r#"
-[[package]]
-name = "{name}"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "{checksum}"
-"#
-        ));
-        let source = registry.join(format!("{name}-0.1.0"));
-        write_workspace_file(
-            &source,
-            "Cargo.toml",
-            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\n[lib]\nproc-macro = true\n"),
-        );
-        write_workspace_file(
-            &source,
-            "src/lib.rs",
-            "proc-macro source must never be lowered",
-        );
-        write_workspace_file(
-            &source,
-            "build.rs",
-            "proc-macro build script must never run",
-        );
-        write_workspace_file(
-            &source,
-            ".cargo-checksum.json",
-            &format!(r#"{{"package":"{checksum}"}}"#),
-        );
-    }
-    write_workspace_file(&fixture.root, "Cargo.lock", &lock);
-    let features = RustWorkspaceFeatures::default();
-    let inspected = inspect_rust_workspace(&manifest, "app", &features, &roots).unwrap();
-    let native = inspected
-        .iter()
-        .filter(|unit| unit.proc_macro)
-        .map(|unit| (unit.package_name.as_str(), unit.proc_macro_boundary))
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(
-        native,
-        BTreeMap::from([
-            ("serde_derive", RustProcMacroBoundary::Native),
-            ("thiserror-impl", RustProcMacroBoundary::Native),
-        ])
-    );
-
-    let assert_output = |result: &BuildResult, expected| {
-        let interpreted = interpret_rust_workspace_fixture(&fixture, &units);
+    let engine_path = fixture.root.join("engine.rs");
+    let app_path = fixture.root.join("app.rs");
+    let units = |engine| {
+        [
+            RustGraphUnit {
+                name: "engine",
+                source_file: &engine_path,
+                source: engine,
+                dependencies: &[],
+            },
+            RustGraphUnit {
+                name: "app",
+                source_file: &app_path,
+                source: &app,
+                dependencies: &["engine"],
+            },
+        ]
+    };
+    let assert_output = |source, result: &BuildResult, expected| {
+        let graph =
+            lower_rust_graph(&units(source), &format!("{}-linux", std::env::consts::ARCH)).unwrap();
+        let interpreted = evaluate_lowered_workspace(graph).unwrap();
         assert_eq!(interpreted, expected);
         let text = fs::read(&rendered).unwrap();
         assert_eq!(text, "Key { first_item: 7, label: \"α\\n\", scratch: 0 }|NamedEntry { item: 12 }|Token(0)|Unit|wrapped: bad item 7|bad item 8".as_bytes());
@@ -6091,20 +6148,15 @@ checksum = "{checksum}"
     };
 
     let mut handoff = fixture.handoff();
-    let first = handoff
-        .build_rust_workspace_with_source_roots(&manifest, "app", &features, &roots)
-        .unwrap();
-    assert_output(&first, 42);
+    let first = handoff.build_rust_graph(&units(engine)).unwrap();
+    assert_output(engine, &first, 42);
     assert_eq!(first.instantiations.len(), 1);
     assert_eq!(first.build_script_executions, 0);
     fixture.assert_calls(3, 1);
 
     let changed = engine.replace("bonus() -> i32 { 40 }", "bonus() -> i32 { 41 }");
-    write_workspace_file(&fixture.root, "engine/src/lib.rs", &changed);
-    let second = handoff
-        .build_rust_workspace_with_source_roots(&manifest, "app", &features, &roots)
-        .unwrap();
-    assert_output(&second, 43);
+    let second = handoff.build_rust_graph(&units(&changed)).unwrap();
+    assert_output(&changed, &second, 43);
     assert_eq!(second.rebuilt, [("engine".into(), DirtyReason::BodyOnly)]);
     assert_eq!(second.llvm_invocations, 0);
     assert!(second.relinked);
@@ -7894,11 +7946,11 @@ fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
 }
 
 #[test]
-fn llvm_ir_backend_ir_version_28_invalidates_v27_cache() {
+fn llvm_ir_backend_ir_version_29_invalidates_v28_cache() {
     use laminaria_run::llvm_handoff::NativeBackend;
     use sha2::{Digest, Sha256};
 
-    if run_with_native_tools_only("llvm_ir_backend_ir_version_28_invalidates_v27_cache") {
+    if run_with_native_tools_only("llvm_ir_backend_ir_version_29_invalidates_v28_cache") {
         return;
     }
     let fixture = Fixture::new();
@@ -7933,11 +7985,11 @@ fn llvm_ir_backend_ir_version_28_invalidates_v27_cache() {
         }
         format!("{:x}", digest.finalize())
     };
-    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"28"));
+    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"29"));
     let path = fixture.cas().join("handoff-state.v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    envelope["payload"]["backend"] = fingerprint(b"27").into();
+    envelope["payload"]["backend"] = fingerprint(b"28").into();
     // Keep the ledger checksummed and leave the previous objects on disk.
     let checksum: [u8; 32] =
         Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();

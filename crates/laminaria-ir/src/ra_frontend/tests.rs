@@ -176,6 +176,12 @@ fn private_import_replaces_only_its_unresolved_leaf() {
         "{:?}",
         analysis.diagnostics
     );
+    let missing = analysis
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "unresolved-import")
+        .unwrap();
+    assert_eq!(missing.message, "unresolved import `Missing`");
 }
 
 #[test]
@@ -325,6 +331,134 @@ fn registered_derives_expand_through_reexports_and_aliases() {
     assert!(diagnostics
         .iter()
         .any(|error| error.message.contains("requires exactly one field")));
+}
+
+#[test]
+fn derive_projection_reuses_the_cached_expansion_and_its_scopes() {
+    use super::derives::{RustDeriveCrate, EXPANSIONS};
+
+    let input = r#"
+        #[macro_export]
+        macro_rules! __require_serde_not_serde_core { () => {} }
+        mod wire {
+            pub use crate::__require_serde_not_serde_core;
+            pub trait Serialize {}
+            pub trait Deserialize<'de> {}
+        }
+
+        #[derive(derive_impl::Serialize, derive_impl::Deserialize)]
+        #[serde(crate = "crate::wire", tag = "kind")]
+        enum Message<'a, T> {
+            Record { #[serde(flatten)] data: T },
+            #[serde(untagged)]
+            Text(#[serde(borrow)] &'a str),
+        }
+
+        #[derive(error_impl::Error)]
+        #[error("message error")]
+        struct Broken { #[source] detail: Cause }
+    "#;
+    let providers = BTreeMap::from([
+        ("derive", RustDeriveCrate::Serde),
+        ("error", RustDeriveCrate::Thiserror),
+    ]);
+    let sources = [
+        RustDeriveCrate::Serde.source("derive"),
+        RustDeriveCrate::Thiserror.source("error"),
+        CrateInput {
+            key: "app",
+            name: "app",
+            root: "lib.rs",
+            edition: "2021",
+            files: [("lib.rs", input)].into(),
+            dependencies: [("derive_impl", "derive"), ("error_impl", "error")].into(),
+        },
+    ];
+    EXPANSIONS.set(0);
+    let mut resolution = Resolution::for_sources(&sources, &providers).unwrap();
+    assert_eq!(EXPANSIONS.get(), 3);
+    assert!(
+        resolution.derives_diagnostics().is_empty(),
+        "{:?}",
+        resolution.derives_diagnostics()
+    );
+    resolution.collect_derive_blocks();
+    let mut all = Vec::new();
+    let mut serde_scopes = Vec::new();
+    for (_, output) in resolution.derive_outputs("app") {
+        for item in output.items {
+            all.push(match item {
+                DeriveItem::Item(text) => {
+                    syn::parse_str::<syn::Item>(&text)
+                        .unwrap_or_else(|error| panic!("{error}\n{text}"));
+                    text
+                }
+                DeriveItem::Block { module, text } => {
+                    syn::parse_str::<syn::Block>(&text)
+                        .unwrap_or_else(|error| panic!("{error}\n{text}"));
+                    assert_eq!(
+                        resolution.lookup("app", &module, "_serde::Serialize", Namespace::Type),
+                        Ok(Some(path("app", &["wire", "Serialize"])))
+                    );
+                    serde_scopes.push(module);
+                    text
+                }
+            });
+        }
+    }
+    assert_eq!(serde_scopes.len(), 2, "{all:?}");
+    assert_ne!(serde_scopes[0], serde_scopes[1]);
+    assert_eq!(
+        resolution.lookup("app", "", "_serde::Serialize", Namespace::Type),
+        Ok(None)
+    );
+    let all = all.join(" ").split_whitespace().collect::<String>();
+    assert!(!all.contains("__require_serde_not_serde_core"));
+    for meaning in [
+        "T:_serde::Serialize",
+        "_serde::SerializeforMessage<'a,T>",
+        "_serde::Deserialize<'de>forMessage<'a,T>",
+        "'de:'a",
+        "FlatMapSerializer",
+        "\"kind\"",
+        "ContentRefDeserializer",
+        "ErrorforBroken",
+        "fnsource(&self)",
+        "::core::option::Option::Some(self.detail.as_dyn_error())",
+    ] {
+        assert!(all.contains(meaning), "{meaning} is missing from {all}");
+    }
+    assert_eq!(EXPANSIONS.get(), 3);
+}
+
+#[test]
+fn invalid_serde_borrow_reports_the_upstream_message() {
+    use super::derives::RustDeriveCrate;
+
+    let source = CrateInput {
+        key: "app",
+        name: "app",
+        root: "lib.rs",
+        edition: "2021",
+        files: [(
+            "lib.rs",
+            "#[derive(derive_impl::Deserialize)] struct Packet { #[serde(borrow)] data: i32 }",
+        )]
+        .into(),
+        dependencies: [("derive_impl", "derive")].into(),
+    };
+    let provider = RustDeriveCrate::Serde;
+    let resolution = Resolution::for_sources(
+        &[provider.source("derive"), source],
+        &[("derive", provider)].into(),
+    )
+    .unwrap();
+    let diagnostics = resolution.derives_diagnostics();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(
+        diagnostics[0].message,
+        "field `data` has no lifetimes to borrow"
+    );
 }
 
 #[test]

@@ -279,12 +279,25 @@ impl Matcher {
             }
             Pattern::Capture(name, fragment) => {
                 let mut heads = Vec::new();
-                let max = if matches!(fragment, Fragment::TokenTree | Fragment::Ident) {
-                    input.len().min(1)
-                } else {
-                    input.len()
+                let (min, max) = match fragment {
+                    // rustc lexes a lifetime as one token. Like RA's
+                    // expect_tt/expect_lifetime, consume both pieces of it
+                    // when using a token-tree representation that splits it.
+                    Fragment::TokenTree
+                        if input.first().is_some_and(|token| punct(token, '\'')) =>
+                    {
+                        if !input
+                            .get(..2)
+                            .is_some_and(|tokens| Fragment::Lifetime.accepts(tokens))
+                        {
+                            return Ok(Vec::new());
+                        }
+                        (2, 2)
+                    }
+                    Fragment::TokenTree | Fragment::Ident => (1, input.len().min(1)),
+                    Fragment::Visibility => (0, input.len()),
+                    _ => (1, input.len()),
                 };
-                let min = usize::from(!matches!(fragment, Fragment::Visibility));
                 for count in (min..=max).rev() {
                     if fragment.accepts(&input[..count]) {
                         let mut captures = captures.clone();
@@ -439,23 +452,29 @@ fn transcribe(
                 }
                 Some(TokenTree::Ident(name)) => {
                     let key = name.to_string();
-                    match captures.get(&key).and_then(|value| value.at(indices)) {
-                        Some(Capture::Single(value, fragment)) => {
-                            // rustc keeps TT spacing and uses Alone after
-                            // other fragments, including invisible groups.
-                            if !matches!(fragment, Fragment::TokenTree) {
-                                if let Some(last) = value.clone().into_iter().last() {
-                                    spacing.set_after(last.span(), false);
+                    match captures.get(&key) {
+                        // Following rustc_expand::mbe::transcribe_metavar and
+                        // mbe::expander::transcriber::expand_var, an unknown
+                        // variable may belong to a macro defined by this output.
+                        None => [token, TokenTree::Ident(name)].into_iter().collect(),
+                        Some(capture) => match capture.at(indices) {
+                            Some(Capture::Single(value, fragment)) => {
+                                // rustc keeps TT spacing and uses Alone after
+                                // other fragments, including invisible groups.
+                                if !matches!(fragment, Fragment::TokenTree) {
+                                    if let Some(last) = value.clone().into_iter().last() {
+                                        spacing.set_after(last.span(), false);
+                                    }
                                 }
+                                value.clone()
                             }
-                            value.clone()
-                        }
-                        _ => {
-                            return Err(syn::Error::new(
-                                name.span(),
-                                format!("unbound macro capture '${name}'"),
-                            ))
-                        }
+                            _ => {
+                                return Err(syn::Error::new(
+                                    name.span(),
+                                    format!("macro variable '${name}' is still repeating"),
+                                ))
+                            }
+                        },
                     }
                 }
                 Some(TokenTree::Group(group)) => {

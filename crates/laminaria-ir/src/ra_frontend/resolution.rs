@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ra_ap_hir::{HirFileId, ModPath, Name, PathKind};
 use ra_ap_hir_def::{
+    expr_store::Body,
     item_scope::{ImportId, ImportOrExternCrate},
     nameres::{crate_def_map, diagnostics::DefDiagnosticKind, ModuleSource},
     per_ns::PerNs,
@@ -10,8 +11,9 @@ use ra_ap_hir_def::{
     visibility::{visibility_from_ast, Visibility, VisibilityExplicitness},
     Intern, ItemLoc, Lookup, ModuleDefId, ModuleId, UseId,
 };
+use ra_ap_hir_expand::{MacroCallId, MacroCallKind};
 use ra_ap_syntax::{
-    ast::{self, AstNode, HasModuleItem, HasVisibility},
+    ast::{self, AstNode, HasAttrs, HasModuleItem, HasName, HasVisibility},
     TextRange,
 };
 
@@ -65,6 +67,16 @@ struct Import {
     type_only: bool,
 }
 
+fn compile_error_message(item: ast::MacroCall) -> Option<String> {
+    if item.path()?.segment()?.name_ref()?.text() != "compile_error" {
+        return None;
+    }
+    let mac = syn::parse_str::<syn::Macro>(&item.syntax().text().to_string()).ok()?;
+    mac.parse_body::<syn::LitStr>()
+        .ok()
+        .map(|message| message.value())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LookupError {
     Private,
@@ -99,7 +111,23 @@ pub(crate) struct Resolution {
     roots: Vec<ModuleId>,
     imports: BTreeMap<ImportId, Import>,
     globs: BTreeMap<ModuleId, Vec<ModuleDefId>>,
-    derive_crates: HashSet<Crate>,
+    derive_crates: BTreeMap<Crate, derives::RustDeriveCrate>,
+    derive_blocks: BTreeMap<ModuleId, DefinitionPath>,
+    derive_block_spans: HashMap<(HirFileId, TextRange), ModuleId>,
+    empty_derive_statements: HashSet<(HirFileId, TextRange)>,
+}
+
+pub(crate) struct DeriveOutput {
+    pub owner: String,
+    pub attribute: usize,
+    pub index: u32,
+    pub provider: derives::RustDeriveCrate,
+    pub items: Vec<DeriveItem>,
+}
+
+pub(crate) enum DeriveItem {
+    Item(String),
+    Block { module: String, text: String },
 }
 
 impl Resolution {
@@ -110,7 +138,7 @@ impl Resolution {
     ) -> Self {
         let derive_crates = keys
             .iter()
-            .filter_map(|(&id, key)| derives.contains_key(key).then_some(id))
+            .filter_map(|(&id, key)| Some((id, *derives.get(key)?)))
             .collect();
         let mut resolution = Self {
             db,
@@ -123,6 +151,9 @@ impl Resolution {
             imports: BTreeMap::new(),
             globs: BTreeMap::new(),
             derive_crates,
+            derive_blocks: BTreeMap::new(),
+            derive_block_spans: HashMap::new(),
+            empty_derive_statements: HashSet::new(),
         };
         for &krate in resolution.keys.keys() {
             let db = &resolution.db;
@@ -197,7 +228,10 @@ impl Resolution {
     }
 
     pub(super) fn modules(&self) -> impl Iterator<Item = (&DefinitionPath, ModuleId)> {
-        self.modules.iter().map(|(path, &id)| (path, id))
+        self.modules
+            .iter()
+            .filter(|(_, id)| !self.derive_blocks.contains_key(id))
+            .map(|(path, &id)| (path, id))
     }
 
     pub(crate) fn lookup(
@@ -207,20 +241,33 @@ impl Resolution {
         spelling: &str,
         namespace: Namespace,
     ) -> Result<Option<DefinitionPath>, LookupError> {
-        let Some(&module) = self.modules.get(&DefinitionPath {
+        let path = DefinitionPath {
             crate_key: Some(unit.to_owned()),
             segments: module
                 .split("::")
                 .filter(|segment| !segment.is_empty())
                 .map(str::to_owned)
                 .collect(),
-        }) else {
+        };
+        let Some(&module) = self.modules.get(&path) else {
             return Ok(None);
         };
         let path = mod_path(spelling);
-        self.path(module, &path, namespace, true).map(|binding| {
-            binding.map(|binding| definition_path(&self.db, &self.keys, binding.def.into()))
-        })
+        self.path(module, &path, namespace, true)
+            .map(|binding| binding.map(|binding| self.resolved_definition(binding.def.into())))
+    }
+
+    fn resolved_definition(&self, def: ModuleDef) -> DefinitionPath {
+        let mut path = definition_path(&self.db, &self.keys, def);
+        if let Some(module) = def.module(&self.db) {
+            if let Some(block) = self.derive_blocks.get(&ModuleId::from(module)) {
+                let parent = module_path(&self.db, &self.keys, module);
+                let names = path.segments.split_off(parent.segments.len());
+                path = block.clone();
+                path.segments.extend(names);
+            }
+        }
+        path
     }
 
     pub(crate) fn native_derive(
@@ -229,12 +276,15 @@ impl Resolution {
         module: &str,
         spelling: &str,
     ) -> Result<Option<DefinitionPath>, LookupError> {
+        if self.derive_crates.is_empty() {
+            return Ok(None);
+        }
         let Some(path) = self.lookup(unit, module, spelling, Namespace::Macro)? else {
             return Ok(None);
         };
         Ok(self
             .derive_crates
-            .iter()
+            .keys()
             .any(|id| path.crate_key.as_ref() == self.keys.get(id))
             .then_some(path))
     }
@@ -341,10 +391,7 @@ impl Resolution {
         }
         let db = &self.db;
         for (path, module) in self.modules() {
-            for call in module.def_map(db)[module].scope.all_macro_calls() {
-                if !self.derive_crates.contains(&call.loc(db).def.krate) {
-                    continue;
-                }
+            for call in self.derive_calls(module) {
                 let result = call.parse_macro_expansion(db);
                 let syntax = &result.value.0;
                 let syntax_errors = syntax.errors();
@@ -358,13 +405,7 @@ impl Resolution {
                             .syntax_node()
                             .descendants()
                             .filter_map(ast::MacroCall::cast)
-                            .filter_map(|item| {
-                                if item.path()?.segment()?.name_ref()?.text() == "compile_error" {
-                                    Some(item.token_tree()?.syntax().text().to_string())
-                                } else {
-                                    None
-                                }
-                            }),
+                            .filter_map(compile_error_message),
                     );
                 diagnostics.extend(errors.map(|message| FrontendDiagnostic {
                     site: DiagnosticSite::Module(path.clone()),
@@ -376,6 +417,204 @@ impl Resolution {
         }
         diagnostics.sort();
         diagnostics
+    }
+
+    fn derive_calls(&self, module: ModuleId) -> impl Iterator<Item = MacroCallId> + '_ {
+        let db = &self.db;
+        module.def_map(db)[module]
+            .scope
+            .all_macro_calls()
+            .filter(|call| self.derive_crates.contains_key(&call.loc(db).def.krate))
+    }
+
+    pub(crate) fn collect_derive_blocks(&mut self) {
+        let db = &self.db;
+        let mut blocks = Vec::new();
+        let mut empty_statements = HashSet::new();
+        for (path, module) in self.modules() {
+            let calls: HashSet<_> = self.derive_calls(module).map(HirFileId::from).collect();
+            if calls.is_empty() {
+                continue;
+            }
+            let scope = &module.def_map(db)[module].scope;
+            for (index, konst) in scope.unnamed_consts().enumerate() {
+                let source = konst.lookup(db).id;
+                if !calls.contains(&source.file_id) {
+                    continue;
+                }
+                // Use the same block DefMap that HIR uses to find generated
+                // impls in unnamed constants (see Impl::all_in_crate).
+                let Some(ast::Expr::BlockExpr(block)) = source.to_node(db).body() else {
+                    continue;
+                };
+                let (body, source_map) = Body::with_source_map(db, konst.into());
+                for (_, map) in body.blocks(db) {
+                    let id = map.root_module_id();
+                    let definition = map[id].definition_source(db);
+                    if definition.file_id == source.file_id
+                        && definition.value.node() == *block.syntax()
+                    {
+                        let mut path = path.clone();
+                        path.segments.push(format!("$derive{index}"));
+                        blocks.push((path, source.file_id, block.syntax().text_range(), id));
+                        let calls = source_map
+                            .macro_calls()
+                            .map(|(ptr, call)| (ptr.file_id, ptr.value.text_range(), call))
+                            .chain(map[id].scope.all_macro_calls().filter_map(|call| {
+                                let MacroCallKind::FnLike { ast_id, .. } = call.loc(db).kind else {
+                                    return None;
+                                };
+                                Some((
+                                    ast_id.file_id,
+                                    ast_id.to_node(db).syntax().text_range(),
+                                    call,
+                                ))
+                            }));
+                        for (file, range, call) in
+                            calls.filter(|(file, _, _)| *file == source.file_id)
+                        {
+                            let expansion = call.parse_macro_expansion(db);
+                            if expansion.err.is_none()
+                                && expansion.value.0.syntax_node().text_range().is_empty()
+                            {
+                                empty_statements.insert((file, range));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // DefMap's collection order is also the order of the unnamed constants
+        // in each module. These scope names cannot collide with Rust identifiers.
+        for (path, file, range, id) in blocks {
+            self.derive_blocks.insert(id, path.clone());
+            self.derive_block_spans.insert((file, range), id);
+            self.modules.insert(path, id);
+        }
+        self.empty_derive_statements = empty_statements;
+    }
+
+    pub(crate) fn derive_outputs(&self, unit: &str) -> Vec<(String, DeriveOutput)> {
+        if self.derive_crates.is_empty() {
+            return Vec::new();
+        }
+        let db = &self.db;
+        let mut output = Vec::new();
+        for (path, module) in self
+            .modules()
+            .filter(|(path, _)| path.crate_key.as_deref() == Some(unit))
+        {
+            let mut calls = self
+                .derive_calls(module)
+                .filter_map(|call| {
+                    let loc = call.loc(db);
+                    let MacroCallKind::Derive {
+                        ast_id,
+                        derive_attr_index,
+                        derive_index,
+                        ..
+                    } = loc.kind
+                    else {
+                        return None;
+                    };
+                    let adt = ast_id.to_node(db);
+                    let (attribute, _) = derive_attr_index.find_attr_range(db, loc.krate, ast_id);
+                    let index = adt.attrs().position(|attr| attr == attribute)?;
+                    Some((
+                        (adt.syntax().text_range().start(), index, derive_index),
+                        adt.name()?.text().to_string(),
+                        call,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            calls.sort_by_key(|(order, _, _)| *order);
+            for ((_, attribute, index), owner, call) in calls {
+                let expansion = call.parse_macro_expansion(db);
+                let file = HirFileId::from(call);
+                let render = |node| {
+                    ra_ap_hir::prettify_macro_expansion(
+                        db,
+                        node,
+                        &expansion.value.1,
+                        call.loc(db).krate,
+                    )
+                    .text()
+                    .to_string()
+                };
+                let items = expansion
+                    .value
+                    .0
+                    .syntax_node()
+                    .children()
+                    .filter_map(ast::Item::cast)
+                    .map(|item| {
+                        if let ast::Item::Const(konst) = &item {
+                            if let Some(ast::Expr::BlockExpr(block)) = konst.body() {
+                                if let Some(id) = self
+                                    .derive_block_spans
+                                    .get(&(file, block.syntax().text_range()))
+                                {
+                                    return DeriveItem::Block {
+                                        module: self.derive_blocks[id].segments.join("::"),
+                                        text: self.derive_block_text(file, &block, &render),
+                                    };
+                                }
+                            }
+                        }
+                        DeriveItem::Item(render(item.syntax().clone()))
+                    })
+                    .collect();
+                let provider = self.derive_crates[&call.loc(db).def.krate];
+                output.push((
+                    path.segments.join("::"),
+                    DeriveOutput {
+                        owner,
+                        attribute,
+                        index,
+                        provider,
+                        items,
+                    },
+                ));
+            }
+        }
+        output
+    }
+
+    fn derive_block_text(
+        &self,
+        file: HirFileId,
+        block: &ast::BlockExpr,
+        render: &impl Fn(ra_ap_syntax::SyntaxNode) -> String,
+    ) -> String {
+        let Some(list) = block.stmt_list() else {
+            return render(block.syntax().clone());
+        };
+        // A derive can emit a validation macro as a statement. Only remove
+        // statements that RA successfully expanded to no tokens. Carry all
+        // other statements to the ordinary owned subset checks.
+        let mut text = String::from("{");
+        for stmt in list.statements() {
+            let mac = match &stmt {
+                ast::Stmt::Item(ast::Item::MacroCall(mac)) => Some(mac.clone()),
+                ast::Stmt::ExprStmt(expr) => match expr.expr() {
+                    Some(ast::Expr::MacroExpr(expr)) => expr.macro_call(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if !mac.is_some_and(|mac| {
+                self.empty_derive_statements
+                    .contains(&(file, mac.syntax().text_range()))
+            }) {
+                text.push_str(&render(stmt.syntax().clone()));
+                text.push('\n');
+            }
+        }
+        if let Some(tail) = list.tail_expr() {
+            text.push_str(&render(tail.syntax().clone()));
+        }
+        text.push('}');
+        text
     }
 
     // RA resolves each prefix, including the extern prelude and crate-relative

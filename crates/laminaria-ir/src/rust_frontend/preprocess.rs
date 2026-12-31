@@ -110,6 +110,7 @@ pub(super) struct Preprocessor<'a> {
     aliases: &'a [(&'a str, &'a str)],
     dependencies: &'a BTreeMap<String, Exports>,
     pub exports: Exports,
+    pub resolver_macros: Vec<syn::ItemMacro>,
     selected: Option<&'a [&'a str]>,
     scope: Scope,
     depth: usize,
@@ -157,6 +158,7 @@ impl<'a> Preprocessor<'a> {
             aliases,
             dependencies,
             exports: Exports::new(),
+            resolver_macros: Vec::new(),
             selected: None,
             scope: Scope::default(),
             depth: 0,
@@ -318,6 +320,9 @@ impl<'a> Preprocessor<'a> {
                 item.span(),
                 format!("duplicate exported macro '{name}'"),
             ));
+        }
+        if exported {
+            self.resolver_macros.push(item.clone());
         }
         self.bind_declaration(name, (definition, syn::Ident::new("crate", item.span())));
         Ok(())

@@ -5,12 +5,13 @@ mod database;
 pub(crate) mod derives;
 mod resolution;
 
-pub(crate) use resolution::Resolution;
+pub(crate) use resolution::{DeriveItem, DeriveOutput, Resolution};
 
 use std::collections::BTreeMap;
 
 use ra_ap_base_db::Crate;
 use ra_ap_hir::{Adt, AnyDiagnostic, AssocItem, Module, ModuleDef};
+use ra_ap_syntax::AstNode;
 
 /// Paths are slash-separated and relative to this crate's source root. The
 /// caller supplies the already-resolved crate keys and extern-prelude aliases.
@@ -142,7 +143,7 @@ pub fn analyze(crates: &[CrateInput<'_>]) -> Result<Analysis, String> {
                     return None;
                 }
             }
-            Some(diagnostic(path, item))
+            Some(diagnostic(db, path, item))
         }));
     }
     diagnostics.extend(resolution.ambiguity_diagnostics(&files));
@@ -247,7 +248,11 @@ fn definition_path(
     target
 }
 
-fn diagnostic(path: &DefinitionPath, item: AnyDiagnostic<'_>) -> FrontendDiagnostic {
+fn diagnostic(
+    db: &database::Database,
+    path: &DefinitionPath,
+    item: AnyDiagnostic<'_>,
+) -> FrontendDiagnostic {
     use AnyDiagnostic::*;
     let (code, message, is_error) = match item {
         UnresolvedField(field) => (
@@ -260,7 +265,15 @@ fn diagnostic(path: &DefinitionPath, item: AnyDiagnostic<'_>) -> FrontendDiagnos
             format!("unknown method `{}`", method.name.symbol()),
             true,
         ),
-        UnresolvedImport(_) => ("unresolved-import", "unresolved import".into(), true),
+        UnresolvedImport(import) => {
+            let root = import.decl.file_id.parse_or_expand(db);
+            let leaf = import.decl.value.to_node(&root);
+            (
+                "unresolved-import",
+                format!("unresolved import `{}`", leaf.syntax().text()),
+                true,
+            )
+        }
         UnresolvedModule(_) => ("unresolved-module", "unresolved source module".into(), true),
         TypeMismatch(_) => (
             "type-mismatch",

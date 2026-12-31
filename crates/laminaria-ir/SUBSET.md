@@ -62,9 +62,21 @@ manifest name and version, and assigns one graph owner per `name@version`.
 | Lifetime syntax | Lifetime parameters and arguments, reference annotations such as `&'a mut T` and `&'static [u8]`, and ordinary lifetime bounds on parameters and in `where` clauses. | The frontend erases lifetime annotations before type resolution. Full lifetime, borrow, and move checking remain outside the subset. |
 | Other attributes | Inner and outer `doc`, `allow`, `warn`, `deny`, `forbid`, and `expect`, and item annotations `inline`, `must_use`, `non_exhaustive`, `cold`, `track_caller`, `repr`, `no_mangle`, `export_name`, `automatically_derived`, `macro_use`, and `deprecated`. The inner `no_std` marker is accepted for code using LAMINARIA’s owned library subset. | The frontend accepts these as metadata. Rust lint levels, caller-location propagation, ABI and symbol linkage overrides, legacy external-crate macro imports, and a separate freestanding runtime are outside the subset. Unsupported active attributes produce diagnostics. |
 
-### Native ecosystem derives in Step 2.5d
+### Registered procedural derives
 
-The frontend expands `thiserror::Error` (or `Error`) for concrete structs and
+Disk source graphs execute the locked `serde_derive 1.0.228` and
+`thiserror-impl 1.0.69` library expanders. The crate closure uses the same
+rust-analyzer expansion for name resolution and owned lowering. Generated
+items are subject to the owned subset, including its trait and library
+limits. Inspection exposes `RustWorkspaceCrate::proc_macro_boundary`. A
+registered provider terminates executable dependency traversal and emits
+no target object or build script. Other targets diagnose at that boundary,
+with the resolved and supported versions reported when they differ.
+See [Step 2.6d](../../docs/02-research-areas/compiler/step-26d-shared-derive-expansions.md).
+
+### Source-text compatibility with Step 2.5d
+
+The source-text entry points accept `thiserror::Error` (or `Error`) for concrete structs and
 enums. `#[error("...")]` reads positional and named fields and supports
 `{:?}`. `#[error(transparent)]` forwards formatting to its one field.
 `format!("{}", error)` and `error.to_string()` call the generated body.
@@ -84,15 +96,6 @@ fields and initializes them with Default on read. `default` initializes
 missing fields. Supported field encodings include scalars, String, named
 derived types, fixed arrays with literal lengths, tuples, Box, Vec, and
 Option. Both the IR interpreter and LLVM execute the generated functions.
-
-A locked or path target marked `proc-macro = true` is a native boundary
-when its package is `thiserror-impl`, `serde_derive`, or `serde_core`.
-Inspection exposes `RustWorkspaceCrate::proc_macro_boundary`. Native
-boundaries end the executable dependency traversal. Their source and build
-scripts are skipped. Other proc-macro targets produce an unsupported-target
-diagnostic before LLVM runs. Derived functions belong to the type's defining
-unit. Generic consumers keep their existing A7 instantiation owner and
-depend on the signatures and layouts they use.
 
 ### Unsafe, raw pointers, C declarations and const generics in Step 2.5e
 

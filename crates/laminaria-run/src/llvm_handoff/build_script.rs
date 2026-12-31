@@ -291,10 +291,23 @@ impl LlvmHandoff<LlvmIrBackend> {
     ) -> io::Result<BuildResult> {
         for unit in crates {
             if unit.proc_macro_boundary == RustProcMacroBoundary::Unsupported {
+                let reason = RustDeriveCrate::for_package_name(&unit.package_name)
+                    .filter(|provider| provider.version() != unit.package_version)
+                    .map_or_else(
+                        || "proc-macro target is unsupported".into(),
+                        |provider| {
+                            format!(
+                                "proc-macro version mismatch for {}: resolved {}, supported {}",
+                                unit.package_name,
+                                unit.package_version,
+                                provider.version(),
+                            )
+                        },
+                    );
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!(
-                        "{}: crate '{}': proc-macro target is unsupported",
+                        "{}: crate '{}': {reason}",
                         unit.manifest.display(),
                         unit.name
                     ),

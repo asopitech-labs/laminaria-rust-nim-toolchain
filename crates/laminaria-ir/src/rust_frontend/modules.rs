@@ -14,6 +14,7 @@ pub(super) struct SourceTree {
     pub scopes: Option<Rc<ModuleScopes>>,
     pub entry_point: bool,
     pub resolution: Option<Rc<ResolvedCrates>>,
+    resolver_macros: Vec<syn::ItemMacro>,
 }
 
 pub(super) struct SourceModule {
@@ -732,7 +733,15 @@ impl SourceTree {
                     });
             }
         }
-        modules.remove("").unwrap_or_default().to_string()
+        let root_attrs = self
+            .files
+            .iter()
+            .find(|module| module.name.is_empty() && module.path == self.root)
+            .map(|module| module.file.attrs.as_slice())
+            .unwrap_or_default();
+        let macros = &self.resolver_macros;
+        let items = modules.remove("");
+        quote::quote!(#(#root_attrs)* #items #(#macros)*).to_string()
     }
 
     pub fn flat_inline(
@@ -759,6 +768,7 @@ impl SourceTree {
             scopes: Some(Rc::new(reader.scopes)),
             entry_point: false,
             resolution: None,
+            resolver_macros: Vec::new(),
         })
     }
 
@@ -785,6 +795,7 @@ impl SourceTree {
             scopes: None,
             entry_point: true,
             resolution: None,
+            resolver_macros: Vec::new(),
         })
     }
 
@@ -831,6 +842,7 @@ impl SourceTree {
                 scopes: Some(Rc::new(reader.scopes)),
                 entry_point,
                 resolution: None,
+                resolver_macros: std::mem::take(&mut preprocess.resolver_macros),
             },
             reader.inspection_errors.unwrap_or_default(),
         ))
@@ -1259,6 +1271,14 @@ pub(super) struct ResolvedCrates {
 }
 
 impl ResolvedCrates {
+    pub fn collect_derive_blocks(&mut self) {
+        self.resolution.collect_derive_blocks();
+    }
+
+    pub fn derive_outputs(&self, unit: &str) -> Vec<(String, ra::DeriveOutput)> {
+        self.resolution.derive_outputs(unit)
+    }
+
     pub fn new(
         inputs: &[ra::CrateInput<'_>],
         derives: &BTreeMap<&str, RustDeriveCrate>,
