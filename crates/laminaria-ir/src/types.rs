@@ -884,7 +884,7 @@ pub struct PublicInterface {
     pub trait_impls: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trait_impl_items: BTreeMap<String, BTreeMap<String, TraitImplItems>>,
-    /// Trait identity and receiver family index the implementation scheme.
+    /// Trait identity and owning impl identity index the implementation scheme.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generic_trait_impls: BTreeMap<String, BTreeMap<String, GenericTraitImplSignature>>,
     #[serde(flatten)]

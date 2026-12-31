@@ -1,15 +1,20 @@
 use std::cell::RefCell;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::types::{
-    AssociatedConstSignature, AssociatedTypeBound, ConstantValue, GenericFunctionSignature,
-    GenericTraitImplSignature, TraitImplItems, TraitSignature, TypePattern,
+    AssociatedConstSignature, AssociatedTypeBound, ConstScalar, ConstantValue,
+    GenericFunctionSignature, GenericTraitImplSignature, TraitImplItems, TraitSignature,
+    TypePattern,
 };
 
 type Result<T> = std::result::Result<T, Vec<LoweringError>>;
 type Bounds = (Vec<BTreeSet<String>>, Vec<AssociatedTypeBound>);
 type Implementation = (String, BTreeMap<String, ItemFn>);
 type GenericImplementation = (String, GenericTraitImplSignature, BTreeMap<String, ItemFn>);
+type ReceiverCandidates = BTreeMap<String, Vec<Arc<GenericTraitImplSignature>>>;
 
 #[derive(Clone)]
 pub(super) struct DefaultMethod {
@@ -31,7 +36,7 @@ pub(super) struct Traits {
     defaults: RefCell<BTreeMap<String, BTreeMap<String, DefaultMethod>>>,
     const_defaults: RefCell<BTreeMap<(String, String), ConstDefinition>>,
     implementations: RefCell<BTreeMap<(String, String), TraitImplItems>>,
-    generic_implementations: RefCell<BTreeMap<String, BTreeMap<String, GenericTraitImplSignature>>>,
+    generic_implementations: RefCell<BTreeMap<String, ReceiverCandidates>>,
     active_obligations: RefCell<BTreeSet<(String, String)>>,
     active_projections: RefCell<BTreeSet<(String, String, String)>>,
     const_bodies: RefCell<BTreeMap<(String, String, String), ConstDefinition>>,
@@ -277,6 +282,30 @@ fn receiver_parameters(pattern: &TypePattern, found: &mut BTreeSet<usize>) -> bo
             fields.iter().all(|field| receiver_parameters(field, found))
         }
         _ => false,
+    }
+}
+
+/// Like rustc's coherence fast rejection, only rule out an intersection
+/// when the headers contain a provably different type or constant.
+fn headers_may_unify(left: &TypePattern, right: &TypePattern) -> bool {
+    use TypePattern::*;
+    let fields_may_unify = |left: &[TypePattern], right: &[TypePattern]| {
+        left.len() == right.len() && left.iter().zip(right).all(|(a, b)| headers_may_unify(a, b))
+    };
+    match (left, right) {
+        (Concrete(a), Concrete(b)) => a == b,
+        (Const(a), Const(b)) => a == b,
+        (Struct(a, left), Struct(b, right)) => a == b && fields_may_unify(left, right),
+        (Tuple(a), Tuple(b)) => fields_may_unify(a, b),
+        (Array(a, n), Array(b, m)) => n == m && headers_may_unify(a, b),
+        (ConstArray(a, n), ConstArray(b, m)) => headers_may_unify(a, b) && headers_may_unify(n, m),
+        (Array(a, n), ConstArray(b, m)) | (ConstArray(b, m), Array(a, n)) => {
+            let fixed = Const(ConstScalar::Integer(IntWidth::Usize, *n as u64, 0));
+            headers_may_unify(a, b) && headers_may_unify(&fixed, m)
+        }
+        (Boxed(a), Boxed(b)) | (Vec(a), Vec(b)) | (Option(a), Option(b)) => headers_may_unify(a, b),
+        (Result(a, b), Result(c, d)) => headers_may_unify(a, c) && headers_may_unify(b, d),
+        _ => true,
     }
 }
 
@@ -589,7 +618,12 @@ impl Traits {
             .borrow()
             .get(&id)
             .is_some_and(|schemes| {
-                family == "*" || schemes.contains_key("*") || schemes.contains_key(&family)
+                let relevant = schemes.iter().filter(|(existing, _)| {
+                    family == "*" || existing.as_str() == "*" || existing.as_str() == family
+                });
+                relevant
+                    .flat_map(|(_, candidates)| candidates)
+                    .any(|candidate| headers_may_unify(&candidate.receiver, &receiver))
             })
             || self.implementations.borrow().keys().any(|(trait_id, ty)| {
                 trait_id == &id && (family == "*" || ty.split('<').next() == Some(&family))
@@ -600,6 +634,14 @@ impl Traits {
                 span,
             ));
         }
+        // The receiver scheme identifies the impl independently of its body,
+        // order, and other impls in the same receiver family.
+        let fingerprint =
+            Sha256::digest(serde_json::to_vec(&receiver).expect("serializable type scheme"));
+        let impl_id = owned_name(
+            &names.unit,
+            &format!("{{impl {id} for {family}#{fingerprint:x}}}"),
+        );
         let mut scheme = GenericTraitImplSignature {
             receiver,
             parameters: params.len(),
@@ -652,8 +694,7 @@ impl Traits {
                             method.span(),
                         ));
                     }
-                    let symbol =
-                        owned_name(&names.unit, &format!("{{impl {id} for {family}}}::{name}"));
+                    let symbol = owned_name(&impl_id, &name);
                     scheme.methods.insert(name, symbol);
                 }
                 _ => {
@@ -690,13 +731,15 @@ impl Traits {
                 .generic_trait_impls
                 .entry(id.clone())
                 .or_default()
-                .insert(family.clone(), scheme.clone());
+                .insert(impl_id, scheme.clone());
         }
         self.generic_implementations
             .borrow_mut()
             .entry(id.clone())
             .or_default()
-            .insert(family, scheme.clone());
+            .entry(family)
+            .or_default()
+            .push(Arc::new(scheme.clone()));
         Ok((id, scheme, methods))
     }
 
@@ -711,6 +754,7 @@ impl Traits {
         let schemes = self.generic_implementations.borrow();
         let implementation = schemes[id]
             .values()
+            .flatten()
             .find(|scheme| {
                 scheme
                     .methods
@@ -780,15 +824,18 @@ impl Traits {
                     item.span(),
                 )
             })?;
-        let family = concrete_family(ty);
-        if self
-            .generic_implementations
-            .borrow()
-            .get(&id)
-            .is_some_and(|schemes| schemes.contains_key("*") || schemes.contains_key(&family))
-        {
+        let graph = names.graph.unwrap();
+        if self.generic_candidates(&id, ty).into_iter().any(|scheme| {
+            let mut args = vec![None; scheme.parameters];
+            graph
+                .infer(&scheme.receiver, ty, &mut args, item.span())
+                .is_ok()
+        }) {
             return Err(error(
-                format!("potentially overlapping impl of '{id}' for '{family}'"),
+                format!(
+                    "potentially overlapping impl of '{id}' for {}",
+                    concrete_family(ty)
+                ),
                 item.span(),
             ));
         }
@@ -1106,32 +1153,43 @@ impl Traits {
         })
     }
 
+    fn generic_candidates(&self, id: &str, ty: &ValueType) -> Vec<Arc<GenericTraitImplSignature>> {
+        let all = self.generic_implementations.borrow();
+        let Some(schemes) = all.get(id) else {
+            return Vec::new();
+        };
+        schemes
+            .get("*")
+            .into_iter()
+            .chain(schemes.get(&concrete_family(ty)))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
     fn select_generic(
         &self,
         graph: &GenericGraph,
         id: &str,
         ty: &ValueType,
         span: Span,
-    ) -> Result<Option<(GenericTraitImplSignature, Vec<generics::Argument>)>> {
-        let scheme = {
-            let all = self.generic_implementations.borrow();
-            let Some(schemes) = all.get(id) else {
-                return Ok(None);
-            };
-            schemes
-                .get(&concrete_family(ty))
-                .or_else(|| schemes.get("*"))
-                .cloned()
-        };
-        let Some(scheme) = scheme else {
+    ) -> Result<Option<(Arc<GenericTraitImplSignature>, Vec<generics::Argument>)>> {
+        let mut matches = self
+            .generic_candidates(id, ty)
+            .into_iter()
+            .filter_map(|scheme| {
+                let mut args = vec![None; scheme.parameters];
+                graph.infer(&scheme.receiver, ty, &mut args, span).ok()?;
+                Some((scheme, args))
+            });
+        let Some((scheme, inferred)) = matches.next() else {
             return Ok(None);
         };
-        let mut inferred = vec![None; scheme.parameters];
-        if graph
-            .infer(&scheme.receiver, ty, &mut inferred, span)
-            .is_err()
-        {
-            return Ok(None);
+        if matches.next().is_some() {
+            return Err(error(
+                format!("multiple applicable impl headers for '{id}' and {ty:?}"),
+                span,
+            ));
         }
         let arguments = inferred
             .into_iter()

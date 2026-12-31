@@ -705,6 +705,40 @@ pub(super) fn pattern(
     names: &Names,
     params: &BTreeMap<String, usize>,
 ) -> LoweringResult<TypePattern> {
+    if let Some(segment) = lexical_type_segment(ty) {
+        let name = segment.ident.to_string();
+        if let Some(index) = params.get(&name) {
+            if !segment.arguments.is_empty() {
+                return Err(vec![unsupported(
+                    "arguments on a generic type parameter",
+                    segment.span(),
+                )]);
+            }
+            if names.const_parameters.contains_key(&name) {
+                return Err(vec![unsupported(
+                    "const parameter in type position",
+                    ty.span(),
+                )]);
+            }
+            return Ok(TypePattern::Parameter(*index));
+        }
+        if name == "Self" && segment.arguments.is_empty() {
+            if let Some(receiver) = &names.symbolic_self {
+                return Ok(receiver.clone());
+            }
+        }
+    }
+    if let Type::Reference(reference) = ty {
+        if reference.lifetime.is_none()
+            && lexical_type_segment(&reference.elem)
+                .is_some_and(|segment| params.contains_key(&segment.ident.to_string()))
+        {
+            return Ok(TypePattern::Ref(
+                Box::new(pattern(&reference.elem, names, params)?),
+                reference.mutability.is_some(),
+            ));
+        }
+    }
     if let Some(ty) = io::type_shape(
         ty,
         names,
@@ -771,20 +805,6 @@ pub(super) fn pattern(
         }
         if path.qself.is_none() {
             let (base, args) = split_path(&path.path)?;
-            if base == "Self" && args.is_none() {
-                if let Some(receiver) = &names.symbolic_self {
-                    return Ok(receiver.clone());
-                }
-            }
-            if let Some(index) = params.get(&base).filter(|_| args.is_none()) {
-                if names.const_parameters.contains_key(&base) {
-                    return Err(vec![unsupported(
-                        "const parameter in type position",
-                        ty.span(),
-                    )]);
-                }
-                return Ok(TypePattern::Parameter(*index));
-            }
             if let Some(alias) = declarations::alias_pattern(&path.path, names, params)? {
                 return Ok(alias);
             }

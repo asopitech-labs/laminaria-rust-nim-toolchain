@@ -651,13 +651,15 @@ fn lower_file<'g>(
         }
     }
     for (trait_id, implementations) in &imports.generic_trait_impls {
-        for (family, scheme) in implementations {
-            if names.exposed.contains(trait_id) || names.exposed.contains(family) {
+        for (impl_id, scheme) in implementations {
+            let exposed_receiver = matches!(&scheme.receiver, crate::types::TypePattern::Struct(id, _)
+                if names.exposed.contains(id));
+            if names.exposed.contains(trait_id) || exposed_receiver {
                 interface
                     .generic_trait_impls
                     .entry(trait_id.clone())
                     .or_default()
-                    .insert(family.clone(), scheme.clone());
+                    .insert(impl_id.clone(), scheme.clone());
                 for id in scheme.methods.values() {
                     if let Some(signature) = imports.generic_functions.get(id) {
                         interface
@@ -1989,7 +1991,37 @@ fn lower_enum(item: &syn::ItemEnum, names: &Names) -> Result<Vec<EnumVariant>, V
         .collect()
 }
 
+/// Qualified paths bypass the local generic type namespace.
+fn lexical_type_segment(ty: &Type) -> Option<&syn::PathSegment> {
+    let Type::Path(path) = ty else { return None };
+    (path.qself.is_none() && path.path.leading_colon.is_none() && path.path.segments.len() == 1)
+        .then(|| path.path.segments.first().unwrap())
+}
+
 fn lower_type(ty: &Type, names: &Names) -> Result<ValueType, Vec<LoweringError>> {
+    if let Some(segment) = lexical_type_segment(ty) {
+        let name = segment.ident.to_string();
+        if let Some(ty) = names.type_args.get(&name) {
+            if !segment.arguments.is_empty() {
+                return Err(vec![unsupported(
+                    "arguments on a generic type parameter",
+                    segment.span(),
+                )]);
+            }
+            return Ok(ty.clone());
+        }
+    }
+    if let Type::Reference(reference) = ty {
+        if reference.lifetime.is_none()
+            && lexical_type_segment(&reference.elem)
+                .is_some_and(|segment| names.type_args.contains_key(&segment.ident.to_string()))
+        {
+            return Ok(ValueType::reference(
+                lower_type(&reference.elem, names)?,
+                reference.mutability.is_some(),
+            ));
+        }
+    }
     if let Some(ty) = pointers::c_type(ty, names)? {
         return Ok(ty);
     }

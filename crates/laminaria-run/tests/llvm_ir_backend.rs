@@ -7601,10 +7601,12 @@ fn llvm_ir_backend_generic_trait_impl_reexports_share_instances_and_relink() {
         owner_interface.generic_structs["owner::Cell"].bounds[0].len(),
         1
     );
-    let scheme = &owner_interface.generic_trait_impls["contract::Read"]["owner::Cell"];
+    let (impl_id, scheme) = owner_interface.generic_trait_impls["contract::Read"]
+        .first_key_value()
+        .unwrap();
     assert_eq!(
         scheme,
-        &facade_interface.generic_trait_impls["contract::Read"]["owner::Cell"]
+        &facade_interface.generic_trait_impls["contract::Read"][impl_id]
     );
     assert_eq!(
         scheme.associated_types["Output"],
@@ -7703,6 +7705,17 @@ fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
         ),
         (
             "impl<T> Read for Data<T> { fn read(&self) -> i32 { 1 } }
+             impl<U> Read for Data<U> { fn read(&self) -> i32 { 2 } }",
+            "fn main() -> i32 { 0 }",
+            "potentially overlapping impl",
+        ),
+        (
+            "fn wrong<String>(x: String<i32>) {}",
+            "fn main() -> i32 { 0 }",
+            "arguments on a generic type parameter",
+        ),
+        (
+            "impl<T> Read for Data<T> { fn read(&self) -> i32 { 1 } }
              impl Read for Data<i32> { fn read(&self) -> i32 { 2 } }",
             "fn main() -> i32 { 0 }",
             "potentially overlapping impl",
@@ -7752,11 +7765,11 @@ fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
 }
 
 #[test]
-fn llvm_ir_backend_ir_version_25_invalidates_v24_cache() {
+fn llvm_ir_backend_ir_version_26_invalidates_v25_cache() {
     use laminaria_run::llvm_handoff::NativeBackend;
     use sha2::{Digest, Sha256};
 
-    if run_with_native_tools_only("llvm_ir_backend_ir_version_25_invalidates_v24_cache") {
+    if run_with_native_tools_only("llvm_ir_backend_ir_version_26_invalidates_v25_cache") {
         return;
     }
     let fixture = Fixture::new();
@@ -7791,11 +7804,11 @@ fn llvm_ir_backend_ir_version_25_invalidates_v24_cache() {
         }
         format!("{:x}", digest.finalize())
     };
-    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"25"));
+    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"26"));
     let path = fixture.cas().join("handoff-state.v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    envelope["payload"]["backend"] = fingerprint(b"24").into();
+    envelope["payload"]["backend"] = fingerprint(b"25").into();
     // Keep the ledger checksummed and leave the previous objects on disk.
     let checksum: [u8; 32] =
         Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();
@@ -7807,4 +7820,72 @@ fn llvm_ir_backend_ir_version_25_invalidates_v24_cache() {
     assert!(rebuilt.relinked);
     assert_eq!(exit_code(&rebuilt.executable), 24);
     fixture.assert_calls(1, 1);
+}
+
+#[test]
+fn llvm_ir_backend_disjoint_impl_headers_share_a_receiver_family() {
+    if run_with_native_tools_only("llvm_ir_backend_disjoint_impl_headers_share_a_receiver_family") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let first = "impl<T> Weight for Matrix<T, 1> { fn weight(&self) -> i32 { 10 } }";
+    let second = "impl<T> Weight for Matrix<T, 2> { fn weight(&self) -> i32 { 20 } }";
+    let core = format!(
+        "
+        use std::path::Path;
+        pub struct Matrix<String, const N: usize> {{ pub value: String }}
+        pub trait Weight {{ fn weight(&self) -> i32; }}
+        {first}
+        {second}
+        impl Weight for Matrix<i32, 3> {{ fn weight(&self) -> i32 {{ 3 }} }}
+        pub fn weigh<Path: Weight>(value: &Path) -> i32 {{ value.weight() }}
+        pub fn with_path(value: &Path) -> bool {{ value.to_str().is_some() }}
+        "
+    );
+    let facade = "pub use math::{Matrix, Weight, weigh};";
+    let app = "
+        use facade::{Matrix, Weight, weigh};
+        fn main() -> i32 {
+            let a = Matrix::<i32, 1> { value: 1 };
+            let b = Matrix::<i32, 2> { value: 2 };
+            let c = Matrix::<i32, 3> { value: 3 };
+            a.weight() + weigh(&b) + <Matrix<i32, 3> as Weight>::weight(&c)
+        }
+    ";
+    let units = [
+        ("math", &[][..], core.as_str()),
+        ("facade", &["math"][..], facade),
+        ("app", &["facade"][..], app),
+    ];
+    write_rust_workspace_fixture(&fixture, &units);
+    let graph = lower_workspace_fixture(&fixture, &units, &[]);
+    let schemes = &graph.units[0].0.generic_trait_impls["math::Weight"];
+    assert_eq!(schemes.len(), 2);
+    assert_eq!(
+        schemes,
+        &graph.units[1].0.generic_trait_impls["math::Weight"]
+    );
+    let manifest = fixture.root.join("Cargo.toml");
+    let mut handoff = fixture.handoff();
+    let result = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&result.executable), 33);
+    let method_keys = result
+        .instantiations
+        .keys()
+        .filter(|key| key.declaration_id.ends_with("::weight"))
+        .collect::<Vec<_>>();
+    assert_eq!(method_keys.len(), 2);
+    assert_eq!(method_keys[0].type_arguments, method_keys[1].type_arguments);
+    assert_ne!(method_keys[0].declaration_id, method_keys[1].declaration_id);
+    fixture.assert_calls(6, 1);
+
+    // Swap the original declarations without changing either header or body.
+    let reordered = core.replace(
+        &format!("{first}\n        {second}"),
+        &format!("{second}\n        {first}"),
+    );
+    write_workspace_file(&fixture.root, "math/src/lib.rs", &reordered);
+    let again = handoff.build_rust_workspace(&manifest, "app").unwrap();
+    assert_eq!(exit_code(&again.executable), 33);
+    assert!(again.instantiations.keys().eq(result.instantiations.keys()));
 }

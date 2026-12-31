@@ -254,11 +254,13 @@ arguments. Every generic implementation supplies its associated types and an
 explicit definition of each required or default method. Associated constants
 and supertraits in generic impls, reference receivers in impl headers,
 type arguments on the trait itself, and specialization remain outside this
-slice. The graph diagnoses potential overlaps conservatively within a
-receiver family.
+slice. Within a receiver family, impls can coexist when structural
+comparison proves the headers disjoint. The graph diagnoses potential
+overlaps without using where clauses to prove disjointness.
 
 Generic named-field structs and impls accept the existing type-parameter
-trait bounds and associated type equalities. Layout construction checks a
+trait bounds and associated type equalities. An unqualified type parameter
+shadows a module import or prelude type of the same name. Layout construction checks a
 generic struct's bounds for its concrete arguments. `Sized` and `?Sized` on
 type parameters admit the concrete sized types represented in the owned
 subset. Associated type declarations can specify `Sized`. Unsized values in
@@ -277,8 +279,10 @@ The resolver recognizes `std::sync::Condvar` in qualified imports and
 aliases. Types and operations that require its runtime representation are
 outside the owned subset and are diagnosed during lowering.
 
-The LLVM handoff uses IR output version 25. Persisted version 24 handoff
-state is invalidated.
+The original Step 2.5k handoff used IR output version 25. The reference
+review advanced the version to 26 when A6 impl keys and A7 method symbols
+adopted stable impl identities. Previous handoff state is invalidated.
+[Reference review](../../docs/02-research-areas/compiler/step-25k-reference-review.md)
 
 ### Workspace build scripts
 
