@@ -237,10 +237,7 @@ impl ItemHandoff {
     pub(super) fn host_handoff(&self) -> super::LlvmHandoff<LlvmIrBackend> {
         super::LlvmHandoff {
             backend: self.backend.clone(),
-            fingerprint: Some(hex(&address(
-                b"host",
-                &[&self.llvm, &self.runtime.identity],
-            ))),
+            fingerprint: hex(&address(b"host", &[&self.llvm, &self.runtime.identity])),
             cas: self.root.join("host"),
             state: super::GraphState::default(),
         }

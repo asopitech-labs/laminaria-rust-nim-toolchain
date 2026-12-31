@@ -57,6 +57,125 @@ fn path(krate: &str, segments: &[&str]) -> DefinitionPath {
 }
 
 #[test]
+fn step29a_projects_type_and_selected_impl_without_ra_ids() {
+    use ra_ap_hir::{AssocItemContainer, Semantics};
+    use ra_ap_syntax::{ast, Edition};
+
+    // Keep the Serde supertrait and the two build-script call shapes. The
+    // small declarations provide only the signatures needed for inference.
+    let mut inputs = [
+        CrateInput {
+            key: "app@1",
+            name: "app",
+            edition: "2021",
+            root: "lib.rs",
+            files: [(
+                "lib.rs",
+                "
+                use api::{marker::Sized, env, Text, ToString, Word};
+                pub trait Deserialize<'de>: Sized {}
+                fn message(word: Word) -> Text { word.to_string() }
+                fn cargo_env_var() -> env::OsString {
+                    env::var_os(\"CARGO\").unwrap_or_default()
+                }
+            ",
+            )]
+            .into(),
+            dependencies: [("api", "surface@1")].into(),
+        },
+        CrateInput {
+            key: "surface@1",
+            name: "surface",
+            edition: "2021",
+            root: "lib.rs",
+            files: [(
+                "lib.rs",
+                "
+                pub mod marker { #[lang = \"sized\"] pub trait Sized {} }
+                pub struct Text;
+                pub struct Word;
+                pub trait ToString { fn to_string(&self) -> Text; }
+                impl ToString for Word { fn to_string(&self) -> Text { Text } }
+                pub mod env {
+                    pub struct OsString;
+                    pub trait Default { fn default() -> Self; }
+                    impl Default for OsString { fn default() -> Self { OsString } }
+                    pub struct Option<T>(T);
+                    impl<T: Default> Option<T> {
+                        pub fn unwrap_or_default(self) -> T { T::default() }
+                    }
+                    pub fn var_os(_: &str) -> Option<OsString> { Option(OsString) }
+                }
+            ",
+            )]
+            .into(),
+            dependencies: BTreeMap::new(),
+        },
+    ];
+
+    for _ in 0..2 {
+        let database::Closure { db, keys, files } =
+            database::build(&inputs, &BTreeMap::new()).unwrap();
+        let file = files.iter().find(|file| file.crate_key == "app@1").unwrap();
+        let sem = Semantics::new(&db);
+        let syntax = sem.parse(file.id);
+        let stable_def = |def: ModuleDef| {
+            let owner = Crate::from(def.module(&db).unwrap().krate(&db));
+            (
+                keys[&owner],
+                def.canonical_path(&db, Edition::Edition2021).unwrap(),
+            )
+        };
+
+        let declaration = syntax
+            .syntax()
+            .descendants()
+            .find_map(ast::Trait::cast)
+            .unwrap();
+        let declaration = sem.to_def(&declaration).unwrap();
+        let [sized] = declaration.direct_supertraits(&db).try_into().unwrap();
+        assert_eq!(
+            stable_def(ModuleDef::Trait(sized)),
+            ("surface@1", "marker::Sized".into())
+        );
+
+        let calls: Vec<_> = syntax
+            .syntax()
+            .descendants()
+            .filter_map(ast::MethodCallExpr::cast)
+            .collect();
+        let [display, env] = calls.as_slice() else {
+            panic!("expected two method calls")
+        };
+        let receiver = sem.type_of_expr(&display.receiver().unwrap()).unwrap();
+        assert!(receiver.adjusted.as_ref().unwrap().as_reference().is_some());
+        let selected = sem.resolve_method_call(display).unwrap();
+        let AssocItemContainer::Impl(owner) = AssocItem::Function(selected).container(&db) else {
+            panic!("trait item without a concrete implementation")
+        };
+        assert_eq!(
+            stable_def(ModuleDef::Trait(owner.trait_(&db).unwrap())),
+            ("surface@1", "ToString".into())
+        );
+        assert_eq!(
+            stable_def(ModuleDef::Adt(owner.self_ty(&db).as_adt().unwrap())),
+            ("surface@1", "Word".into())
+        );
+        assert_eq!(selected.name(&db).as_str(), "to_string");
+
+        let method = sem.resolve_method_call(env).unwrap();
+        assert_eq!(method.name(&db).as_str(), "unwrap_or_default");
+        let callable = sem.resolve_method_call_as_callable(env).unwrap();
+        let result = callable.return_type(&db).as_adt().unwrap();
+        assert_eq!(
+            stable_def(ModuleDef::Adt(result)),
+            ("surface@1", "env::OsString".into())
+        );
+        inputs.reverse();
+    }
+}
+
+#[test]
 fn exports_preserve_namespace_and_declaration_across_crates() {
     let result = analyze(&closure(APP_SOURCE, DEP_MODULE)).unwrap();
     assert!(!result.has_errors(), "{:?}", result.diagnostics);

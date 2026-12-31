@@ -5,18 +5,13 @@
 //!
 //! Backends compile independent objects and link those objects directly. This
 //! boundary requires an object ABI that survives body-only edits. The graph
-//! accepts prepared units directly. The Linux Cargo adapter extracts projections
-//! and maintains the compiler metadata view separately from native link inputs.
+//! accepts prepared units directly.
 #[cfg(target_os = "linux")]
 mod build_script;
 #[cfg(target_os = "linux")]
 pub use build_script::{project_rust_build_script_inputs, BuildScriptProjection};
 #[cfg(target_os = "linux")]
-pub mod cargo;
-#[cfg(target_os = "linux")]
 pub mod items;
-#[cfg(target_os = "linux")]
-mod projection;
 #[cfg(target_os = "linux")]
 mod workspace;
 #[cfg(target_os = "linux")]
@@ -76,25 +71,8 @@ pub trait NativeBackend {
         }
     }
 
-    fn persistent_cache(&self) -> bool {
-        true
-    }
-
     fn cache_fingerprint(&self) -> String {
         std::any::type_name::<Self>().to_owned()
-    }
-
-    fn link_inputs_changed(&self) -> bool {
-        false
-    }
-
-    fn compile_dirty(
-        &mut self,
-        unit: &RustUnit<'_>,
-        interfaces: &[&[u8]],
-        _reason: &DirtyReason,
-    ) -> io::Result<Vec<u8>> {
-        self.compile(unit, interfaces)
     }
 
     /// Validate cross-unit signatures before any cached object is selected.
@@ -287,7 +265,7 @@ impl DiskState {
 #[derive(Clone)]
 pub struct LlvmHandoff<B> {
     backend: B,
-    fingerprint: Option<String>,
+    fingerprint: String,
     cas: PathBuf,
     state: GraphState,
 }
@@ -296,22 +274,18 @@ impl<B: NativeBackend> LlvmHandoff<B> {
     /// Use one active graph owner per CAS directory, with a fixed toolchain
     /// and compilation configuration across sessions.
     pub fn new(backend: B, cas: PathBuf) -> Self {
-        let fingerprint = backend
-            .persistent_cache()
-            .then(|| backend.cache_fingerprint());
-        let state = fingerprint
-            .as_ref()
-            .and_then(|fingerprint| {
-                let bytes = fs::read(cas.join(STATE_FILE)).ok()?;
-                let envelope: StateEnvelope = serde_json::from_slice(&bytes).ok()?;
-                let checksum = Sha256::digest(serde_json::to_vec(&envelope.payload).ok()?);
-                if Fingerprint::from(checksum) != envelope.checksum {
-                    return None;
-                }
-                let disk: DiskState = serde_json::from_value(envelope.payload).ok()?;
-                Some(disk.restore(&cas, fingerprint))
-            })
-            .unwrap_or_default();
+        let fingerprint = backend.cache_fingerprint();
+        let state = (|| {
+            let bytes = fs::read(cas.join(STATE_FILE)).ok()?;
+            let envelope: StateEnvelope = serde_json::from_slice(&bytes).ok()?;
+            let checksum = Sha256::digest(serde_json::to_vec(&envelope.payload).ok()?);
+            if Fingerprint::from(checksum) != envelope.checksum {
+                return None;
+            }
+            let disk: DiskState = serde_json::from_value(envelope.payload).ok()?;
+            Some(disk.restore(&cas, &fingerprint))
+        })()
+        .unwrap_or_default();
         Self {
             backend,
             fingerprint,
@@ -321,12 +295,9 @@ impl<B: NativeBackend> LlvmHandoff<B> {
     }
 
     fn save(&self, state: &GraphState) -> io::Result<()> {
-        let Some(fingerprint) = &self.fingerprint else {
-            return Ok(());
-        };
         let payload = serde_json::to_value(DiskState {
             version: STATE_VERSION,
-            backend: fingerprint.clone(),
+            backend: self.fingerprint.clone(),
             units: state.units.clone(),
             linked: state.linked.clone(),
             native_link: state.native_link,
@@ -621,8 +592,7 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                     && is_executable(output)
                     && self.valid_blob(output)
                     && !repaired_object
-                    && self.state.native_link == native_key
-                    && !self.backend.link_inputs_changed() =>
+                    && self.state.native_link == native_key =>
             {
                 (output.clone(), false)
             }
@@ -710,8 +680,8 @@ fn compile_unit<'a>(
         }
         Some(_) => None,
     };
-    let (object, digest, pending_object) = if let Some(reason) = &reason {
-        let bytes = backend.compile_dirty(unit, &interfaces, reason)?;
+    let (object, digest, pending_object) = if reason.is_some() {
+        let bytes = backend.compile(unit, &interfaces)?;
         let digest = Sha256::digest(&bytes).into();
         (blob_path(cas, &bytes), digest, Some(bytes.into()))
     } else {
@@ -1647,102 +1617,6 @@ fn checked_llvm_imports(
         }
     }
     Ok(serde_json::to_vec(&checked)?)
-}
-
-/// Linux native adapter for prepared Rust source units with an explicit
-/// object ABI. Each body is a Rust crate root. It may include `interface.rs`
-/// and `dependency_N.rs` (zero-based direct dependencies) to consume the
-/// supplied source-level interfaces. Units must be suitable for native
-/// linking with the system C runtime, for example `#![no_std]` crates with
-/// exported C-ABI symbols. Each invocation owns a fresh scratch directory.
-#[cfg(target_os = "linux")]
-pub struct RustcNativeBackend {
-    pub rustc: PathBuf,
-    pub linker_driver: PathBuf,
-    pub scratch: PathBuf,
-}
-
-#[cfg(target_os = "linux")]
-impl NativeBackend for RustcNativeBackend {
-    fn persistent_cache(&self) -> bool {
-        false
-    }
-
-    fn compile(&mut self, unit: &RustUnit<'_>, interfaces: &[&[u8]]) -> io::Result<Vec<u8>> {
-        let scratch = Scratch::new(&self.scratch)?;
-        fs::write(scratch.0.join("unit.rs"), unit.body)?;
-        fs::write(scratch.0.join("interface.rs"), unit.interface)?;
-        for (index, interface) in interfaces.iter().enumerate() {
-            fs::write(scratch.0.join(format!("dependency_{index}.rs")), interface)?;
-        }
-        run_command(
-            std::process::Command::new(&self.rustc)
-                .current_dir(&scratch.0)
-                .args([
-                    "--crate-name",
-                    unit.name,
-                    "--crate-type=lib",
-                    "--edition=2021",
-                    "--emit=obj",
-                    "-Cpanic=abort",
-                    "unit.rs",
-                    "-o",
-                    "unit.o",
-                ]),
-        )?;
-        fs::read(scratch.0.join("unit.o"))
-    }
-
-    fn link(&mut self, objects: &[PathBuf]) -> io::Result<Vec<u8>> {
-        let scratch = Scratch::new(&self.scratch)?;
-        let output = scratch.0.join("linked");
-        run_command(
-            std::process::Command::new(&self.linker_driver)
-                .args(objects)
-                .arg("-o")
-                .arg(&output),
-        )?;
-        fs::read(output)
-    }
-
-    fn compile_instantiation(
-        &mut self,
-        key: &InstantiationKey,
-        body: &[u8],
-    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        let mut identity = Sha256::new();
-        add_field(&mut identity, key.declaration_id.as_bytes());
-        add_field(&mut identity, key.abi_target.as_bytes());
-        for values in [
-            &key.type_arguments,
-            &key.const_generic_values,
-            &key.enabled_features,
-        ] {
-            add_field(&mut identity, &(values.len() as u64).to_le_bytes());
-            for value in values {
-                add_field(&mut identity, value.as_bytes());
-            }
-        }
-        let scratch = Scratch::new(&self.scratch)?;
-        fs::write(scratch.0.join("instance.rs"), body)?;
-        run_command(
-            std::process::Command::new(&self.rustc)
-                .current_dir(&scratch.0)
-                .args([
-                    "--crate-type=lib",
-                    "--edition=2021",
-                    "--emit=llvm-bc,obj",
-                    "-Ccodegen-units=1",
-                    "-Cpanic=abort",
-                ])
-                .arg(format!("-Cmetadata={:x}", identity.finalize()))
-                .arg("instance.rs"),
-        )?;
-        Ok((
-            fs::read(scratch.0.join("instance.bc"))?,
-            fs::read(scratch.0.join("instance.o"))?,
-        ))
-    }
 }
 
 #[cfg(target_os = "linux")]

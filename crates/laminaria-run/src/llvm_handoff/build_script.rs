@@ -658,10 +658,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         );
         let manifest = fs::read_to_string(&unit.manifest)?;
         let mut input = script_identity(&manifest, &fixed, &source_bytes)?;
-        add_field(
-            &mut input,
-            self.fingerprint.as_deref().unwrap_or_default().as_bytes(),
-        );
+        add_field(&mut input, self.fingerprint.as_bytes());
         for (key, value) in &environment {
             add_field(&mut input, key.as_encoded_bytes());
             add_field(&mut input, value.as_encoded_bytes());
