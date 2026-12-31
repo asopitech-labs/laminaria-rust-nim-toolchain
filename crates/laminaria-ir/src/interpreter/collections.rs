@@ -30,6 +30,29 @@ enum SliceStorage {
     Raw(RawPointer),
 }
 
+fn constant_value(value: &ConstantValue) -> Value {
+    match value {
+        ConstantValue::Integer(value, width) => Value::from_integer(*width, i128::from(*value)),
+        ConstantValue::WideInteger(value, width) => {
+            Value::from_integer(*width, value.bits() as i128)
+        }
+        ConstantValue::Float(value) => Value::Float(*value),
+        ConstantValue::Char(value) => Value::Char(*value),
+        ConstantValue::Bool(value) => Value::Bool(*value),
+        ConstantValue::Str(value) => Value::Str(SliceValue::bytes(value.as_bytes())),
+        ConstantValue::Bytes(value) => Value::Slice(SliceValue::bytes(value)),
+        ConstantValue::Array(_, values) => {
+            Value::Array(values.iter().map(constant_value).collect())
+        }
+        ConstantValue::Tuple(values) => Value::Tuple(values.iter().map(constant_value).collect()),
+        ConstantValue::Slice(_, values) => {
+            let Sequence(mut storage) = Sequence::new(values.iter().map(constant_value).collect());
+            storage.mutable = false;
+            Value::Slice(SliceValue::full(storage).unwrap())
+        }
+    }
+}
+
 impl SliceValue {
     fn full(storage: Reference) -> Result<Self, EvalError> {
         let len = storage.with(|value| match value {
@@ -323,21 +346,7 @@ impl EvalState<'_> {
                 self.statics
                     .entry(name.clone())
                     .or_insert_with(|| {
-                        let value = match value {
-                            ConstantValue::Integer(value, width) => {
-                                Value::from_integer(*width, i128::from(*value))
-                            }
-                            ConstantValue::WideInteger(value, width) => {
-                                Value::from_integer(*width, value.bits() as i128)
-                            }
-                            ConstantValue::Float(value) => Value::Float(*value),
-                            ConstantValue::Char(value) => Value::Char(*value),
-                            ConstantValue::Bool(value) => Value::Bool(*value),
-                            ConstantValue::Str(value) => {
-                                Value::Str(SliceValue::bytes(value.as_bytes()))
-                            }
-                            ConstantValue::Bytes(value) => Value::Slice(SliceValue::bytes(value)),
-                        };
+                        let value = constant_value(value);
                         let mut reference = Reference::root(slot(value));
                         reference.mutable = false;
                         reference

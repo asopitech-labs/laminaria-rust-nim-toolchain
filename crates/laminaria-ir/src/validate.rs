@@ -197,9 +197,18 @@ fn check_layouts(
                 detail: "nested references are outside the subset".into(),
             });
         }
+        let invalid_borrow = children.iter().any(|child| {
+            child.is_borrowed()
+                && !matches!(
+                    (ty, *child),
+                    (
+                        ValueType::Tuple(_) | ValueType::Slice(_, false),
+                        ValueType::Str | ValueType::Slice(_, false)
+                    ) | (ValueType::Option(_), ValueType::Ref { mutable: false, .. })
+                )
+        });
         if matches!(ty, ValueType::Tuple(fields) if fields.len() < 2)
-            || (children.iter().any(|ty| ty.is_borrowed())
-                && !matches!(ty, ValueType::Option(inner) if matches!(inner.as_ref(), ValueType::Ref { mutable: false, .. })))
+            || invalid_borrow
             || matches!(ty, ValueType::Table(TableKind::HashSet, _, value) if **value != ValueType::Unit)
         {
             return Err(ProgramValidationError::InvalidType {

@@ -778,6 +778,21 @@ impl TypeLayouts {
 
     /// Include the transitive ABI of a by-value type in an interface.
     pub fn include(&mut self, ty: &ValueType, available: &Self) -> Result<(), String> {
+        let builtin = match ty {
+            ValueType::Struct(name)
+                if !self.structs.contains_key(name) && !available.structs.contains_key(name) =>
+            {
+                IoOp::builtin_layout(name).map(|fields| (name, fields))
+            }
+            _ => None,
+        };
+        if let Some((name, fields)) = builtin {
+            for field in &fields {
+                self.include(&field.ty, available)?;
+            }
+            self.structs.insert(name.clone(), fields);
+            return Ok(());
+        }
         let (name, children): (_, Vec<_>) = match ty {
             ValueType::Ref { target, .. } => return self.include(target, available),
             ValueType::Struct(name) if !self.structs.contains_key(name) => {
@@ -943,6 +958,9 @@ pub enum ConstantValue {
     Bool(bool),
     Str(String),
     Bytes(Vec<u8>),
+    Array(ValueType, Vec<ConstantValue>),
+    Slice(ValueType, Vec<ConstantValue>),
+    Tuple(Vec<ConstantValue>),
 }
 
 impl ConstantValue {
@@ -954,6 +972,11 @@ impl ConstantValue {
             Self::Bool(_) => ValueType::Bool,
             Self::Str(_) => ValueType::Str,
             Self::Bytes(_) => ValueType::Slice(Box::new(ValueType::U8), false),
+            Self::Array(element, values) => {
+                ValueType::Array(Box::new(element.clone()), values.len())
+            }
+            Self::Slice(element, _) => ValueType::Slice(Box::new(element.clone()), false),
+            Self::Tuple(values) => ValueType::Tuple(values.iter().map(Self::ty).collect()),
         }
     }
 }

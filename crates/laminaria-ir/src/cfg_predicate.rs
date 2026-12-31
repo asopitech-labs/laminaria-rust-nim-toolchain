@@ -277,6 +277,12 @@ pub(crate) struct RustTarget {
     vendor: &'static str,
 }
 
+// Serde's older branch avoids the CStr/CString re-exports stabilized in 1.64.
+// The owned library can resolve their names but cannot lower their values yet.
+const UNSUPPORTED_CORE_FFI_MINOR: u8 = 64;
+pub(crate) const BUILD_SCRIPT_RUST_RELEASE: (u8, u8, u8) = (1, UNSUPPORTED_CORE_FFI_MINOR - 1, 0);
+const TARGET_HAS_ATOMIC_SINCE: (u8, u8, u8) = (1, 60, 0);
+
 impl RustTarget {
     pub fn has_baseline_feature(&self, feature: &str) -> bool {
         self.baseline_features().contains(&feature)
@@ -290,6 +296,9 @@ impl RustTarget {
     }
 
     fn atomic_widths(&self) -> &'static [&'static str] {
+        if BUILD_SCRIPT_RUST_RELEASE < TARGET_HAS_ATOMIC_SINCE {
+            return &[];
+        }
         match (self.arch.as_str(), self.os.as_str(), self.environment) {
             ("x86_64", "linux", "gnu") => &["8", "16", "32", "64", "ptr"],
             _ => &[],

@@ -426,31 +426,26 @@ fn main() {
         ),
         (
             r#"println!("cargo::rustc-link-lib=foreign");"#,
-            "unsupported link input",
+            "native library 'foreign' was not found",
         ),
         (
             r#"println!("cargo::rustc-link-search=native={}", out.join("lib").display());"#,
-            "rustc-link-search=native=",
+            "native link path",
         ),
         (
-            r#"println!("cargo::metadata=include=headers");"#,
-            "requires DEP_* projection",
+            r#"println!("cargo::metadata=include");"#,
+            "expected metadata=KEY=VALUE",
         ),
         (
             r#"eprintln!("partial output"); std::process::exit(7);"#,
             "partial output",
         ),
     ] {
-        let altered = generator.replace(
-            r#"println!("cargo::rustc-env=BUILD_STAMP=stable");"#,
-            replacement,
-        );
+        let original = r#"println!("cargo::rustc-env=BUILD_STAMP=stable");"#;
+        let altered = generator.replace(original, &format!("{original}\n    {replacement}"));
         fs::write(&script, altered).unwrap();
         let error = build().unwrap_err().to_string();
-        assert!(
-            error.contains("build.rs") && error.contains(expected),
-            "{error}"
-        );
+        assert!(error.contains(expected), "{error}");
         assert_eq!(fs::read(item.root.join("current.json")).unwrap(), snapshot);
         assert_eq!(exit(&first.executable), Some(5));
     }
@@ -788,4 +783,238 @@ fn retained(item: &ItemHandoff) -> GeneratedFiles {
     let mut files = inventory(&item.root);
     files.record(fs::metadata(item.worker.0.join("llvm-worker")).unwrap());
     files
+}
+
+#[test]
+fn step28c_const_slices_promote_typed_arrays_and_resolve_library_globs() {
+    if !Path::new(TOOLS).is_dir() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let app = scratch.0.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    let manifest = app.join("Cargo.toml");
+    fs::write(&manifest, "[package]\nname = 'app'\nedition = '2021'\n").unwrap();
+    fs::write(
+        app.join("build.rs"),
+        r#"
+mod facade {
+    mod core { pub use std::*; }
+    pub use self::core::{f32, f64};
+}
+#[diagnostic::on_unimplemented(message = "test")]
+trait Witness {}
+const WORDS: [&str; 2] = ["first", "second"];
+const EMPTY: &[&str] = &[];
+static CONFIG: &[(&str, &[&str])] = &[("first", &WORDS), ("second", &["yes"; 2])];
+fn words() -> &'static [&'static str] { CONFIG[0].1 }
+fn main() {
+    if words()[1] == "second" && CONFIG[1].1[0] == "yes" && EMPTY.len() == 0 {
+        println!("cargo::rustc-cfg=has_static_config");
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        r#"
+#[cfg(has_static_config)]
+fn main() -> i32 { 42 }
+"#,
+    )
+    .unwrap();
+    let build = handoff(&scratch)
+        .build_workspace(
+            &manifest,
+            "app",
+            &super::super::RustWorkspaceFeatures::default(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(exit(&build.executable), Some(42));
+}
+
+#[test]
+fn step28c_native_link_and_metadata_invalidate_their_consumers() {
+    if !Path::new(TOOLS).is_dir() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let app = scratch.0.join("app");
+    let provider = scratch.0.join("provider");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(provider.join("src")).unwrap();
+    let manifest = app.join("Cargo.toml");
+    fs::write(&manifest, "[package]\nname = 'app'\nedition = '2021'\n[dependencies]\np = { package = 'provider', path = '../provider' }\n").unwrap();
+    fs::write(
+        provider.join("Cargo.toml"),
+        "[package]\nname = 'provider'\nedition = '2021'\nlinks = 'native-sample'\n",
+    )
+    .unwrap();
+    fs::write(
+        provider.join("src/lib.rs"),
+        r#"
+extern "C" { fn answer() -> i32; }
+pub fn call() -> i32 { unsafe { answer() } }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        r#"
+fn main() -> i32 {
+    if env!("FROM_DEP") == "alpha" { p::call() } else { p::call() + 1 }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        provider.join("build.rs"),
+        r#"
+use std::{env, fs, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("stamp"), fs::read("metadata").unwrap()).unwrap();
+    println!("cargo:rerun-if-changed=metadata");
+    println!("cargo:rustc-link-search=native=.");
+    println!("cargo::rustc-link-lib=static=native_test");
+    println!("cargo::rustc-link-lib=dylib=pthread");
+    println!("cargo::rustc-link-lib=framework=Foreign");
+    println!("cargo::metadata=stamp={}", out.join("stamp").display());
+    println!("cargo:protocol=legacy");
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("build.rs"),
+        r#"
+use std::{env, fs};
+fn main() {
+    println!("cargo::rustc-link-arg-bin=app=--gc-sections");
+    if env::var("DEP_NATIVE_SAMPLE_PROTOCOL").unwrap() == "legacy" {
+        let stamp = env::var("DEP_NATIVE_SAMPLE_STAMP").unwrap();
+        let bytes = fs::read(&stamp).unwrap();
+        println!("cargo::rustc-env=FROM_DEP={}", std::str::from_utf8(&bytes).unwrap());
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(provider.join("metadata"), "alpha").unwrap();
+
+    let archive = |number| {
+        let source = scratch.0.join("native.c");
+        let object = scratch.0.join("native.o");
+        fs::write(&source, format!("int answer(void) {{ return {number}; }}")).unwrap();
+        assert!(Command::new(Path::new(TOOLS).join("clang"))
+            .arg("-c")
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(Path::new(TOOLS).join("llvm-ar"))
+            .arg("rcs")
+            .arg(provider.join("libnative_test.a"))
+            .arg(object)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let item = handoff(&scratch);
+    let build = || {
+        item.build_workspace(
+            &manifest,
+            "app",
+            &super::super::RustWorkspaceFeatures::default(),
+            &[],
+        )
+        .unwrap()
+    };
+    archive(40);
+    assert_eq!(exit(&build().executable), Some(40));
+    let snapshot = item.snapshot().unwrap();
+    for fact in [
+        "build-metadata",
+        "build-link-directives",
+        "native-link-inputs",
+    ] {
+        assert!(snapshot.facts.iter().any(|row| row.0 == fact), "{fact}");
+    }
+    assert!(!build().relinked);
+    archive(41);
+    let changed = build();
+    assert!(changed.relinked);
+    assert!(changed.rebuilt.is_empty(), "{:?}", changed.rebuilt);
+    assert_eq!(exit(&changed.executable), Some(41));
+    fs::write(provider.join("metadata"), "beta").unwrap();
+    let changed = build();
+    assert_eq!(exit(&changed.executable), Some(42));
+    assert!(changed.rebuilt.contains_key("main"));
+}
+
+#[test]
+fn step28c_default_closure_evaluates_exact_targets_cfgs_and_features() {
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let root = &scratch.0;
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[workspace]
+members = ["app"]
+exclude = ["excluded"]
+"#,
+    )
+    .unwrap();
+    for package in ["app", "native", "optional", "build-tool", "excluded"] {
+        fs::create_dir_all(root.join(package).join("src")).unwrap();
+        fs::write(root.join(package).join("src/lib.rs"), "").unwrap();
+        fs::write(
+            root.join(package).join("Cargo.toml"),
+            format!("[package]\nname = '{package}'\n"),
+        )
+        .unwrap();
+    }
+    fs::write(root.join("app/build.rs"), "fn main() {}").unwrap();
+    fs::write(
+        root.join("app/Cargo.toml"),
+        r#"
+[package]
+name = "app"
+[features]
+default = ["dep:optional"]
+[dependencies]
+optional = { path = "../optional", optional = true }
+[build-dependencies]
+build-tool = { path = "../build-tool" }
+[target."x86_64-unknown-linux-gnu".dependencies]
+native = { path = "../native" }
+[target."x86_64-pc-windows-gnu".dependencies]
+wrong = { path = "../missing" }
+[target.'cfg(windows)'.dependencies]
+wrong = { path = "../missing" }
+[target.'cfg(all(unix, target_arch = "x86_64"))'.dependencies]
+native = { path = "../native" }
+[dev-dependencies]
+wrong = { path = "../missing" }
+"#,
+    )
+    .unwrap();
+    let units = super::super::inspect_rust_workspace_closure(
+        &root.join("Cargo.toml"),
+        "x86_64-unknown-linux-gnu",
+        &[],
+    )
+    .unwrap();
+    let names: BTreeSet<_> = units
+        .iter()
+        .map(|unit| unit.package_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        BTreeSet::from(["app", "build-tool", "native", "optional"])
+    );
 }

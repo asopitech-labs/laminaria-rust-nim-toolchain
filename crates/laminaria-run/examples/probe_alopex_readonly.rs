@@ -12,8 +12,9 @@ use laminaria_ir::{
     },
 };
 use laminaria_run::llvm_handoff::{
-    inspect_rust_workspace, items::ItemHandoff, project_rust_build_script_inputs, LlvmIrBackend,
-    RustProcMacroBoundary, RustWorkspaceFeatures,
+    inspect_rust_workspace, inspect_rust_workspace_closure, items::ItemHandoff,
+    project_rust_build_script_inputs, BuildScriptProjection, LlvmIrBackend, RustProcMacroBoundary,
+    RustWorkspaceCrate, RustWorkspaceFeatures,
 };
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -29,71 +30,42 @@ fn report(label: &str, errors: &[Diagnostic]) {
     }
 }
 
-fn probe(
-    manifest: &Path,
-    registry: &Path,
-    core: bool,
-    host: &ItemHandoff,
-) -> (&'static str, usize) {
-    let label = if core {
-        "alopex-core"
-    } else {
-        manifest
-            .parent()
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-    };
-    let resolved = match inspect_rust_workspace(
-        manifest,
-        "step-probe",
-        &RustWorkspaceFeatures::default(),
-        &[registry.to_owned()],
-    ) {
-        Ok(units) => units,
-        Err(error) => {
-            println!("RESULT\t{label}\tresolver\t{error}");
-            return ("resolver", 0);
+fn closure<'a>(
+    units: &'a [RustWorkspaceCrate],
+    roots: impl IntoIterator<Item = &'a str>,
+    build: bool,
+) -> BTreeSet<&'a str> {
+    let mut wanted: BTreeSet<_> = roots.into_iter().collect();
+    for unit in units.iter().rev().filter(|unit| !unit.proc_macro || build) {
+        if wanted.contains(unit.name.as_str()) {
+            wanted.extend(unit.dependencies.values().map(String::as_str));
+            if build && unit.build_script.is_some() {
+                wanted.extend(unit.build_dependencies.values().map(String::as_str));
+            }
         }
-    };
-    if !core
-        && resolved
-            .iter()
-            .any(|unit| unit.proc_macro_boundary == RustProcMacroBoundary::Unsupported)
-    {
-        println!("RESULT\t{label}\ttarget-boundary");
-        return ("target-boundary", 0);
     }
-    let providers: BTreeMap<_, _> = resolved
+    wanted
+}
+
+fn project<'a>(
+    label: &str,
+    units: &'a [RustWorkspaceCrate],
+    source_ids: &BTreeSet<&str>,
+    aliases: &'a [Vec<(&'a str, &'a str)>],
+    host: &ItemHandoff,
+) -> (
+    Vec<(RustCrateSource<'a>, RustConfiguration)>,
+    BuildScriptProjection,
+) {
+    let providers: BTreeMap<_, _> = units
         .iter()
         .filter_map(|unit| Some((unit.name.as_str(), unit.derive_provider()?)))
         .collect();
-    let mut runtime = BTreeSet::from([resolved.last().unwrap().name.as_str()]);
-    for unit in resolved.iter().rev() {
-        if !unit.proc_macro && runtime.contains(unit.name.as_str()) {
-            runtime.extend(unit.dependencies.values().map(String::as_str));
-        }
-    }
-    let units: Vec<_> = resolved
+    let mut config: Vec<_> = units
         .iter()
-        .filter(|unit| !unit.proc_macro && runtime.contains(unit.name.as_str()))
-        .collect();
-    let aliases: Vec<Vec<_>> = units
-        .iter()
-        .map(|unit| {
-            unit.dependencies
-                .iter()
-                .filter(|(_, key)| units.iter().any(|unit| unit.name == **key))
-                .map(|(alias, key)| (alias.as_str(), key.as_str()))
-                .collect()
-        })
-        .collect();
-    let config: Vec<_> = units
-        .iter()
-        .zip(&aliases)
-        .map(|(unit, aliases)| {
+        .zip(aliases)
+        .filter(|(unit, _)| !unit.proc_macro && source_ids.contains(unit.name.as_str()))
+        .map(|(unit, dependencies)| {
             let mut config = RustConfiguration::for_target(TARGET);
             config.edition.clone_from(&unit.edition);
             config.features.clone_from(&unit.features);
@@ -104,118 +76,263 @@ fn probe(
                     Some((alias.clone(), (key.clone(), *providers.get(key.as_str())?)))
                 })
                 .collect();
-            config.environment.extend([
-                (
-                    "CARGO_MANIFEST_DIR".into(),
-                    unit.manifest.parent().unwrap().display().to_string(),
-                ),
-                (
-                    "CARGO_MANIFEST_PATH".into(),
-                    unit.manifest.display().to_string(),
-                ),
-                ("CARGO_PKG_NAME".into(), unit.package_name.clone()),
-                ("CARGO_PKG_VERSION".into(), unit.package_version.clone()),
-            ]);
             (
                 RustCrateSource {
                     name: &unit.name,
                     root: &unit.root,
-                    dependencies: aliases,
+                    dependencies,
                     entry_point: unit.entry_point,
                 },
                 config,
             )
         })
         .collect();
-
-    let closure_end = if core {
-        let end = config
-            .iter()
-            .position(|(unit, _)| unit.name == "alopex_core")
-            .expect("alopex-core library");
-        let closure = &config[..=end];
-        match inspect_rust_crate_closure(closure, TARGET) {
-            Ok(inspection) => {
-                println!(
-                    "CORE\tmodules={}\tfiles={}\tdiagnostics={}",
-                    inspection.modules.len(),
-                    inspection.files.len(),
-                    inspection.diagnostics.len(),
-                );
-                report("alopex-core inspection", &inspection.diagnostics);
-            }
-            Err(errors) => {
-                report("alopex-core inspection failure", &errors);
-                return ("inspection-failure", errors.len());
-            }
-        }
-        end + 1
-    } else {
-        config.len()
-    };
-    let mut config = config;
-    config.truncate(closure_end);
-    let runtime_units = &units[..closure_end];
-    let projected = project_rust_build_script_inputs(&resolved, &mut config, host, TARGET)
+    let scripts = project_rust_build_script_inputs(units, &mut config, host, TARGET)
         .expect("build script projection");
-    let scripts = runtime_units
-        .iter()
-        .filter(|unit| unit.build_script.is_some())
-        .map(|unit| unit.name.as_str())
-        .collect::<Vec<_>>();
-    if !scripts.is_empty() {
-        println!(
-            "SCRIPTS\t{label}\tactive={scripts:?}\tprojected={:?}\texecutions={}",
-            projected.applied, projected.executions
-        );
+    println!(
+        "SCRIPTS\t{label}\tactive={}\texecutions={}\tsuccessful={}\tapplied={}\tfailed={}\tlink_directives={}\tmetadata_keys={}",
+        scripts.active.len(),
+        scripts.executions,
+        scripts.successful.len(),
+        scripts.applied.len(),
+        scripts.failures.len(),
+        scripts.link_directives,
+        scripts.metadata_keys,
+    );
+    for unit in &scripts.active {
+        let action = if scripts.executed.contains(unit) {
+            "executed"
+        } else if scripts.successful.contains(unit) {
+            "cache-hit"
+        } else {
+            "stopped-before-execution"
+        };
+        let effect = if scripts.applied.contains(unit) {
+            "applied"
+        } else if scripts.successful.contains(unit) {
+            "build-dependency"
+        } else {
+            "failed"
+        };
+        println!("SCRIPT\t{label}\t{unit}\t{action}\t{effect}");
     }
-    for (unit, error) in projected.failures {
+    for (unit, error) in &scripts.failures {
         println!("SCRIPT-FAIL\t{label}\t{unit}\t{}", error.escape_default());
     }
-    let errors = lower_rust_crates_configured(&config, TARGET)
-        .err()
-        .unwrap_or_default();
-    let status = if errors.is_empty() {
-        "pass"
-    } else {
-        "frontend"
-    };
-    println!("RESULT\t{label}\t{status}");
-    report(label, &errors);
-    (status, errors.len())
+    for (source, configuration) in &config {
+        if !configuration.custom_cfg.is_empty() {
+            println!(
+                "SCRIPT-CFG\t{label}\t{}\t{:?}",
+                source.name, configuration.custom_cfg
+            );
+        }
+    }
+    for (unit, messages) in &scripts.excluded_links {
+        for message in messages {
+            println!("LINK-EXCLUDED\t{label}\t{unit}\t{message}");
+        }
+    }
+    (config, scripts)
 }
 
-fn main() {
-    let root = PathBuf::from("/probe/inputs");
+fn aliases(units: &[RustWorkspaceCrate]) -> Vec<Vec<(&str, &str)>> {
+    let resolver_libraries: BTreeSet<_> = units
+        .iter()
+        .filter(|unit| !unit.proc_macro)
+        .map(|unit| unit.name.as_str())
+        .collect();
+    units
+        .iter()
+        .map(|unit| {
+            unit.dependencies
+                .iter()
+                .filter(|(_, owner)| resolver_libraries.contains(owner.as_str()))
+                .map(|(alias, owner)| (alias.as_str(), owner.as_str()))
+                .collect()
+        })
+        .collect()
+}
+
+fn lower(
+    label: &str,
+    config: &[(RustCrateSource<'_>, RustConfiguration)],
+) -> (&'static str, usize) {
+    let errors = lower_rust_crates_configured(config, TARGET)
+        .err()
+        .unwrap_or_default();
+    report(label, &errors);
+    (
+        if errors.is_empty() {
+            "pass"
+        } else {
+            "frontend"
+        },
+        errors.len(),
+    )
+}
+
+fn core_probe(root: &Path, registry: &[PathBuf], host: &ItemHandoff) {
+    let units = inspect_rust_workspace(
+        &root.join("core-closure/Cargo.toml"),
+        "step-probe",
+        &RustWorkspaceFeatures::default(),
+        registry,
+    )
+    .expect("resolve the standalone alopex-core closure");
+    let selected = closure(&units, ["alopex_core"], false);
+    let aliases = aliases(&units);
+    let (config, _) = project("alopex-core", &units, &selected, &aliases, host);
+    match inspect_rust_crate_closure(&config, TARGET) {
+        Ok(inspection) => {
+            println!(
+                "CORE\tmodules={}\tfiles={}\tdiagnostics={}",
+                inspection.modules.len(),
+                inspection.files.len(),
+                inspection.diagnostics.len(),
+            );
+            report("alopex-core inspection", &inspection.diagnostics);
+        }
+        Err(errors) => report("alopex-core inspection failure", &errors),
+    }
+    let (status, _) = lower("alopex-core", &config);
+    println!("RESULT\talopex-core\t{status}");
+}
+
+fn host() -> ItemHandoff {
     let scratch = Path::new("/generated");
-    let host = ItemHandoff::new(
+    ItemHandoff::new(
         LlvmIrBackend {
             llvm_bin: "/usr/lib/llvm-14/bin".into(),
             scratch: scratch.join("scratch"),
         },
         scratch,
     )
-    .expect("initialize LLVM host handoff");
-    let core = root.join("core-closure/Cargo.toml");
-    let (status, _) = probe(&core, &root.join("core-registry"), true, &host);
-    assert!(
-        matches!(status, "pass" | "frontend"),
-        "core probe failed: {status}"
-    );
+    .expect("initialize LLVM host handoff")
+}
 
+fn main() {
+    let root = PathBuf::from("/probe/inputs");
+    let registry = [root.join("registry")];
+    let mode = std::env::args().nth(1);
+    if let Some(manifest) = mode
+        .as_deref()
+        .and_then(|arg| arg.strip_prefix("--script-case="))
+    {
+        let units = inspect_rust_workspace(
+            Path::new(manifest),
+            "step-probe",
+            &RustWorkspaceFeatures::default(),
+            &registry,
+        )
+        .expect("resolve the standalone build-script case");
+        let all = units.iter().map(|unit| unit.name.as_str()).collect();
+        let aliases = aliases(&units);
+        let (config, _) = project("case", &units, &all, &aliases, &host());
+        if std::env::args().nth(2).as_deref() == Some("--lower") {
+            let (status, _) = lower("case", &config);
+            println!("RESULT\tcase\t{status}");
+        }
+        return;
+    }
+    let units = inspect_rust_workspace_closure(Path::new("/alopex/Cargo.toml"), TARGET, &registry)
+        .expect("resolve the Linux default-feature workspace closure");
+    let candidates: BTreeSet<_> = units
+        .iter()
+        .filter(|unit| !unit.manifest.starts_with("/alopex"))
+        .map(|unit| unit.name.as_str())
+        .collect();
+    let old = fs::read_to_string(root.join("old-candidates")).unwrap();
+    let old: BTreeSet<_> = old.lines().collect();
+    println!(
+        "CANDIDATES\tprevious={}\tcurrent={}\tretained={}\texcluded={}\tadded={}",
+        old.len(),
+        candidates.len(),
+        old.intersection(&candidates).count(),
+        old.difference(&candidates).count(),
+        candidates.difference(&old).count()
+    );
+    for name in old.union(&candidates) {
+        println!(
+            "CANDIDATE\t{name}\t{}\t{}",
+            old.contains(name),
+            candidates.contains(name)
+        );
+    }
+    for unit in &units {
+        if unit.build_script.is_some() {
+            let tools = closure(
+                &units,
+                unit.build_dependencies.values().map(String::as_str),
+                true,
+            );
+            if tools.iter().any(|id| {
+                units
+                    .iter()
+                    .any(|dep| dep.name == **id && dep.package_name == "cc")
+            }) {
+                println!(
+                    "CC-SCRIPT\t{}\tactive cc dependency; native compilation deferred",
+                    unit.name
+                );
+            }
+            if unit.proc_macro_boundary == RustProcMacroBoundary::Native {
+                println!("SCRIPT-SKIP\t{}\tembedded proc-macro provider", unit.name);
+            }
+        }
+    }
+    if mode.as_deref() == Some("--selection-only") {
+        return;
+    }
+
+    let host = host();
+    core_probe(&root, &registry, &host);
+
+    let all: BTreeSet<_> = units.iter().map(|unit| unit.name.as_str()).collect();
+    let aliases = aliases(&units);
+    let (config, scripts) = project("workspace", &units, &all, &aliases, &host);
+    if mode.as_deref() == Some("--scripts-only") {
+        return;
+    }
     let mut totals = BTreeMap::new();
     let mut diagnostics = 0;
-    let mut candidates = 0;
-    for candidate in fs::read_to_string(root.join("candidates")).unwrap().lines() {
-        let (status, count) = probe(
-            &root.join(candidate).join("Cargo.toml"),
-            &root.join("external-registry"),
-            false,
-            &host,
-        );
+    let mut clean_passes = 0;
+    let mut frontend_failures = BTreeSet::new();
+    for unit in units
+        .iter()
+        .filter(|unit| candidates.contains(unit.name.as_str()))
+    {
+        let candidate = unit.name.as_str();
+        let runtime = closure(&units, [candidate], false);
+        let script_closure = closure(&units, [candidate], true);
+        let failed = scripts
+            .failures
+            .keys()
+            .filter(|name| script_closure.contains(name.as_str()))
+            .count();
+        let (status, count) = if units.iter().any(|unit| {
+            runtime.contains(unit.name.as_str())
+                && unit.proc_macro_boundary == RustProcMacroBoundary::Unsupported
+        }) || unit.proc_macro
+        {
+            ("target-boundary", 0)
+        } else if let Some(dependency) = runtime.intersection(&frontend_failures).next() {
+            println!("BLOCKED\t{candidate}\t{dependency}");
+            ("frontend-dependency", 0)
+        } else {
+            let sources: Vec<_> = config
+                .iter()
+                .filter(|(source, _)| runtime.contains(source.name))
+                .map(|(source, config)| (RustCrateSource { ..*source }, config.clone()))
+                .collect();
+            lower(candidate, &sources)
+        };
+        if matches!(status, "frontend" | "frontend-dependency") {
+            frontend_failures.insert(candidate);
+        }
+        println!("RESULT\t{candidate}\t{status}\tfailed_scripts={failed}");
         *totals.entry(status).or_insert(0) += 1;
         diagnostics += count;
-        candidates += 1;
+        clean_passes += usize::from(status == "pass" && failed == 0);
     }
-    println!("EXTERNAL\tcandidates={candidates}\tdiagnostics={diagnostics}\t{totals:?}");
+    println!("EXTERNAL\tcandidates={}\tdiagnostics={diagnostics}\tpass_with_all_scripts={clean_passes}\t{totals:?}", candidates.len());
 }

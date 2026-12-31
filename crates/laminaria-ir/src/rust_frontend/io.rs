@@ -75,6 +75,9 @@ pub(super) fn type_shape<T>(
         Some("$lib::fs::File") => ValueType::File,
         Some("$lib::io::Error" | "$lib::env::VarError") => ValueType::IoError,
         Some("$lib::io::ErrorKind") => ValueType::IoErrorKind,
+        Some(name @ (IoOp::COMMAND | IoOp::EXIT_STATUS | IoOp::COMMAND_OUTPUT)) => {
+            ValueType::Struct(name.into())
+        }
         Some("$lib::io::Result") => {
             let args = collections::type_arguments(&arguments)?;
             let [ok] = args.as_slice() else {

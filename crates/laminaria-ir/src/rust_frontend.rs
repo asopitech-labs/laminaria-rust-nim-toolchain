@@ -99,7 +99,14 @@ fn unsupported_shape(detail: impl Into<String>, span: Span) -> LoweringError {
 fn reject_unsupported_attrs(attrs: &[syn::Attribute], errors: &mut Vec<LoweringError>) {
     for attr in attrs {
         if !preprocess::accepted_metadata(attr) {
-            errors.push(unsupported("attribute", attr.span()));
+            let name = attr
+                .path()
+                .segments
+                .iter()
+                .map(|part| part.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            errors.push(unsupported(format!("attribute '{name}'"), attr.span()));
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Linux host scripts need only an isolated package view, their output tree
 //! and the language runtime. Deny other file access and process/network APIs.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -55,6 +56,7 @@ pub(super) fn command(
     package: &Path,
     output: &Path,
     llvm_bin: &Path,
+    dependency_outputs: &BTreeSet<PathBuf>,
 ) -> io::Result<Command> {
     let (arch, loader) = match std::env::consts::ARCH {
         "x86_64" => (0xc000_003e, "/lib64/ld-linux-x86-64.so.2"),
@@ -77,6 +79,9 @@ pub(super) fn command(
     // The descriptor is owned by the parent and closes on exec.
     let rules = unsafe { File::from_raw_fd(fd as libc::c_int) };
     allow(&rules, package, READ_FILE | READ_DIR)?;
+    for tree in dependency_outputs {
+        allow(&rules, tree, READ_FILE | READ_DIR)?;
+    }
     allow(
         &rules,
         output,
@@ -283,7 +288,7 @@ int main(void) {
             .status()
             .unwrap()
             .success());
-        let status = command(&executable, &package, &output, llvm)
+        let status = command(&executable, &package, &output, llvm, &BTreeSet::new())
             .unwrap()
             .status()
             .unwrap();

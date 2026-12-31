@@ -23,6 +23,7 @@ mod cluster;
 mod pack;
 mod worker;
 
+use super::{build_script::link, NativeLinkInputs};
 use pack::{sync_directory, Packs};
 use worker::Worker;
 
@@ -214,7 +215,7 @@ impl ItemHandoff {
         let graph = lower_rust_graph_configured(sources, configurations, TARGET)
             .map_err(super::llvm_diagnostics)?
             .into_items()?;
-        self.build_snapshot(&graph, None)
+        self.build_snapshot(&graph, None, &[])
     }
 
     pub fn build_workspace(
@@ -226,11 +227,11 @@ impl ItemHandoff {
     ) -> io::Result<ItemBuild> {
         let _claim = self.lock()?;
         let crates = super::inspect_rust_workspace(manifest, binary, features, source_roots)?;
-        let (graph, roots) = self
+        let (graph, roots, links) = self
             .host_handoff()
             .prepare_workspace(&crates, Some(self))?
             .into_items()?;
-        self.build_snapshot(&graph, Some(roots))
+        self.build_snapshot(&graph, Some(roots), &links)
     }
 
     pub(super) fn host_handoff(&self) -> super::LlvmHandoff<LlvmIrBackend> {
@@ -254,13 +255,14 @@ impl ItemHandoff {
 
     pub fn build(&self, graph: &RustItemGraph) -> io::Result<ItemBuild> {
         let _claim = self.lock()?;
-        self.build_snapshot(graph, None)
+        self.build_snapshot(graph, None, &[])
     }
 
     fn build_snapshot(
         &self,
         graph: &RustItemGraph,
         host_scripts: Option<Vec<super::build_script::ScriptRoot>>,
+        links: &[link::Owner],
     ) -> io::Result<ItemBuild> {
         if !graph.items().contains_key("main") {
             return Err(invalid("native item graph has no main"));
@@ -432,6 +434,14 @@ impl ItemHandoff {
                 }
             }
         }
+        let native = NativeLinkInputs::resolve(links)?;
+        let native_key = if native.args.is_empty() {
+            None
+        } else {
+            let blob = packs.fact("native-link-inputs", &serde_json::to_vec(&native)?);
+            register_fact(&mut facts, "native-link-inputs", "main", blob)?;
+            Some(blob)
+        };
         next.facts = facts
             .into_iter()
             .map(|((kind, name), blob)| FactRow(kind, name, blob))
@@ -446,7 +456,10 @@ impl ItemHandoff {
                 .map(|(symbol, row)| (symbol, row.object))
                 .collect::<Vec<_>>(),
         )?;
-        next.link = address(b"A12", &[&self.runtime.identity, &link_input]);
+        next.link = match &native_key {
+            Some(key) => address(b"A12", &[&self.runtime.identity, &link_input, key]),
+            None => address(b"A12", &[&self.runtime.identity, &link_input]),
+        };
         let (executable, relinked) = if let Some(executable) = packs.get(next.link, true) {
             (executable, false)
         } else {
@@ -459,9 +472,15 @@ impl ItemHandoff {
                 .map(|row| self.blob_path(&row.object))
                 .collect::<Vec<_>>();
             metrics.materialization = start.elapsed();
-            let data = self.runtime.link(&self.backend, &objects, &mut metrics)?;
+            let data = self
+                .runtime
+                .link(&self.backend, &objects, &native.args, &mut metrics)?;
+            native.verify()?;
             (packs.put(next.link, &data, true, &mut metrics)?, true)
         };
+        if !relinked {
+            native.verify()?;
+        }
         packs.flush_actions(&mut metrics)?;
         next.executable = executable;
         if next != before {
@@ -714,6 +733,19 @@ struct LinuxRuntime {
     identity: Fingerprint,
 }
 
+pub(super) fn link_native(
+    backend: &LlvmIrBackend,
+    objects: &[PathBuf],
+    args: &[String],
+) -> io::Result<Vec<u8>> {
+    LinuxRuntime::resolve(&backend.llvm_bin, &mut BTreeMap::new())?.link(
+        backend,
+        objects,
+        args,
+        &mut ItemMetrics::default(),
+    )
+}
+
 impl LinuxRuntime {
     const INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
     const FLAGS: &[&str] = &[
@@ -788,6 +820,7 @@ impl LinuxRuntime {
         &self,
         backend: &LlvmIrBackend,
         objects: &[PathBuf],
+        native: &[String],
         metrics: &mut ItemMetrics,
     ) -> io::Result<Vec<u8>> {
         let scratch = Scratch::new(&backend.scratch)?;
@@ -815,7 +848,8 @@ impl LinuxRuntime {
         command
             .args(Self::FLAGS)
             .args(&self.before)
-            .arg(response_arg);
+            .arg(response_arg)
+            .args(native);
         command
             .arg("--as-needed")
             .args(&self.after[..2])

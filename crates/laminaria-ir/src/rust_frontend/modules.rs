@@ -78,6 +78,10 @@ struct Binding {
 // These are source names. Lowering still checks whether a referenced type,
 // operation, or trait has an implementation in the owned IR subset.
 const LIBRARY_MODULES: &[(&str, &[&str])] = &[
+    // These are the legacy library modules. The primitive type names live
+    // in the builtin scope, independently of imports from these modules.
+    ("f32", &[]),
+    ("f64", &[]),
     (
         "alloc",
         &[

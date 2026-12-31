@@ -21,7 +21,8 @@ mod projection;
 mod workspace;
 #[cfg(target_os = "linux")]
 pub use workspace::{
-    inspect_rust_workspace, RustProcMacroBoundary, RustWorkspaceCrate, RustWorkspaceFeatures,
+    inspect_rust_workspace, inspect_rust_workspace_closure, RustProcMacroBoundary,
+    RustWorkspaceCrate, RustWorkspaceFeatures,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +60,21 @@ pub struct RustUnit<'a> {
 pub trait NativeBackend {
     fn compile(&mut self, unit: &RustUnit<'_>, interfaces: &[&[u8]]) -> io::Result<Vec<u8>>;
     fn link(&mut self, objects: &[PathBuf]) -> io::Result<Vec<u8>>;
+
+    fn link_with_native_args(
+        &mut self,
+        objects: &[PathBuf],
+        args: &[String],
+    ) -> io::Result<Vec<u8>> {
+        if args.is_empty() {
+            self.link(objects)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "backend does not accept native link inputs",
+            ))
+        }
+    }
 
     fn persistent_cache(&self) -> bool {
         true
@@ -100,6 +116,26 @@ pub trait NativeBackend {
             io::ErrorKind::Unsupported,
             "backend does not emit instantiations",
         ))
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+struct NativeLinkInputs {
+    args: Vec<String>,
+    files: Vec<(PathBuf, Fingerprint)>,
+}
+
+impl NativeLinkInputs {
+    fn verify(&self) -> io::Result<()> {
+        for (path, expected) in &self.files {
+            if !matches_digest(path, expected) {
+                return Err(io::Error::other(format!(
+                    "native link input changed during linking: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -161,6 +197,7 @@ struct StateEnvelope {
 struct GraphState {
     units: BTreeMap<String, UnitState>,
     linked: Option<(Vec<PathBuf>, PathBuf)>,
+    native_link: Option<Fingerprint>,
     cas_entries: BTreeMap<PathBuf, Fingerprint>,
     instantiations: BTreeMap<InstantiationVersion, InstantiationArtifacts>,
     live_instantiations: BTreeMap<InstantiationKey, InstantiationArtifacts>,
@@ -172,6 +209,8 @@ struct DiskState {
     backend: String,
     units: BTreeMap<String, UnitState>,
     linked: Option<(Vec<PathBuf>, PathBuf)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_link: Option<Fingerprint>,
     cas_entries: BTreeMap<PathBuf, Fingerprint>,
     instantiations: Vec<(InstantiationVersion, InstantiationArtifacts)>,
     live_instantiations: Vec<(InstantiationKey, InstantiationArtifacts)>,
@@ -237,6 +276,7 @@ impl DiskState {
         GraphState {
             units: self.units,
             linked: self.linked,
+            native_link: self.native_link,
             cas_entries: self.cas_entries,
             instantiations: self.instantiations.into_iter().collect(),
             live_instantiations: self.live_instantiations.into_iter().collect(),
@@ -289,6 +329,7 @@ impl<B: NativeBackend> LlvmHandoff<B> {
             backend: fingerprint.clone(),
             units: state.units.clone(),
             linked: state.linked.clone(),
+            native_link: state.native_link,
             cas_entries: state.cas_entries.clone(),
             instantiations: state.instantiations.clone().into_iter().collect(),
             live_instantiations: state.live_instantiations.clone().into_iter().collect(),
@@ -417,7 +458,7 @@ impl<B: NativeBackend> LlvmHandoff<B> {
         definitions: &[PreparedInstantiation<'_>],
     ) -> io::Result<BuildResult> {
         let known_entries = self.state.cas_entries.len();
-        let result = self.build_graph(units, requests, definitions);
+        let result = self.build_graph(units, requests, definitions, &NativeLinkInputs::default());
         self.preserve_failed_build(result, known_entries)
     }
 
@@ -426,6 +467,7 @@ impl<B: NativeBackend> LlvmHandoff<B> {
         units: &[RustUnit<'_>],
         requests: &[InstantiationRequest],
         definitions: &[PreparedInstantiation<'_>],
+        native: &NativeLinkInputs,
     ) -> io::Result<BuildResult> {
         let mut positions = BTreeMap::new();
         for (index, unit) in units.iter().enumerate() {
@@ -537,6 +579,7 @@ impl<B: NativeBackend> LlvmHandoff<B> {
             live_instantiations,
             llvm_invocations,
             repaired_object,
+            native,
         )
     }
 
@@ -546,6 +589,7 @@ impl<B: NativeBackend> LlvmHandoff<B> {
         live_instantiations: BTreeMap<InstantiationKey, InstantiationArtifacts>,
         llvm_invocations: usize,
         mut repaired_object: bool,
+        native: &NativeLinkInputs,
     ) -> io::Result<BuildResult> {
         let mut next = self.state.clone();
         next.units.clear();
@@ -566,26 +610,37 @@ impl<B: NativeBackend> LlvmHandoff<B> {
                 .map(|artifacts| artifacts.object.clone()),
         );
 
+        let native_key = (!native.args.is_empty())
+            .then(|| {
+                serde_json::to_vec(native).map(|bytes| Fingerprint::from(Sha256::digest(bytes)))
+            })
+            .transpose()?;
         let (executable, relinked) = match &self.state.linked {
             Some((previous, output))
                 if *previous == objects
                     && is_executable(output)
                     && self.valid_blob(output)
                     && !repaired_object
+                    && self.state.native_link == native_key
                     && !self.backend.link_inputs_changed() =>
             {
                 (output.clone(), false)
             }
             _ => {
-                let bytes = self.backend.link(&objects)?;
+                let bytes = self.backend.link_with_native_args(&objects, &native.args)?;
+                native.verify()?;
                 let digest = Sha256::digest(&bytes).into();
                 let path = executable_path(&self.cas, &objects, &digest);
                 let path = self.publish(path, &bytes, digest, true)?;
                 (path, true)
             }
         };
+        if !relinked {
+            native.verify()?;
+        }
         next.cas_entries.clone_from(&self.state.cas_entries);
         next.linked = Some((objects, executable.clone()));
+        next.native_link = native_key;
         next.live_instantiations = live_instantiations.clone();
         self.save(&next)?;
         self.state = next;
@@ -715,7 +770,13 @@ impl LlvmHandoff<LlvmIrBackend> {
             extend_llvm_interface(&mut exports, decode_llvm_interface(&unit.interface)?)?;
         }
         let known_entries = self.state.cas_entries.len();
-        let result = self.finish(units, BTreeMap::new(), 0, false);
+        let result = self.finish(
+            units,
+            BTreeMap::new(),
+            0,
+            false,
+            &NativeLinkInputs::default(),
+        );
         self.preserve_failed_build(result, known_entries)
     }
 }
@@ -953,6 +1014,7 @@ impl LlvmHandoff<LlvmIrBackend> {
             sources.iter().map(|unit| (unit.name, unit.dependencies)),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &NativeLinkInputs::default(),
         )
     }
 
@@ -994,6 +1056,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         units: impl Iterator<Item = (&'a str, &'a [&'a str])>,
         active: &BTreeMap<&str, &BTreeSet<String>>,
         inputs: &BTreeMap<&str, Fingerprint>,
+        native: &NativeLinkInputs,
     ) -> io::Result<BuildResult> {
         let features = |owner: &str| {
             active
@@ -1037,7 +1100,9 @@ impl LlvmHandoff<LlvmIrBackend> {
             .iter()
             .map(|(key, body)| PreparedInstantiation { key, body })
             .collect::<Vec<_>>();
-        self.build_with_instantiations(&units, &graph.requests, &instances)
+        let known_entries = self.state.cas_entries.len();
+        let result = self.build_graph(&units, &graph.requests, &instances, native);
+        self.preserve_failed_build(result, known_entries)
     }
 }
 
@@ -1126,7 +1191,7 @@ pub struct LlvmIrBackend {
 }
 
 #[cfg(target_os = "linux")]
-const IR_OUTPUT_VERSION: &[u8] = b"34";
+const IR_OUTPUT_VERSION: &[u8] = b"35";
 
 #[cfg(target_os = "linux")]
 impl LlvmIrBackend {
@@ -1415,6 +1480,18 @@ impl NativeBackend for LlvmIrBackend {
                 .arg(&output),
         )?;
         fs::read(output)
+    }
+
+    fn link_with_native_args(
+        &mut self,
+        objects: &[PathBuf],
+        args: &[String],
+    ) -> io::Result<Vec<u8>> {
+        if args.is_empty() {
+            self.link(objects)
+        } else {
+            items::link_native(self, objects, args)
+        }
     }
 }
 

@@ -7,6 +7,10 @@ use std::os::unix::fs::symlink;
 #[derive(Serialize, Deserialize)]
 pub(super) struct Receipt {
     pub(super) output: Fingerprint,
+    #[serde(default)]
+    tree: Option<Fingerprint>,
+    #[serde(default)]
+    pub(super) frontend: Option<Fingerprint>,
     pub(super) directives: Directives,
     pub(super) compiler_inputs: CompilerInputs,
 }
@@ -62,6 +66,10 @@ impl CompilerInputs {
 }
 
 impl Receipt {
+    fn tree_address(&self) -> Fingerprint {
+        self.tree.unwrap_or(self.output)
+    }
+
     fn load(path: &Path) -> Option<Self> {
         let envelope = serde_json::from_slice::<StateEnvelope>(&fs::read(path).ok()?).ok()?;
         let checksum = Sha256::digest(serde_json::to_vec(&envelope.payload).ok()?);
@@ -174,7 +182,7 @@ impl Cache {
             if let Some(action) = child_link(&view.join("action"), &actions)? {
                 if let Some(receipt) = Receipt::load(&action) {
                     live_actions.insert(action);
-                    live_trees.insert(cache.tree(&receipt.output));
+                    live_trees.insert(cache.tree(&receipt.tree_address()));
                 }
             }
         }
@@ -241,12 +249,14 @@ impl Cache {
         }) {
             let action = self.action(&input, &watched, &compiler)?;
             if let Some(receipt) = Receipt::load(&action) {
-                let tree = self.tree(&receipt.output);
+                let tree = self.tree(&receipt.tree_address());
                 if watch(&receipt.directives)
                     .and_then(|watched| self.action(&input, &watched, &receipt.compiler_inputs))
                     .is_ok_and(|current| current == action)
                     && receipt.compiler_inputs.current()
-                    && generated_input(&tree, &receipt.directives).ok() == Some(receipt.output)
+                    && generated_tree(&tree).ok() == receipt.tree
+                    && effect_addresses(&receipt.tree_address(), &receipt.directives).ok()
+                        == receipt.frontend.map(|frontend| (frontend, receipt.output))
                 {
                     point_view(&index, &action)?;
                     point_view(&out_dir, &tree)?;
@@ -275,15 +285,18 @@ impl Cache {
                     "compiler inputs changed while building the script",
                 ));
             }
-            let output = generated_input(&staged_out, &directives)?;
+            let tree_address = generated_tree(&staged_out)?;
+            let (frontend, output) = effect_addresses(&tree_address, &directives)?;
             let receipt = Receipt {
                 output,
+                tree: Some(tree_address),
+                frontend: Some(frontend),
                 directives,
                 compiler_inputs,
             };
             let action = self.action(&input, &observed, &receipt.compiler_inputs)?;
-            let tree = self.tree(&receipt.output);
-            if generated_input(&tree, &receipt.directives).ok() != Some(receipt.output) {
+            let tree = self.tree(&tree_address);
+            if generated_tree(&tree).ok() != Some(tree_address) {
                 match fs::symlink_metadata(&tree) {
                     Ok(entry) if entry.is_dir() => fs::remove_dir_all(&tree)?,
                     Ok(_) => fs::remove_file(&tree)?,
@@ -334,16 +347,27 @@ fn point_view(view: &Path, target: &Path) -> io::Result<()> {
     fs::rename(staged, view)
 }
 
-fn generated_input(path: &Path, directives: &Directives) -> io::Result<Fingerprint> {
+fn effect_addresses(
+    tree: &Fingerprint,
+    directives: &Directives,
+) -> io::Result<(Fingerprint, Fingerprint)> {
     let mut digest = Sha256::new();
+    add_field(&mut digest, tree);
     for bytes in [
         serde_json::to_vec(&directives.cfg)?,
         serde_json::to_vec(&directives.check_cfg)?,
         serde_json::to_vec(&directives.env)?,
-        serde_json::to_vec(&directives.link)?,
     ] {
         add_field(&mut digest, &bytes);
     }
+    let frontend = digest.clone().finalize().into();
+    add_field(&mut digest, &serde_json::to_vec(&directives.link)?);
+    add_field(&mut digest, &serde_json::to_vec(&directives.metadata)?);
+    Ok((frontend, digest.finalize().into()))
+}
+
+fn generated_tree(path: &Path) -> io::Result<Fingerprint> {
+    let mut digest = Sha256::new();
     hash_path(path, path, true, &mut digest, &mut BTreeSet::new(), &|_| {
         false
     })?;

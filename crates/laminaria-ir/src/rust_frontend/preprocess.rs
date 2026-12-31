@@ -74,12 +74,20 @@ impl RustConfiguration {
     /// Match a manifest target condition with the same predicates as source cfg.
     pub fn matches_host_cfg(input: &str) -> Result<bool, String> {
         let target = RustTarget::host();
+        Self::matches_cfg(&target, input)
+    }
+
+    pub fn matches_target_cfg(triple: &str, input: &str) -> Result<bool, String> {
+        Self::matches_cfg(&RustTarget::for_target(triple), input)
+    }
+
+    fn matches_cfg(target: &RustTarget, input: &str) -> Result<bool, String> {
         CfgPredicate::parse(input)
             .map_err(|error| error.to_string())?
             .evaluate_rust(
-                &Self::host().context(&target),
+                &Self::host().context(target),
                 &RustCustomCfg::default(),
-                &target,
+                target,
                 true,
             )
     }
@@ -1457,6 +1465,13 @@ fn expr_attrs(expr: &mut SynExpr) -> Option<&mut Vec<syn::Attribute>> {
 
 // These annotations do not change lowering in the supported language subset.
 pub(super) fn accepted_metadata(attr: &syn::Attribute) -> bool {
+    if attr.path().segments.len() == 2 && attr.path().segments[0].ident == "diagnostic" {
+        return match attr.path().segments[1].ident.to_string().as_str() {
+            "do_not_recommend" => matches!(attr.meta, syn::Meta::Path(_)),
+            "on_unimplemented" => matches!(attr.meta, syn::Meta::List(_)),
+            _ => false,
+        };
+    }
     if attr.path().segments.len() == 2
         && attr.path().segments[0].ident == "clippy"
         && attr.path().segments[1].ident == "format_args"

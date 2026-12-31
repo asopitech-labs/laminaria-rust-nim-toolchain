@@ -10,6 +10,7 @@ pub(super) struct Runtime {
     pub(super) foreign: BTreeMap<String, String>,
     pub(super) foreign_conflict: Option<String>,
     literals: BTreeMap<Vec<u8>, usize>,
+    constant_arrays: Vec<(ValueType, Vec<ConstantValue>)>,
     statics: BTreeMap<String, ConstantValue>,
     external_statics: bool,
     static_imports: BTreeMap<String, ValueType>,
@@ -37,6 +38,11 @@ impl Runtime {
     }
 
     pub(super) fn define_static(&mut self, name: &str, value: &ConstantValue) {
+        self.register_constant(value);
+        self.statics.insert(name.to_owned(), value.clone());
+    }
+
+    fn register_constant(&mut self, value: &ConstantValue) {
         match value {
             ConstantValue::Str(text) => {
                 self.literal(text.as_bytes());
@@ -44,9 +50,62 @@ impl Runtime {
             ConstantValue::Bytes(bytes) => {
                 self.literal(bytes);
             }
+            ConstantValue::Array(_, values) | ConstantValue::Tuple(values) => {
+                for value in values {
+                    self.register_constant(value);
+                }
+            }
+            ConstantValue::Slice(element, values)
+                if self.constant_array_index(element, values).is_none() =>
+            {
+                for value in values {
+                    self.register_constant(value);
+                }
+                self.constant_arrays.push((element.clone(), values.clone()));
+            }
             _ => {}
         }
-        self.statics.insert(name.to_owned(), value.clone());
+    }
+
+    fn constant_array_index(&self, element: &ValueType, values: &[ConstantValue]) -> Option<usize> {
+        self.constant_arrays
+            .iter()
+            .position(|(ty, contents)| ty == element && contents == values)
+    }
+
+    fn constant_fields(&self, fields: &[ConstantValue]) -> String {
+        fields
+            .iter()
+            .map(|field| {
+                format!(
+                    "{} {}",
+                    llvm_type(&field.ty()),
+                    self.constant_initializer(field)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn constant_initializer(&self, value: &ConstantValue) -> String {
+        match value {
+            ConstantValue::Integer(value, _) => value.to_string(),
+            ConstantValue::WideInteger(value, _) => value.bits().to_string(),
+            ConstantValue::Float(value) => super::llvm_float(value.as_f64()),
+            ConstantValue::Char(value) => u32::from(*value).to_string(),
+            ConstantValue::Bool(value) => u8::from(*value).to_string(),
+            ConstantValue::Str(value) => self.static_view(value.as_bytes()),
+            ConstantValue::Bytes(value) => self.static_view(value),
+            ConstantValue::Array(_, values) => format!("[{}]", self.constant_fields(values)),
+            ConstantValue::Tuple(values) => format!("{{ {} }}", self.constant_fields(values)),
+            ConstantValue::Slice(element, values) => {
+                let index = self.constant_array_index(element, values).unwrap();
+                let len = values.len();
+                let ty = llvm_type(element);
+                let array = format!("[{len} x {ty}]");
+                format!("{{ {ty}* getelementptr ({array}, {array}* @.const.array.{index}, i64 0, i64 0), i64 {len} }}")
+            }
+        }
     }
 
     pub(super) fn declarations(self, out: &mut String, own_statics: bool) -> io::Result<()> {
@@ -87,16 +146,18 @@ impl Runtime {
                 .unwrap();
             }
         }
+        for (index, (ty, values)) in self.constant_arrays.iter().enumerate() {
+            writeln!(
+                out,
+                "@.const.array.{index} = private unnamed_addr constant [{} x {}] [{}]",
+                values.len(),
+                llvm_type(ty),
+                self.constant_fields(values)
+            )
+            .unwrap();
+        }
         for (name, value) in &self.statics {
-            let initializer = match value {
-                ConstantValue::Integer(value, _) => value.to_string(),
-                ConstantValue::WideInteger(value, _) => value.bits().to_string(),
-                ConstantValue::Float(value) => super::llvm_float(value.as_f64()),
-                ConstantValue::Char(value) => u32::from(*value).to_string(),
-                ConstantValue::Bool(value) => u8::from(*value).to_string(),
-                ConstantValue::Str(value) => self.static_view(value.as_bytes()),
-                ConstantValue::Bytes(value) => self.static_view(value),
-            };
+            let initializer = self.constant_initializer(value);
             let linkage = if own_statics {
                 "hidden"
             } else {

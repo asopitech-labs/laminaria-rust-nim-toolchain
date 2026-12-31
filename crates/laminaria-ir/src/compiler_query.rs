@@ -1,15 +1,11 @@
 //! The bounded compiler-query protocol used by the Rust host runtime.
 //! Command execution stays within this protocol; it has no native spawn path.
 
-use crate::cfg_predicate::RustTarget;
+use crate::cfg_predicate::{RustTarget, BUILD_SCRIPT_RUST_RELEASE};
 
 pub const PROGRAM: &str = "/laminaria/compiler-query";
 pub const TARGET_ENV: &str = "LAMINARIA_QUERY_TARGET";
 pub const ENABLE_ENV: &str = "LAMINARIA_QUERY_ENABLED";
-
-// Compatibility level of the version wire format. Actual target capabilities
-// come from RustTarget. Unsupported requests never get a success response.
-const RELEASE: &str = "1.85.0";
 
 #[derive(Clone, Copy)]
 pub struct Query {
@@ -61,8 +57,10 @@ pub const QUERIES: &[Query] = &[
 ];
 
 pub fn environment(target: &str) -> [(String, String); 6] {
-    let short = format!("rustc {RELEASE} (LAMINARIA)\n");
-    let verbose = format!("{short}binary: laminaria\ncommit-hash: unknown\ncommit-date: unknown\nhost: {target}\nrelease: {RELEASE}\n");
+    let (major, minor, patch) = BUILD_SCRIPT_RUST_RELEASE;
+    let release = format!("{major}.{minor}.{patch}");
+    let short = format!("rustc {release} (LAMINARIA)\n");
+    let verbose = format!("{short}binary: laminaria\ncommit-hash: unknown\ncommit-date: unknown\nhost: {target}\nrelease: {release}\n");
     let mut cfg = String::new();
     use std::fmt::Write as _;
     for (key, values) in RustTarget::for_target(target).cfg_environment() {
@@ -85,4 +83,53 @@ pub fn environment(target: &str) -> [(String, String); 6] {
         (VERBOSE.into(), verbose),
         (CFG.into(), cfg),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cfg_predicate::CfgPredicate, rust_frontend::RustConfiguration};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn step28c_compiler_query_matches_the_frontend_cfg_and_build_script_thresholds() {
+        let target = "x86_64-unknown-linux-gnu";
+        let wire: BTreeMap<_, _> = environment(target).into_iter().collect();
+        let short = wire[SHORT].split_ascii_whitespace().nth(1).unwrap();
+        let (major, minor, _) = BUILD_SCRIPT_RUST_RELEASE;
+        assert_eq!(major, 1);
+        assert!(
+            minor >= 61,
+            "Serde must keep the derive and target cfg paths"
+        );
+        assert!(
+            minor < 64,
+            "Serde would expose an unchecked core::ffi::CStr path"
+        );
+        assert!(wire[VERBOSE].contains(&format!("release: {short}\n")));
+        for cfg in wire[CFG].lines() {
+            CfgPredicate::parse(cfg).unwrap();
+            assert!(
+                RustConfiguration::matches_target_cfg(target, cfg).unwrap(),
+                "{cfg}"
+            );
+        }
+        for (cfg, expected) in [
+            ("target_has_atomic = \"64\"", true),
+            ("target_has_atomic = \"128\"", false),
+            ("target_feature = \"avx\"", false),
+            ("windows", false),
+        ] {
+            assert_eq!(
+                wire[CFG]
+                    .lines()
+                    .any(|line| line == cfg.replace(" = ", "=")),
+                expected
+            );
+            assert_eq!(
+                RustConfiguration::matches_target_cfg(target, cfg).unwrap(),
+                expected
+            );
+        }
+    }
 }

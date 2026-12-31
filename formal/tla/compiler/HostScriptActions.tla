@@ -8,18 +8,19 @@ None == "none"
 VARIABLES inputs, pending, actions, trees, roots, published, warmed
 vars == <<inputs, pending, actions, trees, roots, published, warmed>>
 
-Input == [source : Bits, watched : Bits, reply : Bits]
+Input == [source : Bits, watched : Bits, reply : Bits, metadata : Bits]
 GetKey(script, input) ==
-    <<script, input.source, input.watched, IF Fault = "omit-reply" THEN 0 ELSE input.reply>>
+    <<script, input.source, input.watched, IF Fault = "omit-reply" THEN 0 ELSE input.reply,
+      IF script # "consumer" \/ Fault = "omit-metadata" THEN 0 ELSE input.metadata>>
 Effect(script, input) ==
-    IF script = "consumer" THEN <<input.watched, input.reply>> ELSE <<input.watched, 0>>
+    IF script = "consumer" THEN <<input.watched, input.reply, input.metadata>> ELSE <<input.watched, 0, 0>>
 Work(script) ==
     [script |-> script, input |-> inputs,
      key |-> GetKey(script, inputs), effect |-> Effect(script, inputs)]
 Live == {roots[s] : s \in Scripts} \ {NoRoot}
 
 Init ==
-    /\ inputs = [source |-> 0, watched |-> 0, reply |-> 0]
+    /\ inputs = [source |-> 0, watched |-> 0, reply |-> 0, metadata |-> 0]
     /\ pending = {}
     /\ actions = {}
     /\ trees = {}
@@ -28,8 +29,8 @@ Init ==
     /\ warmed = None
 
 Change(next) ==
-    /\ inputs = [source |-> 0, watched |-> 0, reply |-> 0]
-    /\ next.source + next.watched + next.reply = 1
+    /\ inputs = [source |-> 0, watched |-> 0, reply |-> 0, metadata |-> 0]
+    /\ next.source + next.watched + next.reply + next.metadata = 1
     /\ inputs' = next
     /\ warmed' = None
     /\ UNCHANGED <<pending, actions, trees, roots, published>>

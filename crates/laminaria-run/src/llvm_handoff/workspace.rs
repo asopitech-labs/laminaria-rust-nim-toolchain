@@ -64,6 +64,7 @@ struct Package {
     #[serde(default = "enabled")]
     autolib: bool,
     build: Option<BuildScript>,
+    links: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -196,6 +197,7 @@ pub struct RustWorkspaceCrate {
     pub proc_macro_boundary: RustProcMacroBoundary,
     pub build_script: Option<PathBuf>,
     pub build_dependencies: BTreeMap<String, String>,
+    pub links: Option<String>,
     pub package_name: String,
     pub package_version: String,
 }
@@ -218,6 +220,7 @@ struct Loader {
     path_sources: BTreeSet<PathBuf>,
     source_roots: Vec<PathBuf>,
     packages: BTreeMap<PathBuf, ResolvedPackage>,
+    target: String,
 }
 
 /// Inspect the active dependency-first graph, including unsupported crate targets.
@@ -231,18 +234,7 @@ pub fn inspect_rust_workspace(
     let root = directory(&path).to_owned();
     let mut root_manifest = read(&path)?;
     let workspace = root_manifest.workspace.take().unwrap_or_default();
-    let mut paths = BTreeSet::new();
-    let mut excluded = BTreeSet::new();
-    for exclude in &workspace.exclude {
-        expand(&root, Path::new(exclude), &mut excluded)?;
-    }
-    for member in &workspace.members {
-        expand(&root, Path::new(member), &mut paths)?;
-    }
-    paths.retain(|member| !excluded.contains(member));
-    if root_manifest.package.is_some() {
-        paths.insert(path.clone());
-    }
+    let paths = workspace_members(&path, &root, &root_manifest, &workspace)?;
     let mut selected = None;
     for member in paths {
         let manifest = read(&member)?;
@@ -261,33 +253,108 @@ pub fn inspect_rust_workspace(
     }
     let (manifest_path, manifest, source) =
         selected.ok_or_else(|| invalid(&path, format!("binary '{binary}' was not found")))?;
-    let lock_path = root.join("Cargo.lock");
-    let lock = match fs::metadata(&lock_path) {
-        Ok(_) => Some(Lock::read(&lock_path)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let mut loader = Loader {
+    let mut loader = Loader::new(
         root,
         workspace,
-        lock,
-        locked_sources: BTreeMap::new(),
-        path_sources: BTreeSet::from([manifest_path.clone()]),
-        source_roots: source_roots.to_vec(),
-        packages: BTreeMap::new(),
-    };
+        source_roots,
+        &format!(
+            "{}-unknown-{}-gnu",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        ),
+    )?;
     require_source(&manifest_path, &source)?;
-    let mut package = loader.package(&manifest_path, manifest)?;
-    package.requested.clone_from(&features.features);
-    if features.default_features && package.rules.local.contains_key("default") {
-        package.requested.insert("default".into());
+    loader.add_root(&manifest_path, manifest, features)?;
+    loader.resolve(std::slice::from_ref(&manifest_path))?;
+    loader.units(&[manifest_path], Some((identifier(binary), source)))
+}
+
+/// Inspect the dependency graph rooted at every workspace member's default
+/// features, including build dependencies and excluding development edges.
+pub fn inspect_rust_workspace_closure(
+    manifest: &Path,
+    target: &str,
+    source_roots: &[PathBuf],
+) -> io::Result<Vec<RustWorkspaceCrate>> {
+    let path = manifest.canonicalize()?;
+    let root = directory(&path).to_owned();
+    let mut manifest = read(&path)?;
+    let workspace = manifest.workspace.take().unwrap_or_default();
+    let paths = workspace_members(&path, &root, &manifest, &workspace)?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut loader = Loader::new(root, workspace, source_roots, target)?;
+    for member in &paths {
+        loader.add_root(member, read(member)?, &RustWorkspaceFeatures::default())?;
     }
-    loader.packages.insert(manifest_path.clone(), package);
-    loader.resolve(&manifest_path)?;
-    loader.units(&manifest_path, identifier(binary), source)
+    loader.resolve(&paths)?;
+    loader.units(&paths, None)
+}
+
+fn workspace_members(
+    path: &Path,
+    root: &Path,
+    manifest: &Manifest,
+    workspace: &Workspace,
+) -> io::Result<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
+    for exclude in &workspace.exclude {
+        expand(root, Path::new(exclude), &mut excluded)?;
+    }
+    for member in &workspace.members {
+        expand(root, Path::new(member), &mut paths)?;
+    }
+    paths.retain(|member| !excluded.contains(member));
+    if manifest.package.is_some() {
+        paths.insert(path.to_owned());
+    }
+    Ok(paths)
 }
 
 impl Loader {
+    fn new(
+        root: PathBuf,
+        workspace: Workspace,
+        source_roots: &[PathBuf],
+        target: &str,
+    ) -> io::Result<Self> {
+        let lock_path = root.join("Cargo.lock");
+        let lock = match fs::metadata(&lock_path) {
+            Ok(_) => Some(Lock::read(&lock_path)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            root,
+            workspace,
+            lock,
+            locked_sources: BTreeMap::new(),
+            path_sources: BTreeSet::new(),
+            source_roots: source_roots.to_vec(),
+            packages: BTreeMap::new(),
+            target: target.into(),
+        })
+    }
+
+    fn add_root(
+        &mut self,
+        path: &Path,
+        manifest: Manifest,
+        features: &RustWorkspaceFeatures,
+    ) -> io::Result<()> {
+        if manifest.package.is_none() {
+            return Err(invalid(path, "workspace member requires [package]"));
+        }
+        let mut package = self.package(path, manifest)?;
+        package.requested.clone_from(&features.features);
+        if features.default_features && package.rules.local.contains_key("default") {
+            package.requested.insert("default".into());
+        }
+        self.path_sources.insert(path.to_owned());
+        self.packages.insert(path.to_owned(), package);
+        Ok(())
+    }
     fn package(&self, path: &Path, manifest: Manifest) -> io::Result<ResolvedPackage> {
         let mut rules = FeatureRules {
             local: manifest.features.clone(),
@@ -304,14 +371,14 @@ impl Loader {
                 .strip_prefix("cfg(")
                 .and_then(|rest| rest.strip_suffix(')'))
             {
-                RustConfiguration::matches_host_cfg(predicate).map_err(|error| {
+                RustConfiguration::matches_target_cfg(&self.target, predicate).map_err(|error| {
                     invalid(
                         path,
                         format!("invalid target selector '{selector}': {error}"),
                     )
                 })?
             } else {
-                false
+                selector == &self.target
             };
             tables.push((matching, false, &target.dependencies));
             tables.push((
@@ -411,10 +478,10 @@ impl Loader {
         Ok(DependencyRule { base, fields })
     }
 
-    fn resolve(&mut self, root: &Path) -> io::Result<()> {
+    fn resolve(&mut self, roots: &[PathBuf]) -> io::Result<()> {
         // Feature requests only grow. Revisit a package when another active
         // incoming edge adds a request, including edges discovered later.
-        let mut pending = BTreeSet::from([root.to_owned()]);
+        let mut pending: BTreeSet<_> = roots.iter().cloned().collect();
         while let Some(path) = pending.pop_first() {
             let package = &self.packages[&path];
             let (active, enabled, forwarded) = package.rules.activate(&path, &package.requested)?;
@@ -665,12 +732,14 @@ impl Loader {
 
     fn units(
         self,
-        root: &Path,
-        binary: String,
-        source: PathBuf,
+        roots: &[PathBuf],
+        binary: Option<(String, PathBuf)>,
     ) -> io::Result<Vec<RustWorkspaceCrate>> {
         let mut order = Vec::new();
-        self.order(root, &mut BTreeSet::new(), &mut BTreeSet::new(), &mut order)?;
+        let mut visited = BTreeSet::new();
+        for root in roots {
+            self.order(root, &mut BTreeSet::new(), &mut visited, &mut order)?;
+        }
         let mut units = Vec::new();
         let mut identities = BTreeSet::new();
         for path in order {
@@ -689,11 +758,11 @@ impl Loader {
                     dependencies.clone(),
                     build_dependencies.clone(),
                 ));
-                if path == root {
+                if binary.is_some() && path == roots[0] {
                     insert_alias(path, &mut dependencies, &target_name, name)?;
                 }
             }
-            if path == root {
+            if let Some((binary, source)) = binary.as_ref().filter(|_| path == roots[0]) {
                 let mut name = binary.clone();
                 if identities.contains(&name) {
                     name.push_str("[bin]");
@@ -701,6 +770,17 @@ impl Loader {
                 units.push(self.unit(
                     path,
                     (name, binary.clone(), source.clone(), true),
+                    dependencies,
+                    build_dependencies,
+                ));
+            } else if library_source(path, &package.manifest).is_none()
+                && roots.iter().any(|root| root == path)
+            {
+                // A bin-only member still owns a build script and dependency edges.
+                let name = self.identity(path);
+                units.push(self.unit(
+                    path,
+                    (name.clone(), name, path.to_owned(), false),
                     dependencies,
                     build_dependencies,
                 ));
@@ -894,6 +974,7 @@ impl Loader {
             proc_macro_boundary,
             build_script: package.build_script(manifest),
             build_dependencies,
+            links: package.links.clone(),
             package_name: package.name.clone(),
             package_version,
         }

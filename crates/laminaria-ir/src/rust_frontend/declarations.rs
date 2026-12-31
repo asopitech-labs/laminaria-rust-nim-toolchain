@@ -484,6 +484,33 @@ pub(super) fn constant_expr(value: ConstantValue, p: Provenance) -> Expr {
             )],
             p,
         ),
+        ConstantValue::Array(element, values) => Expr::Collection(
+            CollectionOp::Array(element),
+            values
+                .into_iter()
+                .map(|value| constant_expr(value, p.clone()))
+                .collect(),
+            p,
+        ),
+        ConstantValue::Tuple(values) => Expr::Tuple(
+            values
+                .into_iter()
+                .map(|value| constant_expr(value, p.clone()))
+                .collect(),
+            p,
+        ),
+        value @ ConstantValue::Slice(..) => {
+            use sha2::Digest as _;
+            // An unsized reference retains the promoted array, including
+            // when the constant is returned or shared across source units.
+            let digest = sha2::Sha256::digest(serde_json::to_vec(&value).unwrap());
+            let reference = Expr::Collection(
+                CollectionOp::StaticRef(format!("$const-slice::{digest:x}"), value),
+                vec![],
+                p.clone(),
+            );
+            Expr::Deref(Box::new(reference), p)
+        }
     }
 }
 
@@ -624,6 +651,35 @@ pub(super) fn evaluate(
                 )]
             })
         }
+        SynExpr::Tuple(tuple) if matches!(hint, Some(ValueType::Tuple(_))) => {
+            let Some(ValueType::Tuple(types)) = hint else {
+                unreachable!()
+            };
+            if tuple.elems.len() != types.len() {
+                return Err(unsupported_expr());
+            }
+            let fields = tuple
+                .elems
+                .iter()
+                .zip(types)
+                .map(|(expr, ty)| {
+                    let value = evaluate(expr, names, Some(ty))?;
+                    require_type(&value, ty, expr.span())?;
+                    Ok(value)
+                })
+                .collect::<Result<_>>()?;
+            Ok(Tuple(fields))
+        }
+        SynExpr::Array(_) | SynExpr::Repeat(_) if matches!(hint, Some(ValueType::Array(..))) => {
+            let Some(ValueType::Array(element, length)) = hint else {
+                unreachable!()
+            };
+            let values = constant_array(expr, names, element)?;
+            if values.len() != *length {
+                return Err(unsupported_expr());
+            }
+            Ok(Array((**element).clone(), values))
+        }
         SynExpr::Unary(unary) => {
             if let syn::UnOp::Neg(_) = unary.op {
                 if let SynExpr::Lit(syn::ExprLit {
@@ -692,34 +748,60 @@ pub(super) fn evaluate(
             _ => Err(unsupported_expr()),
         },
         SynExpr::Reference(reference) if reference.mutability.is_none() => {
-            let byte = |expr: &SynExpr| {
-                let value = evaluate(expr, names, Some(&ValueType::U8))?;
-                require_type(&value, &ValueType::U8, expr.span())?;
-                let Integer(value, _) = value else {
-                    unreachable!()
-                };
-                Ok(value as u8)
+            let element = match hint {
+                Some(ValueType::Slice(element, false)) => element.as_ref(),
+                None => &ValueType::U8,
+                _ => return Err(unsupported_expr()),
             };
-            match reference.expr.as_ref() {
-                SynExpr::Array(array) => array
-                    .elems
-                    .iter()
-                    .map(byte)
-                    .collect::<Result<_>>()
-                    .map(Bytes),
-                SynExpr::Repeat(repeat) => {
-                    let len = array_length(&repeat.len, names)?;
-                    let mut bytes = Vec::new();
-                    bytes
-                        .try_reserve_exact(len)
-                        .map_err(|err| vec![unsupported_shape(err.to_string(), span)])?;
-                    bytes.resize(len, byte(&repeat.expr)?);
-                    Ok(Bytes(bytes))
-                }
-                _ => Err(unsupported_expr()),
+            let values = constant_array(&reference.expr, names, element)?;
+            if *element == ValueType::U8 {
+                return Ok(Bytes(
+                    values
+                        .into_iter()
+                        .map(|value| {
+                            let Integer(byte, _) = value else {
+                                unreachable!()
+                            };
+                            byte as u8
+                        })
+                        .collect(),
+                ));
             }
+            Ok(Slice(element.clone(), values))
         }
         _ => Err(unsupported_expr()),
+    }
+}
+
+fn constant_array(
+    expr: &SynExpr,
+    names: &Names,
+    element: &ValueType,
+) -> Result<Vec<ConstantValue>> {
+    let evaluate_element = |expr: &SynExpr| {
+        let value = evaluate(expr, names, Some(element))?;
+        require_type(&value, element, expr.span())?;
+        Ok(value)
+    };
+    match expr {
+        SynExpr::Paren(expr) => constant_array(&expr.expr, names, element),
+        SynExpr::Group(expr) => constant_array(&expr.expr, names, element),
+        SynExpr::Array(array) => array.elems.iter().map(evaluate_element).collect(),
+        SynExpr::Repeat(repeat) => {
+            let len = array_length(&repeat.len, names)?;
+            let value = evaluate_element(&repeat.expr)?;
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(len)
+                .map_err(|err| vec![unsupported_shape(err.to_string(), expr.span())])?;
+            values.resize(len, value);
+            Ok(values)
+        }
+        SynExpr::Path(_) => match evaluate(expr, names, None)? {
+            ConstantValue::Array(actual, values) if actual == *element => Ok(values),
+            _ => Err(vec![unsupported("constant array borrow", expr.span())]),
+        },
+        _ => Err(vec![unsupported("constant array borrow", expr.span())]),
     }
 }
 
