@@ -64,38 +64,25 @@ manifest name and version, and assigns one graph owner per `name@version`.
 
 ### Registered procedural derives
 
-Disk source graphs execute the locked `serde_derive 1.0.228` and
-`thiserror-impl 1.0.69` library expanders. The crate closure uses the same
-rust-analyzer expansion for name resolution and owned lowering. Generated
-items are subject to the owned subset, including its trait and library
-limits. Inspection exposes `RustWorkspaceCrate::proc_macro_boundary`. A
-registered provider terminates executable dependency traversal and emits
-no target object or build script. Other targets diagnose at that boundary,
+Disk and configured source-text graphs execute the locked
+`serde_derive 1.0.228` and `thiserror-impl 1.0.69` library expanders. Both
+name resolution and owned lowering consume the same rust-analyzer expansion.
+Generated items are subject to the owned subset, including its trait and
+library limits.
+
+Workspace inspection identifies native proc-macro targets by their resolved
+package name and release. Path and locally staged Git providers use the same
+embedded expanders as registry providers. Native targets terminate runtime
+dependency traversal. Other proc-macro targets diagnose at that boundary,
 with the resolved and supported versions reported when they differ.
-See [Step 2.6d](../../docs/02-research-areas/compiler/step-26d-shared-derive-expansions.md).
 
-### Source-text compatibility with Step 2.5d
-
-The source-text entry points accept `thiserror::Error` (or `Error`) for concrete structs and
-enums. `#[error("...")]` reads positional and named fields and supports
-`{:?}`. `#[error(transparent)]` forwards formatting to its one field.
-`format!("{}", error)` and `error.to_string()` call the generated body.
-`#[from]` on a single-field error generates a concrete `From` implementation
-used by `?`. `#[source]` is accepted on fields.
-
-`serde::{Serialize, Deserialize}` (or the unqualified derive names) generates
-`value.serialize()` and `Type::deserialize(bytes)`, with equivalent
-`serde::to_vec(&value)` and `serde::from_slice::<Type>(bytes)` entry points.
-They use LAMINARIA's binary format and return `Result<_, ()>`. The format
-uses little-endian scalar values and length-prefixed UTF-8 names, fields,
-strings, and vector elements. Field entries are emitted in declaration
-order. The decoder uses field names, skips unknown fields, and rejects
-duplicate known fields, missing required fields, malformed data, and
-trailing data. `rename` and `rename_all` set wire names. `skip` omits
-fields and initializes them with Default on read. `default` initializes
-missing fields. Supported field encodings include scalars, String, named
-derived types, fixed arrays with literal lengths, tuples, Box, Vec, and
-Option. Both the IR interpreter and LLVM execute the generated functions.
+For in-memory closures, pass the provider aliases through
+`RustConfiguration::derive_dependencies` to `lower_rust_graph_configured`
+or `build_rust_graph_configured`. Supply the target library sources in the
+same graph. The unconfigured and single-file interfaces support built-in
+derives without provider configuration. The Step 2.5d Serde wire API has
+been removed. See
+[Step 2.6e](../../docs/02-research-areas/compiler/step-26e-unified-derive-projection.md).
 
 ### Unsafe, raw pointers, C declarations and const generics in Step 2.5e
 

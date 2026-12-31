@@ -19,7 +19,18 @@ pub(super) struct LockedPackage {
 
 impl LockedPackage {
     pub(super) fn identity(&self) -> String {
-        format!("{}@{}", self.name, self.version)
+        let release = format!("{}@{}", self.name, self.version);
+        match self
+            .source
+            .as_deref()
+            .filter(|source| source.starts_with("git+"))
+        {
+            Some(source) => {
+                use sha2::{Digest, Sha256};
+                format!("{release}#{:x}", Sha256::digest(source.as_bytes()))
+            }
+            None => release,
+        }
     }
 
     pub(super) fn verify_checksum(&self, directory: &Path) -> io::Result<()> {
@@ -128,10 +139,12 @@ impl Lock {
         owner: &LockedPackage,
         name: &str,
         requirement: &VersionReq,
+        git: Option<&str>,
     ) -> io::Result<&LockedPackage> {
+        let source_kind = if git.is_some() { "git" } else { "registry" };
         let error = || {
             invalid(&self.path, format!(
-                "Cargo.lock does not identify a unique registry dependency '{name}' matching '{requirement}' for '{}'",
+                "Cargo.lock does not identify a unique {source_kind} dependency '{name}' matching '{requirement}' for '{}'",
                 owner.identity()
             ))
         };
@@ -163,10 +176,21 @@ impl Lock {
                 .next()
                 .filter(|_| candidates.next().is_none())
                 .ok_or_else(error)?;
-            if package
-                .source
-                .as_deref()
-                .is_some_and(|s| s.starts_with("registry+") || s.starts_with("sparse+"))
+            let matching_source = match (git, package.source.as_deref()) {
+                (None, Some(source)) => {
+                    source.starts_with("registry+") || source.starts_with("sparse+")
+                }
+                (Some(url), Some(source)) => source
+                    .strip_prefix("git+")
+                    .and_then(|source| source.rsplit_once('#'))
+                    .is_some_and(|(repository, revision)| {
+                        repository.split('?').next() == Some(url)
+                            && revision.len() == 40
+                            && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }),
+                _ => false,
+            };
+            if matching_source
                 && requirement.matches(&Version::parse(&package.version).map_err(|_| error())?)
                 && selected.replace(package).is_some()
             {

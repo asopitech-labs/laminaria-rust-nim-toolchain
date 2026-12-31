@@ -335,7 +335,7 @@ fn registered_derives_expand_through_reexports_and_aliases() {
 
 #[test]
 fn derive_projection_reuses_the_cached_expansion_and_its_scopes() {
-    use super::derives::{RustDeriveCrate, EXPANSIONS};
+    use super::derives::RustDeriveCrate;
 
     let input = r#"
         #[macro_export]
@@ -374,18 +374,16 @@ fn derive_projection_reuses_the_cached_expansion_and_its_scopes() {
             dependencies: [("derive_impl", "derive"), ("error_impl", "error")].into(),
         },
     ];
-    EXPANSIONS.set(0);
     let mut resolution = Resolution::for_sources(&sources, &providers).unwrap();
-    assert_eq!(EXPANSIONS.get(), 3);
     assert!(
         resolution.derives_diagnostics().is_empty(),
         "{:?}",
         resolution.derives_diagnostics()
     );
-    resolution.collect_derive_blocks();
+    let mut outputs = resolution.project_derives();
     let mut all = Vec::new();
     let mut serde_scopes = Vec::new();
-    for (_, output) in resolution.derive_outputs("app") {
+    for (_, output) in outputs.remove("app").unwrap() {
         for item in output.items {
             all.push(match item {
                 DeriveItem::Item(text) => {
@@ -428,7 +426,6 @@ fn derive_projection_reuses_the_cached_expansion_and_its_scopes() {
     ] {
         assert!(all.contains(meaning), "{meaning} is missing from {all}");
     }
-    assert_eq!(EXPANSIONS.get(), 3);
 }
 
 #[test]

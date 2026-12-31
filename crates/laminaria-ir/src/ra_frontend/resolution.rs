@@ -117,6 +117,8 @@ pub(crate) struct Resolution {
     empty_derive_statements: HashSet<(HirFileId, TextRange)>,
 }
 
+pub(crate) type DeriveOutputs = BTreeMap<String, Vec<(String, DeriveOutput)>>;
+
 pub(crate) struct DeriveOutput {
     pub owner: String,
     pub attribute: usize,
@@ -427,7 +429,7 @@ impl Resolution {
             .filter(|call| self.derive_crates.contains_key(&call.loc(db).def.krate))
     }
 
-    pub(crate) fn collect_derive_blocks(&mut self) {
+    fn collect_derive_blocks(&mut self) {
         let db = &self.db;
         let mut blocks = Vec::new();
         let mut empty_statements = HashSet::new();
@@ -494,16 +496,20 @@ impl Resolution {
         self.empty_derive_statements = empty_statements;
     }
 
-    pub(crate) fn derive_outputs(&self, unit: &str) -> Vec<(String, DeriveOutput)> {
+    /// Transfer the output of RA's memoized derive calls to the owned frontend.
+    /// Lowering consumes these records, while the resolver keeps only the RA
+    /// scopes it needs for subsequent name lookups.
+    pub(crate) fn project_derives(&mut self) -> DeriveOutputs {
         if self.derive_crates.is_empty() {
-            return Vec::new();
+            return BTreeMap::new();
         }
+        self.collect_derive_blocks();
         let db = &self.db;
-        let mut output = Vec::new();
-        for (path, module) in self
-            .modules()
-            .filter(|(path, _)| path.crate_key.as_deref() == Some(unit))
-        {
+        let mut output = DeriveOutputs::new();
+        for (path, module) in self.modules() {
+            let Some(unit) = &path.crate_key else {
+                continue;
+            };
             let mut calls = self
                 .derive_calls(module)
                 .filter_map(|call| {
@@ -565,7 +571,7 @@ impl Resolution {
                     })
                     .collect();
                 let provider = self.derive_crates[&call.loc(db).def.krate];
-                output.push((
+                output.entry(unit.clone()).or_default().push((
                     path.segments.join("::"),
                     DeriveOutput {
                         owner,

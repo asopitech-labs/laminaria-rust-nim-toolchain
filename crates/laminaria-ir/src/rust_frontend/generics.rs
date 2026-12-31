@@ -114,6 +114,15 @@ pub fn lower_rust_graph(
     units: &[RustGraphUnit<'_>],
     target: &str,
 ) -> Result<LoweredRustGraph, Vec<Diagnostic>> {
+    lower_rust_graph_configured(units, &BTreeMap::new(), target)
+}
+
+/// Lower in-memory sources using resolved provider aliases and target cfg.
+pub fn lower_rust_graph_configured(
+    units: &[RustGraphUnit<'_>],
+    configurations: &BTreeMap<&str, RustConfiguration>,
+    target: &str,
+) -> Result<LoweredRustGraph, Vec<Diagnostic>> {
     let configuration = RustConfiguration::for_target(target);
     let units = units.iter().map(|unit| GraphInput {
         name: unit.name,
@@ -122,7 +131,7 @@ pub fn lower_rust_graph(
             .iter()
             .map(|dependency| (*dependency, *dependency))
             .collect(),
-        configuration: &configuration,
+        configuration: configurations.get(unit.name).unwrap_or(&configuration),
         path: unit.source_file,
         source: Some(unit.source),
         entry_point: true,
@@ -375,7 +384,24 @@ fn lower_graph<'a>(
                         span: to_provenance(unit.path, error.span()).span,
                     }]
                 })?;
-                SourceTree::flat(unit.path, file, &mut preprocess)?
+                if file
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Mod(module) if module.content.is_some()))
+                {
+                    let mut tree =
+                        SourceTree::flat_inline(unit.path, file, &unit.aliases, &mut preprocess)?;
+                    // In-memory units have no manifest target. Give a declared
+                    // root main its existing entry symbol without requiring one.
+                    tree.entry_point = tree.files.iter().any(|module| {
+                        module.name.is_empty() && module.file.items.iter().any(
+                            |item| matches!(item, Item::Fn(function) if function.sig.ident == "main"),
+                        )
+                    });
+                    tree
+                } else {
+                    SourceTree::flat(unit.path, file, &mut preprocess)?
+                }
             }
             None => SourceTree::read(unit.path, &unit.aliases, unit.entry_point, &mut preprocess)?,
         };
@@ -385,33 +411,35 @@ fn lower_graph<'a>(
         positions.insert(name, prepared.len());
         prepared.push((unit, source, included_files));
     }
-    // A disk build supplies the dependency-first runtime closure. Build one
-    // DefMap database before publishing or lowering any of its units.
-    if prepared.iter().all(|(unit, _, _)| unit.source.is_none()) && !prepared.is_empty() {
-        let has_native_derives = prepared
-            .iter()
-            .any(|(unit, _, _)| !unit.configuration.derive_dependencies.is_empty());
-        let mut resolution = resolve_source_trees(prepared.iter().map(|(unit, source, _)| {
+    if prepared.is_empty() {
+        return Ok(LoweredRustGraph {
+            units: modules,
+            requests: Vec::new(),
+            instances: BTreeMap::new(),
+        });
+    }
+    let (resolution, mut expansions) =
+        resolve_source_trees(prepared.iter().map(|(unit, source, _)| {
             (
                 unit.name,
                 unit.configuration,
                 unit.aliases.as_slice(),
                 source,
             )
-        }))?;
-        if has_native_derives {
-            resolution.collect_derive_blocks();
-        }
-        let resolution = std::rc::Rc::new(resolution);
-        for (_, source, _) in &mut prepared {
-            source.resolution = Some(resolution.clone());
-        }
-    }
+        }))?
+        .into_lowering();
     for (unit, mut source, included_files) in prepared {
         let name = unit.name;
-        if let Some(resolution) = source.resolution.clone() {
-            derives::apply_native_expansions(name, &mut source, &resolution)?;
+        if let Some(error) = resolution.import_errors(name).next() {
+            return Err(vec![error]);
         }
+        derives::apply_native_expansions(
+            name,
+            &mut source,
+            &resolution,
+            expansions.remove(name).unwrap_or_default(),
+        )?;
+        source.resolution = Some(resolution.clone());
         let dependencies = unit.aliases.iter().map(|(_, owner)| *owner);
         let mut imports = PublicInterface::default();
         let mut names = RustDependencyNames::default();
@@ -1151,7 +1179,7 @@ impl GenericGraph {
             let params = parameters(&item.generics)?;
             names.const_parameters = const_parameters(&item.generics, &names)?;
             let (bounds, associated_bounds) = traits::bounds(&item.generics, &mut names, &params)?;
-            let derives = derives::generic_declarations(item)?;
+            let derives = derives::declarations(&item.attrs)?;
             let syn::Fields::Named(fields) = &item.fields else {
                 return Err(vec![unsupported(
                     "generic struct without named fields",

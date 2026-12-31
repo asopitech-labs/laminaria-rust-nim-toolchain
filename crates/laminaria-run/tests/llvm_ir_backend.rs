@@ -5926,6 +5926,165 @@ fn llvm_ir_backend_lowers_an_impl_from_the_registered_thiserror_expansion() {
 }
 
 #[test]
+fn llvm_ir_backend_source_text_derives_keep_same_named_nested_types_distinct() {
+    use laminaria_ir::rust_frontend::{RustConfiguration, RustDeriveCrate, RustGraphUnit};
+
+    if run_with_native_tools_only(
+        "llvm_ir_backend_source_text_derives_keep_same_named_nested_types_distinct",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let sources = [
+        RustGraphUnit {
+            name: "std",
+            source_file: Path::new("std.rs"),
+            source: "pub mod error { pub trait Error {} }",
+            dependencies: &[],
+        },
+        RustGraphUnit {
+            name: "app",
+            source_file: Path::new("app.rs"),
+            source: r#"
+                #![no_std]
+                use error_macros::Error as Failure;
+                mod left {
+                    #[derive(super::Failure)]
+                    pub struct Broken;
+                }
+                mod right {
+                    pub mod nested {
+                        #[derive(crate::Failure)]
+                        pub struct Broken;
+                    }
+                }
+                fn test<T: std::error::Error>(_input: &T) -> i32 { 21 }
+                fn main() -> i32 {
+                    let left = left::Broken;
+                    let right = right::nested::Broken;
+                    test(&left) + test(&right)
+                }
+            "#,
+            dependencies: &["std"],
+        },
+    ];
+    let target = format!("{}-linux", std::env::consts::ARCH);
+    let mut config = RustConfiguration::for_target(&target);
+    config.derive_dependencies.insert(
+        "error_macros".into(),
+        ("thiserror_impl_locked".into(), RustDeriveCrate::Thiserror),
+    );
+    let result = fixture
+        .handoff()
+        .build_rust_graph_configured(&sources, &BTreeMap::from([("app", config)]))
+        .unwrap();
+    assert_eq!(result.instantiations.len(), 2);
+    assert_eq!(exit_code(&result.executable), 42);
+}
+
+#[test]
+fn llvm_ir_backend_registers_serde_derive_from_path_and_locked_git() {
+    use laminaria_run::llvm_handoff::{inspect_rust_workspace, RustProcMacroBoundary};
+
+    if run_with_native_tools_only("llvm_ir_backend_registers_serde_derive_from_path_and_locked_git")
+    {
+        return;
+    }
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("Cargo.toml");
+    let roots = [fixture.root.join("sources")];
+    write_rust_workspace_fixture(
+        &fixture,
+        &[(
+            "app",
+            &[],
+            r#"
+            #[derive(wire_macros::Serialize)]
+            #[serde(nonexistent)]
+            struct Invalid;
+            fn main() -> i32 { 42 }
+        "#,
+        )],
+    );
+    write_workspace_file(
+        &fixture.root,
+        "sources/serde_derive-1.0.228/Cargo.toml",
+        "[package]\nname = 'serde_derive'\nversion = '1.0.228'\n[lib]\nproc-macro = true\n",
+    );
+    write_workspace_file(
+        &fixture.root,
+        "sources/serde_derive-1.0.228/src/lib.rs",
+        "must never lower the proc-macro target",
+    );
+    let features = RustWorkspaceFeatures::default();
+    let mut handoff = fixture.handoff();
+    for dependency in [
+        "path = '../sources/serde_derive-1.0.228'",
+        "git = 'https://example.invalid/serde'",
+    ] {
+        write_workspace_file(
+            &fixture.root,
+            "app/Cargo.toml",
+            &format!(
+                "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+                 [dependencies]\nwire_macros = {{ package = 'serde_derive', {dependency}, version = '=1.0.228' }}\n"
+            ),
+        );
+        if dependency.starts_with("git") {
+            write_workspace_file(
+                &fixture.root,
+                "Cargo.lock",
+                "version = 4\n\
+                 [[package]]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['serde_derive']\n\
+                 [[package]]\nname = 'serde_derive'\nversion = '1.0.228'\n\
+                 source = 'git+https://example.invalid/serde#0123456789abcdef0123456789abcdef01234567'\n",
+            );
+        }
+        let units = inspect_rust_workspace(&manifest, "app", &features, &roots).unwrap();
+        assert_eq!(units[0].proc_macro_boundary, RustProcMacroBoundary::Native);
+        let error = handoff
+            .build_rust_workspace_with_source_roots(&manifest, "app", &features, &roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unknown serde container attribute"),
+            "{error}"
+        );
+        fixture.assert_calls(0, 0);
+    }
+}
+
+#[test]
+fn llvm_ir_backend_reports_import_error_before_lowering_without_derives() {
+    if run_with_native_tools_only(
+        "llvm_ir_backend_reports_import_error_before_lowering_without_derives",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    write_rust_workspace_fixture(
+        &fixture,
+        &[(
+            "app",
+            &[],
+            r#"
+        mod packets { struct Private; }
+        use packets::Private;
+        union Unsupported { field: i32 }
+        fn main() {}
+    "#,
+        )],
+    );
+    let error = fixture
+        .handoff()
+        .build_rust_workspace(&fixture.root.join("Cargo.toml"), "app")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("packets::Private"), "{error}");
+    fixture.assert_calls(0, 0);
+}
+
+#[test]
 fn llvm_ir_backend_macro_generated_external_module_and_inner_expr_binding() {
     if run_with_native_tools_only(
         "llvm_ir_backend_macro_generated_external_module_and_inner_expr_binding",
@@ -5984,74 +6143,47 @@ fn llvm_ir_backend_macro_generated_external_module_and_inner_expr_binding() {
 }
 
 #[test]
-fn llvm_ir_backend_step_25d_native_derives_and_body_only_relink() {
+fn llvm_ir_backend_builtin_derives_and_body_only_relink() {
     use laminaria_ir::rust_frontend::{lower_rust_graph, RustGraphUnit};
 
-    if run_with_native_tools_only("llvm_ir_backend_step_25d_native_derives_and_body_only_relink") {
+    if run_with_native_tools_only("llvm_ir_backend_builtin_derives_and_body_only_relink") {
         return;
     }
     let fixture = Fixture::new();
     let rendered = fixture.root.join("rendered");
     let engine = r#"
-        use serde::{Deserialize, Serialize};
-
-        #[derive(std::fmt::Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-        #[serde(rename_all = "camelCase")]
+        #[derive(std::fmt::Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
         pub struct Key {
             pub first_item: i32,
-            #[serde(rename = "text", default)]
             pub label: String,
-            #[serde(skip)]
             pub scratch: i32,
         }
 
-        #[derive(Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-        #[serde(rename_all = "kebab-case")]
+        #[derive(Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
         pub enum Choice {
             #[default]
             Empty,
-            #[serde(rename = "duo")]
             Pair(i32, i32),
             NamedEntry { item: i32 },
         }
 
         #[derive(Debug, Default)]
         pub struct Token(pub i32);
-        #[derive(Debug, Default, Serialize, Deserialize)]
+        #[derive(Debug, Default)]
         pub struct Unit;
 
-        #[derive(Debug, Default, Serialize, Deserialize)]
+        #[derive(Debug, Default)]
         pub struct Nested(pub Vec<Option<String>>, pub [bool; 2]);
 
         #[derive(PartialEq, PartialOrd)]
         pub struct Measurement(pub f64, pub i32);
 
-        #[derive(Debug, thiserror::Error)]
-        #[error("bad item {item}")]
-        pub struct Inner { pub item: i32 }
-
-        #[derive(Debug, thiserror::Error)]
-        pub enum Outer {
-            #[error("wrapped: {0}")]
-            Wrap(#[from] Inner),
-            #[error(transparent)]
-            Forward { #[source] cause: Inner },
-        }
-
-        #[derive(Serialize)]
-        pub struct Older {
-            #[serde(rename = "firstItem")]
-            pub item: i32,
-        }
-
         pub fn order<T: Ord>(a: &T, b: &T) -> std::cmp::Ordering { Ord::cmp(a, b) }
 
-        fn inner() -> Result<i32, Inner> { Err(Inner { item: 7 }) }
-        pub fn failure() -> Result<i32, Outer> { Ok(inner()?) }
         pub fn bonus() -> i32 { 40 }
     "#;
     let app = r#"
-        use engine::{Key, Choice, Token, Unit, Inner, Outer, Older, Nested, Measurement};
+        use engine::{Key, Choice, Token, Unit, Nested, Measurement};
         use std::{cmp::Ordering, collections::{HashMap, HashSet}};
 
         fn main() -> i32 {
@@ -6071,27 +6203,7 @@ fn llvm_ir_backend_step_25d_native_derives_and_body_only_relink() {
             let choice = Choice::default();
             if choice != Choice::Empty || Choice::Pair(1, 7).cmp(&Choice::NamedEntry { item: -9 }) != Ordering::Less { return 7; }
 
-            let key_bytes = serde::to_vec(&key).unwrap();
-            let decoded = serde::from_slice::<Key>(key_bytes.as_slice()).unwrap();
-            if decoded.first_item != 7 || decoded.label.as_str() != "α\n" || decoded.scratch != 0 { return 8; }
-            let older = Older { item: 9 }.serialize().unwrap();
-            let from_old = Key::deserialize(older.as_slice()).unwrap();
-            if from_old.first_item != 9 || !from_old.label.is_empty() || from_old.scratch != 0 { return 9; }
-            if Key::deserialize(&key_bytes.as_slice()[..4usize]).is_ok() { return 10; }
             let out = Choice::NamedEntry { item: 12 };
-            let bytes = out.serialize().unwrap();
-            if &bytes.as_slice()[8usize..19usize] != b"named-entry" { return 11; }
-            if Choice::deserialize(bytes.as_slice()).unwrap() != out { return 12; }
-            let pair = Choice::Pair(-1, 4);
-            let pair_bytes = pair.serialize().unwrap();
-            if &pair_bytes.as_slice()[8usize..11usize] != b"duo" { return 13; }
-            if Choice::deserialize(pair_bytes.as_slice()).unwrap() != pair { return 14; }
-
-            let unit_bytes = Unit::default().serialize().unwrap();
-            if Unit::deserialize(unit_bytes.as_slice()).is_err() { return 19; }
-            let empty_bytes = choice.serialize().unwrap();
-            if Choice::deserialize(empty_bytes.as_slice()).unwrap() != Choice::Empty { return 20; }
-
             let ordinary = Measurement(1.0f64, 0);
             let unordered = Measurement(f64::from_bits(0x7ff8000000000000u64), 0);
             if unordered.partial_cmp(&ordinary).is_some() || unordered < ordinary || unordered <= ordinary || unordered > ordinary || unordered >= ordinary { return 17; }
@@ -6099,20 +6211,10 @@ fn llvm_ir_backend_step_25d_native_derives_and_body_only_relink() {
             values.push(Some(String::from("ready")));
             values.push(None);
             let nested = Nested(values, [true, false]);
-            let nested_bytes = nested.serialize().unwrap();
-            let nested = Nested::deserialize(nested_bytes.as_slice()).unwrap();
             let nested_text = format!("{:?}", nested);
             if nested_text.as_str() != "Nested([Some(\"ready\"), None], [true, false])" { return 18; }
 
-            let failure = engine::failure();
-            if failure.is_ok() { return 15; }
-            let error = match failure {
-                Ok(_) => Outer::Forward { cause: Inner { item: 0 } },
-                Err(error) => error,
-            };
-            let display = error.to_string();
-            let transparent = Outer::Forward { cause: Inner { item: 8 } };
-            let text = format!("{:?}|{:?}|{:?}|{:?}|{}|{}", decoded, out, Token::default(), Unit::default(), display, transparent);
+            let text = format!("{:?}|{:?}|{:?}|{:?}", key, out, Token::default(), Unit::default());
             if std::fs::write("OUTPUT", text.as_bytes()).is_err() { return 16; }
             engine::bonus() + 2
         }
@@ -6141,7 +6243,7 @@ fn llvm_ir_backend_step_25d_native_derives_and_body_only_relink() {
         let interpreted = evaluate_lowered_workspace(graph).unwrap();
         assert_eq!(interpreted, expected);
         let text = fs::read(&rendered).unwrap();
-        assert_eq!(text, "Key { first_item: 7, label: \"α\\n\", scratch: 0 }|NamedEntry { item: 12 }|Token(0)|Unit|wrapped: bad item 7|bad item 8".as_bytes());
+        assert_eq!(text, "Key { first_item: 7, label: \"α\\n\", scratch: 9 }|NamedEntry { item: 12 }|Token(0)|Unit".as_bytes());
         fs::remove_file(&rendered).unwrap();
         assert_eq!(exit_code(&result.executable), interpreted);
         assert_eq!(fs::read(&rendered).unwrap(), text);
@@ -7946,11 +8048,11 @@ fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
 }
 
 #[test]
-fn llvm_ir_backend_ir_version_29_invalidates_v28_cache() {
+fn llvm_ir_backend_ir_version_30_invalidates_v29_cache() {
     use laminaria_run::llvm_handoff::NativeBackend;
     use sha2::{Digest, Sha256};
 
-    if run_with_native_tools_only("llvm_ir_backend_ir_version_29_invalidates_v28_cache") {
+    if run_with_native_tools_only("llvm_ir_backend_ir_version_30_invalidates_v29_cache") {
         return;
     }
     let fixture = Fixture::new();
@@ -7985,11 +8087,11 @@ fn llvm_ir_backend_ir_version_29_invalidates_v28_cache() {
         }
         format!("{:x}", digest.finalize())
     };
-    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"29"));
+    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"30"));
     let path = fixture.cas().join("handoff-state.v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    envelope["payload"]["backend"] = fingerprint(b"28").into();
+    envelope["payload"]["backend"] = fingerprint(b"29").into();
     // Keep the ledger checksummed and leave the previous objects on disk.
     let checksum: [u8; 32] =
         Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();

@@ -2,7 +2,7 @@ use super::*;
 use crate::types::{BuiltinTrait, LibraryOp};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
-use syn::{Fields, Ident, LitStr};
+use syn::{Fields, Ident};
 
 type Result<T> = std::result::Result<T, Vec<LoweringError>>;
 
@@ -10,18 +10,10 @@ pub(super) fn apply_native_expansions(
     unit: &str,
     source: &mut SourceTree,
     resolution: &modules::ResolvedCrates,
+    outputs: Vec<(String, crate::ra_frontend::DeriveOutput)>,
 ) -> Result<()> {
     use crate::ra_frontend::{DeriveItem, DeriveOutput};
     use syn::punctuated::Punctuated;
-
-    let outputs = resolution.derive_outputs(unit);
-    if let Some(error) = resolution
-        .import_errors(unit)
-        .next()
-        .filter(|_| !outputs.is_empty())
-    {
-        return Err(vec![error]);
-    }
 
     let mut by_item = BTreeMap::<_, BTreeMap<_, DeriveOutput>>::new();
     for (module, output) in outputs {
@@ -194,14 +186,6 @@ fn parse_generated<T: syn::parse::Parse>(text: &str, span: Span) -> Result<T> {
     syn::parse2(anchor(tokens, span)).map_err(syn_error)
 }
 
-#[derive(Default)]
-struct Derives {
-    traits: BTreeSet<BuiltinTrait>,
-    error: bool,
-    serialize: bool,
-    deserialize: bool,
-}
-
 fn error(message: impl Into<String>, span: Span) -> Vec<LoweringError> {
     vec![unsupported_shape(message, span)]
 }
@@ -212,20 +196,16 @@ fn syn_error(error: syn::Error) -> Vec<LoweringError> {
 
 pub(super) fn reject_other_attrs(attrs: &[syn::Attribute], errors: &mut Vec<LoweringError>) {
     for attr in attrs {
-        if !["error", "from", "source", "default", "serde"]
-            .iter()
-            .any(|name| attr.path().is_ident(name))
-        {
+        if !["default"].iter().any(|name| attr.path().is_ident(name)) {
             reject_unsupported_attrs(std::slice::from_ref(attr), errors);
         }
     }
 }
 
-fn parse(attrs: &[syn::Attribute]) -> Result<Derives> {
+pub(super) fn declarations(attrs: &[syn::Attribute]) -> Result<BTreeSet<BuiltinTrait>> {
     use BuiltinTrait::*;
     let mut errors = Vec::new();
-    let mut result = Derives::default();
-    let mut seen = BTreeSet::new();
+    let mut result = BTreeSet::new();
     for attr in attrs {
         if !attr.path().is_ident("derive") {
             reject_other_attrs(std::slice::from_ref(attr), &mut errors);
@@ -255,25 +235,9 @@ fn parse(attrs: &[syn::Attribute]) -> Result<Derives> {
                 (true, "Hash") => Hash,
                 (true, "Debug") => Debug,
                 (true, "Default") => Default,
-                _ if matches!(
-                    (prefix, name),
-                    ("" | "thiserror", "Error") | ("" | "serde", "Serialize" | "Deserialize")
-                ) =>
-                {
-                    if !seen.insert(name.to_owned()) {
-                        return Err(error(format!("duplicate derive({name})"), path.span()));
-                    }
-                    match name {
-                        "Error" => result.error = true,
-                        "Serialize" => result.serialize = true,
-                        "Deserialize" => result.deserialize = true,
-                        _ => unreachable!(),
-                    }
-                    continue;
-                }
                 _ => return Err(vec![unsupported(format!("derive({full})"), path.span())]),
             };
-            if !result.traits.insert(capability) {
+            if !result.insert(capability) {
                 return Err(error(format!("duplicate derive({name})"), path.span()));
             }
         }
@@ -285,7 +249,7 @@ fn parse(attrs: &[syn::Attribute]) -> Result<Derives> {
         (Ord, Eq),
         (Ord, PartialOrd),
     ] {
-        if result.traits.contains(&capability) && !result.traits.contains(&prerequisite) {
+        if result.contains(&capability) && !result.contains(&prerequisite) {
             errors.push(unsupported_shape(
                 format!("derive({capability:?}) requires {prerequisite:?}"),
                 attrs[0].span(),
@@ -297,21 +261,6 @@ fn parse(attrs: &[syn::Attribute]) -> Result<Derives> {
     } else {
         Err(errors)
     }
-}
-
-pub(super) fn declarations(attrs: &[syn::Attribute]) -> Result<BTreeSet<BuiltinTrait>> {
-    Ok(parse(attrs)?.traits)
-}
-
-pub(super) fn generic_declarations(item: &syn::ItemStruct) -> Result<BTreeSet<BuiltinTrait>> {
-    let derived = parse(&item.attrs)?;
-    if derived.error || derived.serialize || derived.deserialize {
-        return Err(error(
-            "native ecosystem derives require a concrete type",
-            item.span(),
-        ));
-    }
-    Ok(derived.traits)
 }
 
 #[derive(Clone, Copy)]
@@ -429,88 +378,7 @@ fn marker(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs.iter().any(|attr| attr.path().is_ident(name))
 }
 
-fn display(shape: Shape<'_>) -> Result<TokenStream> {
-    let mut attrs = shape.attrs.iter().filter(|a| a.path().is_ident("error"));
-    let attr = attrs
-        .next()
-        .ok_or_else(|| error("Error derive requires #[error(...)]", shape.name.span()))?;
-    if attrs.next().is_some() {
-        return Err(error("duplicate #[error(...)]", attr.span()));
-    }
-    if attr
-        .parse_args::<Ident>()
-        .is_ok_and(|ident| ident == "transparent")
-    {
-        if shape.fields.len() != 1 {
-            return Err(error("transparent error requires one field", attr.span()));
-        }
-        let value = shape.access(0);
-        return Ok(quote!(format!("{}", #value)));
-    }
-    let text = attr.parse_args::<LitStr>().map_err(syn_error)?;
-    let (template, names) = io::format_placeholders(&text.value(), attr.span())?;
-    let mut implicit = 0;
-    let values = names
-        .iter()
-        .map(|(name, _)| {
-            let index = if name.is_empty() {
-                let index = implicit;
-                implicit += 1;
-                Some(index)
-            } else {
-                name.parse::<usize>().ok().or_else(|| {
-                    shape
-                        .fields
-                        .iter()
-                        .position(|field| field.ident.as_ref().is_some_and(|ident| ident == name))
-                })
-            };
-            index
-                .filter(|&index| index < shape.fields.len())
-                .map(|index| shape.access(index))
-                .ok_or_else(|| error(format!("unknown error field '{name}'"), text.span()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let format = io::format_template(&template, &names);
-    Ok(quote!(format!(#format #(, #values)*)))
-}
-
-fn conversions(shapes: &[Shape<'_>]) -> Result<Vec<syn::ItemImpl>> {
-    let mut result = Vec::new();
-    for shape in shapes {
-        let from = shape
-            .fields
-            .iter()
-            .filter(|field| marker(&field.attrs, "from"))
-            .collect::<Vec<_>>();
-        let [field] = from.as_slice() else {
-            if from.is_empty() {
-                continue;
-            }
-            return Err(error("multiple #[from] fields", shape.name.span()));
-        };
-        if shape.fields.len() != 1 {
-            return Err(error(
-                "#[from] requires an error with one field",
-                field.span(),
-            ));
-        }
-        let ty = &field.ty;
-        let name = shape.name;
-        let value = shape.construct([quote!(__laminaria_source)]);
-        result.push(
-            syn::parse2(quote_spanned!(field.span()=>
-                impl std::convert::From<#ty> for #name {
-                    fn from(__laminaria_source: #ty) -> Self { #value }
-                }
-            ))
-            .map_err(syn_error)?,
-        );
-    }
-    Ok(result)
-}
-
-pub(super) fn expand(item: &TypeItem<'_>) -> Result<Vec<syn::ItemImpl>> {
+pub(super) fn expand_builtins(item: &TypeItem<'_>) -> Result<Vec<syn::ItemImpl>> {
     let (name, attrs, shapes) = match item {
         TypeItem::Struct(item) => (
             &item.ident,
@@ -537,10 +405,10 @@ pub(super) fn expand(item: &TypeItem<'_>) -> Result<Vec<syn::ItemImpl>> {
                 .collect(),
         ),
     };
-    let derived = parse(attrs)?;
+    let derived = declarations(attrs)?;
     let mut methods = TokenStream::new();
     let mut impls = Vec::new();
-    if derived.traits.contains(&BuiltinTrait::Default) {
+    if derived.contains(&BuiltinTrait::Default) {
         let value = if let [shape @ Shape { variant: None, .. }] = shapes.as_slice() {
             shape.construct(
                 shape
@@ -566,21 +434,10 @@ pub(super) fn expand(item: &TypeItem<'_>) -> Result<Vec<syn::ItemImpl>> {
         };
         methods.extend(quote!(pub fn __laminaria_default() -> Self { #value }));
     }
-    if derived.traits.contains(&BuiltinTrait::Debug) {
+    if derived.contains(&BuiltinTrait::Debug) {
         let value = dispatch(&shapes, debug)?;
         methods.extend(quote!(pub fn __laminaria_debug(&self) -> String { #value }));
     }
-    if derived.error {
-        let value = dispatch(&shapes, display)?;
-        methods.extend(quote!(pub fn __laminaria_display(&self) -> String { #value }));
-        impls.extend(conversions(&shapes)?);
-    }
-    methods.extend(wire::methods(
-        attrs,
-        &shapes,
-        derived.serialize,
-        derived.deserialize,
-    )?);
     if !methods.is_empty() {
         impls.push(
             syn::parse2(quote_spanned!(name.span()=> impl #name { #methods }))
@@ -782,9 +639,6 @@ pub(super) fn associated_call(
     expected: Option<&ValueType>,
 ) -> Result<Option<Expr>> {
     let span = path.span();
-    if let Some(value) = wire::call(path, args, ctx, expected)? {
-        return Ok(Some(value));
-    }
     let mut receiver = path.clone();
     let member = receiver.segments.pop().unwrap().into_value();
     receiver.segments.pop_punct();
@@ -863,7 +717,6 @@ pub(super) fn intrinsic(mac: &syn::Macro, ctx: &mut Ctx) -> Result<Option<Expr>>
 }
 
 mod format;
-mod wire;
 
 pub(super) fn operation(
     op: CollectionOp,

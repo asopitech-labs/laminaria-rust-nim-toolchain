@@ -5,7 +5,7 @@ mod database;
 pub(crate) mod derives;
 mod resolution;
 
-pub(crate) use resolution::{DeriveItem, DeriveOutput, Resolution};
+pub(crate) use resolution::{DeriveItem, DeriveOutput, DeriveOutputs, Resolution};
 
 use std::collections::BTreeMap;
 

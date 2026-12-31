@@ -903,34 +903,3 @@ pub(super) fn format_placeholders(template: &str, span: Span) -> Result<Placehol
     fragments.push(text);
     Ok((fragments, placeholders))
 }
-
-pub(super) fn format_template(
-    fragments: &[String],
-    placeholders: &[(String, FormatStyle)],
-) -> String {
-    let mut template = String::new();
-    for (index, fragment) in fragments.iter().enumerate() {
-        template.push_str(&fragment.replace('{', "{{").replace('}', "}}"));
-        if let Some((_, style)) = placeholders.get(index) {
-            match style {
-                FormatStyle::Display => template.push_str("{}"),
-                FormatStyle::Debug => template.push_str("{:?}"),
-                FormatStyle::Hex(spec) => {
-                    template.push_str("{:");
-                    if spec.prefix {
-                        template.push('#');
-                    }
-                    if spec.zero {
-                        template.push('0');
-                    }
-                    if spec.width != 0 {
-                        template.push_str(&spec.width.to_string());
-                    }
-                    template.push(if spec.upper { 'X' } else { 'x' });
-                    template.push('}');
-                }
-            }
-        }
-    }
-    template
-}

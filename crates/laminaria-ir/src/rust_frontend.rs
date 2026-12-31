@@ -45,8 +45,8 @@ mod values;
 pub use crate::ra_frontend::derives::RustDeriveCrate;
 pub use generics::{
     inspect_rust_crate, inspect_rust_crate_closure, lower_rust_crates,
-    lower_rust_crates_configured, lower_rust_graph, LoweredRustGraph, RustCrateInspection,
-    RustCrateSource, RustGraphModule, RustGraphUnit,
+    lower_rust_crates_configured, lower_rust_graph, lower_rust_graph_configured, LoweredRustGraph,
+    RustCrateInspection, RustCrateSource, RustGraphModule, RustGraphUnit,
 };
 use generics::{GenericGraph, Owner};
 use modules::{ExternalNames, ModuleScopes, Namespace, SourceTree};
@@ -267,7 +267,7 @@ fn lower(
             .iter()
             .any(|item| matches!(item, Item::Mod(module) if module.content.is_some()));
     let source = if inline {
-        SourceTree::flat_inline(source_file, file, &mut preprocess)
+        SourceTree::flat_inline(source_file, file, &[], &mut preprocess)
     } else {
         SourceTree::flat(source_file, file, &mut preprocess)
     }
@@ -465,11 +465,6 @@ fn lower_file<'g>(
     let mut interface = PublicInterface::default();
     let mut exposed = BTreeSet::new();
     let mut scopes = source.scopes.clone();
-    if let Some(resolution) = &source.resolution {
-        if let Some(error) = resolution.import_errors(unit).next() {
-            return Err(vec![error]);
-        }
-    }
     if let Some(scopes) = &mut scopes {
         let scopes = std::rc::Rc::make_mut(scopes);
         if let Some(error) = scopes
@@ -735,7 +730,7 @@ fn lower_file<'g>(
             if let [item] = items.as_slice() {
                 let location = &locations[name];
                 generated.extend(
-                    derives::expand(item)?
+                    derives::expand_builtins(item)?
                         .into_iter()
                         .map(|item| (location.clone(), item)),
                 );

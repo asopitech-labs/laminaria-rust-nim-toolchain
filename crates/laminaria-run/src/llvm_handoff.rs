@@ -34,7 +34,8 @@ use laminaria_ir::monomorphization::{
 use laminaria_ir::{
     llvm_ir_target::LoweredModule,
     rust_frontend::{
-        lower_rust_graph, LoweredRustGraph, RustDependencyNames, RustGraphModule, RustGraphUnit,
+        lower_rust_graph_configured, LoweredRustGraph, RustConfiguration, RustDependencyNames,
+        RustGraphModule, RustGraphUnit,
     },
     types::{FnSignature, PublicInterface, TypeLayouts},
 };
@@ -928,8 +929,21 @@ impl LlvmHandoff<LlvmIrBackend> {
     /// Compile a dependency-first Rust source graph. Both A6 interface rows
     /// and A7 definitions/requests come from the same frontend resolution.
     pub fn build_rust_graph(&mut self, sources: &[RustGraphUnit<'_>]) -> io::Result<BuildResult> {
-        let graph = lower_rust_graph(sources, &format!("{}-linux", std::env::consts::ARCH))
-            .map_err(llvm_diagnostics)?;
+        self.build_rust_graph_configured(sources, &BTreeMap::new())
+    }
+
+    /// Build a source-text graph with resolved provider aliases and target cfg.
+    pub fn build_rust_graph_configured(
+        &mut self,
+        sources: &[RustGraphUnit<'_>],
+        configurations: &BTreeMap<&str, RustConfiguration>,
+    ) -> io::Result<BuildResult> {
+        let graph = lower_rust_graph_configured(
+            sources,
+            configurations,
+            &format!("{}-linux", std::env::consts::ARCH),
+        )
+        .map_err(llvm_diagnostics)?;
         self.build_lowered_graph(
             graph,
             sources.iter().map(|unit| (unit.name, unit.dependencies)),
@@ -1277,7 +1291,7 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"29";
+        const IR_OUTPUT_VERSION: &[u8] = b"30";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);

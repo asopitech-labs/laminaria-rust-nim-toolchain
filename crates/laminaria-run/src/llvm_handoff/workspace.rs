@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use laminaria_ir::rust_frontend::RustConfiguration;
+use laminaria_ir::rust_frontend::{RustConfiguration, RustDeriveCrate};
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 
@@ -201,15 +201,12 @@ pub struct RustWorkspaceCrate {
 }
 
 impl RustWorkspaceCrate {
-    /// Native expansion is tied to the resolved registry package identity.
-    pub fn derive_provider(&self) -> Option<laminaria_ir::rust_frontend::RustDeriveCrate> {
-        if self.proc_macro_boundary != RustProcMacroBoundary::Native || !self.name.contains('@') {
+    /// Use the embedded provider for the resolved package name and release.
+    pub fn derive_provider(&self) -> Option<RustDeriveCrate> {
+        if self.proc_macro_boundary != RustProcMacroBoundary::Native {
             return None;
         }
-        laminaria_ir::rust_frontend::RustDeriveCrate::for_registry_package(
-            &self.package_name,
-            &self.package_version,
-        )
+        RustDeriveCrate::for_package(&self.package_name, &self.package_version)
     }
 }
 
@@ -217,7 +214,7 @@ struct Loader {
     root: PathBuf,
     workspace: Workspace,
     lock: Option<Lock>,
-    registry_sources: BTreeMap<PathBuf, LockedPackage>,
+    locked_sources: BTreeMap<PathBuf, LockedPackage>,
     path_sources: BTreeSet<PathBuf>,
     source_roots: Vec<PathBuf>,
     packages: BTreeMap<PathBuf, ResolvedPackage>,
@@ -274,7 +271,7 @@ pub fn inspect_rust_workspace(
         root,
         workspace,
         lock,
-        registry_sources: BTreeMap::new(),
+        locked_sources: BTreeMap::new(),
         path_sources: BTreeSet::from([manifest_path.clone()]),
         source_roots: source_roots.to_vec(),
         packages: BTreeMap::new(),
@@ -489,7 +486,12 @@ impl Loader {
         let mut selected: Option<ResolvedDependency> = None;
         for rule in rules {
             let fields = &rule.fields;
-            if fields.git.is_some() || fields.registry.is_some() {
+            let expected = fields.package.as_deref().unwrap_or(key);
+            if fields.registry.is_some()
+                || (fields.git.is_some()
+                    && (fields.path.is_some()
+                        || RustDeriveCrate::for_package_name(expected).is_none()))
+            {
                 return Err(invalid(
                     owner,
                     format!(
@@ -497,7 +499,6 @@ impl Loader {
                     ),
                 ));
             }
-            let expected = fields.package.as_deref().unwrap_or(key);
             let path = if let Some(path) = &fields.path {
                 let path = rule.base.join(path).join("Cargo.toml");
                 let path = path.canonicalize().map_err(|error| {
@@ -506,22 +507,26 @@ impl Loader {
                         format!("dependency '{key}' cannot read {}: {error}", path.display()),
                     )
                 })?;
-                if self.registry_sources.contains_key(&path) {
+                if self.locked_sources.contains_key(&path) {
                     return Err(invalid(
                         &path,
-                        "crate source is used as both a path and registry dependency",
+                        "crate source is used as both a path and locked dependency",
                     ));
                 }
                 self.path_sources.insert(path.clone());
                 path
             } else {
-                let version = fields.version.as_deref().ok_or_else(|| {
-                    invalid(
-                        owner,
-                        format!("dependency '{key}' requires a path or version"),
-                    )
-                })?;
-                self.registry_dependency(owner, expected, version)?
+                let version = match (fields.version.as_deref(), fields.git.as_deref()) {
+                    (Some(version), _) => version,
+                    (None, Some(_)) => "*",
+                    (None, None) => {
+                        return Err(invalid(
+                            owner,
+                            format!("dependency '{key}' requires a path or version"),
+                        ))
+                    }
+                };
+                self.locked_dependency(owner, expected, version, fields.git.as_deref())?
             };
             let manifest;
             let dependency = if let Some(package) = self.packages.get(&path) {
@@ -571,11 +576,12 @@ impl Loader {
         Ok(selected.expect("active dependencies have at least one rule"))
     }
 
-    fn registry_dependency(
+    fn locked_dependency(
         &mut self,
         manifest_path: &Path,
         name: &str,
         requirement: &str,
+        git: Option<&str>,
     ) -> io::Result<PathBuf> {
         let required = VersionReq::parse(requirement).map_err(|error| {
             invalid(
@@ -596,9 +602,9 @@ impl Loader {
             manifest_path,
             &package.name,
             package.version(self.workspace.package.as_ref()),
-            self.registry_sources.get(manifest_path),
+            self.locked_sources.get(manifest_path),
         )?;
-        let locked = lock.dependency(owner, name, &required)?.clone();
+        let locked = lock.dependency(owner, name, &required, git)?.clone();
         let identity = locked.identity();
         let mut matches = BTreeSet::new();
         for root in &self.source_roots {
@@ -640,12 +646,12 @@ impl Loader {
         if self.path_sources.contains(&path) {
             return Err(invalid(
                 &path,
-                "crate source is used as both a path and registry dependency",
+                "crate source is used as both a path and locked dependency",
             ));
         }
         locked.verify_checksum(directory(&path))?;
         if self
-            .registry_sources
+            .locked_sources
             .insert(path.clone(), locked.clone())
             .is_some_and(|old| old != locked)
         {
@@ -716,7 +722,7 @@ impl Loader {
     }
 
     fn identity(&self, path: &Path) -> String {
-        self.registry_sources.get(path).map_or_else(
+        self.locked_sources.get(path).map_or_else(
             || identifier(&self.packages[path].manifest.package.as_ref().unwrap().name),
             LockedPackage::identity,
         )
@@ -860,13 +866,7 @@ impl Loader {
             .to_owned();
         let proc_macro_boundary = if !proc_macro {
             RustProcMacroBoundary::Ordinary
-        } else if self.registry_sources.contains_key(manifest)
-            && laminaria_ir::rust_frontend::RustDeriveCrate::for_registry_package(
-                &package.name,
-                &package_version,
-            )
-            .is_some()
-        {
+        } else if RustDeriveCrate::for_package(&package.name, &package_version).is_some() {
             RustProcMacroBoundary::Native
         } else {
             RustProcMacroBoundary::Unsupported

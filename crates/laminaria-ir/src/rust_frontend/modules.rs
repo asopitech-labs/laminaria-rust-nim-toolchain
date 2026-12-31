@@ -711,6 +711,18 @@ pub(super) fn qualify(module: &str, item: &str) -> String {
     }
 }
 
+impl ModuleScopes {
+    fn with_dependencies(dependencies: &[(&str, &str)]) -> Self {
+        Self {
+            dependencies: dependencies
+                .iter()
+                .map(|(alias, id)| ((*alias).into(), (*id).into()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
 impl SourceTree {
     // Project the module tree after LAMINARIA has applied cfg, includes and
     // supported item macros. The original files and spans stay with lowering.
@@ -747,12 +759,13 @@ impl SourceTree {
     pub fn flat_inline(
         path: &Path,
         file: syn::File,
+        dependencies: &[(&str, &str)],
         preprocess: &mut Preprocessor,
     ) -> Result<Self, Vec<LoweringError>> {
         let mut reader = ModuleReader {
             files: Vec::new(),
             source_files: BTreeMap::new(),
-            scopes: ModuleScopes::default(),
+            scopes: ModuleScopes::with_dependencies(dependencies),
             ancestors: BTreeSet::new(),
             allow_external: false,
             inspection_errors: None,
@@ -768,7 +781,7 @@ impl SourceTree {
             scopes: Some(Rc::new(reader.scopes)),
             entry_point: false,
             resolution: None,
-            resolver_macros: Vec::new(),
+            resolver_macros: std::mem::take(&mut preprocess.resolver_macros),
         })
     }
 
@@ -795,7 +808,7 @@ impl SourceTree {
             scopes: None,
             entry_point: true,
             resolution: None,
-            resolver_macros: Vec::new(),
+            resolver_macros: std::mem::take(&mut preprocess.resolver_macros),
         })
     }
 
@@ -816,17 +829,10 @@ impl SourceTree {
         preprocess: &mut Preprocessor,
         inspect: bool,
     ) -> Result<(Self, Vec<LoweringError>), Vec<LoweringError>> {
-        let scopes = ModuleScopes {
-            dependencies: dependencies
-                .iter()
-                .map(|(alias, id)| ((*alias).into(), (*id).into()))
-                .collect(),
-            ..ModuleScopes::default()
-        };
         let mut reader = ModuleReader {
             files: Vec::new(),
             source_files: BTreeMap::new(),
-            scopes,
+            scopes: ModuleScopes::with_dependencies(dependencies),
             ancestors: BTreeSet::new(),
             allow_external: true,
             inspection_errors: inspect.then(Vec::new),
@@ -1271,12 +1277,9 @@ pub(super) struct ResolvedCrates {
 }
 
 impl ResolvedCrates {
-    pub fn collect_derive_blocks(&mut self) {
-        self.resolution.collect_derive_blocks();
-    }
-
-    pub fn derive_outputs(&self, unit: &str) -> Vec<(String, ra::DeriveOutput)> {
-        self.resolution.derive_outputs(unit)
+    pub fn into_lowering(mut self) -> (Rc<Self>, ra::DeriveOutputs) {
+        let outputs = self.resolution.project_derives();
+        (Rc::new(self), outputs)
     }
 
     pub fn new(

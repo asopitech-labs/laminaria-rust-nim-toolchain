@@ -33,7 +33,7 @@ impl RustDeriveCrate {
         }
     }
 
-    pub fn for_registry_package(name: &str, version: &str) -> Option<Self> {
+    pub fn for_package(name: &str, version: &str) -> Option<Self> {
         Self::for_package_name(name).filter(|kind| kind.version() == version)
     }
 
@@ -87,11 +87,6 @@ enum Derive {
     Error,
 }
 
-#[cfg(test)]
-std::thread_local! {
-    pub(super) static EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 impl Derive {
     fn expand_tokens(self, input: &str) -> syn::Result<proc_macro2::TokenStream> {
         let input = syn::parse_str(input)?;
@@ -115,8 +110,6 @@ impl ProcMacroExpander for Derive {
         _: Span,
         _: String,
     ) -> Result<tt::TopSubtree, ProcMacroExpansionError> {
-        #[cfg(test)]
-        EXPANSIONS.set(EXPANSIONS.get() + 1);
         let output = self
             .expand_tokens(&input.to_string())
             .unwrap_or_else(syn::Error::into_compile_error);
