@@ -45,7 +45,7 @@ impl Fixture {
             // Only the native toolchain is available to the backend in this
             // directory. clang receives objects and invokes the wrapped lld.
             let script = format!(
-                "#!/bin/sh\nprintf '%s\\n' '{tool}' >> \"$(dirname \"$0\")/../calls\"\nexec /usr/lib/llvm-14/bin/{tool} \"$@\"\n"
+                "#!/bin/sh\ncase \"${{1:-}}\" in --print-file-name=*) ;; *) printf '%s\\n' '{tool}' >> \"$(dirname \"$0\")/../calls\" ;; esac\nexec /usr/lib/llvm-14/bin/{tool} \"$@\"\n"
             );
             // Write in a child so parallel test processes cannot inherit the writable descriptor.
             assert!(Command::new("/bin/sh")
@@ -5468,10 +5468,14 @@ fn llvm_ir_backend_step_25c_build_script_outputs_only_rebuild_owner() {
     const WATCH: &str = "LAMINARIA_STEP_25C_WATCH";
     const REOPEN: &str = "LAMINARIA_STEP_25C_REOPEN";
     if run_with_native_tools_only_env(TEST, |child| {
-        child.env_remove(WATCH).env_remove(REOPEN).env(
-            "LAMINARIA_STEP_25C_BYTES",
-            std::ffi::OsStr::from_bytes(b"\xf0\x80\x80\xaf"),
-        );
+        child
+            .env_remove(WATCH)
+            .env_remove(REOPEN)
+            .env("LAMINARIA_BUILD_ENV", WATCH)
+            .env(
+                "LAMINARIA_STEP_25C_BYTES",
+                std::ffi::OsStr::from_bytes(b"\xf0\x80\x80\xaf"),
+            );
     }) {
         return;
     }
@@ -5664,7 +5668,7 @@ fn main() {
     assert!(changed.relinked);
     fixture.assert_calls(1, 1);
 
-    let mut script_caches = fs::read_dir(fixture.cas().join("build-scripts")).unwrap();
+    let mut script_caches = fs::read_dir(fixture.cas().join("build-scripts-v1/views")).unwrap();
     let out = script_caches.next().unwrap().unwrap().path().join("out");
     assert!(script_caches.next().is_none());
     let engine = fixture.root.join("engine/src/lib.rs");
@@ -8048,11 +8052,11 @@ fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
 }
 
 #[test]
-fn llvm_ir_backend_ir_version_31_invalidates_v30_cache() {
+fn llvm_ir_backend_ir_version_33_invalidates_v32_cache() {
     use laminaria_run::llvm_handoff::NativeBackend;
     use sha2::{Digest, Sha256};
 
-    if run_with_native_tools_only("llvm_ir_backend_ir_version_31_invalidates_v30_cache") {
+    if run_with_native_tools_only("llvm_ir_backend_ir_version_33_invalidates_v32_cache") {
         return;
     }
     let fixture = Fixture::new();
@@ -8087,11 +8091,11 @@ fn llvm_ir_backend_ir_version_31_invalidates_v30_cache() {
         }
         format!("{:x}", digest.finalize())
     };
-    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"32"));
+    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"33"));
     let path = fixture.cas().join("handoff-state.v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    envelope["payload"]["backend"] = fingerprint(b"31").into();
+    envelope["payload"]["backend"] = fingerprint(b"32").into();
     // Keep the ledger checksummed and leave the previous objects on disk.
     let checksum: [u8; 32] =
         Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();
@@ -8267,7 +8271,10 @@ fn llvm_ir_backend_step27b_shared_instance_and_private_scopes() {
         result.symbols["right::value"]
     );
     assert_eq!(result.metrics.index.count, 3);
-    assert!(result.metrics.worker_launches < 6);
+    let worker_budget = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(result.rebuilt.len()) as u64;
+    assert!((1..=worker_budget).contains(&result.metrics.worker_launches));
     let calls = fs::read_to_string(&log).unwrap();
     assert_eq!(calls.lines().filter(|line| *line == "llc").count(), 0);
     assert_eq!(calls.lines().filter(|line| *line == "ld.lld").count(), 1);
@@ -8276,6 +8283,7 @@ fn llvm_ir_backend_step27b_shared_instance_and_private_scopes() {
     assert_eq!(warm.object_hits, 6);
     assert!(!warm.relinked);
     assert_eq!(warm.metrics.index.count, 0);
+    assert_eq!(warm.metrics.worker_launches, 0);
     assert_eq!(fs::read_to_string(log).unwrap(), calls);
 }
 

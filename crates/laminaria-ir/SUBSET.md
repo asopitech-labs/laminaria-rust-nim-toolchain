@@ -289,28 +289,34 @@ A script runs in its package manifest directory with a package-specific
 version and manifest directory, `TARGET`, `HOST`, `OPT_LEVEL=2`, `PROFILE=release`,
 `DEBUG=false`, the Linux target cfg variables and enabled features as
 `CARGO_FEATURE_<NAME>` with uppercase letters and underscores in place of
-hyphens. The process inherits other environment entries. A nonzero exit
-reports its status, stdout and stderr before code generation for the selected
-application graph.
+hyphens. Target predicates use the same definition as source `cfg`. The
+process starts with a cleared environment. A caller can name additional
+variables in the whitespace-separated `LAMINARIA_BUILD_ENV` allowlist.
+Compiler, loader and reserved build environment names are excluded.
+The Linux executor restricts filesystem writes to the active output tree
+and denies sockets and child processes. A nonzero exit reports its status,
+stdout and stderr before code generation for the selected application graph.
 
 Both `cargo::` and `cargo:` prefixes accept `rustc-cfg`, `rustc-env`,
 `rustc-check-cfg`, `rerun-if-changed` and `rerun-if-env-changed`.
 `rustc-cfg` activates a name or a string-valued predicate. `rustc-check-cfg`
 declares known names and values, including inactive ones. Source uses of an
 unexpected value for a checked custom predicate produce a diagnostic.
-Other stdout directives have no effect in this subset.
+Native link instructions stop the build at the script boundary. Reviewed
+Serde 1.0.228 scripts use a source-checked generator for their Rust include
+files without launching a subprocess.
 
-The script receipt tracks script and build-dependency sources, fixed build
-environment, and the files and environment variables named by the rerun
-directives. Relative watch paths resolve against the package manifest
-directory. With no `rerun-if-changed` paths, the default scans the package
-tree, excluding VCS metadata, `target`, and LAMINARIA's own cache and scratch
-directories. A hit reuses the verified `OUT_DIR` tree and directives without
-native compilation or script execution. A changed watch input can rerun the
-existing executable. The output fingerprint affects the owner's compilation
-input and its A7 definitions. Downstream invalidation follows the existing
-public interface and ABI rules. `BuildResult` reports script executions and
-LLVM compilations of script entry units separately from application rebuilds.
+The script action addresses script and build-dependency sources, the build
+environment, and files and variables named by the rerun directives. Relative
+watch paths resolve against the package manifest directory. With neither
+`rerun-if-*` directive, the default scans the package tree, excluding
+package-root VCS metadata and `target`, plus LAMINARIA's cache and scratch.
+A hit reuses the verified `OUT_DIR` tree and directives without native
+compilation or script execution. A changed watch input can rerun the existing
+executable. The generated input digest is recorded in A6, and downstream
+invalidation follows the typed definitions, public interface and ABI.
+`BuildResult` reports host script process executions and LLVM compilations
+of script entry units separately from application rebuilds.
 
 A6 records public names, normalized alias schemes, constant values, typed
 function signatures, and the layouts reachable through them. Private bodies and source positions are excluded from

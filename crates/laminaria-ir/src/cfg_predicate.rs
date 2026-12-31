@@ -219,6 +219,9 @@ impl CfgPredicate {
             Self::KeyValue(key, value) if key == "target_feature" => {
                 Ok(target.has_baseline_feature(value))
             }
+            Self::KeyValue(key, value) if key == "target_has_atomic" => {
+                Ok(target.atomic_widths().contains(&value.as_str()))
+            }
             Self::KeyValue(key, value) if key == "target_os" => Ok(value == &target.os),
             Self::KeyValue(key, value) if key == "target_arch" => Ok(value == &target.arch),
             Self::KeyValue(key, value) if key == "target_endian" => Ok(value == target.endian),
@@ -276,7 +279,45 @@ pub(crate) struct RustTarget {
 
 impl RustTarget {
     pub fn has_baseline_feature(&self, feature: &str) -> bool {
-        self.arch == "x86_64" && matches!(feature, "sse" | "sse2")
+        self.baseline_features().contains(&feature)
+    }
+
+    fn baseline_features(&self) -> &'static [&'static str] {
+        match self.arch.as_str() {
+            "x86_64" => &["sse", "sse2"],
+            _ => &[],
+        }
+    }
+
+    fn atomic_widths(&self) -> &'static [&'static str] {
+        match (self.arch.as_str(), self.os.as_str(), self.environment) {
+            ("x86_64", "linux", "gnu") => &["8", "16", "32", "64", "ptr"],
+            _ => &[],
+        }
+    }
+
+    pub fn cfg_environment(&self) -> BTreeMap<String, String> {
+        let mut variables = [
+            ("TARGET_ARCH", self.arch.clone()),
+            ("TARGET_OS", self.os.clone()),
+            ("TARGET_ENV", self.environment.into()),
+            ("TARGET_VENDOR", self.vendor.into()),
+            ("TARGET_FAMILY", self.family.into()),
+            ("TARGET_ENDIAN", self.endian.into()),
+            ("TARGET_POINTER_WIDTH", self.pointer_width.into()),
+            ("TARGET_FEATURE", self.baseline_features().join(",")),
+            ("TARGET_HAS_ATOMIC", self.atomic_widths().join(",")),
+        ]
+        .into_iter()
+        .map(|(key, value)| (format!("CARGO_CFG_{key}"), value))
+        .collect::<BTreeMap<_, _>>();
+        if matches!(self.family, "unix" | "windows") {
+            variables.insert(
+                format!("CARGO_CFG_{}", self.family.to_ascii_uppercase()),
+                String::new(),
+            );
+        }
+        variables
     }
 
     pub fn host() -> Self {

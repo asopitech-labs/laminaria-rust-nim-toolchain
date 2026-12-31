@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce the Step 2.6d/2.6e frontend-only workload on Linux x86_64.
+# Reproduce the frontend-only workload on Linux x86_64.
 set -euo pipefail
 
 if [[ $# != 3 ]]; then
@@ -135,4 +135,5 @@ workspace(
 )
 PY
 
-docker run "${mounts[@]}" -v "$scratch:/probe:ro" --entrypoint /probe/probe "$image"
+docker run "${mounts[@]}" -v "$scratch:/probe:ro" \
+  --tmpfs /generated:rw,nosuid,nodev,noexec,mode=1777 --entrypoint /probe/probe "$image"

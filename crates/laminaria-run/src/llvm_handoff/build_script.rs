@@ -3,10 +3,16 @@
 use super::*;
 use laminaria_ir::rust_frontend::{
     lower_rust_crates_configured, RustConfiguration, RustCrateSource, RustDeriveCrate,
+    RustItemFact, RustItemGraph,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::process::Command;
+mod cache;
+mod sandbox;
+mod serde_recipe;
+
+use cache::{observe_execution, watch, Cache, Receipt};
+use serde_recipe::Recipe;
 
 const SCRIPT_UNIT: &str = "[build-script]";
 
@@ -52,6 +58,7 @@ impl Directives {
                     validate_env_key(value, line)?;
                     result.variables.insert(value.to_owned());
                 }
+                "error" => return Err(llvm_invalid(format!("cargo:error={value}"))),
                 _ if name.starts_with("rustc-link-") || name == "rustc-flags" => {
                     result.link.push(line.into());
                 }
@@ -69,43 +76,9 @@ fn validate_env_key(key: &str, line: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-struct ScriptReceipt {
-    /// The compiled closure and its fixed build environment.
-    input: Fingerprint,
-    watched: Fingerprint,
-    output: Fingerprint,
-    directives: Directives,
-}
-
-impl ScriptReceipt {
-    fn load(path: &Path) -> Option<Self> {
-        let envelope = serde_json::from_slice::<StateEnvelope>(&fs::read(path).ok()?).ok()?;
-        let checksum = Sha256::digest(serde_json::to_vec(&envelope.payload).ok()?);
-        if Fingerprint::from(checksum) != envelope.checksum {
-            return None;
-        }
-        serde_json::from_value(envelope.payload).ok()
-    }
-
-    fn save(&self, path: &Path) -> io::Result<()> {
-        let payload = serde_json::to_value(self)?;
-        let envelope = StateEnvelope {
-            checksum: Sha256::digest(serde_json::to_vec(&payload)?).into(),
-            payload,
-        };
-        atomic_write(
-            path.parent().unwrap(),
-            path,
-            &serde_json::to_vec(&envelope)?,
-            false,
-        )
-    }
-}
-
 struct ScriptOutput {
     out_dir: PathBuf,
-    receipt: ScriptReceipt,
+    receipt: Receipt,
 }
 
 impl ScriptOutput {
@@ -134,8 +107,28 @@ struct ScriptWork {
 
 pub(super) struct PreparedWorkspace<'a> {
     sources: Vec<Source<'a>>,
-    pub(super) graph: LoweredRustGraph,
+    graph: LoweredRustGraph,
     work: ScriptWork,
+}
+
+impl PreparedWorkspace<'_> {
+    pub(super) fn into_items(self) -> io::Result<RustItemGraph> {
+        into_items(self.graph, &self.sources)
+    }
+}
+
+fn into_items(graph: LoweredRustGraph, sources: &[Source<'_>]) -> io::Result<RustItemGraph> {
+    let mut graph = graph.into_items()?;
+    for source in sources {
+        if let Some(output) = source.generated {
+            graph.facts.push(RustItemFact {
+                kind: "generated-input",
+                declaration: source.name.to_owned(),
+                payload: output.to_vec(),
+            });
+        }
+    }
+    Ok(graph)
 }
 
 struct Source<'a> {
@@ -352,28 +345,27 @@ impl LlvmHandoff<LlvmIrBackend> {
         let entry_point = crates
             .last()
             .expect("resolver supplies the selected binary");
+        let mut cache = None;
         for unit in closure(crates, std::iter::once(&entry_point.name), true) {
-            if let Some(script) = &unit.build_script {
-                if !outputs.contains_key(&unit.manifest) {
-                    let libs = closure(crates, unit.build_dependencies.values(), false)
-                        .map(|lib| Source::new(lib, outputs.get(&lib.manifest), &target, &native))
-                        .collect();
-                    let output = self.run_build_script(
-                        unit, script, libs, &target, &native, &mut work, item_path,
-                    )?;
-                    if item_path.is_some() && !output.receipt.directives.link.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            format!(
-                                "{}: unsupported item link input: {}",
-                                unit.package_name,
-                                output.receipt.directives.link.join(", ")
-                            ),
-                        ));
-                    }
-                    outputs.insert(unit.manifest.clone(), output);
-                }
+            let Some(script) = &unit.build_script else {
+                continue;
+            };
+            if outputs.contains_key(&unit.manifest) {
+                continue;
             }
+            if cache.is_none() {
+                cache = Some(Cache::open(&self.cas)?);
+            }
+            let cache = cache.as_ref().unwrap();
+            let libs = closure(crates, unit.build_dependencies.values(), false)
+                .map(|lib| Source::new(lib, outputs.get(&lib.manifest), &target, &native))
+                .collect();
+            let output = self
+                .run_build_script(
+                    cache, unit, script, libs, &target, &native, &mut work, item_path,
+                )
+                .map_err(|error| script_error(unit, script, error))?;
+            outputs.insert(unit.manifest.clone(), output);
         }
         let sources = closure(crates, std::iter::once(&entry_point.name), false)
             .map(|unit| Source::new(unit, outputs.get(&unit.manifest), &target, &native))
@@ -389,6 +381,7 @@ impl LlvmHandoff<LlvmIrBackend> {
     #[allow(clippy::too_many_arguments)]
     fn run_build_script<'a>(
         &self,
+        cache: &Cache,
         unit: &'a RustWorkspaceCrate,
         script: &'a Path,
         mut sources: Vec<Source<'a>>,
@@ -397,16 +390,17 @@ impl LlvmHandoff<LlvmIrBackend> {
         work: &mut ScriptWork,
         item_path: Option<&items::ItemHandoff>,
     ) -> io::Result<ScriptOutput> {
-        let manifest_dir = unit.manifest.parent().unwrap();
-        fs::create_dir_all(&self.cas)?;
-        let cas = self.cas.canonicalize()?;
-        let package_key = Sha256::digest(unit.manifest.as_os_str().as_encoded_bytes());
-        let cache = cas.join("build-scripts").join(format!("{package_key:x}"));
-        let out_dir = cache.join("out");
-        let receipt_path = cache.join("receipt.json");
-
+        let source_bytes = fs::read(script)?;
+        let out_dir = cache.view(unit, target)?;
         let fixed = script_environment(unit, &out_dir, target);
+        if let Some(recipe) = Recipe::select(unit, &source_bytes)? {
+            let output =
+                materialize_recipe(cache, unit, script, out_dir, &fixed, &source_bytes, recipe)?;
+            return Ok(output);
+        }
+
         let mut config = RustConfiguration::for_target(target);
+        config.edition.clone_from(&unit.edition);
         config.features.clone_from(&unit.features);
         config.environment.clone_from(&fixed);
         config.derive_dependencies = derive_dependencies(&unit.build_dependencies, native);
@@ -423,38 +417,28 @@ impl LlvmHandoff<LlvmIrBackend> {
             config,
             generated: None,
         });
-        let diagnostic = |error: io::Error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "{}: build script {}: {error}",
-                    unit.package_name,
-                    script.display()
-                ),
-            )
-        };
-        let graph = lower(&sources, target).map_err(diagnostic)?;
+        let mut graph = lower(&sources, target)?;
+        validate_host_effects(&mut graph)?;
 
-        let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os()
-            .filter(|(key, _)| {
-                !["CARGO_FEATURE_", "CARGO_PKG_", "CARGO_CFG_"]
-                    .iter()
-                    .any(|prefix| key.as_encoded_bytes().starts_with(prefix.as_bytes()))
-            })
-            .collect();
-        environment.extend(fixed.iter().map(|(key, value)| (key.into(), value.into())));
-        let mut input = Sha256::new();
+        let environment = runtime_environment(&fixed)?;
+        let mut input = script_identity(b"host-executable", unit, &fixed, &source_bytes)?;
         add_field(
             &mut input,
             self.fingerprint.as_deref().unwrap_or_default().as_bytes(),
         );
+        for (key, value) in &environment {
+            add_field(&mut input, key.as_encoded_bytes());
+            add_field(&mut input, value.as_encoded_bytes());
+        }
         for (source, (_, module)) in sources.iter().zip(&graph.units) {
             add_field(&mut input, source.name.as_bytes());
             add_field(&mut input, &serde_json::to_vec(&source.aliases)?);
-            for (alias, (owner, _)) in &source.config.derive_dependencies {
+            for (alias, (owner, provider)) in &source.config.derive_dependencies {
                 add_field(&mut input, alias.as_bytes());
                 add_field(&mut input, owner.as_bytes());
+                add_field(&mut input, provider.version().as_bytes());
             }
+            add_field(&mut input, source.config.edition.as_bytes());
             add_field(&mut input, &serde_json::to_vec(&source.config.features)?);
             add_field(&mut input, &serde_json::to_vec(&source.config.environment)?);
             add_field(&mut input, &serde_json::to_vec(&source.generated)?);
@@ -462,71 +446,218 @@ impl LlvmHandoff<LlvmIrBackend> {
                 add_field(&mut input, &serde_json::to_vec(files)?);
             }
         }
-        let input = input.finalize().into();
+
+        let manifest_dir = unit.manifest.parent().unwrap();
         fs::create_dir_all(&self.backend.scratch)?;
         let scratch = self.backend.scratch.canonicalize()?;
-        let exclude = |path: &Path| path == cas || path == scratch;
+        let exclude = |path: &Path| path == cache.root().parent().unwrap() || path == scratch;
         let watched =
             |directives: &Directives| watch(directives, manifest_dir, &environment, &exclude);
+        let native_cas = out_dir.parent().unwrap().join("native");
+        cache.materialize(input.finalize().into(), out_dir, watched, |staged_out| {
+            let executable = if let Some(items) = item_path {
+                let native = items.with_cas(&self.cas.join("host-items"));
+                let build = native.build(&into_items(graph, &sources)?)?;
+                work.compilations += usize::from(build.rebuilt.contains_key("main"));
+                build.executable
+            } else {
+                let mut native = LlvmHandoff::new(self.backend.clone(), native_cas);
+                let build = compile(&mut native, &sources, graph, true)?;
+                work.compilations +=
+                    usize::from(build.rebuilt.iter().any(|(name, _)| name == SCRIPT_UNIT));
+                native.evict_stale_cas()?;
+                build.executable
+            };
 
-        if let Some(receipt) = ScriptReceipt::load(&receipt_path) {
-            if receipt.input == input
-                && receipt.watched == watched(&receipt.directives)?
-                && out_dir.is_dir()
-                && generated_input(&out_dir, &receipt.directives).ok() == Some(receipt.output)
-            {
-                return Ok(ScriptOutput { out_dir, receipt });
+            observe_execution(watched, || {
+                let result = sandbox::command(
+                    &executable,
+                    manifest_dir,
+                    staged_out,
+                    &self.backend.llvm_bin,
+                )?
+                .envs(&environment)
+                .output()?;
+                work.executions += 1;
+                if !result.status.success() {
+                    return Err(llvm_invalid(format!(
+                        "exited with {}\nstdout:\n{}\nstderr:\n{}",
+                        result.status,
+                        String::from_utf8_lossy(&result.stdout),
+                        String::from_utf8_lossy(&result.stderr),
+                    )));
+                }
+                let stdout = std::str::from_utf8(&result.stdout)
+                    .map_err(|error| llvm_invalid(format!("stdout is not UTF-8: {error}")))?;
+                let directives = Directives::read(stdout)?;
+                if !directives.link.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("unsupported link input: {}", directives.link.join(", ")),
+                    ));
+                }
+                Ok(directives)
+            })
+        })
+    }
+}
+
+fn validate_host_effects(graph: &mut LoweredRustGraph) -> io::Result<()> {
+    use laminaria_ir::types::{CollectionOp, Expr, LibraryOp};
+
+    for module in graph
+        .units
+        .iter_mut()
+        .map(|(_, module)| module)
+        .chain(graph.instances.values_mut())
+    {
+        for function in module.program.functions.values_mut() {
+            let mut foreign = None;
+            function.body.walk_exprs_mut(&mut |expr| {
+                if let Expr::Collection(CollectionOp::Library(LibraryOp::ForeignCall(call)), ..) =
+                    expr
+                {
+                    foreign = Some(call.symbol.clone());
+                }
+            });
+            if let Some(symbol) = foreign {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("untracked foreign build script effect: {symbol}"),
+                ));
             }
         }
-
-        let executable = if let Some(items) = item_path {
-            let native = items.with_cas(&cache.join("native"));
-            let build = native.build(&graph.into_items()?).map_err(diagnostic)?;
-            work.compilations += usize::from(build.rebuilt.contains_key("main"));
-            native.evict_stale()?;
-            build.executable
-        } else {
-            let mut native = LlvmHandoff::new(self.backend.clone(), cache.join("native"));
-            let build = compile(&mut native, &sources, graph, true).map_err(diagnostic)?;
-            work.compilations += build
-                .rebuilt
-                .iter()
-                .filter(|(name, _)| name == SCRIPT_UNIT)
-                .count();
-            native.evict_stale_cas()?;
-            build.executable
-        };
-
-        remove_cache_entry(&receipt_path)?;
-        remove_cache_entry(&out_dir)?;
-        fs::create_dir_all(&out_dir)?;
-        let result = Command::new(executable)
-            .current_dir(manifest_dir)
-            .env_clear()
-            .envs(&environment)
-            .output()
-            .map_err(diagnostic)?;
-        work.executions += 1;
-        if !result.status.success() {
-            return Err(diagnostic(llvm_invalid(format!(
-                "exited with {}\nstdout:\n{}\nstderr:\n{}",
-                result.status,
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr),
-            ))));
-        }
-        let stdout = std::str::from_utf8(&result.stdout)
-            .map_err(|error| diagnostic(llvm_invalid(format!("stdout is not UTF-8: {error}"))))?;
-        let directives = Directives::read(stdout).map_err(diagnostic)?;
-        let receipt = ScriptReceipt {
-            input,
-            watched: watched(&directives)?,
-            output: generated_input(&out_dir, &directives)?,
-            directives,
-        };
-        receipt.save(&receipt_path)?;
-        Ok(ScriptOutput { out_dir, receipt })
     }
+    Ok(())
+}
+
+fn script_error(unit: &RustWorkspaceCrate, script: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "{}: build script {}: {error}",
+            unit.package_name,
+            script.display()
+        ),
+    )
+}
+
+fn script_identity(
+    provider: &[u8],
+    unit: &RustWorkspaceCrate,
+    fixed: &BTreeMap<String, String>,
+    source: &[u8],
+) -> io::Result<Sha256> {
+    let mut digest = Sha256::new();
+    add_field(&mut digest, IR_OUTPUT_VERSION);
+    add_field(&mut digest, provider);
+    add_field(&mut digest, &fs::read(&unit.manifest)?);
+    add_field(&mut digest, &serde_json::to_vec(fixed)?);
+    add_field(&mut digest, source);
+    Ok(digest)
+}
+
+fn materialize_recipe(
+    cache: &Cache,
+    unit: &RustWorkspaceCrate,
+    script: &Path,
+    out_dir: PathBuf,
+    fixed: &BTreeMap<String, String>,
+    source: &[u8],
+    recipe: Recipe,
+) -> io::Result<ScriptOutput> {
+    let input = script_identity(b"reviewed-effect", unit, fixed, source)?
+        .finalize()
+        .into();
+    let environment = BTreeMap::new();
+    let watched = |directives: &Directives| {
+        watch(
+            directives,
+            unit.manifest.parent().unwrap(),
+            &environment,
+            &|_| false,
+        )
+    };
+    cache.materialize(input, out_dir, watched, |stage| {
+        let directives = recipe.run(stage, script, unit, fixed)?;
+        let observed = watched(&directives)?;
+        Ok((directives, observed))
+    })
+}
+
+/// Apply reviewed generation effects without compiling or starting host scripts.
+/// The caller owns the scratch CAS and uses the resulting configuration for
+/// frontend-only inspection.
+pub fn project_rust_build_script_inputs(
+    crates: &[&RustWorkspaceCrate],
+    sources: &mut [(RustCrateSource<'_>, RustConfiguration)],
+    cas: &Path,
+    target: &str,
+) -> io::Result<Vec<String>> {
+    let mut cache = None;
+    let mut projected = Vec::new();
+    for (source_unit, config) in sources {
+        let unit = crates
+            .iter()
+            .find(|unit| unit.name == source_unit.name)
+            .ok_or_else(|| llvm_invalid(format!("unknown source unit {}", source_unit.name)))?;
+        let Some(script) = &unit.build_script else {
+            continue;
+        };
+        let result = (|| {
+            let source = fs::read(script)?;
+            let Some(recipe) = Recipe::select(unit, &source)? else {
+                return Ok(None);
+            };
+            if cache.is_none() {
+                cache = Some(Cache::open(cas)?);
+            }
+            let cache = cache.as_ref().unwrap();
+            let out_dir = cache.view(unit, target)?;
+            let fixed = script_environment(unit, &out_dir, target);
+            let output = materialize_recipe(cache, unit, script, out_dir, &fixed, &source, recipe)?;
+            Ok(Some(output))
+        })()
+        .map_err(|error| script_error(unit, script, error))?;
+        if let Some(output) = result {
+            config.environment.extend(package_environment(unit));
+            output.apply(config);
+            projected.push(unit.name.clone());
+        }
+    }
+    Ok(projected)
+}
+
+fn runtime_environment(
+    fixed: &BTreeMap<String, String>,
+) -> io::Result<BTreeMap<OsString, OsString>> {
+    let mut environment = BTreeMap::from([
+        ("LANG".into(), "C".into()),
+        ("LC_ALL".into(), "C".into()),
+        ("TZ".into(), "UTC".into()),
+    ]);
+    environment.extend(fixed.iter().map(|(key, value)| (key.into(), value.into())));
+    let names = match std::env::var("LAMINARIA_BUILD_ENV") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(error) => return Err(llvm_invalid(error.to_string())),
+    };
+    for name in names.split_ascii_whitespace() {
+        validate_env_key(name, "LAMINARIA_BUILD_ENV")?;
+        if environment.contains_key(OsStr::new(name))
+            || ["CARGO", "RUSTC", "LD_", "GLIBC_", "PATH", "HOME", "DEP_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        {
+            return Err(llvm_invalid(format!(
+                "reserved build environment variable '{name}'"
+            )));
+        }
+        if let Some(value) = std::env::var_os(name) {
+            environment.insert(name.into(), value);
+        }
+    }
+    Ok(environment)
 }
 
 fn package_environment(unit: &RustWorkspaceCrate) -> BTreeMap<String, String> {
@@ -588,144 +719,10 @@ fn script_environment(
                     .join(",")
                     .as_str(),
             ),
-            ("CARGO_CFG_TARGET_ARCH", std::env::consts::ARCH),
-            ("CARGO_CFG_TARGET_OS", "linux"),
-            ("CARGO_CFG_TARGET_FAMILY", "unix"),
-            ("CARGO_CFG_TARGET_ENV", "gnu"),
-            ("CARGO_CFG_TARGET_VENDOR", "unknown"),
-            ("CARGO_CFG_TARGET_POINTER_WIDTH", &usize::BITS.to_string()),
-            (
-                "CARGO_CFG_TARGET_ENDIAN",
-                if cfg!(target_endian = "little") {
-                    "little"
-                } else {
-                    "big"
-                },
-            ),
-            ("CARGO_CFG_UNIX", ""),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value.to_owned())),
     );
+    environment.extend(RustConfiguration::target_cfg_environment(target));
     environment
-}
-
-fn remove_cache_entry(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn watch(
-    directives: &Directives,
-    manifest_dir: &Path,
-    environment: &BTreeMap<OsString, OsString>,
-    exclude: &dyn Fn(&Path) -> bool,
-) -> io::Result<Fingerprint> {
-    let mut digest = Sha256::new();
-    if directives.paths.is_empty() {
-        hash_path(manifest_dir, &mut digest, &mut BTreeSet::new(), &|path| {
-            exclude(path)
-                || path != manifest_dir
-                    && ["target", ".git"]
-                        .iter()
-                        .any(|name| path.file_name() == Some(OsStr::new(name)))
-        })?;
-    } else {
-        for path in &directives.paths {
-            hash_path(
-                &manifest_dir.join(path),
-                &mut digest,
-                &mut BTreeSet::new(),
-                exclude,
-            )?;
-        }
-    }
-    for key in &directives.variables {
-        add_field(&mut digest, key.as_bytes());
-        match environment.get(OsStr::new(key)) {
-            Some(value) => {
-                add_field(&mut digest, b"set");
-                add_field(&mut digest, value.as_encoded_bytes());
-            }
-            None => add_field(&mut digest, b"unset"),
-        }
-    }
-    Ok(digest.finalize().into())
-}
-
-fn generated_input(path: &Path, directives: &Directives) -> io::Result<Fingerprint> {
-    let mut digest = Sha256::new();
-    for bytes in [
-        serde_json::to_vec(&directives.cfg)?,
-        serde_json::to_vec(&directives.check_cfg)?,
-        serde_json::to_vec(&directives.env)?,
-    ] {
-        add_field(&mut digest, &bytes);
-    }
-    hash_path(path, &mut digest, &mut BTreeSet::new(), &|_| false)?;
-    Ok(digest.finalize().into())
-}
-
-fn hash_path(
-    path: &Path,
-    digest: &mut Sha256,
-    parents: &mut BTreeSet<PathBuf>,
-    exclude: &dyn Fn(&Path) -> bool,
-) -> io::Result<()> {
-    if exclude(path) {
-        return Ok(());
-    }
-    add_field(digest, path.as_os_str().as_encoded_bytes());
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            add_field(digest, b"missing");
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    if metadata.is_symlink() {
-        add_field(digest, b"symlink");
-        let link = fs::read_link(path)?;
-        add_field(digest, link.as_os_str().as_encoded_bytes());
-        let target = fs::metadata(path);
-        if target.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-            return Ok(());
-        }
-        return hash_path(&path.canonicalize()?, digest, parents, exclude);
-    }
-    if metadata.is_dir() {
-        add_field(digest, b"directory");
-        let canonical = path.canonicalize()?;
-        if !parents.insert(canonical.clone()) {
-            return Err(llvm_invalid(format!(
-                "cyclic build script input at {}",
-                path.display()
-            )));
-        }
-        let mut children = fs::read_dir(path)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<io::Result<Vec<_>>>()?;
-        children.sort();
-        for child in children {
-            hash_path(&child, digest, parents, exclude)?;
-        }
-        parents.remove(&canonical);
-        add_field(digest, b"end directory");
-    } else if metadata.is_file() {
-        add_field(digest, b"file");
-        let mut contents = Sha256::new();
-        io::copy(&mut fs::File::open(path)?, &mut contents)?;
-        add_field(digest, &contents.finalize());
-    } else {
-        return Err(llvm_invalid(format!(
-            "unsupported build script file {}",
-            path.display()
-        )));
-    }
-    Ok(())
 }

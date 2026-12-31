@@ -456,6 +456,8 @@ impl Value {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedCallEvent {
+    /// Depth below the evaluation entry point, before any backend inlining.
+    pub depth: usize,
     pub fn_name: String,
     pub args: Vec<Value>,
 }
@@ -501,6 +503,7 @@ struct EvalState<'a> {
     shared_temporaries: Vec<Value>,
     statics: &'a mut BTreeMap<String, Reference>,
     effects: &'a mut Vec<TypedCallEvent>,
+    call_depth: usize,
 }
 
 /// Scalar compatibility API for the existing transform observations.
@@ -571,6 +574,7 @@ pub fn eval_typed_function(
         args,
         &mut effects,
         &mut BTreeMap::new(),
+        0,
     )?;
     Ok(TypedEvalOutcome { value, effects })
 }
@@ -581,6 +585,7 @@ fn eval_call(
     args: &[Value],
     effects: &mut Vec<TypedCallEvent>,
     statics: &mut BTreeMap<String, Reference>,
+    call_depth: usize,
 ) -> Result<Value, EvalError> {
     let fact = program
         .functions
@@ -611,6 +616,7 @@ fn eval_call(
         shared_temporaries: Vec::new(),
         statics,
         effects,
+        call_depth,
     };
     let outcome = state.stmt(&fact.body);
     state.release_shared_temporaries(0)?;
@@ -1096,7 +1102,9 @@ impl EvalState<'_> {
     }
 
     fn invoke(&mut self, name: &str, args: &[Value]) -> Result<Value, Flow> {
+        let depth = self.call_depth + 1;
         self.effects.push(TypedCallEvent {
+            depth,
             fn_name: name.into(),
             args: args.to_vec(),
         });
@@ -1106,6 +1114,7 @@ impl EvalState<'_> {
             args,
             self.effects,
             self.statics,
+            depth,
         )?)
     }
 }

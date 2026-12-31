@@ -26,8 +26,7 @@ mod worker;
 use pack::{sync_directory, Packs};
 use worker::Worker;
 
-const SCHEMA: &str = "item-handoff-v2";
-const WORKER_LIMIT: usize = 4;
+const SCHEMA: &str = "item-handoff-v3";
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const DATA_LAYOUT: &str = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
 
@@ -234,12 +233,7 @@ impl ItemHandoff {
             cas: self.root.join("host"),
             state: super::GraphState::default(),
         };
-        self.build_snapshot(
-            &host
-                .prepare_workspace(&crates, Some(self))?
-                .graph
-                .into_items()?,
-        )
+        self.build_snapshot(&host.prepare_workspace(&crates, Some(self))?.into_items()?)
     }
 
     pub(super) fn with_cas(&self, cas: &Path) -> Self {
@@ -577,7 +571,6 @@ impl ItemHandoff {
         let parallel = self.execution.parallel();
         let count = std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(WORKER_LIMIT)
             .min(jobs.len());
         if !parallel || count < 2 {
             let mut worker = None;

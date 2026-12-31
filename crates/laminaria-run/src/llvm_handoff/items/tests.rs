@@ -289,26 +289,188 @@ fn step27c_vtable_dispatch_through_cross_scope_item_groups() {
 }
 
 #[test]
-fn step27c_v31_receipt_cannot_satisfy_v32() {
+fn step28a_v32_receipt_cannot_satisfy_v33() {
     if !Path::new(TOOLS).is_dir() {
         return;
     }
     let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
     let item = handoff(&scratch);
-    let old = scratch.0.join("cas/item-handoff-v1");
-    fs::create_dir_all(old.join("actions")).unwrap();
-    fs::write(old.join("current.json"), b"step 2.7b index").unwrap();
-    let first = item
-        .build_sources(&[source("fn main() -> i32 { 42 }")], &BTreeMap::new())
-        .unwrap();
-    assert_eq!(IR_OUTPUT_VERSION, b"32");
+    let source = [source("fn main() -> i32 { 42 }")];
+    item.build_sources(&source, &BTreeMap::new()).unwrap();
+    let old = scratch.0.join("cas/item-handoff-v2");
+    let old_index = fs::read(item.root.join("current.json")).unwrap();
+    fs::rename(&item.root, &old).unwrap();
+
+    let first = item.build_sources(&source, &BTreeMap::new()).unwrap();
+    assert_eq!(IR_OUTPUT_VERSION, b"33");
     assert_eq!(first.object_hits, 0);
     assert!(first.relinked);
     assert_eq!(exit(&first.executable), Some(42));
-    assert_eq!(
-        fs::read(old.join("current.json")).unwrap(),
-        b"step 2.7b index"
+    assert_eq!(fs::read(old.join("current.json")).unwrap(), old_index);
+}
+
+#[test]
+fn step28a_rename_measures_group_only_rebuilds() {
+    use std::fmt::Write as _;
+
+    if !Path::new(TOOLS).is_dir() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let item = handoff(&scratch).with_execution(ItemExecution::ClusterWorkers);
+    let mut input = "fn f00(x: i32) -> i32 { x + 1 }
+"
+    .to_owned();
+    for i in 1..32 {
+        writeln!(
+            input,
+            "fn f{i:02}(x: i32) -> i32 {{ f{:02}(x) + 1 }}",
+            i - 1
+        )
+        .unwrap();
+    }
+    input.push_str("fn side(x: i32) -> i32 { x + 1 } fn main() -> i32 { f31(side(0)) }");
+    let build = |text: &str| {
+        item.build_sources(&[source(text)], &BTreeMap::new())
+            .unwrap()
+    };
+    let first = build(&input);
+    let anchored =
+        |symbol: &str| address(b"cluster-anchor", &[symbol.as_bytes()])[0].is_multiple_of(8);
+    let member = first
+        .groups
+        .iter()
+        .filter(|group| group.len() >= 3)
+        .flatten()
+        .find(|symbol| {
+            symbol.starts_with("app::f")
+                && !anchored(symbol)
+                && !symbol.ends_with("f00")
+                && !symbol.ends_with("f31")
+        })
+        .unwrap();
+    let local = member.rsplit("::").next().unwrap();
+    let new_name = (0..)
+        .map(|i| format!("renamed{i}"))
+        .find(|name| anchored(&format!("app::{name}")))
+        .unwrap();
+    let changed = build(&input.replace(local, &new_name));
+    assert_eq!(exit(&first.executable), Some(33));
+    assert_eq!(exit(&changed.executable), Some(33));
+    let group_only = changed
+        .rebuilt
+        .iter()
+        .filter(|(_, reason)| **reason == DirtyReason::GroupChanged)
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    assert!(!group_only.is_empty());
+    assert!(group_only.len() < 16, "{group_only:?}");
+    println!(
+        "rename {local} to {new_name}: {} rebuilt, {} group-only {group_only:?}",
+        changed.rebuilt.len(),
+        group_only.len()
     );
+}
+
+#[test]
+fn step28a_item_build_script_isolated_and_failed_action_keeps_target_snapshot() {
+    if !Path::new(TOOLS).is_dir() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let item = handoff(&scratch);
+    let package = scratch.0.join("app");
+    fs::create_dir_all(package.join("src")).unwrap();
+    let manifest = package.join("Cargo.toml");
+    fs::write(&manifest, "[package]\nname = 'app'\nedition = '2021'\n").unwrap();
+    fs::write(package.join("input"), b"twice").unwrap();
+    fs::write(
+        package.join("src/main.rs"),
+        r#"
+#[cfg(all(laminaria_generated, target_has_atomic = "64"))]
+include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+fn main() -> i32 {
+    if env!("BUILD_STAMP") == "stable" { generated() } else { 99 }
+}
+"#,
+    )
+    .unwrap();
+    let script = package.join("build.rs");
+    let generator = r#"
+use std::{fs, env, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let data = fs::read("input").unwrap();
+    if fs::write("forbidden", "changed").is_ok()
+        || fs::read("/etc/passwd").is_ok()
+        || env::var_os("PATH").is_some()
+        || env::var_os("RUSTC").is_some()
+        || env::var("CARGO_CFG_TARGET_HAS_ATOMIC").unwrap().as_str() != "8,16,32,64,ptr"
+    {
+        std::process::exit(91);
+    }
+    fs::write(out.join("generated.rs"), format!("fn generated() -> i32 {{ {} }}", data.len())).unwrap();
+    println!("cargo:rerun-if-changed=input");
+    println!("cargo::rustc-cfg=laminaria_generated");
+    println!("cargo::rustc-env=BUILD_STAMP=stable");
+}
+"#;
+    fs::write(&script, generator).unwrap();
+    let build = || {
+        item.build_workspace(
+            &manifest,
+            "app",
+            &super::super::RustWorkspaceFeatures::default(),
+            &[],
+        )
+    };
+    let first = build().unwrap();
+    assert_eq!(exit(&first.executable), Some(5));
+    assert!(!package.join("forbidden").exists());
+    let snapshot = fs::read(item.root.join("current.json")).unwrap();
+    let published = item.snapshot().unwrap();
+    assert!(published.facts.iter().any(|row| row.0 == "generated-input"));
+
+    for (replacement, expected) in [
+        (
+            r#"println!("cargo::error=declared failure");"#,
+            "declared failure",
+        ),
+        (
+            r#"println!("cargo::rustc-link-lib=foreign");"#,
+            "unsupported link input",
+        ),
+        (
+            r#"eprintln!("partial output"); std::process::exit(7);"#,
+            "partial output",
+        ),
+    ] {
+        let altered = generator.replace(
+            r#"println!("cargo::rustc-env=BUILD_STAMP=stable");"#,
+            replacement,
+        );
+        fs::write(&script, altered).unwrap();
+        let error = build().unwrap_err().to_string();
+        assert!(
+            error.contains("build.rs") && error.contains(expected),
+            "{error}"
+        );
+        assert_eq!(fs::read(item.root.join("current.json")).unwrap(), snapshot);
+        assert_eq!(exit(&first.executable), Some(5));
+    }
+
+    fs::write(&script, generator).unwrap();
+    let clean = build().unwrap();
+    assert!(clean.rebuilt.is_empty() && !clean.relinked);
+    assert_eq!(fs::read(item.root.join("current.json")).unwrap(), snapshot);
+    fs::write(package.join("input"), b"seven!!").unwrap();
+    let changed = build().unwrap();
+    assert_eq!(exit(&changed.executable), Some(7));
+    assert_ne!(item.snapshot().unwrap().facts, published.facts);
+    fs::write(package.join("input"), b"twice").unwrap();
+    let restored = build().unwrap();
+    assert_eq!(restored.executable, first.executable);
+    assert!(restored.rebuilt.is_empty() && !restored.relinked);
 }
 
 fn exit(path: &Path) -> Option<i32> {
@@ -387,13 +549,13 @@ fn step27c_measure_build_cost() {
     let core_topology = core_static
         .replace("f00(x).wrapping_add(1)", "inserted(x).wrapping_add(1)")
         + "\nfn inserted(x: i32) -> i32 { f00(x) }";
-    let build = |item: &ItemHandoff, core, bridge| {
+    let lower = |core, bridge, app: &str| {
         let mut config = RustConfiguration::for_target(TARGET);
         config.derive_dependencies.insert(
             "error_macros".into(),
             ("thiserror_impl_locked".into(), RustDeriveCrate::Thiserror),
         );
-        item.build_sources(
+        lower_rust_graph_configured(
             &[
                 RustGraphUnit {
                     name: "std",
@@ -421,12 +583,40 @@ fn step27c_measure_build_cost() {
                 },
                 RustGraphUnit {
                     dependencies: &["base", "bridge", "edge"],
-                    ..source(&app)
+                    ..source(app)
                 },
             ],
             &[("bridge", config)].into(),
+            TARGET,
         )
+        .map_err(super::super::llvm_diagnostics)?
+        .into_items()
     };
+    // Sample a single executed traversal separately from native timing and
+    // disassembly. Backend inlining never changes this logical call depth.
+    let depth = |core, bridge| {
+        let graph = lower(core, bridge, "fn main() -> i32 { edge::f63(0) }").unwrap();
+        let module = graph
+            .module_for(&graph.reachable().into_iter().collect::<Vec<_>>())
+            .unwrap();
+        let run =
+            laminaria_ir::interpreter::eval_typed_function(&module.program, "main", &[]).unwrap();
+        run.effects.iter().map(|call| call.depth).max().unwrap()
+    };
+    // The debug interpreter uses multiple native frames per logical call.
+    // Give the untimed depth sample room independently of the test harness.
+    let (initial_depth, topology_depth) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                (depth(&core, &bridge), depth(&core_topology, &bridge_derive))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    assert_eq!(initial_depth, FUNCTIONS as usize);
+    assert_eq!(topology_depth, FUNCTIONS as usize + 1);
 
     let blocks = std::env::var("LAMINARIA_STEP27C_BLOCKS")
         .ok()
@@ -456,7 +646,8 @@ fn step27c_measure_build_cost() {
                 ("topology", &core_topology, &bridge_derive, 1, 1),
             ] {
                 let start = Instant::now();
-                let result = build(&item, core, bridge)
+                let result = lower(core, bridge, &app)
+                    .and_then(|graph| item.build(&graph))
                     .unwrap_or_else(|error| panic!("{execution:?} {phase}: {error}"));
                 let elapsed = start.elapsed();
                 let runtime = Instant::now();
@@ -558,6 +749,7 @@ fn step27c_measure_build_cost() {
                         "run_ns": run_ns, "groups": result.groups.len(), "moved": moved,
                         "group_misses": metrics.group_misses, "item_hits": result.object_hits,
                         "objects": objects.len(), "elf_headers": elf_header_bytes, "chain_calls": chain_calls,
+                        "chain_dynamic_depth": if phase == "topology" { topology_depth } else { initial_depth },
                         "generated": totals(&generated), "retained": retained(&item), "retained_cas": inventory(&item.root),
                         "init_files": init_files, "worker_launches": metrics.worker_launches,
                         "fsyncs": metrics.fsyncs, "detail": metrics,

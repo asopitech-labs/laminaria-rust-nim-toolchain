@@ -61,6 +61,12 @@ impl RustConfiguration {
         }
     }
 
+    /// Project the same target predicates used by source cfg into a build
+    /// script's environment.
+    pub fn target_cfg_environment(target: &str) -> BTreeMap<String, String> {
+        RustTarget::for_target(target).cfg_environment()
+    }
+
     /// Match a manifest target condition with the same predicates as source cfg.
     pub fn matches_host_cfg(input: &str) -> Result<bool, String> {
         let target = RustTarget::host();

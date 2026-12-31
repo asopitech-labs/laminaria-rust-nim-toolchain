@@ -24,6 +24,11 @@ config = repo / f'formal/scenarios/{name}.cfg'
 reads = '      [] item \\in Callers -> <<"interface">>\n      [] OTHER -> <<"static-value">>'
 mutations = {
     'per-caller-owner': ('owner |-> item', 'owner |-> requester'),
+    'omit-generated': (
+        '<<"interface", "body", "expansion", "generated">>',
+        '<<"interface", "body", "expansion">>',
+    ),
+    'include-unused-generated': (reads, reads.replace('<<"interface">>', '<<"interface", "generated">>')),
     'omit-interface': (reads, reads.replace('<<"interface">>', '<<>>')),
     'include-private-body': (reads, reads.replace('<<"interface">>', '<<"interface", "body">>')),
     'include-static-value': (reads, reads.replace('<<"interface">>', '<<"interface", "static-value">>')),
@@ -75,6 +80,8 @@ check() {
 check clean
 check per-caller-owner UniqueWork
 check omit-interface CurrentRegistration
+check omit-generated CurrentRegistration
+check include-unused-generated ReuseUnchangedItems
 check include-private-body ReuseUnchangedItems
 check include-static-value ReuseUnchangedItems
 check completion-order DeterministicLink

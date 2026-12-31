@@ -12,7 +12,8 @@ use laminaria_ir::{
     },
 };
 use laminaria_run::llvm_handoff::{
-    inspect_rust_workspace, RustProcMacroBoundary, RustWorkspaceFeatures,
+    inspect_rust_workspace, project_rust_build_script_inputs, RustProcMacroBoundary,
+    RustWorkspaceFeatures,
 };
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -122,7 +123,7 @@ fn probe(manifest: &Path, registry: &Path, core: bool) -> (&'static str, usize) 
         })
         .collect();
 
-    let config = if core {
+    let closure_end = if core {
         let end = config
             .iter()
             .position(|(unit, _)| unit.name == "alopex_core")
@@ -143,11 +144,29 @@ fn probe(manifest: &Path, registry: &Path, core: bool) -> (&'static str, usize) 
                 return ("inspection-failure", errors.len());
             }
         }
-        closure
+        end + 1
     } else {
-        &config
+        config.len()
     };
-    let errors = lower_rust_crates_configured(config, TARGET)
+    let mut config = config;
+    config.truncate(closure_end);
+    let runtime_units = &units[..closure_end];
+    let projected = project_rust_build_script_inputs(
+        runtime_units,
+        &mut config,
+        Path::new("/generated"),
+        TARGET,
+    )
+    .expect("reviewed build script effect");
+    let scripts = runtime_units
+        .iter()
+        .filter(|unit| unit.build_script.is_some())
+        .map(|unit| unit.name.as_str())
+        .collect::<Vec<_>>();
+    if !scripts.is_empty() {
+        println!("SCRIPTS\t{label}\tactive={scripts:?}\tprojected={projected:?}");
+    }
+    let errors = lower_rust_crates_configured(&config, TARGET)
         .err()
         .unwrap_or_default();
     let status = if errors.is_empty() {
