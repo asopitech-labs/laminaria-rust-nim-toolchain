@@ -2,9 +2,9 @@
 EXTENDS Naturals, Sequences
 
 Callers == {"left", "right"}
-ItemOrder == <<"instance", "left", "right", "independent">>
+ItemOrder == <<"instance", "left", "right", "static">>
 Items == {ItemOrder[i] : i \in 1..Len(ItemOrder)}
-Inputs == {"interface", "body", "expansion"}
+Inputs == {"interface", "body", "expansion", "static-value"}
 NoInputsChanged == [name \in Inputs |-> 0]
 
 VARIABLES facts, requests, pending, objects, registered, arrival, linked
@@ -12,17 +12,18 @@ VARIABLES facts, requests, pending, objects, registered, arrival, linked
 vars == <<facts, requests, pending, objects, registered, arrival, linked>>
 
 \* Clean-build oracle. Callers use the instance ABI. The instance also
-\* reads its own body and derive expansion. The last item reads neither.
+\* reads its own body and derive expansion. The static owns its initializer.
+\* The callers may also take the static address at a fixed type.
 CleanBytes(item, snapshot) ==
     CASE item = "instance" ->
              <<item, snapshot["interface"], snapshot["body"], snapshot["expansion"]>>
       [] item \in Callers -> <<item, snapshot["interface"]>>
-      [] OTHER -> <<item>>
+      [] OTHER -> <<item, snapshot["static-value"]>>
 
 Reads(item) ==
     CASE item = "instance" -> <<"interface", "body", "expansion">>
       [] item \in Callers -> <<"interface">>
-      [] OTHER -> <<>>
+      [] OTHER -> <<"static-value">>
 
 \* Tuples stand for the canonical action-key encodings in this finite model.
 Address(item, snapshot) ==

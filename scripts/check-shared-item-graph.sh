@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the Step 2.7a model and its four negative cases in temporary copies.
+# Run the shared item model and its negative cases in temporary copies.
 set -euo pipefail
 
 if [[ $# != 1 ]]; then
@@ -21,11 +21,12 @@ repo, scratch = map(Path, sys.argv[1:])
 name = 'SharedItemGraph'
 model = (repo / f'formal/tla/compiler/{name}.tla').read_text()
 config = repo / f'formal/scenarios/{name}.cfg'
-reads = '      [] item \\in Callers -> <<"interface">>\n      [] OTHER -> <<>>'
+reads = '      [] item \\in Callers -> <<"interface">>\n      [] OTHER -> <<"static-value">>'
 mutations = {
     'per-caller-owner': ('owner |-> item', 'owner |-> requester'),
     'omit-interface': (reads, reads.replace('<<"interface">>', '<<>>')),
     'include-private-body': (reads, reads.replace('<<"interface">>', '<<"interface", "body">>')),
+    'include-static-value': (reads, reads.replace('<<"interface">>', '<<"interface", "static-value">>')),
     'completion-order': (
         'registered[ItemOrder[i]]',
         'registered[arrival[i]]',
@@ -75,4 +76,5 @@ check clean
 check per-caller-owner UniqueWork
 check omit-interface CurrentRegistration
 check include-private-body ReuseUnchangedItems
+check include-static-value ReuseUnchangedItems
 check completion-order DeterministicLink

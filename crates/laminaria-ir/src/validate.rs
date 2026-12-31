@@ -471,6 +471,7 @@ impl TypeContext<'_> {
             Expr::Collection(
                 CollectionOp::Bytes(..)
                 | CollectionOp::StaticRef(..)
+                | CollectionOp::StaticAddress(..)
                 | CollectionOp::Library(LibraryOp::Pointer(crate::types::PointerOp::Slice(_))),
                 _,
                 _,
@@ -952,6 +953,7 @@ impl TypeContext<'_> {
             )),
             (Bytes(bytes, false), []) if std::str::from_utf8(bytes).is_ok() => Ok(ValueType::Str),
             (StaticRef(_, value), []) => Ok(ValueType::reference(value.ty(), false)),
+            (StaticAddress(_, ty), []) => Ok(ValueType::reference(ty.clone(), false)),
             (
                 TakeIndex,
                 [ValueType::Ref {

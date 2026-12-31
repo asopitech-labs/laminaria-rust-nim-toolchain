@@ -9,15 +9,25 @@ use laminaria_ir::rust_frontend::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const SCHEMA: &str = "item-handoff-v1";
+mod cluster;
+mod pack;
+mod worker;
+
+use pack::{sync_directory, Packs};
+use worker::Worker;
+
+const SCHEMA: &str = "item-handoff-v2";
+const WORKER_LIMIT: usize = 4;
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const DATA_LAYOUT: &str = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
 
@@ -29,9 +39,29 @@ pub struct ItemHandoff {
     root: PathBuf,
     llvm: Fingerprint,
     runtime: LinuxRuntime,
+    worker: Arc<Scratch>,
+    worker_files: GeneratedFiles,
+    execution: ItemExecution,
 }
 
-#[derive(Default, Debug, serde::Serialize)]
+/// Object boundaries and process scheduling are independent of item identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ItemExecution {
+    Whole,
+    Items,
+    Clusters,
+    Workers,
+    #[default]
+    ClusterWorkers,
+}
+
+impl ItemExecution {
+    fn parallel(self) -> bool {
+        matches!(self, Self::Workers | Self::ClusterWorkers)
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, serde::Serialize)]
 pub struct GeneratedFiles {
     pub count: u64,
     pub logical: u64,
@@ -55,6 +85,10 @@ pub struct ItemMetrics {
     pub executable: GeneratedFiles,
     pub materialization: Duration,
     pub lld: Duration,
+    pub worker_launches: u64,
+    pub group_misses: usize,
+    pub group_splits: usize,
+    pub fsyncs: u64,
 }
 
 #[derive(Debug)]
@@ -66,24 +100,63 @@ pub struct ItemBuild {
     pub metrics: ItemMetrics,
     pub instances: BTreeMap<laminaria_ir::monomorphization::InstantiationKey, PathBuf>,
     pub symbols: BTreeMap<String, PathBuf>,
+    pub groups: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Symbol {
-    body: Fingerprint,
+    #[serde(with = "digest_text")]
     abi_inputs: Fingerprint,
-    template: Option<Fingerprint>,
+    #[serde(with = "digest_text")]
+    a9: Fingerprint,
+    #[serde(with = "digest_text")]
     action: Fingerprint,
+    #[serde(with = "digest_text")]
     object: Fingerprint,
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct FactRow(String, String, #[serde(with = "digest_text")] Fingerprint);
+
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Snapshot {
-    facts: Vec<(String, String, Fingerprint)>,
+    facts: Vec<FactRow>,
     symbols: BTreeMap<String, Symbol>,
+    #[serde(with = "digest_text")]
     link: Fingerprint,
+    #[serde(with = "digest_text")]
     executable: Fingerprint,
+    #[serde(with = "digest_text")]
     llvm: Fingerprint,
+}
+
+mod digest_text {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        digest: &Fingerprint,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex(digest))
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Fingerprint, D::Error> {
+        use serde::de::Error as _;
+
+        let digest = String::deserialize(deserializer)?;
+        if digest.len() != 64 {
+            return Err(D::Error::custom("invalid item digest length"));
+        }
+        let mut bytes = [0; 32];
+        let (pairs, _) = digest.as_bytes().as_chunks::<2>();
+        for (byte, pair) in bytes.iter_mut().zip(pairs) {
+            let pair = std::str::from_utf8(pair).map_err(D::Error::custom)?;
+            *byte = u8::from_str_radix(pair, 16).map_err(D::Error::custom)?;
+        }
+        Ok(bytes)
+    }
 }
 
 impl ItemHandoff {
@@ -93,24 +166,40 @@ impl ItemHandoff {
             scratch: std::path::absolute(backend.scratch)?,
         };
         let mut files = BTreeMap::new();
+        let library = worker::llvm_library(&backend.llvm_bin)?;
         let llvm = tool_inputs(
             &backend.llvm_bin,
-            &["llvm-as", "opt", "llc"],
+            &["llc", "clang"],
             &[
                 IR_OUTPUT_VERSION,
                 TARGET.as_bytes(),
                 DATA_LAYOUT.as_bytes(),
-                b"llvm-as;opt -O2;llc -filetype=obj -relocation-model=pic",
+                worker::SOURCE.as_bytes(),
+                &file_digest(&library, &mut files)?,
             ],
             &mut files,
         )?;
         let runtime = LinuxRuntime::resolve(&backend.llvm_bin, &mut files)?;
+        let (worker, worker_files) = worker::build(&backend, &library)?;
         Ok(Self {
             backend,
             root: std::path::absolute(cas)?.join(SCHEMA),
             llvm,
             runtime,
+            worker: Arc::new(worker),
+            worker_files,
+            execution: ItemExecution::default(),
         })
+    }
+
+    /// Files written during construction, including the temporary worker object.
+    pub fn initialization_files(&self) -> GeneratedFiles {
+        self.worker_files
+    }
+
+    pub fn with_execution(mut self, execution: ItemExecution) -> Self {
+        self.execution = execution;
+        self
     }
 
     /// Small source graphs use the same A6 resolver and A7 worklist as the
@@ -169,14 +258,7 @@ impl ItemHandoff {
         if !graph.items().contains_key("main") {
             return Err(invalid("native item graph has no main"));
         }
-        self.build_in_order(graph, graph.reachable().into_iter())
-    }
-
-    fn build_in_order<'a>(
-        &self,
-        graph: &RustItemGraph,
-        order: impl Iterator<Item = &'a str>,
-    ) -> io::Result<ItemBuild> {
+        let nodes = graph.reachable();
         let before = match self.snapshot() {
             Err(error) if error.kind() == io::ErrorKind::InvalidData => Snapshot::default(),
             result => result?,
@@ -187,39 +269,30 @@ impl ItemHandoff {
         };
         let mut metrics = ItemMetrics::default();
         let mut facts = BTreeMap::new();
+        let mut packs = Packs::open(&self.root)?;
         for fact in &graph.facts {
-            let blob = self.fact(fact.kind, &fact.payload, &mut metrics.facts)?;
+            let blob = packs.fact(fact.kind, &fact.payload);
             register_fact(&mut facts, fact.kind, &fact.declaration, blob)?;
         }
         let mut layouts = BTreeMap::new();
         for ty in graph.layout_types() {
             let id = ty.named().expect("named layout");
-            let blob = self.fact("layout", &graph.layout_payload(&ty)?, &mut metrics.facts)?;
+            let blob = packs.fact("layout", &graph.layout_payload(&ty)?);
             register_fact(&mut facts, "layout", id, blob)?;
             layouts.insert(id.to_owned(), blob);
         }
         let mut signatures = BTreeMap::new();
         for symbol in graph.items().keys() {
-            let blob = self.fact(
-                "abi",
-                &serde_json::to_vec(graph.signature(symbol))?,
-                &mut metrics.facts,
-            )?;
+            let blob = packs.fact("abi", &serde_json::to_vec(graph.signature(symbol))?);
             register_fact(&mut facts, "abi", symbol, blob)?;
             signatures.insert(symbol.as_str(), blob);
         }
 
-        let mut instances = BTreeMap::new();
-        let mut rebuilt = BTreeMap::new();
         let mut statics = BTreeSet::new();
-        for symbol in order {
+        for &symbol in &nodes {
             let item = &graph.items()[symbol];
-            statics.extend(item.statics.iter());
-            let body = self.fact(
-                "body",
-                &serde_json::to_vec(&(&item.body, &item.instance))?,
-                &mut metrics.facts,
-            )?;
+            statics.extend(item.statics.iter().map(String::as_str));
+            let body = packs.fact("body", &serde_json::to_vec(&(&item.body, &item.instance))?);
             register_fact(&mut facts, "body", symbol, body)?;
             let mut abi = Sha256::new();
             hash_field(&mut abi, &signatures[symbol]);
@@ -243,99 +316,117 @@ impl ItemHandoff {
                 .map_or(&[][..], |digest| digest.as_slice());
             let a9 = address(
                 b"A9",
-                &[IR_OUTPUT_VERSION, &body, &abi_inputs, template_bytes],
+                &[
+                    IR_OUTPUT_VERSION,
+                    symbol.as_bytes(),
+                    &body,
+                    &abi_inputs,
+                    template_bytes,
+                ],
             );
-            let action = address(b"A10", &[&self.llvm, &a9]);
-            let (object, emitted) = self.action(action, false, &mut metrics, |metrics| {
-                self.codegen(graph.module(symbol)?.emit_item_llvm_ir()?, metrics)
-            })?;
-            if emitted {
-                let reason = match before.symbols.get(symbol) {
-                    Some(previous) if previous.action == action => DirtyReason::ArtifactMissing,
-                    Some(_) if before.llvm != self.llvm => DirtyReason::ToolChanged,
-                    Some(previous)
-                        if previous.abi_inputs == abi_inputs
-                            && (previous.body != body || previous.template != template) =>
-                    {
-                        DirtyReason::BodyOnly
-                    }
-                    Some(_) => DirtyReason::InterfaceChanged,
-                    None => DirtyReason::NewUnit,
-                };
-                rebuilt.insert(symbol.into(), reason);
-            }
-            if let Some(key) = &item.instance {
-                if instances
-                    .insert(key.clone(), self.blob_path(&object))
-                    .is_some()
-                {
-                    return Err(invalid("multiple producers of an InstantiationKey"));
-                }
-            }
             next.symbols.insert(
                 symbol.into(),
                 Symbol {
-                    body,
                     abi_inputs,
-                    template,
-                    action,
-                    object,
+                    a9,
+                    action: [0; 32],
+                    object: [0; 32],
                 },
             );
         }
+        let mut static_symbols = Vec::new();
         for name in statics {
             let value = graph.static_value(name);
-            let body = self.fact(
-                "static-value",
-                &serde_json::to_vec(&(name, value))?,
-                &mut metrics.facts,
-            )?;
+            let body = packs.fact("static-value", &serde_json::to_vec(&(name, value))?);
             register_fact(&mut facts, "static-value", name, body)?;
             let abi_inputs = address(
                 b"static-abi",
                 &[&serde_json::to_vec(&graph.static_type(name))?],
             );
             let a9 = address(b"static-A9", &[IR_OUTPUT_VERSION, &body, &abi_inputs]);
-            let action = address(b"A10", &[&self.llvm, &a9]);
-            let (object, emitted) = self.action(action, false, &mut metrics, |metrics| {
-                self.codegen(
-                    laminaria_ir::llvm_ir_target::emit_static_llvm_ir(name, value)?,
-                    metrics,
-                )
-            })?;
             let symbol = format!("static {name}");
-            if emitted {
-                let reason = match before.symbols.get(&symbol) {
-                    Some(previous) if previous.action == action => DirtyReason::ArtifactMissing,
-                    Some(_) if before.llvm != self.llvm => DirtyReason::ToolChanged,
-                    Some(previous) if previous.abi_inputs != abi_inputs => {
-                        DirtyReason::InterfaceChanged
-                    }
-                    Some(_) => DirtyReason::BodyOnly,
-                    None => DirtyReason::NewUnit,
-                };
-                rebuilt.insert(symbol.clone(), reason);
-            }
             if next
                 .symbols
                 .insert(
                     symbol.clone(),
                     Symbol {
-                        body,
                         abi_inputs,
-                        template: None,
-                        action,
-                        object,
+                        a9,
+                        action: [0; 32],
+                        object: [0; 32],
                     },
                 )
                 .is_some()
             {
                 return Err(invalid(format!("multiple producers of {symbol}")));
             }
+            static_symbols.push(symbol);
+        }
+
+        let mut groups = match self.execution {
+            ItemExecution::Whole => vec![nodes
+                .iter()
+                .copied()
+                .chain(static_symbols.iter().map(String::as_str))
+                .collect()],
+            ItemExecution::Items | ItemExecution::Workers => {
+                nodes.iter().map(|name| vec![*name]).collect()
+            }
+            ItemExecution::Clusters | ItemExecution::ClusterWorkers => {
+                cluster::groups(graph, &nodes)
+            }
+        };
+        // Keep static definitions independent so replacing an initializer
+        // invalidates only its producer in all incremental configurations.
+        if self.execution != ItemExecution::Whole {
+            groups.extend(static_symbols.iter().map(|name| vec![name.as_str()]));
+        }
+        packs.flush_facts(&mut metrics)?;
+        let jobs = groups
+            .into_iter()
+            .map(|members| Job::new(members, &next, &self.llvm))
+            .collect();
+        let results = self.compile(graph, &mut packs, &mut metrics, &next, jobs)?;
+        let mut groups: Vec<Vec<String>> = Vec::with_capacity(results.len());
+        let mut rebuilt = BTreeMap::new();
+        for (job, object, emitted) in results {
+            groups.push(job.members.iter().map(|member| (*member).into()).collect());
+            for symbol in job.members {
+                let row = next.symbols.get_mut(symbol).expect("planned item");
+                row.action = job.key;
+                row.object = object;
+                if emitted {
+                    let reason = match before.symbols.get(symbol) {
+                        Some(previous) if previous.action == row.action => {
+                            DirtyReason::ArtifactMissing
+                        }
+                        Some(_) if before.llvm != self.llvm => DirtyReason::ToolChanged,
+                        Some(previous) if previous.a9 == row.a9 => DirtyReason::GroupChanged,
+                        Some(previous) if previous.abi_inputs == row.abi_inputs => {
+                            DirtyReason::BodyOnly
+                        }
+                        Some(_) => DirtyReason::InterfaceChanged,
+                        None => DirtyReason::NewUnit,
+                    };
+                    rebuilt.insert(symbol.into(), reason);
+                }
+            }
+        }
+        groups.sort_unstable();
+        let mut instances = BTreeMap::new();
+        for symbol in nodes {
+            if let Some(key) = &graph.items()[symbol].instance {
+                if instances
+                    .insert(key.clone(), self.blob_path(&next.symbols[symbol].object))
+                    .is_some()
+                {
+                    return Err(invalid("multiple producers of an InstantiationKey"));
+                }
+            }
         }
         next.facts = facts
             .into_iter()
-            .map(|((kind, name), blob)| (kind, name, blob))
+            .map(|((kind, name), blob)| FactRow(kind, name, blob))
             .collect();
 
         // BTreeMap gives one producer per symbol and a stable link order.
@@ -348,21 +439,29 @@ impl ItemHandoff {
                 .collect::<Vec<_>>(),
         )?;
         next.link = address(b"A12", &[&self.runtime.identity, &link_input]);
-        let (executable, relinked) = self.action(next.link, true, &mut metrics, |metrics| {
+        let (executable, relinked) = if let Some(executable) = packs.get(next.link, true) {
+            (executable, false)
+        } else {
             let start = Instant::now();
+            let mut seen = BTreeSet::new();
             let objects = next
                 .symbols
                 .values()
+                .filter(|row| seen.insert(row.object))
                 .map(|row| self.blob_path(&row.object))
                 .collect::<Vec<_>>();
             metrics.materialization = start.elapsed();
-            self.runtime.link(&self.backend, &objects, metrics)
-        })?;
+            let data = self.runtime.link(&self.backend, &objects, &mut metrics)?;
+            (packs.put(next.link, &data, true, &mut metrics)?, true)
+        };
+        packs.flush_actions(&mut metrics)?;
         next.executable = executable;
         if next != before {
             let path = self.root.join("current.json");
             atomic_write(&self.root, &path, &serde_json::to_vec(&next)?, false)?;
+            metrics.fsyncs += 1;
             metrics.index.record(fs::metadata(&path)?);
+            sync_directory(&self.root, &mut metrics)?;
         }
         Ok(ItemBuild {
             executable: self.blob_path(&executable),
@@ -371,6 +470,7 @@ impl ItemHandoff {
             relinked,
             metrics,
             instances,
+            groups,
             symbols: next
                 .symbols
                 .into_iter()
@@ -384,30 +484,12 @@ impl ItemHandoff {
     pub fn evict_stale(&self) -> io::Result<()> {
         let _claim = self.lock()?;
         let active = self.snapshot()?;
-        let mut blobs = BTreeSet::from([active.executable]);
-        let mut actions = BTreeSet::from([active.link]);
-        blobs.extend(active.facts.into_iter().map(|(_, _, blob)| blob));
-        for symbol in active.symbols.into_values() {
-            blobs.insert(symbol.object);
-            actions.insert(symbol.action);
-        }
-        for (dir, keep) in [("blobs", blobs), ("actions", actions)] {
-            let hex = keep.iter().map(hex).collect::<BTreeSet<_>>();
-            for entry in fs::read_dir(self.root.join(dir))? {
-                let entry = entry?;
-                if entry.file_type()?.is_file()
-                    && !hex.contains(&entry.file_name().to_string_lossy().into_owned())
-                {
-                    fs::remove_file(entry.path())?;
-                }
-            }
-        }
-        Ok(())
+        Packs::open(&self.root)?.evict(active, &mut ItemMetrics::default())
     }
 
     fn lock(&self) -> io::Result<File> {
         fs::create_dir_all(self.root.join("blobs"))?;
-        fs::create_dir_all(self.root.join("actions"))?;
+        fs::create_dir_all(self.root.join("facts"))?;
         let claim = File::options()
             .create(true)
             .truncate(false)
@@ -426,103 +508,178 @@ impl ItemHandoff {
     }
 
     fn blob_path(&self, digest: &Fingerprint) -> PathBuf {
-        self.root.join("blobs").join(hex(digest))
+        blob_path(&self.root, digest)
     }
 
-    fn codegen(&self, fragment: String, metrics: &mut ItemMetrics) -> io::Result<Vec<u8>> {
-        // source_filename precedes the target directives in LLVM IR.
+    fn compile<'a>(
+        &self,
+        graph: &RustItemGraph,
+        packs: &mut Packs<'_>,
+        metrics: &mut ItemMetrics,
+        snapshot: &Snapshot,
+        mut queue: Vec<Job<'a>>,
+    ) -> io::Result<Vec<(Job<'a>, Fingerprint, bool)>> {
+        let launches = AtomicU64::new(0);
+        let mut completed = Vec::new();
+        let mut errors = Vec::new();
+        while !queue.is_empty() {
+            let mut missing = Vec::new();
+            for job in std::mem::take(&mut queue) {
+                if let Some(object) = packs.get(job.key, false) {
+                    completed.push((job, object, false));
+                } else {
+                    missing.push(job);
+                }
+            }
+            metrics.group_misses += missing.len();
+            self.compile_missing(graph, missing, &launches, |job, result| {
+                match result {
+                    Ok(bytes) => {
+                        let object = packs.put(job.key, &bytes, false, metrics)?;
+                        completed.push((job, object, true));
+                    }
+                    Err(error) if job.members.len() == 1 => {
+                        errors.push(format!("{}: {error}", job.members[0]));
+                    }
+                    Err(_) => {
+                        metrics.group_splits += 1;
+                        // Retry independently even within a recursive SCC.
+                        // Each singleton imports the other members' stable ABI.
+                        queue.extend(
+                            job.members
+                                .into_iter()
+                                .map(|member| Job::new(vec![member], snapshot, &self.llvm)),
+                        );
+                    }
+                }
+                Ok(())
+            })?;
+            // Preserve successful actions on failure; only A12 can advance
+            // the active snapshot. A retry can reuse the surviving outputs.
+            packs.flush_actions(metrics)?;
+        }
+        metrics.worker_launches += launches.load(Ordering::Relaxed);
+        if errors.is_empty() {
+            Ok(completed)
+        } else {
+            errors.sort_unstable();
+            Err(invalid(errors.join("\n")))
+        }
+    }
+
+    fn compile_missing<'a>(
+        &self,
+        graph: &RustItemGraph,
+        jobs: Vec<Job<'a>>,
+        launches: &AtomicU64,
+        mut accept: impl FnMut(Job<'a>, io::Result<Vec<u8>>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let parallel = self.execution.parallel();
+        let count = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(WORKER_LIMIT)
+            .min(jobs.len());
+        if !parallel || count < 2 {
+            let mut worker = None;
+            for job in jobs {
+                let result = self.emit_job(graph, &job, &mut worker, launches);
+                accept(job, result)?;
+                if !parallel {
+                    worker = None;
+                }
+            }
+            return Ok(());
+        }
+
+        // Limit live object buffers to the worker budget and a bounded
+        // publication queue, even when the graph has many ready actions.
+        let pending = Mutex::new(VecDeque::from(jobs));
+        std::thread::scope(|scope| {
+            let (sender, receiver) = mpsc::sync_channel(count);
+            for _ in 0..count {
+                let sender = sender.clone();
+                let pending = &pending;
+                scope.spawn(move || {
+                    let mut worker = None;
+                    loop {
+                        let job = pending.lock().expect("LLVM job queue").pop_front();
+                        let Some(job) = job else { break };
+                        let result = self.emit_job(graph, &job, &mut worker, launches);
+                        if sender.send((job, result)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            for (job, result) in receiver {
+                accept(job, result)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn emit_job(
+        &self,
+        graph: &RustItemGraph,
+        job: &Job<'_>,
+        worker: &mut Option<Worker>,
+        launches: &AtomicU64,
+    ) -> io::Result<Vec<u8>> {
+        let (statics, functions): (Vec<_>, Vec<_>) = job
+            .members
+            .iter()
+            .copied()
+            .partition(|member| member.starts_with("static "));
+        let statics = statics
+            .into_iter()
+            .map(|symbol| {
+                let name = symbol.strip_prefix("static ").expect("static prefix");
+                (name, graph.static_value(name))
+            })
+            .collect::<Vec<_>>();
+        let fragment = graph
+            .module_for(&functions)?
+            .emit_item_group_llvm_ir(&statics)?;
         let (source, body) = fragment.split_once('\n').expect("LLVM source header");
         let ir = format!(
             "{source}\ntarget datalayout = \"{DATA_LAYOUT}\"\ntarget triple = \"{TARGET}\"\n{body}"
         );
-        let output = self.backend.codegen_ir(&ir)?;
-        for file in ["unit.ll", "unit.bc", "optimized.bc", "unit.o"] {
-            metrics.transient.record(fs::metadata(output.0.join(file))?);
+        if worker.is_none() {
+            *worker = Some(Worker::start(&self.worker, launches)?);
         }
-        fs::read(output.0.join("unit.o"))
-    }
-
-    fn fact(
-        &self,
-        kind: &str,
-        payload: &[u8],
-        bytes: &mut GeneratedFiles,
-    ) -> io::Result<Fingerprint> {
-        let mut data = Vec::new();
-        framed(&mut data, SCHEMA.as_bytes());
-        framed(&mut data, IR_OUTPUT_VERSION);
-        framed(&mut data, kind.as_bytes());
-        framed(&mut data, payload);
-        let digest = Sha256::digest(&data).into();
-        self.publish_blob(&data, digest, false, bytes)?;
-        Ok(digest)
-    }
-
-    fn publish_blob(
-        &self,
-        value: &[u8],
-        digest: Fingerprint,
-        executable: bool,
-        bytes: &mut GeneratedFiles,
-    ) -> io::Result<()> {
-        let path = self.blob_path(&digest);
-        if !matches_digest(&path, &digest) || (executable && !super::is_executable(&path)) {
-            publish(&self.root, &path, value, &digest, executable)?;
-            bytes.record(fs::metadata(path)?);
-        }
-        Ok(())
-    }
-
-    fn action(
-        &self,
-        key: Fingerprint,
-        executable: bool,
-        metrics: &mut ItemMetrics,
-        execute: impl FnOnce(&mut ItemMetrics) -> io::Result<Vec<u8>>,
-    ) -> io::Result<(Fingerprint, bool)> {
-        let receipt = self.root.join("actions").join(hex(&key));
-        let previous: Option<Fingerprint> = match fs::read(&receipt) {
-            Ok(bytes) => Some(
-                bytes
-                    .try_into()
-                    .map_err(|_| invalid(format!("invalid action receipt {}", hex(&key))))?,
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        if let Some(digest) = previous {
-            let path = self.blob_path(&digest);
-            if matches_digest(&path, &digest) && (!executable || super::is_executable(&path)) {
-                return Ok((digest, false));
+        match worker.as_mut().expect("started worker").emit(&ir) {
+            Ok(reply) => reply,
+            Err(error) => {
+                *worker = None;
+                Err(error)
             }
         }
-        let data = execute(metrics)?;
-        let digest = Sha256::digest(&data).into();
-        if let Some(expected) = previous {
-            if digest != expected {
-                return Err(invalid(format!(
-                    "action {} produced digest {}, expected {}",
-                    hex(&key),
-                    hex(&digest),
-                    hex(&expected)
-                )));
-            }
-        }
-        let bytes = if executable {
-            &mut metrics.executable
-        } else {
-            &mut metrics.objects
-        };
-        self.publish_blob(&data, digest, executable, bytes)?;
-        if !matches_digest(&self.blob_path(&digest), &digest) {
-            return Err(invalid(format!("unverified CAS output {}", hex(&digest))));
-        }
-        if previous.is_none() {
-            atomic_write(&self.root, &receipt, &digest, false)?;
-            metrics.index.record(fs::metadata(&receipt)?);
-        }
-        Ok((digest, true))
     }
+}
+
+struct Job<'a> {
+    members: Vec<&'a str>,
+    key: Fingerprint,
+}
+
+impl<'a> Job<'a> {
+    fn new(members: Vec<&'a str>, snapshot: &Snapshot, llvm: &Fingerprint) -> Self {
+        let inputs = members
+            .iter()
+            .map(|symbol| snapshot.symbols[*symbol].a9)
+            .collect::<Vec<_>>();
+        let mut fields = vec![llvm.as_slice()];
+        fields.extend(inputs.iter().map(Fingerprint::as_slice));
+        Self {
+            members,
+            key: address(b"A10", &fields),
+        }
+    }
+}
+
+fn blob_path(root: &Path, digest: &Fingerprint) -> PathBuf {
+    root.join("blobs").join(hex(digest))
 }
 
 fn register_fact(
@@ -749,7 +906,13 @@ fn framed(buffer: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn hex(bytes: &Fingerprint) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(64);
+    for byte in bytes {
+        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        output.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
+    output
 }
 
 fn invalid(detail: impl Into<String>) -> io::Error {

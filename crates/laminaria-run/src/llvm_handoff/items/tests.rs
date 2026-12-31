@@ -11,6 +11,7 @@ fn handoff(scratch: &Scratch) -> ItemHandoff {
         &scratch.0.join("cas"),
     )
     .unwrap()
+    .with_execution(ItemExecution::Items)
 }
 
 fn source(text: &str) -> RustGraphUnit<'_> {
@@ -30,28 +31,35 @@ fn step27b_action_failure_releases_claim_and_retry_checks_receipt_digest() {
     let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
     let item = handoff(&scratch);
     let key = address(b"test", &[b"action"]);
-    let receipt = item.root.join("actions").join(hex(&key));
     let mut metrics = ItemMetrics::default();
     {
         let _claim = item.lock().unwrap();
-        let result = item.action(key, false, &mut metrics, |_| {
-            assert!(!receipt.exists());
-            Err(io::Error::other("LLVM interrupted"))
-        });
-        assert_eq!(result.unwrap_err().to_string(), "LLVM interrupted");
-        assert!(!receipt.exists());
+        let mut packs = Packs::open(&item.root).unwrap();
+        let key = address(b"test", &[b"action"]);
+        packs.put(key, b"object", false, &mut metrics).unwrap();
+        // An interruption before the receipt is committed leaves only an orphan.
     }
     let _recovered = item.lock().unwrap();
-    let (digest, emitted) = item
-        .action(key, false, &mut metrics, |_| Ok(b"object".to_vec()))
-        .unwrap();
-    assert!(emitted);
-    assert_eq!(fs::read(&receipt).unwrap(), digest);
-    assert!(matches_digest(&item.blob_path(&digest), &digest));
+    let mut packs = Packs::open(&item.root).unwrap();
+    assert!(packs.get(key, false).is_none());
+    let digest = packs.put(key, b"object", false, &mut metrics).unwrap();
+
+    let blocked = item.root.join("actions.pack");
+    fs::create_dir(&blocked).unwrap();
+    assert!(packs.flush_actions(&mut metrics).is_err());
+    assert!(fs::read_dir(&item.root)
+        .unwrap()
+        .map(Result::unwrap)
+        .all(|entry| !entry.file_name().to_string_lossy().starts_with(".stage-")));
+    fs::remove_dir(&blocked).unwrap();
+    packs.flush_actions(&mut metrics).unwrap();
+    let mut packs = Packs::open(&item.root).unwrap();
+    assert_eq!(packs.get(key, false), Some(digest));
 
     fs::remove_file(item.blob_path(&digest)).unwrap();
-    let error = item
-        .action(key, false, &mut metrics, |_| Ok(b"changed output".to_vec()))
+    assert!(packs.get(key, false).is_none());
+    let error = packs
+        .put(key, b"changed output", false, &mut metrics)
         .unwrap_err();
     assert!(
         error
@@ -59,45 +67,15 @@ fn step27b_action_failure_releases_claim_and_retry_checks_receipt_digest() {
             .contains(&format!("expected {}", hex(&digest))),
         "{error}"
     );
-    assert_eq!(fs::read(&receipt).unwrap(), digest);
     assert_eq!(
-        item.action(key, false, &mut metrics, |_| Ok(b"object".to_vec()))
-            .unwrap(),
-        (digest, true)
+        packs.put(key, b"object", false, &mut metrics).unwrap(),
+        digest
     );
-    assert_eq!(
-        item.action(key, false, &mut metrics, |_| panic!("duplicate action"))
-            .unwrap(),
-        (digest, false)
-    );
-
-    let blocked = address(b"test", &[b"receipt publication"]);
-    let blocked_receipt = item.root.join("actions").join(hex(&blocked));
-    let failure = item.action(blocked, false, &mut metrics, |_| {
-        fs::create_dir(&blocked_receipt)?;
-        Ok(b"bytes ready".to_vec())
-    });
-    assert!(failure.is_err());
-    assert!(blocked_receipt.is_dir());
-    assert!(fs::read_dir(&item.root)
-        .unwrap()
-        .map(Result::unwrap)
-        .all(|entry| !entry.file_name().to_string_lossy().starts_with(".stage-")));
-    fs::remove_dir(&blocked_receipt).unwrap();
-    let (digest, emitted) = item
-        .action(
-            blocked,
-            false,
-            &mut metrics,
-            |_| Ok(b"bytes ready".to_vec()),
-        )
-        .unwrap();
-    assert!(emitted);
-    assert_eq!(fs::read(blocked_receipt).unwrap(), digest);
+    assert_eq!(packs.get(key, false), Some(digest));
 }
 
 #[test]
-fn step27b_reverse_schedule_and_repair_match_a_clean_build() {
+fn step27b_worker_schedule_and_repair_match_a_clean_build() {
     if !Path::new(TOOLS).is_dir() {
         return;
     }
@@ -113,12 +91,8 @@ fn step27b_reverse_schedule_and_repair_match_a_clean_build() {
         .into_items()
         .unwrap();
     let first = item.build(&graph).unwrap();
-    let expected = {
-        let _claim = clean.lock().unwrap();
-        clean
-            .build_in_order(&graph, graph.reachable().into_iter().rev())
-            .unwrap()
-    };
+    let clean = clean.with_execution(ItemExecution::Workers);
+    let expected = clean.build(&graph).unwrap();
     assert_eq!(
         fs::read(&first.executable).unwrap(),
         fs::read(&expected.executable).unwrap()
@@ -168,173 +142,6 @@ fn step27b_reverse_schedule_and_repair_match_a_clean_build() {
     );
 }
 
-#[test]
-#[ignore = "opt-in, serial build-cost experiment"]
-fn step27b_measure_build_cost() {
-    use std::fmt::Write as _;
-
-    const LOOPS: i64 = 200_003;
-    let work = Scratch::new(&std::env::temp_dir()).unwrap();
-    let start = Instant::now();
-    let initialized = handoff(&work);
-    println!("step27b_init_ns={}", start.elapsed().as_nanos());
-    for functions in [4, 64] {
-        let program = |increment| {
-            let mut text = format!("fn f0(x: i32) -> i32 {{ x.wrapping_add({increment}) }}\n");
-            for next in 1..functions {
-                writeln!(
-                    text,
-                    "fn f{next}(x: i32) -> i32 {{ f{}(x).wrapping_add(1) }}",
-                    next - 1
-                )
-                .unwrap();
-            }
-            writeln!(
-                text,
-                "
-                fn main() -> i32 {{
-                    let mut i = 0;
-                    let mut value = 0;
-                    while i < {LOOPS} {{
-                        value = f{}(value);
-                        i += 1;
-                    }}
-                    value & 127
-                }}",
-                functions - 1
-            )
-            .unwrap();
-            text
-        };
-        let original = program(1);
-        let edit = program(2);
-        for block in 0..11 {
-            for grouped in [block % 2 == 1, block % 2 == 0] {
-                let trial = Scratch::new(&work.0).unwrap();
-                let executor = initialized.with_cas(&trial.0);
-                for (phase, text, expected) in [
-                    ("cold", &original, LOOPS * functions),
-                    ("warm", &original, LOOPS * functions),
-                    ("body-edit", &edit, LOOPS * (functions + 1)),
-                ] {
-                    let start = Instant::now();
-                    let (elf, metrics, objects, hits) = if grouped {
-                        grouped_build(&executor, text)
-                    } else {
-                        let result = executor
-                            .build_sources(&[source(text)], &BTreeMap::new())
-                            .unwrap();
-                        (
-                            result.executable,
-                            result.metrics,
-                            result.symbols.into_values().collect(),
-                            result.object_hits,
-                        )
-                    };
-                    let elapsed = start.elapsed();
-                    let runtime = Instant::now();
-                    let status = Command::new(&elf).status().unwrap().code();
-                    let run_ns = runtime.elapsed().as_nanos() as u64;
-                    assert_eq!(status, Some((expected & 127) as i32));
-                    assert_eq!(
-                        objects.len(),
-                        if grouped { 1 } else { functions as usize + 1 }
-                    );
-                    let header_bytes: u64 = objects.iter().map(|file| elf_headers(file)).sum();
-                    let generated = [
-                        &metrics.transient,
-                        &metrics.facts,
-                        &metrics.objects,
-                        &metrics.index,
-                        &metrics.executable,
-                    ];
-                    let retained = inventory(&executor.root);
-                    let cross_calls = (phase == "cold").then(|| {
-                        let disassembly = Command::new("/usr/bin/objdump")
-                            .arg("-d")
-                            .arg(&elf)
-                            .output()
-                            .unwrap();
-                        assert!(disassembly.status.success());
-                        String::from_utf8_lossy(&disassembly.stdout)
-                            .lines()
-                            .filter(|line| {
-                                (line.contains("call") || line.contains("jmp"))
-                                    && line.contains("<laminaria.app::f")
-                            })
-                            .count()
-                    });
-                    println!(
-                        "step27b_sample={}",
-                        serde_json::json!({
-                            "functions": functions + 1,
-                            "grouped": grouped,
-                            "block": block,
-                            "warmup": block < 2,
-                            "phase": phase,
-                            "wall_ns": elapsed.as_nanos() as u64,
-                            "run_ns": run_ns,
-                            "objects": objects.len(),
-                            "object_hits": hits,
-                            "elf_headers": header_bytes,
-                            "cross_calls": cross_calls,
-                            "generated_logical": generated.iter().map(|files| files.logical).sum::<u64>(),
-                            "generated_allocated": generated.iter().map(|files| files.allocated).sum::<u64>(),
-                            "retained": retained,
-                            "detail": metrics,
-                        })
-                    );
-                }
-            }
-        }
-    }
-}
-
-// Use one module and one A10 receipt to isolate the cold-file and LLVM costs
-// that change with granularity. This control persists its bundled input
-// instead of the production graph's per-item facts.
-fn grouped_build(
-    executor: &ItemHandoff,
-    text: &str,
-) -> (PathBuf, ItemMetrics, Vec<PathBuf>, usize) {
-    use laminaria_ir::llvm_ir_target::LoweredModule;
-    let _claim = executor.lock().unwrap();
-    let mut graph = lower_rust_graph_configured(&[source(text)], &BTreeMap::new(), TARGET).unwrap();
-    let (_, module) = graph.units.pop().unwrap();
-    let module = LoweredModule {
-        exports: module.program.functions.keys().cloned().collect(),
-        program: module.program,
-        imports: module.imports,
-    };
-    let mut metrics = ItemMetrics::default();
-    let body = executor
-        .fact(
-            "group",
-            &serde_json::to_vec(&module).unwrap(),
-            &mut metrics.facts,
-        )
-        .unwrap();
-    let key = address(b"group-A10", &[&executor.llvm, &body]);
-    let (object, emitted) = executor
-        .action(key, false, &mut metrics, |metrics| {
-            executor.codegen(module.emit_llvm_ir()?, metrics)
-        })
-        .unwrap();
-    let link = address(b"group-A12", &[&executor.runtime.identity, &object]);
-    let objects = vec![executor.blob_path(&object)];
-    let (elf, _) = executor
-        .action(link, true, &mut metrics, |metrics| {
-            executor.runtime.link(&executor.backend, &objects, metrics)
-        })
-        .unwrap();
-    (
-        executor.blob_path(&elf),
-        metrics,
-        objects,
-        usize::from(!emitted),
-    )
-}
-
 fn elf_headers(path: &Path) -> u64 {
     let elf = fs::read(path).unwrap();
     assert!(elf.starts_with(b"\x7fELF\x02\x01"));
@@ -360,4 +167,437 @@ fn inventory(root: &Path) -> GeneratedFiles {
     let mut total = GeneratedFiles::default();
     collect(root, &mut total);
     total
+}
+
+#[test]
+fn step27c_static_initializer_rebuilds_only_its_producer() {
+    if !Path::new(TOOLS).is_dir() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let item = handoff(&scratch).with_execution(ItemExecution::ClusterWorkers);
+    let input = "static ANSWER: i32 = 41;
+                 fn read() -> &'static i32 { &ANSWER }
+                 fn main() -> i32 { *read() }";
+    let build = |input| {
+        item.build_sources(&[source(input)], &BTreeMap::new())
+            .unwrap()
+    };
+    let first = build(input);
+    let before = item.snapshot().unwrap();
+    let changed = build(&input.replace("= 41", "= 42"));
+    let after = item.snapshot().unwrap();
+
+    assert_eq!(exit(&first.executable), Some(41));
+    assert_eq!(exit(&changed.executable), Some(42));
+    assert_eq!(
+        changed.rebuilt,
+        [("static app::ANSWER".into(), DirtyReason::BodyOnly)].into()
+    );
+    assert_eq!(changed.metrics.group_misses, 1);
+    assert_eq!(before.symbols["app::read"], after.symbols["app::read"]);
+    assert_eq!(first.symbols["app::read"], changed.symbols["app::read"]);
+    assert_eq!(first.groups, changed.groups);
+    assert!(changed.relinked);
+}
+
+#[test]
+fn step27c_cluster_retry_publishes_unaffected_item_receipts() {
+    if !Path::new(TOOLS).is_dir() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let item = handoff(&scratch);
+    let bad = "fn good() -> i32 { 42 } fn main(_unused: i32) -> i32 { good() }";
+    let fresh = Scratch::new(&std::env::temp_dir()).unwrap();
+    let graph = lower_rust_graph_configured(&[source(bad)], &BTreeMap::new(), TARGET)
+        .unwrap()
+        .into_items()
+        .unwrap();
+    for (index, mode) in EXECUTIONS.into_iter().enumerate() {
+        let item = item
+            .with_cas(&fresh.0.join(index.to_string()))
+            .with_execution(mode);
+        let error = item.build(&graph).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("main: main must have no parameters"),
+            "{mode:?}: {error}"
+        );
+        let active = item.snapshot().unwrap();
+        assert!(active.symbols.is_empty(), "{mode:?}");
+        let good = bad.replace("main(_unused: i32)", "main()");
+        let repair = item
+            .with_execution(ItemExecution::Items)
+            .build_sources(&[source(&good)], &BTreeMap::new())
+            .unwrap();
+        assert!(!repair.rebuilt.contains_key("app::good"), "{mode:?}");
+        assert_eq!(exit(&repair.executable), Some(42));
+    }
+}
+
+#[test]
+fn step27c_worker_keeps_servicing_requests_after_llvm_rejection() {
+    if !Path::new(TOOLS).is_dir() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let item = handoff(&scratch);
+    let launches = AtomicU64::new(0);
+    let mut worker = Worker::start(&item.worker, &launches).unwrap();
+    let error = worker.emit("invalid LLVM IR").unwrap().unwrap_err();
+    assert!(error.to_string().contains("expected top-level entity"));
+    let ir = format!("target triple = \"{TARGET}\"\ndefine i32 @main() {{ ret i32 42 }}\n");
+    assert!(worker.emit(&ir).unwrap().unwrap().starts_with(b"\x7fELF"));
+    assert_eq!(launches.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn step27c_vtable_dispatch_through_cross_scope_item_groups() {
+    if !Path::new(TOOLS).is_dir() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let item = handoff(&scratch).with_execution(ItemExecution::ClusterWorkers);
+    let contract = "pub trait Answer { fn value(&self) -> i32; }
+                    pub fn invoke(value: &dyn Answer) -> i32 { value.value() }";
+    let producer = "pub struct Number(pub i32);
+                    impl api::Answer for Number { fn value(&self) -> i32 { self.0 } }
+                    pub fn erase(value: &Number) -> &dyn api::Answer { value }
+                    pub fn check(value: &Number) -> i32 { api::invoke(erase(value)) }";
+    let build = |producer| {
+        item.build_sources(&[
+        RustGraphUnit {name: "api", source_file: Path::new("api.rs"), source: contract, dependencies: &[]},
+        RustGraphUnit {name: "provider", source_file: Path::new("provider.rs"), source: producer, dependencies: &["api"]},
+        RustGraphUnit {dependencies: &["api", "provider"], ..source(
+            "fn main() -> i32 { let value = provider::Number(40); provider::check(&value) }"
+        )},
+    ], &BTreeMap::new()).unwrap()
+    };
+    let first = build(producer);
+    assert_eq!(exit(&first.executable), Some(40));
+    assert!(first.groups.iter().any(|group| group
+        .iter()
+        .any(|item| item.starts_with("provider::"))
+        && group.iter().any(|item| item.starts_with("api::"))));
+    let patched = producer.replace("self.0 }", "self.0 + 2 }");
+    let edited = build(&patched);
+    assert_eq!(first.groups, edited.groups);
+    assert_eq!(exit(&edited.executable), Some(42));
+    assert!(build(&patched).rebuilt.is_empty());
+}
+
+#[test]
+fn step27c_v31_receipt_cannot_satisfy_v32() {
+    if !Path::new(TOOLS).is_dir() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let item = handoff(&scratch);
+    let old = scratch.0.join("cas/item-handoff-v1");
+    fs::create_dir_all(old.join("actions")).unwrap();
+    fs::write(old.join("current.json"), b"step 2.7b index").unwrap();
+    let first = item
+        .build_sources(&[source("fn main() -> i32 { 42 }")], &BTreeMap::new())
+        .unwrap();
+    assert_eq!(IR_OUTPUT_VERSION, b"32");
+    assert_eq!(first.object_hits, 0);
+    assert!(first.relinked);
+    assert_eq!(exit(&first.executable), Some(42));
+    assert_eq!(
+        fs::read(old.join("current.json")).unwrap(),
+        b"step 2.7b index"
+    );
+}
+
+fn exit(path: &Path) -> Option<i32> {
+    Command::new(path).status().unwrap().code()
+}
+
+const EXECUTIONS: [ItemExecution; 5] = [
+    ItemExecution::Whole,
+    ItemExecution::Items,
+    ItemExecution::Clusters,
+    ItemExecution::Workers,
+    ItemExecution::ClusterWorkers,
+];
+
+#[test]
+#[ignore = "opt-in, interleaved build-cost experiment"]
+fn step27c_measure_build_cost() {
+    use laminaria_ir::rust_frontend::RustDeriveCrate;
+    use std::fmt::Write as _;
+
+    const LOOPS: i64 = 500_003;
+    const FUNCTIONS: i64 = 64;
+    let mut core = String::from(
+        "pub static CODE: i32 = 5;
+         pub fn read() -> i32 { *&CODE }
+         pub fn check_abi(x: i32) -> i32 { x as i32 }
+         pub struct Word { pub code: i32 }
+         pub fn check_layout() -> i32 { let word = Word { code: 7 }; word.code }
+         pub fn f00(x: i32) -> i32 { x.wrapping_add(1) }\n",
+    );
+    let mut bridge = String::from(
+        "#![no_std]
+         use error_macros::Error as Failure;
+         mod packet {
+             #[doc = \"before\"]
+             #[derive(super::Failure)]
+             pub struct Broken;
+         }
+         fn check<T: std::error::Error>(_value: &T) -> i32 { 9 }
+         pub fn check_derive() -> i32 { let broken = packet::Broken; check(&broken) }\n",
+    );
+    let mut edge = String::new();
+    for name in 1..FUNCTIONS {
+        let (buffer, prefix) = match name {
+            1..=20 => (&mut core, ""),
+            21 => (&mut bridge, "base::"),
+            22..=42 => (&mut bridge, ""),
+            43 => (&mut edge, "bridge::"),
+            _ => (&mut edge, ""),
+        };
+        writeln!(
+            buffer,
+            "pub fn f{name:02}(x: i32) -> i32 {{ {prefix}f{:02}(x).wrapping_add(1) }}",
+            name - 1
+        )
+        .unwrap();
+    }
+    let app = format!(
+        "fn main() -> i32 {{
+            let mut i = 0;
+            let mut value = 0;
+            while i < {LOOPS} {{
+                value = edge::f63(value);
+                i += 1;
+            }}
+            (value + base::read() + base::check_abi(4) + base::check_layout() + bridge::check_derive()) & 127
+        }}",
+    );
+    let core_body = core.replace("x.wrapping_add(1)", "x.wrapping_add(2)");
+    let core_abi = core_body.replace("check_abi(x: i32)", "check_abi(x: i64)");
+    let core_layout = core_abi
+        .replace("pub code: i32", "pub code: i32, pub unused: i32")
+        .replace("Word { code: 7 }", "Word { code: 7, unused: 13 }");
+    let core_static = core_layout.replace("CODE: i32 = 5", "CODE: i32 = 6");
+    let bridge_derive = bridge.replace("before", "after");
+    let core_topology = core_static
+        .replace("f00(x).wrapping_add(1)", "inserted(x).wrapping_add(1)")
+        + "\nfn inserted(x: i32) -> i32 { f00(x) }";
+    let build = |item: &ItemHandoff, core, bridge| {
+        let mut config = RustConfiguration::for_target(TARGET);
+        config.derive_dependencies.insert(
+            "error_macros".into(),
+            ("thiserror_impl_locked".into(), RustDeriveCrate::Thiserror),
+        );
+        item.build_sources(
+            &[
+                RustGraphUnit {
+                    name: "std",
+                    source_file: Path::new("std.rs"),
+                    source: "pub mod error { pub trait Error {} }",
+                    dependencies: &[],
+                },
+                RustGraphUnit {
+                    name: "base",
+                    source_file: Path::new("base.rs"),
+                    source: core,
+                    dependencies: &[],
+                },
+                RustGraphUnit {
+                    name: "bridge",
+                    source_file: Path::new("bridge.rs"),
+                    source: bridge,
+                    dependencies: &["base", "std"],
+                },
+                RustGraphUnit {
+                    name: "edge",
+                    source_file: Path::new("edge.rs"),
+                    source: &edge,
+                    dependencies: &["bridge"],
+                },
+                RustGraphUnit {
+                    dependencies: &["base", "bridge", "edge"],
+                    ..source(&app)
+                },
+            ],
+            &[("bridge", config)].into(),
+        )
+    };
+
+    let blocks = std::env::var("LAMINARIA_STEP27C_BLOCKS")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(11);
+    for block in 0..blocks {
+        let mut order = EXECUTIONS;
+        order.rotate_left(block % EXECUTIONS.len());
+        if block > EXECUTIONS.len() {
+            order.reverse();
+        }
+        for (position, execution) in order.into_iter().enumerate() {
+            let trial = Scratch::new(&std::env::temp_dir()).unwrap();
+            let initialized = Instant::now();
+            let item = handoff(&trial).with_execution(execution);
+            let init = initialized.elapsed();
+            let mut before = BTreeMap::new();
+            let mut derive = None;
+            for (phase, core, bridge, delta, static_delta) in [
+                ("cold", &core, &bridge, 0, 0),
+                ("warm", &core, &bridge, 0, 0),
+                ("body", &core_body, &bridge, 1, 0),
+                ("abi", &core_abi, &bridge, 1, 0),
+                ("layout", &core_layout, &bridge, 1, 0),
+                ("derive", &core_layout, &bridge_derive, 1, 0),
+                ("static", &core_static, &bridge_derive, 1, 1),
+                ("topology", &core_topology, &bridge_derive, 1, 1),
+            ] {
+                let start = Instant::now();
+                let result = build(&item, core, bridge)
+                    .unwrap_or_else(|error| panic!("{execution:?} {phase}: {error}"));
+                let elapsed = start.elapsed();
+                let runtime = Instant::now();
+                let status = exit(&result.executable);
+                let run_ns = runtime.elapsed().as_nanos() as u64;
+                assert_eq!(
+                    status,
+                    Some(((LOOPS * (FUNCTIONS + delta) + 25 + static_delta) & 127) as i32)
+                );
+                let snapshot = item.snapshot().unwrap();
+                let current_derive = snapshot
+                    .facts
+                    .iter()
+                    .find(|row| row.0 == "derive")
+                    .unwrap()
+                    .2;
+                if phase == "derive" {
+                    assert_ne!(derive.unwrap(), current_derive);
+                }
+                if phase == "static" && execution != ItemExecution::Whole {
+                    assert_eq!(
+                        result.rebuilt.keys().collect::<Vec<_>>(),
+                        ["static base::CODE"]
+                    );
+                }
+                derive = Some(current_derive);
+                let groups = result
+                    .groups
+                    .iter()
+                    .flat_map(|group| {
+                        group
+                            .iter()
+                            .map(move |member| (member.clone(), group.clone()))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let moved = before
+                    .iter()
+                    .filter(|(name, members)| groups.get(*name) != Some(*members))
+                    .count();
+                if phase == "abi" || phase == "body" || phase == "static" {
+                    assert_eq!(moved, 0, "{execution:?} {phase}");
+                }
+                if phase == "topology"
+                    && matches!(
+                        execution,
+                        ItemExecution::Clusters | ItemExecution::ClusterWorkers
+                    )
+                {
+                    assert!(
+                        moved < FUNCTIONS as usize / 2,
+                        "{execution:?} moved {moved} existing items"
+                    );
+                }
+                before = groups;
+                let init_files = if phase == "cold" {
+                    item.initialization_files()
+                } else {
+                    GeneratedFiles::default()
+                };
+                let metrics = &result.metrics;
+                let generated = [
+                    init_files,
+                    metrics.transient,
+                    metrics.facts,
+                    metrics.objects,
+                    metrics.index,
+                    metrics.executable,
+                ];
+                let objects = result.symbols.values().collect::<BTreeSet<_>>();
+                let elf_header_bytes: u64 = objects.iter().map(|file| elf_headers(file)).sum();
+                let machine_calls = Command::new("/usr/bin/objdump")
+                    .args(["-d"])
+                    .arg(&result.executable)
+                    .output()
+                    .unwrap();
+                assert!(machine_calls.status.success());
+                let chain_calls = String::from_utf8_lossy(&machine_calls.stdout)
+                    .lines()
+                    .filter(|line| {
+                        (line.contains("call") || line.contains("jmp"))
+                            && line.rsplit('<').next().is_some_and(|name| {
+                                [
+                                    "laminaria.base::f",
+                                    "laminaria.bridge::f",
+                                    "laminaria.edge::f",
+                                ]
+                                .iter()
+                                .any(|prefix| name.starts_with(prefix))
+                            })
+                    })
+                    .count();
+                println!(
+                    "step27c_sample={}",
+                    serde_json::json!({
+                        "mode": format!("{execution:?}"), "block": block, "warmup": block == 0,
+                        "position": position, "phase": phase, "status": status,
+                        "wall_ns": (elapsed + if phase == "cold" { init } else { Duration::ZERO }).as_nanos() as u64,
+                        "init_ns": if phase == "cold" { init.as_nanos() as u64 } else { 0 },
+                        "run_ns": run_ns, "groups": result.groups.len(), "moved": moved,
+                        "group_misses": metrics.group_misses, "item_hits": result.object_hits,
+                        "objects": objects.len(), "elf_headers": elf_header_bytes, "chain_calls": chain_calls,
+                        "generated": totals(&generated), "retained": retained(&item), "retained_cas": inventory(&item.root),
+                        "init_files": init_files, "worker_launches": metrics.worker_launches,
+                        "fsyncs": metrics.fsyncs, "detail": metrics,
+                    })
+                );
+            }
+            let start = Instant::now();
+            let mut metrics = ItemMetrics::default();
+            {
+                let _claim = item.lock().unwrap();
+                let active = item.snapshot().unwrap();
+                Packs::open(&item.root)
+                    .unwrap()
+                    .evict(active, &mut metrics)
+                    .unwrap();
+            }
+            let elapsed = start.elapsed();
+            println!(
+                "step27c_sample={}",
+                serde_json::json!({
+                    "mode": format!("{execution:?}"), "block": block, "warmup": block == 0,
+                    "position": position, "phase": "gc", "wall_ns": elapsed.as_nanos() as u64,
+                    "generated": totals(&[metrics.facts, metrics.index]), "retained": retained(&item), "retained_cas": inventory(&item.root),
+                    "fsyncs": metrics.fsyncs, "detail": metrics,
+                })
+            );
+        }
+    }
+}
+
+fn totals(files: &[GeneratedFiles]) -> GeneratedFiles {
+    GeneratedFiles {
+        count: files.iter().map(|row| row.count).sum(),
+        logical: files.iter().map(|row| row.logical).sum(),
+        allocated: files.iter().map(|row| row.allocated).sum(),
+    }
+}
+
+fn retained(item: &ItemHandoff) -> GeneratedFiles {
+    let mut files = inventory(&item.root);
+    files.record(fs::metadata(item.worker.0.join("llvm-worker")).unwrap());
+    files
 }

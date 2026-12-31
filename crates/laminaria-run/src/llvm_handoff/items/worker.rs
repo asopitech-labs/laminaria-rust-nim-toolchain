@@ -1,0 +1,124 @@
+use super::*;
+use std::io::{Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) const SOURCE: &str = include_str!("llvm_worker.c");
+const PROGRAM: &str = "llvm-worker";
+
+pub(super) fn llvm_library(bin: &Path) -> io::Result<PathBuf> {
+    let output = Command::new("/usr/bin/ldd").arg(bin.join("llc")).output()?;
+    if output.status.success() {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some((library, path)) = line.trim().split_once(" => ") {
+                if library.starts_with("libLLVM-14.so") {
+                    if let Some((path, _)) = path.rsplit_once(" (") {
+                        return Path::new(path).canonicalize();
+                    }
+                }
+            }
+        }
+    }
+    Err(invalid(
+        "the item worker requires the shared LLVM 14 library used by llc",
+    ))
+}
+
+pub(super) fn build(backend: &LlvmIrBackend, lib: &Path) -> io::Result<(Scratch, GeneratedFiles)> {
+    let scratch = Scratch::new(&backend.scratch)?;
+    let object = scratch.0.join("worker.o");
+    let mut child = Command::new(backend.llvm_bin.join("clang"))
+        .args([
+            "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c", "-c", "-", "-o",
+        ])
+        .arg(&object)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(SOURCE.as_bytes());
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
+        return Err(invalid(format!(
+            "LLVM worker compilation failed ({status})"
+        )));
+    }
+    let program = scratch.0.join(PROGRAM);
+    let rpath = format!(
+        "-Wl,-rpath,{}",
+        lib.parent().expect("absolute library").display()
+    );
+    let mut linker = std::ffi::OsString::from("--ld-path=");
+    linker.push(backend.llvm_bin.join("ld.lld"));
+    run_command(
+        Command::new(backend.llvm_bin.join("clang"))
+            .arg(linker)
+            .arg(&object)
+            .arg(lib)
+            .arg(rpath)
+            .arg("-o")
+            .arg(&program),
+    )?;
+    let mut files = GeneratedFiles::default();
+    files.record(fs::metadata(&object)?);
+    files.record(fs::metadata(&program)?);
+    fs::remove_file(object)?;
+    Ok((scratch, files))
+}
+
+pub(super) struct Worker {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Option<ChildStdout>,
+}
+
+impl Worker {
+    pub(super) fn start(scratch: &Scratch, launches: &AtomicU64) -> io::Result<Self> {
+        let mut child = Command::new(scratch.0.join(PROGRAM))
+            .arg(TARGET)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        launches.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            input: child.stdin.take(),
+            output: child.stdout.take(),
+            child,
+        })
+    }
+
+    /// A normal LLVM rejection is a reply, leaving the worker reusable.
+    /// A broken pipe discards this worker so the next independent job can run.
+    pub(super) fn emit(&mut self, ir: &str) -> io::Result<io::Result<Vec<u8>>> {
+        let input = self.input.as_mut().expect("live worker");
+        input.write_all(&(ir.len() as u64).to_le_bytes())?;
+        input.write_all(ir.as_bytes())?;
+        let mut header = [0; 9];
+        let output = self.output.as_mut().expect("live worker");
+        output.read_exact(&mut header)?;
+        let length = u64::from_le_bytes(header[1..].try_into().unwrap());
+        let length = usize::try_from(length).map_err(|_| invalid("invalid worker reply length"))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|error| invalid(error.to_string()))?;
+        bytes.resize(length, 0);
+        output.read_exact(&mut bytes)?;
+        match header[0] {
+            0 if bytes.starts_with(b"\x7fELF") => Ok(Ok(bytes)),
+            1 => Ok(Err(invalid(String::from_utf8_lossy(&bytes)))),
+            _ => Err(invalid("invalid LLVM worker reply")),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        drop(self.output.take());
+        let _ = self.child.wait();
+    }
+}

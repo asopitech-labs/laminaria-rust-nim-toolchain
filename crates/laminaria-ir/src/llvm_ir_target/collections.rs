@@ -12,6 +12,7 @@ pub(super) struct Runtime {
     literals: BTreeMap<Vec<u8>, usize>,
     statics: BTreeMap<String, ConstantValue>,
     external_statics: bool,
+    static_imports: BTreeMap<String, ValueType>,
     malloc: bool,
     realloc: bool,
     free: bool,
@@ -28,16 +29,22 @@ impl Runtime {
     }
 
     pub(super) fn record_static(&mut self, name: &str, value: &ConstantValue) {
-        if !self.external_statics {
-            match value {
-                ConstantValue::Str(text) => {
-                    self.literal(text.as_bytes());
-                }
-                ConstantValue::Bytes(bytes) => {
-                    self.literal(bytes);
-                }
-                _ => {}
+        if self.external_statics {
+            self.static_imports.insert(name.into(), value.ty());
+        } else {
+            self.define_static(name, value);
+        }
+    }
+
+    pub(super) fn define_static(&mut self, name: &str, value: &ConstantValue) {
+        match value {
+            ConstantValue::Str(text) => {
+                self.literal(text.as_bytes());
             }
+            ConstantValue::Bytes(bytes) => {
+                self.literal(bytes);
+            }
+            _ => {}
         }
         self.statics.insert(name.to_owned(), value.clone());
     }
@@ -69,17 +76,18 @@ impl Runtime {
             }
             out.push_str("\"\n");
         }
-        for (name, value) in &self.statics {
-            if self.external_statics {
+        for (name, ty) in &self.static_imports {
+            if !self.statics.contains_key(name) {
                 writeln!(
                     out,
                     "{} = external hidden constant {}",
                     static_symbol(name),
-                    llvm_type(&value.ty())
+                    llvm_type(ty)
                 )
                 .unwrap();
-                continue;
             }
+        }
+        for (name, value) in &self.statics {
             let initializer = match value {
                 ConstantValue::Integer(value, _) => value.to_string(),
                 ConstantValue::WideInteger(value, _) => value.bits().to_string(),
@@ -756,6 +764,11 @@ impl Function<'_> {
             StaticRef(name, value) => {
                 self.runtime.record_static(name, value);
                 Operand::new(ValueType::reference(value.ty(), false), static_symbol(name))
+            }
+
+            StaticAddress(name, ty) => {
+                self.runtime.static_imports.insert(name.clone(), ty.clone());
+                Operand::new(ValueType::reference(ty.clone(), false), static_symbol(name))
             }
 
             Len => match values[0].ty.referent() {

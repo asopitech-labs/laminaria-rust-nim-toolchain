@@ -163,6 +163,8 @@ pub enum DirtyReason {
     /// The private implementation changed while the interface stayed equal.
     BodyOnly,
     ArtifactMissing,
+    /// An LLVM co-emission group changed while this item projection stayed equal.
+    GroupChanged,
     /// A different LLVM build or code generation configuration is selected.
     ToolChanged,
 }

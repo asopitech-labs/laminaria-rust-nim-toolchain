@@ -78,27 +78,38 @@ impl RustItemGraph {
     /// The A9 input is independent of the order in which functions were
     /// lowered. A call to another member of an SCC only needs its ABI.
     pub fn module(&self, symbol: &str) -> io::Result<LoweredModule> {
-        let item = self
-            .items
-            .get(symbol)
-            .ok_or_else(|| invalid(format!("unknown item {symbol}")))?;
-        let mut layouts = TypeLayouts::default();
-        for ty in &item.layouts {
-            layouts.include(ty, &self.layouts).map_err(invalid)?;
+        self.module_for(&[symbol])
+    }
+
+    /// A10 may fuse functions across scope boundaries without changing the
+    /// A9 projections or the externally visible linkage of any member.
+    pub fn module_for(&self, symbols: &[&str]) -> io::Result<LoweredModule> {
+        let exports = symbols
+            .iter()
+            .map(|symbol| (*symbol).into())
+            .collect::<BTreeSet<_>>();
+        let mut program = Program::default();
+        let mut imports = BTreeMap::new();
+        for symbol in symbols {
+            let item = self
+                .items
+                .get(*symbol)
+                .ok_or_else(|| invalid(format!("unknown item {symbol}")))?;
+            for ty in &item.layouts {
+                program
+                    .layouts
+                    .include(ty, &self.layouts)
+                    .map_err(invalid)?;
+            }
+            program.insert(item.body.clone());
+            for callee in item.callees.iter().filter(|name| !exports.contains(*name)) {
+                imports.insert(callee.clone(), self.signature(callee).clone());
+            }
         }
-        let mut program = Program {
-            layouts,
-            ..Program::default()
-        };
-        program.insert(item.body.clone());
         Ok(LoweredModule {
             program,
-            exports: BTreeSet::from([symbol.into()]),
-            imports: item
-                .callees
-                .iter()
-                .map(|callee| (callee.clone(), self.signature(callee).clone()))
-                .collect(),
+            exports,
+            imports,
         })
     }
 }
@@ -181,7 +192,7 @@ impl RustItemGraph {
             }
         }
         self.merge_layouts(&module.program.layouts)?;
-        for (symbol, body) in module.program.functions {
+        for (symbol, mut body) in module.program.functions {
             let (imports, layouts) = project_inputs(
                 std::iter::once(&body),
                 |callee| callee == symbol,
@@ -206,9 +217,18 @@ impl RustItemGraph {
             }
             let mut statics = BTreeMap::new();
             let mut conflict = None;
-            body.body.walk_exprs(&mut |expr| match expr {
-                Expr::Collection(CollectionOp::StaticRef(id, value), ..) => {
-                    statics.insert(id.clone(), value.clone());
+            body.body.walk_exprs_mut(&mut |expr| match expr {
+                Expr::Collection(op, ..) if matches!(op, CollectionOp::StaticRef(..)) => {
+                    let CollectionOp::StaticRef(id, value) = op else {
+                        unreachable!()
+                    };
+                    if statics
+                        .insert(id.clone(), value.clone())
+                        .is_some_and(|previous| previous != *value)
+                    {
+                        conflict = Some(format!("conflicting initializer for static {id}"));
+                    }
+                    *op = CollectionOp::StaticAddress(id.clone(), value.ty());
                 }
                 Expr::Collection(CollectionOp::Library(LibraryOp::ForeignCall(function)), ..) => {
                     if self
@@ -216,7 +236,10 @@ impl RustItemGraph {
                         .get(&function.symbol)
                         .is_some_and(|abi| abi != &function.signature)
                     {
-                        conflict = Some(function.symbol.clone());
+                        conflict = Some(format!(
+                            "conflicting extern C declarations for {}",
+                            function.symbol
+                        ));
                     }
                     self.foreign_abi
                         .entry(function.symbol.clone())
@@ -224,10 +247,8 @@ impl RustItemGraph {
                 }
                 _ => {}
             });
-            if let Some(symbol) = conflict {
-                return Err(invalid(format!(
-                    "conflicting extern C declarations for {symbol}"
-                )));
+            if let Some(message) = conflict {
+                return Err(invalid(message));
             }
             for (id, value) in &statics {
                 if self

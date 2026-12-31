@@ -8087,11 +8087,11 @@ fn llvm_ir_backend_ir_version_31_invalidates_v30_cache() {
         }
         format!("{:x}", digest.finalize())
     };
-    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"31"));
+    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"32"));
     let path = fixture.cas().join("handoff-state.v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    envelope["payload"]["backend"] = fingerprint(b"30").into();
+    envelope["payload"]["backend"] = fingerprint(b"31").into();
     // Keep the ledger checksummed and leave the previous objects on disk.
     let checksum: [u8; 32] =
         Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();
@@ -8203,14 +8203,19 @@ fn item_tools(fixture: &Fixture) -> laminaria_run::llvm_handoff::items::ItemHand
 #[test]
 fn llvm_ir_backend_step27b_shared_instance_and_private_scopes() {
     use laminaria_ir::rust_frontend::{RustConfiguration, RustGraphUnit};
-    use laminaria_run::llvm_handoff::items::ItemHandoff;
+    use laminaria_run::llvm_handoff::items::{ItemExecution, ItemHandoff};
 
     if run_with_native_tools_only("llvm_ir_backend_step27b_shared_instance_and_private_scopes") {
         return;
     }
     let fixture = Fixture::new();
     fixture.install_tools();
-    let handoff = ItemHandoff::new(fixture.backend(), &fixture.cas()).unwrap();
+    let llc = fixture.backend().llvm_bin.join("llc");
+    fs::remove_file(&llc).unwrap();
+    std::os::unix::fs::symlink("/usr/lib/llvm-14/bin/llc", llc).unwrap();
+    let handoff = ItemHandoff::new(fixture.backend(), &fixture.cas())
+        .unwrap()
+        .with_execution(ItemExecution::Workers);
     let log = fixture.root.join("calls");
     fs::write(&log, "").unwrap();
     let mut config = RustConfiguration::host();
@@ -8261,9 +8266,10 @@ fn llvm_ir_backend_step27b_shared_instance_and_private_scopes() {
         result.symbols["left::value"],
         result.symbols["right::value"]
     );
-    assert_eq!(result.metrics.index.count, 8);
+    assert_eq!(result.metrics.index.count, 3);
+    assert!(result.metrics.worker_launches < 6);
     let calls = fs::read_to_string(&log).unwrap();
-    assert_eq!(calls.lines().filter(|line| *line == "llc").count(), 6);
+    assert_eq!(calls.lines().filter(|line| *line == "llc").count(), 0);
     assert_eq!(calls.lines().filter(|line| *line == "ld.lld").count(), 1);
     assert!(!calls.lines().any(|line| line == "clang"), "{calls}");
     let warm = build("pub fn id<T>(x: T) -> T { x }");
@@ -8276,12 +8282,13 @@ fn llvm_ir_backend_step27b_shared_instance_and_private_scopes() {
 #[test]
 fn llvm_ir_backend_step27b_body_and_abi_edits() {
     use laminaria_ir::rust_frontend::RustGraphUnit;
+    use laminaria_run::llvm_handoff::items::ItemExecution;
 
     if run_with_native_tools_only("llvm_ir_backend_step27b_body_and_abi_edits") {
         return;
     }
     let fixture = Fixture::new();
-    let handoff = item_tools(&fixture);
+    let handoff = item_tools(&fixture).with_execution(ItemExecution::Items);
     let first = "fn private(v: i32) -> i32 { v as i32 + 1 }
                  fn wrapper() -> i32 { private(40) }
                  fn unrelated() -> i32 { 1 }

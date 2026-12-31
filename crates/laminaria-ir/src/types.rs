@@ -1286,6 +1286,8 @@ pub enum CollectionOp {
     ArrayRef(bool),
     Bytes(Vec<u8>, bool),
     StaticRef(String, ConstantValue),
+    /// An item reads the address and type of a separately owned static.
+    StaticAddress(String, ValueType),
     Index,
     TakeIndex,
     View {
@@ -1638,73 +1640,123 @@ pub enum Expr {
     },
 }
 
-impl Expr {
-    /// Visits expressions in structural order.
-    pub fn walk(&self, visit: &mut impl FnMut(&Self)) {
-        visit(self);
-        match self {
-            Self::IntLit(..)
-            | Self::WideIntLit(..)
-            | Self::FloatLit(..)
-            | Self::CharLit(..)
-            | Self::BoolLit(..)
-            | Self::Unit(..)
-            | Self::Param(..)
-            | Self::Local(..) => {}
-            Self::Field(value, ..)
-            | Self::TupleField(value, ..)
-            | Self::Cast(value, ..)
-            | Self::Try(value, ..)
-            | Self::Borrow(value, ..)
-            | Self::Deref(value, _)
-            | Self::NotEqZero(value, _)
-            | Self::Neg(value, _)
-            | Self::BoolNot(value, _) => value.walk(visit),
-            Self::Assign(a, b, _)
-            | Self::IntBinary(_, a, b, _)
-            | Self::WrappingAdd(a, b, _)
-            | Self::WrappingSub(a, b, _)
-            | Self::WrappingMul(a, b, _)
-            | Self::Let {
-                value: a, body: b, ..
-            } => {
-                a.walk(visit);
-                b.walk(visit);
-            }
-            Self::Call(_, args, _)
-            | Self::Variant(_, _, args, _)
-            | Self::Collection(_, args, _)
-            | Self::Tuple(args, _)
-            | Self::PreludeVariant(_, _, args, _) => {
-                for arg in args {
-                    arg.walk(visit);
+// Keep the mutable projection walk on the same owned IR grammar as the read walk.
+macro_rules! visit_order {
+    (before (), $visit:ident, $node:ident) => {
+        $visit($node)
+    };
+    (after (mut), $visit:ident, $node:ident) => {
+        $visit($node)
+    };
+    ($position:ident ($($mutability:tt)?), $visit:ident, $node:ident) => {};
+}
+
+macro_rules! expr_walk {
+    ($walk:ident, $walk_exprs:ident $(, $mutability:tt)?) => {
+        /// Visits expressions in structural order.
+        pub fn $walk(&$($mutability)? self, visit: &mut impl FnMut(&$($mutability)? Self)) {
+            visit_order!(before ($($mutability)?), visit, self);
+            match self {
+                Self::IntLit(..)
+                | Self::WideIntLit(..)
+                | Self::FloatLit(..)
+                | Self::CharLit(..)
+                | Self::BoolLit(..)
+                | Self::Unit(..)
+                | Self::Param(..)
+                | Self::Local(..) => {}
+                Self::Field(value, ..)
+                | Self::TupleField(value, ..)
+                | Self::Cast(value, ..)
+                | Self::Try(value, ..)
+                | Self::Borrow(value, ..)
+                | Self::Deref(value, _)
+                | Self::NotEqZero(value, _)
+                | Self::Neg(value, _)
+                | Self::BoolNot(value, _) => value.$walk(visit),
+                Self::Assign(a, b, _)
+                | Self::IntBinary(_, a, b, _)
+                | Self::WrappingAdd(a, b, _)
+                | Self::WrappingSub(a, b, _)
+                | Self::WrappingMul(a, b, _)
+                | Self::Let {
+                    value: a, body: b, ..
+                } => {
+                    a.$walk(visit);
+                    b.$walk(visit);
                 }
-            }
-            Self::Struct(_, fields, _) => {
-                for (_, value) in fields {
-                    value.walk(visit);
-                }
-            }
-            Self::Match(value, arms, _) => {
-                value.walk(visit);
-                for arm in arms {
-                    if let Some(guard) = &arm.guard {
-                        guard.walk(visit);
+                Self::Call(_, args, _)
+                | Self::Variant(_, _, args, _)
+                | Self::Collection(_, args, _)
+                | Self::Tuple(args, _)
+                | Self::PreludeVariant(_, _, args, _) => {
+                    for arg in args {
+                        arg.$walk(visit);
                     }
-                    arm.body.walk(visit);
+                }
+                Self::Struct(_, fields, _) => {
+                    for (_, value) in fields {
+                        value.$walk(visit);
+                    }
+                }
+                Self::Match(value, arms, _) => {
+                    value.$walk(visit);
+                    for arm in arms {
+                        if let Some(guard) = &$($mutability)? arm.guard {
+                            guard.$walk(visit);
+                        }
+                        arm.body.$walk(visit);
+                    }
+                }
+                Self::Branch(body, _) => body.$walk_exprs(visit),
+                Self::Loop {
+                    condition, body, ..
+                } => {
+                    if let Some(condition) = condition {
+                        condition.$walk(visit);
+                    }
+                    body.$walk_exprs(visit);
                 }
             }
-            Self::Branch(body, _) => body.walk_exprs(visit),
-            Self::Loop {
-                condition, body, ..
-            } => {
-                if let Some(condition) = condition {
-                    condition.walk(visit);
+            visit_order!(after ($($mutability)?), visit, self);
+        }
+    };
+}
+
+macro_rules! stmt_walk {
+    ($walk:ident, $walk_exprs:ident $(, $mutability:tt)?) => {
+        pub fn $walk_exprs(&$($mutability)? self, visit: &mut impl FnMut(&$($mutability)? Expr)) {
+            match self {
+                Self::Return(expr, _) | Self::Break(expr, _) => expr.$walk(visit),
+                Self::ReturnUnit(_) | Self::Fallthrough(_) | Self::Continue(_) => {}
+                Self::Let { value, body, .. }
+                | Self::Eval {
+                    expr: value, body, ..
+                } => {
+                    value.$walk(visit);
+                    body.$walk_exprs(visit);
                 }
-                body.walk_exprs(visit);
+                Self::If {
+                    cond, then, els, ..
+                }
+                | Self::IfThen {
+                    cond, then, els, ..
+                } => {
+                    cond.$walk(visit);
+                    then.$walk_exprs(visit);
+                    els.$walk_exprs(visit);
+                    if let Self::IfThen { next, .. } = self {
+                        next.$walk_exprs(visit);
+                    }
+                }
             }
         }
-    }
+    };
+}
+
+impl Expr {
+    expr_walk!(walk, walk_exprs);
+    expr_walk!(walk_mut, walk_exprs_mut, mut);
 
     pub fn provenance(&self) -> &Provenance {
         match self {
@@ -1794,32 +1846,8 @@ pub enum Stmt {
 }
 
 impl Stmt {
-    pub fn walk_exprs(&self, visit: &mut impl FnMut(&Expr)) {
-        match self {
-            Self::Return(expr, _) | Self::Break(expr, _) => expr.walk(visit),
-            Self::ReturnUnit(_) | Self::Fallthrough(_) | Self::Continue(_) => {}
-            Self::Let { value, body, .. }
-            | Self::Eval {
-                expr: value, body, ..
-            } => {
-                value.walk(visit);
-                body.walk_exprs(visit);
-            }
-            Self::If {
-                cond, then, els, ..
-            }
-            | Self::IfThen {
-                cond, then, els, ..
-            } => {
-                cond.walk(visit);
-                then.walk_exprs(visit);
-                els.walk_exprs(visit);
-                if let Self::IfThen { next, .. } = self {
-                    next.walk_exprs(visit);
-                }
-            }
-        }
-    }
+    stmt_walk!(walk, walk_exprs);
+    stmt_walk!(walk_mut, walk_exprs_mut, mut);
 
     pub fn has_memory_ops(&self) -> bool {
         let mut found = false;

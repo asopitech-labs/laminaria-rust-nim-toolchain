@@ -1124,7 +1124,7 @@ pub struct LlvmIrBackend {
 }
 
 #[cfg(target_os = "linux")]
-const IR_OUTPUT_VERSION: &[u8] = b"31";
+const IR_OUTPUT_VERSION: &[u8] = b"32";
 
 #[cfg(target_os = "linux")]
 impl LlvmIrBackend {
