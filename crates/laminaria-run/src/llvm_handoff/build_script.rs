@@ -144,6 +144,7 @@ impl<'a> Source<'a> {
         native: &BTreeSet<&str>,
     ) -> Self {
         let mut config = RustConfiguration::for_target(target);
+        config.edition.clone_from(&unit.edition);
         config.features.clone_from(&unit.features);
         config.environment = package_environment(unit);
         if let Some(output) = output {

@@ -10,6 +10,7 @@ use syn::visit_mut::{self, VisitMut};
 /// `test` off. Other frontend clients may configure test and target builds.
 #[derive(Debug, Clone)]
 pub struct RustConfiguration {
+    pub edition: String,
     pub target_os: String,
     pub features: BTreeSet<String>,
     pub test: bool,
@@ -21,6 +22,7 @@ pub struct RustConfiguration {
 impl RustConfiguration {
     pub fn for_target(target: &str) -> Self {
         Self {
+            edition: "2021".into(),
             target_os: RustTarget::for_target(target).os,
             features: BTreeSet::new(),
             test: false,

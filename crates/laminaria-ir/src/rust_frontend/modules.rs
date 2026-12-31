@@ -1,17 +1,19 @@
 use std::collections::btree_map::Entry;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use super::preprocess::Preprocessor;
 use super::*;
+use crate::ra_frontend::{self as ra, DefinitionPath};
 
 pub(super) struct SourceTree {
     pub root: PathBuf,
     pub files: Vec<SourceModule>,
     pub source_files: BTreeMap<PathBuf, [u8; 32]>,
-    pub scopes: Option<Arc<ModuleScopes>>,
+    pub scopes: Option<Rc<ModuleScopes>>,
     pub entry_point: bool,
+    pub resolution: Option<Rc<ResolvedCrates>>,
 }
 
 pub(super) struct SourceModule {
@@ -34,6 +36,7 @@ pub(super) struct ModuleScopes {
     types: Bindings,
     values: Bindings,
     modules: BTreeSet<String>,
+    module_declarations: BTreeMap<String, (syn::Visibility, syn::Ident)>,
     anonymous_uses: BTreeMap<String, BTreeSet<String>>,
     pub dependencies: BTreeMap<String, String>,
 }
@@ -708,6 +711,30 @@ pub(super) fn qualify(module: &str, item: &str) -> String {
 }
 
 impl SourceTree {
+    // Project the module tree after LAMINARIA has applied cfg, includes and
+    // supported item macros. The original files and spans stay with lowering.
+    pub fn resolver_source(&self) -> String {
+        let mut modules = BTreeMap::<&str, proc_macro2::TokenStream>::new();
+        for module in &self.files {
+            let tokens = modules.entry(&module.name).or_default();
+            for item in &module.file.items {
+                quote::ToTokens::to_tokens(item, tokens);
+            }
+        }
+        if let Some(scopes) = &self.scopes {
+            for (path, (vis, ident)) in scopes.module_declarations.iter().rev() {
+                let items = modules.remove(path.as_str());
+                modules
+                    .entry(parent(path))
+                    .or_default()
+                    .extend(quote::quote! {
+                        #vis mod #ident { #items }
+                    });
+            }
+        }
+        modules.remove("").unwrap_or_default().to_string()
+    }
+
     pub fn flat_inline(
         path: &Path,
         file: syn::File,
@@ -729,8 +756,9 @@ impl SourceTree {
             root: path.to_owned(),
             files: reader.files,
             source_files: reader.source_files,
-            scopes: Some(Arc::new(reader.scopes)),
+            scopes: Some(Rc::new(reader.scopes)),
             entry_point: false,
+            resolution: None,
         })
     }
 
@@ -756,6 +784,7 @@ impl SourceTree {
             source_files: BTreeMap::new(),
             scopes: None,
             entry_point: true,
+            resolution: None,
         })
     }
 
@@ -799,8 +828,9 @@ impl SourceTree {
                 root: path.to_owned(),
                 files: reader.files,
                 source_files: reader.source_files,
-                scopes: Some(Arc::new(reader.scopes)),
+                scopes: Some(Rc::new(reader.scopes)),
                 entry_point,
+                resolution: None,
             },
             reader.inspection_errors.unwrap_or_default(),
         ))
@@ -1036,6 +1066,9 @@ impl ModuleReader {
         let child = item.ident.to_string();
         let module = qualify(name, &child);
         self.scopes.modules.insert(module.clone());
+        self.scopes
+            .module_declarations
+            .insert(module.clone(), (item.vis.clone(), item.ident.clone()));
         let child_directory = module_directory.join(child.strip_prefix("r#").unwrap_or(&child));
         let macro_use = item
             .attrs
@@ -1215,6 +1248,127 @@ impl Access {
             _ => false,
         }
     }
+}
+
+/// The resolver and its owned A6 name projection are shared across the closure.
+pub(super) struct ResolvedCrates {
+    resolution: ra::Resolution,
+    import_errors: BTreeMap<String, Vec<String>>,
+    exports: BTreeMap<DefinitionPath, Vec<ra::Export>>,
+    ambiguous: BTreeMap<DefinitionPath, Vec<(String, ra::Namespace)>>,
+}
+
+impl ResolvedCrates {
+    pub fn new(inputs: &[ra::CrateInput<'_>]) -> Result<Self, Vec<LoweringError>> {
+        let resolution = ra::Resolution::for_sources(inputs)
+            .map_err(|error| vec![unsupported_shape(error, Span::call_site())])?;
+        let mut import_errors = BTreeMap::<_, Vec<_>>::new();
+        for diagnostic in resolution.import_diagnostics() {
+            if let ra::DiagnosticSite::Module(path) = diagnostic.site {
+                if let Some(unit) = path.crate_key {
+                    import_errors
+                        .entry(unit)
+                        .or_default()
+                        .push(diagnostic.message);
+                }
+            }
+        }
+        let (exports, ambiguous) = resolution.exports();
+        let mut by_module = BTreeMap::<_, Vec<_>>::new();
+        for row in ambiguous {
+            by_module
+                .entry(row.module)
+                .or_default()
+                .push((row.name, row.namespace));
+        }
+        Ok(Self {
+            resolution,
+            import_errors,
+            exports,
+            ambiguous: by_module,
+        })
+    }
+
+    pub fn import_errors(&self, unit: &str) -> impl Iterator<Item = LoweringError> + '_ {
+        self.import_errors
+            .get(unit)
+            .into_iter()
+            .flatten()
+            .map(|message| unsupported_shape(message.clone(), Span::call_site()))
+    }
+
+    pub fn path(
+        &self,
+        unit: &str,
+        module: &str,
+        spelling: &str,
+        span: Span,
+        namespace: Namespace,
+    ) -> Result<Option<String>, Vec<LoweringError>> {
+        let namespace = match namespace {
+            Namespace::Type => ra::Namespace::Type,
+            Namespace::Value => ra::Namespace::Value,
+        };
+        self.resolution
+            .lookup(unit, module, spelling, namespace)
+            .map(|path| path.map(|path| canonical(&path)))
+            .map_err(|error| vec![unsupported_shape(error.message(spelling), span)])
+    }
+
+    pub fn exported(&self, unit: &str, legacy: ExternalNames) -> ExternalNames {
+        let mut names = ExternalNames::default();
+        let mut pending = vec![DefinitionPath {
+            crate_key: Some(unit.into()),
+            segments: Vec::new(),
+        }];
+        while let Some(module) = pending.pop() {
+            let canonical_module = canonical(&module);
+            if !names.exported_modules.insert(canonical_module.clone()) {
+                continue;
+            }
+            for row in self.exports.get(&module).into_iter().flatten() {
+                let bindings = match row.namespace {
+                    ra::Namespace::Type => &mut names.exports,
+                    ra::Namespace::Value => &mut names.value_exports,
+                    ra::Namespace::Macro => continue,
+                };
+                bindings.insert(
+                    qualify(&canonical_module, &row.name),
+                    canonical(&row.target),
+                );
+                if row.kind == ra::ItemKind::Module {
+                    pending.push(row.target.clone());
+                }
+            }
+            for (name, namespace) in self.ambiguous.get(&module).into_iter().flatten() {
+                let ambiguous = match namespace {
+                    ra::Namespace::Type => &mut names.ambiguous_type_exports,
+                    ra::Namespace::Value => &mut names.ambiguous_value_exports,
+                    ra::Namespace::Macro => continue,
+                };
+                ambiguous.insert(qualify(&canonical_module, name));
+            }
+        }
+        // The owned library catalogue supplies names while this lane has no sysroot.
+        for (bindings, supplement) in [
+            (&mut names.exports, legacy.exports),
+            (&mut names.value_exports, legacy.value_exports),
+        ] {
+            for (key, target) in supplement {
+                if target == LIBRARY || target.starts_with("$lib::") {
+                    bindings.entry(key).or_insert(target);
+                }
+            }
+        }
+        names
+    }
+}
+
+fn canonical(path: &DefinitionPath) -> String {
+    qualify(
+        path.crate_key.as_deref().unwrap_or_default(),
+        &path.segments.join("::"),
+    )
 }
 
 impl ExternalNames {
@@ -1633,6 +1787,7 @@ impl ModuleScopes {
         unit: &str,
         imports: &ExternalNames,
         items: Vec<(&str, &syn::ItemUse)>,
+        resolution: Option<&ResolvedCrates>,
     ) -> Vec<LoweringError> {
         let mut pending = Vec::new();
         let mut diagnostics = Vec::new();
@@ -1676,7 +1831,7 @@ impl ModuleScopes {
             let mut globs = Vec::new();
             let mut errors = Vec::new();
             for import in &pending {
-                match self.bind_import(unit, imports, import, &mut next) {
+                match self.bind_import(unit, imports, import, &mut next, resolution) {
                     Ok(Some(target)) => globs.push((import, target)),
                     Ok(None) => {}
                     Err(error) => errors.extend(error),
@@ -1705,7 +1860,14 @@ impl ModuleScopes {
         imports: &ExternalNames,
         import: &Import,
         next: &mut Self,
+        resolution: Option<&ResolvedCrates>,
     ) -> Result<Option<String>, Vec<LoweringError>> {
+        let resolved = |namespace| match resolution {
+            Some(resolution) => {
+                resolution.path(unit, import.module, &import.path, import.span, namespace)
+            }
+            None => Ok(None),
+        };
         let lookup = |namespace| {
             self.binding(
                 unit,
@@ -1720,6 +1882,18 @@ impl ModuleScopes {
             let mut found = false;
             let mut lookup_error = None;
             for namespace in Namespace::ALL {
+                match resolved(namespace) {
+                    Ok(Some(target)) => {
+                        next.bind_explicit(namespace, alias, target, import)?;
+                        found = true;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(mut errors) => {
+                        lookup_error = errors.pop();
+                        continue;
+                    }
+                }
                 let binding = match lookup(namespace) {
                     Ok(binding) => binding,
                     Err(PathError::Unresolved(error)) => {
@@ -1756,6 +1930,11 @@ impl ModuleScopes {
             }
             Ok(None)
         } else {
+            if let Some(target) = resolved(Namespace::Type)? {
+                // RA also supports enum globs. Only module globs feed the
+                // compatibility tables used by the library catalogue.
+                return Ok(self.is_module(unit, imports, &target).then_some(target));
+            }
             let binding = lookup(Namespace::Type)?;
             let target = &binding.target;
             if !self.is_module(unit, imports, target) && library_children(target).is_none() {

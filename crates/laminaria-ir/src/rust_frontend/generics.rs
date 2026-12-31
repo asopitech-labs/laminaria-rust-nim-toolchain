@@ -159,6 +159,66 @@ pub fn inspect_rust_crate(
         true,
     )
     .expect("module inspection records discovery errors");
+    inspect_tree(unit, tree, &ExternalNames::from(imports), &mut errors, None)
+}
+
+/// Inspect the final crate in a dependency-first, configured source closure.
+/// Uses the same local macro inputs as `inspect_rust_crate` so diagnostics
+/// can be compared when only the name resolver's dependency inputs change.
+pub fn inspect_rust_crate_closure(
+    units: &[(RustCrateSource<'_>, RustConfiguration)],
+    target: &str,
+) -> Result<RustCrateInspection, Vec<Diagnostic>> {
+    let Some((root, _)) = units.last() else {
+        return Err(diagnostics(vec![unsupported_shape(
+            "empty Rust closure",
+            Span::call_site(),
+        )]));
+    };
+    let macros = BTreeMap::new();
+    let mut prepared = Vec::new();
+    for (unit, configuration) in units {
+        let mut preprocess =
+            preprocess::Preprocessor::new(configuration, target, unit.dependencies, &macros);
+        let (source, errors) = SourceTree::read_disk(
+            unit.root,
+            unit.dependencies,
+            unit.entry_point,
+            &mut preprocess,
+            true,
+        )
+        .map_err(diagnostics)?;
+        prepared.push((source, errors));
+    }
+    let resolution = resolve_source_trees(units.iter().zip(&prepared).map(
+        |((unit, config), (source, _))| {
+            (
+                unit.name,
+                config.edition.as_str(),
+                unit.dependencies,
+                source,
+            )
+        },
+    ))
+    .map_err(diagnostics)?;
+    let (tree, mut errors) = prepared.pop().unwrap();
+    errors.extend(resolution.import_errors(root.name));
+    Ok(inspect_tree(
+        root,
+        tree,
+        &ExternalNames::default(),
+        &mut errors,
+        Some(&resolution),
+    ))
+}
+
+fn inspect_tree(
+    unit: &RustCrateSource<'_>,
+    tree: SourceTree,
+    imports: &ExternalNames,
+    errors: &mut Vec<LoweringError>,
+    resolution: Option<&modules::ResolvedCrates>,
+) -> RustCrateInspection {
     let uses = tree.files.iter().flat_map(|module| {
         module.file.items.iter().filter_map(|item| match item {
             Item::Use(item) => Some((module.name.as_str(), item)),
@@ -166,7 +226,7 @@ pub fn inspect_rust_crate(
         })
     });
     let mut scopes = tree.scopes.as_deref().unwrap().clone();
-    errors.extend(scopes.add_uses(unit.name, &ExternalNames::from(imports), uses.collect()));
+    errors.extend(scopes.add_uses(unit.name, imports, uses.collect(), resolution));
     RustCrateInspection {
         modules: tree
             .files
@@ -178,7 +238,7 @@ pub fn inspect_rust_crate(
             .keys()
             .filter_map(|path| path.canonicalize().ok())
             .collect(),
-        diagnostics: diagnostics(errors),
+        diagnostics: diagnostics(std::mem::take(errors)),
     }
 }
 
@@ -222,6 +282,31 @@ struct GraphInput<'a> {
     entry_point: bool,
 }
 
+fn resolve_source_trees<'a>(
+    sources: impl Iterator<Item = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a SourceTree)>,
+) -> LoweringResult<modules::ResolvedCrates> {
+    let sources: Vec<_> = sources.collect();
+    let texts: Vec<_> = sources
+        .iter()
+        .map(|(_, _, _, source)| source.resolver_source())
+        .collect();
+    let inputs: Vec<_> = sources
+        .iter()
+        .zip(&texts)
+        .map(
+            |((name, edition, aliases, _), text)| crate::ra_frontend::CrateInput {
+                key: name,
+                name,
+                edition,
+                root: "lib.rs",
+                files: BTreeMap::from([("lib.rs", text.as_str())]),
+                dependencies: aliases.iter().copied().collect(),
+            },
+        )
+        .collect();
+    modules::ResolvedCrates::new(&inputs)
+}
+
 fn lower_graph<'a>(
     units: impl Iterator<Item = GraphInput<'a>>,
     target: &str,
@@ -232,24 +317,71 @@ fn lower_graph<'a>(
     let definition_scopes = std::rc::Rc::new(RefCell::new(BTreeMap::new()));
     let mut positions = BTreeMap::new();
     let mut exported_macros = BTreeMap::new();
+    let mut prepared = Vec::new();
     for unit in units {
         let name = unit.name;
-        let dependencies = unit.aliases.iter().map(|(_, owner)| *owner);
         if name.is_empty() || name.contains("::") || positions.contains_key(name) {
             return Err(vec![unsupported_shape(
                 format!("invalid or duplicate unit '{name}'"),
                 Span::call_site(),
             )]);
         }
+        for (_, dependency) in &unit.aliases {
+            if !positions.contains_key(dependency) {
+                return Err(vec![unsupported_shape(
+                    format!("dependency '{dependency}' must precede '{name}'"),
+                    Span::call_site(),
+                )]);
+            }
+        }
+        let mut preprocess = preprocess::Preprocessor::new(
+            unit.configuration,
+            target,
+            &unit.aliases,
+            &exported_macros,
+        );
+        let source = match unit.source {
+            Some(text) => {
+                let file = syn::parse_file(text).map_err(|error| {
+                    vec![LoweringError::ParseError {
+                        detail: error.to_string(),
+                        span: to_provenance(unit.path, error.span()).span,
+                    }]
+                })?;
+                SourceTree::flat(unit.path, file, &mut preprocess)?
+            }
+            None => SourceTree::read(unit.path, &unit.aliases, unit.entry_point, &mut preprocess)?,
+        };
+        let included_files = preprocess.included_files();
+        let macros = preprocess.exports;
+        exported_macros.insert(name.to_owned(), macros);
+        positions.insert(name, prepared.len());
+        prepared.push((unit, source, included_files));
+    }
+    // A disk build supplies the dependency-first runtime closure. Build one
+    // DefMap database before publishing or lowering any of its units.
+    if prepared.iter().all(|(unit, _, _)| unit.source.is_none()) && !prepared.is_empty() {
+        let resolution = std::rc::Rc::new(resolve_source_trees(prepared.iter().map(
+            |(unit, source, _)| {
+                (
+                    unit.name,
+                    unit.configuration.edition.as_str(),
+                    unit.aliases.as_slice(),
+                    source,
+                )
+            },
+        ))?);
+        for (_, source, _) in &mut prepared {
+            source.resolution = Some(resolution.clone());
+        }
+    }
+    for (unit, source, included_files) in prepared {
+        let name = unit.name;
+        let dependencies = unit.aliases.iter().map(|(_, owner)| *owner);
         let mut imports = PublicInterface::default();
         let mut names = RustDependencyNames::default();
         for dependency in dependencies.into_iter().collect::<BTreeSet<_>>() {
-            let &index = positions.get(dependency).ok_or_else(|| {
-                vec![unsupported_shape(
-                    format!("dependency '{dependency}' must precede '{name}'"),
-                    Span::call_site(),
-                )]
-            })?;
+            let index = positions[dependency];
             let (interface, _): &(PublicInterface, _) = &modules[index];
             names.add_dependency(dependency, interface);
             imports.functions.extend(interface.functions.clone());
@@ -298,27 +430,6 @@ fn lower_graph<'a>(
                     .map_err(|error| vec![unsupported_shape(error, Span::call_site())])?;
             }
         }
-        let mut preprocess = preprocess::Preprocessor::new(
-            unit.configuration,
-            target,
-            &unit.aliases,
-            &exported_macros,
-        );
-        let source = match unit.source {
-            Some(text) => {
-                let file = syn::parse_file(text).map_err(|error| {
-                    vec![LoweringError::ParseError {
-                        detail: error.to_string(),
-                        span: to_provenance(unit.path, error.span()).span,
-                    }]
-                })?;
-                SourceTree::flat(unit.path, file, &mut preprocess)?
-            }
-            None => SourceTree::read(unit.path, &unit.aliases, unit.entry_point, &mut preprocess)?,
-        };
-        let included_files = preprocess.included_files();
-        let macros = preprocess.exports;
-        exported_macros.insert(name.to_owned(), macros);
         let (lowered, owner) = lower_file(
             name,
             &source,
@@ -334,7 +445,6 @@ fn lower_graph<'a>(
         let mut module = project_module(lowered.program, &owner.signatures)?;
         module.included_files = included_files;
         module.source_files = source.source_files;
-        positions.insert(name, modules.len());
         owners.insert(name, owner);
         modules.push((lowered.interface, module));
     }

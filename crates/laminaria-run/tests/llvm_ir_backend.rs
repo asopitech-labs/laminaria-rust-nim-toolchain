@@ -3597,6 +3597,77 @@ fn llvm_ir_backend_glob_reexports_and_aliases_share_one_instantiation() {
 }
 
 #[test]
+fn llvm_ir_backend_resolved_exports_and_instance_keys_keep_declaration_owners() {
+    let fixture = Fixture::new();
+    let app = "use facade::{Token, apply}; fn main() -> i32 { apply(Token(23)).0 }";
+    let first = [
+        (
+            "origin",
+            &[][..],
+            "mod implementation {
+             pub struct Word(pub i32);
+             pub fn identity<T>(value: T) -> T { value }
+         }
+         pub use implementation::{Word, identity};",
+        ),
+        (
+            "facade",
+            &["origin"][..],
+            "pub use origin::{Word as Token, identity as apply};",
+        ),
+        ("app", &["facade"][..], app),
+    ];
+    let reordered = [
+        (
+            "origin",
+            &[][..],
+            "pub use implementation::{identity, Word};
+         mod implementation {
+             pub fn identity<T>(value: T) -> T { value }
+             pub struct Word(pub i32);
+         }",
+        ),
+        (
+            "facade",
+            &["origin"][..],
+            "mod relay { pub use origin::*; }
+         pub use relay::{identity as apply, Word as Token};",
+        ),
+        ("app", &["facade"][..], app),
+    ];
+    let lower = |units: &[(&str, &[&str], &str)]| {
+        write_rust_workspace_fixture(&fixture, units);
+        lower_workspace_fixture(&fixture, units, &[])
+    };
+    let first = lower(&first);
+    let reordered = lower(&reordered);
+    for graph in [&first, &reordered] {
+        let (facade, _) = &graph.units[1];
+        assert_eq!(
+            facade.exports["facade::Token"],
+            "origin::implementation::Word"
+        );
+        assert_eq!(
+            facade.value_exports["facade::Token"],
+            "origin::implementation::Word"
+        );
+        assert_eq!(
+            facade.value_exports["facade::apply"],
+            "origin::implementation::identity"
+        );
+        let key = graph.instances.keys().next().unwrap();
+        assert_eq!(key.declaration_id, "origin::implementation::identity");
+        assert_eq!(key.type_arguments, ["origin::implementation::Word"]);
+    }
+    assert_eq!(
+        first.instances.keys().collect::<Vec<_>>(),
+        reordered.instances.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(evaluate_lowered_workspace(first).unwrap(), 23);
+    assert_eq!(evaluate_lowered_workspace(reordered).unwrap(), 23);
+}
+
+#[test]
 fn llvm_ir_backend_glob_shadowing_is_independent_of_import_order() {
     const TEST: &str = "llvm_ir_backend_glob_shadowing_is_independent_of_import_order";
     if run_with_native_tools_only(TEST) {
@@ -7765,11 +7836,11 @@ fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
 }
 
 #[test]
-fn llvm_ir_backend_ir_version_26_invalidates_v25_cache() {
+fn llvm_ir_backend_ir_version_27_invalidates_v26_cache() {
     use laminaria_run::llvm_handoff::NativeBackend;
     use sha2::{Digest, Sha256};
 
-    if run_with_native_tools_only("llvm_ir_backend_ir_version_26_invalidates_v25_cache") {
+    if run_with_native_tools_only("llvm_ir_backend_ir_version_27_invalidates_v26_cache") {
         return;
     }
     let fixture = Fixture::new();
@@ -7804,11 +7875,11 @@ fn llvm_ir_backend_ir_version_26_invalidates_v25_cache() {
         }
         format!("{:x}", digest.finalize())
     };
-    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"26"));
+    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"27"));
     let path = fixture.cas().join("handoff-state.v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    envelope["payload"]["backend"] = fingerprint(b"25").into();
+    envelope["payload"]["backend"] = fingerprint(b"26").into();
     // Keep the ledger checksummed and leave the previous objects on disk.
     let checksum: [u8; 32] =
         Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();

@@ -43,8 +43,9 @@ mod traits;
 mod values;
 
 pub use generics::{
-    inspect_rust_crate, lower_rust_crates, lower_rust_crates_configured, lower_rust_graph,
-    LoweredRustGraph, RustCrateInspection, RustCrateSource, RustGraphModule, RustGraphUnit,
+    inspect_rust_crate, inspect_rust_crate_closure, lower_rust_crates,
+    lower_rust_crates_configured, lower_rust_graph, LoweredRustGraph, RustCrateInspection,
+    RustCrateSource, RustGraphModule, RustGraphUnit,
 };
 use generics::{GenericGraph, Owner};
 use modules::{ExternalNames, ModuleScopes, Namespace, SourceTree};
@@ -463,16 +464,30 @@ fn lower_file<'g>(
     let mut interface = PublicInterface::default();
     let mut exposed = BTreeSet::new();
     let mut scopes = source.scopes.clone();
+    if let Some(resolution) = &source.resolution {
+        if let Some(error) = resolution.import_errors(unit).next() {
+            return Err(vec![error]);
+        }
+    }
     if let Some(scopes) = &mut scopes {
-        let scopes = std::sync::Arc::make_mut(scopes);
+        let scopes = std::rc::Rc::make_mut(scopes);
         if let Some(error) = scopes
-            .add_uses(unit, &external, std::mem::take(&mut uses))
+            .add_uses(
+                unit,
+                &external,
+                std::mem::take(&mut uses),
+                source.resolution.as_deref(),
+            )
             .into_iter()
             .next()
         {
             return Err(vec![error]);
         }
-        let published = scopes.exported(unit, &external);
+        let legacy = scopes.exported(unit, &external);
+        let published = match &source.resolution {
+            Some(resolution) => resolution.exported(unit, legacy),
+            None => legacy,
+        };
         exposed.extend(
             published
                 .exports
@@ -564,6 +579,7 @@ fn lower_file<'g>(
         symbolic_self: None,
         module: String::new(),
         scopes,
+        resolution: source.resolution.clone(),
         external: std::sync::Arc::new(external),
         exposed: std::sync::Arc::new(exposed),
         constructors: std::sync::Arc::new(constructors),
@@ -1355,7 +1371,8 @@ struct Names<'a> {
     type_bounds: BTreeMap<String, BTreeSet<String>>,
     traits: BTreeMap<String, String>,
     module: String,
-    scopes: Option<std::sync::Arc<ModuleScopes>>,
+    scopes: Option<std::rc::Rc<ModuleScopes>>,
+    resolution: Option<std::rc::Rc<modules::ResolvedCrates>>,
     external: std::sync::Arc<ExternalNames>,
     exposed: std::sync::Arc<BTreeSet<String>>,
     constructors: std::sync::Arc<BTreeMap<String, StructConstructor>>,
@@ -1428,6 +1445,13 @@ impl Names<'_> {
                     && !self.type_args.contains_key(path) =>
             {
                 let resolve = |name, namespace| {
+                    if let Some(resolution) = &self.resolution {
+                        if let Some(target) =
+                            resolution.path(&self.unit, &self.module, name, span, namespace)?
+                        {
+                            return Ok(target);
+                        }
+                    }
                     scopes.path(
                         &self.unit,
                         &self.module,

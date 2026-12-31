@@ -43,8 +43,8 @@ The diagnostics result combines parse errors with HIR diagnostics from the suppl
 
 The current compiler retains its original A6, A7, CAS and LLVM handoff entry points. `IR_OUTPUT_VERSION` stays `26`. The [formal inventory](../../../formal/inventory/FM-compiler-salsa-frontend.md) records the ownership, invalidation and identity contracts. Their [TLC evidence](../../../formal/evidence/FM-compiler-salsa-frontend_20261231_summary.md) precedes the adapter trial.
 
-## Next stage
+## Production migration
 
-Use the resolver from `rust_frontend/modules.rs` once the call site supplies the resolved source roots, crate identities, feature and target cfg, environment and sysroot information. Compare both implementations at the `PublicInterface` boundary for visibility and ambiguous globs, callable signatures, associated type projections and public impls. This adapter's export graph covers names and trait-member shape. Full interface fingerprints also require normalized types, impls and the existing rules for inline and generic bodies. Agree those rows with the existing A6 consumers before replacing the production frontend.
+[Step 2.6b](step-26b-rust-name-resolution.md) connects the disk source graph to the adapter for module and import resolution. The A6 interface also includes normalized types, impls, and the owned rules for inline and generic bodies.
 
 The later A7 conversion should use `InferenceResult`, `TraitImpls` and `lookup_impl_method` to obtain the resolved declaration, concrete substitutions and method target, then build LAMINARIA's `InstantiationKey` with its ABI target and features. The shared graph owns interning, invalidation, CAS and LLVM handoff. Cover cross-crate requests for the same key and changes in instance ownership with a production entry-point test when that conversion is wired in.

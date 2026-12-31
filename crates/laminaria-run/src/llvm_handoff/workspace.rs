@@ -51,12 +51,14 @@ struct Workspace {
 #[derive(Deserialize)]
 struct WorkspacePackage {
     version: Option<String>,
+    edition: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Package {
     name: String,
-    version: Option<PackageVersion>,
+    version: Option<InheritedString>,
+    edition: Option<InheritedString>,
     #[serde(default = "enabled")]
     autobins: bool,
     #[serde(default = "enabled")]
@@ -73,7 +75,7 @@ enum BuildScript {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum PackageVersion {
+enum InheritedString {
     Explicit(String),
     Inherited { workspace: bool },
 }
@@ -81,8 +83,8 @@ enum PackageVersion {
 impl Package {
     fn version<'a>(&'a self, workspace: Option<&'a WorkspacePackage>) -> Option<&'a str> {
         match &self.version {
-            Some(PackageVersion::Explicit(version)) => Some(version),
-            Some(PackageVersion::Inherited { workspace: true }) => workspace?.version.as_deref(),
+            Some(InheritedString::Explicit(version)) => Some(version),
+            Some(InheritedString::Inherited { workspace: true }) => workspace?.version.as_deref(),
             _ => None,
         }
     }
@@ -188,6 +190,7 @@ pub struct RustWorkspaceCrate {
     pub dependencies: BTreeMap<String, String>,
     pub entry_point: bool,
     pub features: BTreeSet<String>,
+    pub edition: String,
     pub manifest: PathBuf,
     pub proc_macro: bool,
     pub proc_macro_boundary: RustProcMacroBoundary,
@@ -852,6 +855,17 @@ impl Loader {
             dependencies,
             entry_point,
             features: resolved.active.clone(),
+            edition: match &package.edition {
+                Some(InheritedString::Explicit(edition)) => Some(edition.as_str()),
+                Some(InheritedString::Inherited { workspace: true }) => self
+                    .workspace
+                    .package
+                    .as_ref()
+                    .and_then(|workspace| workspace.edition.as_deref()),
+                _ => None,
+            }
+            .unwrap_or("2015")
+            .to_owned(),
             manifest: manifest.into(),
             proc_macro,
             proc_macro_boundary,

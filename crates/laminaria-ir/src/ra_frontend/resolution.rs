@@ -1,0 +1,659 @@
+use std::collections::{BTreeMap, HashSet};
+
+use ra_ap_hir::{HirFileId, ModPath, Name, PathKind};
+use ra_ap_hir_def::{
+    item_scope::{ImportId, ImportOrExternCrate},
+    nameres::{crate_def_map, diagnostics::DefDiagnosticKind, ModuleSource},
+    per_ns::PerNs,
+    resolver::HasResolver,
+    src::HasChildSource,
+    visibility::{visibility_from_ast, Visibility},
+    Intern, ItemLoc, Lookup, ModuleDefId, ModuleId, UseId,
+};
+use ra_ap_syntax::ast::{self, AstNode, HasModuleItem, HasVisibility};
+
+use super::*;
+
+#[derive(Clone, Copy)]
+struct Binding {
+    def: ModuleDefId,
+    visibility: Visibility,
+    origin: Option<ImportOrExternCrate>,
+}
+
+impl Namespace {
+    const ALL: [Self; 3] = [Self::Type, Self::Value, Self::Macro];
+
+    fn binding(self, items: PerNs) -> Option<Binding> {
+        Some(match self {
+            Self::Type => {
+                let item = items.types?;
+                Binding {
+                    def: item.def,
+                    visibility: item.vis,
+                    origin: item.import,
+                }
+            }
+            Self::Value => {
+                let item = items.values?;
+                Binding {
+                    def: item.def,
+                    visibility: item.vis,
+                    origin: item.import.map(Into::into),
+                }
+            }
+            Self::Macro => {
+                let item = items.macros?;
+                Binding {
+                    def: item.def.into(),
+                    visibility: item.vis,
+                    origin: item.import,
+                }
+            }
+        })
+    }
+}
+
+struct Import {
+    module: ModuleId,
+    path: ModPath,
+    visibility: Visibility,
+    glob: bool,
+    type_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LookupError {
+    Private,
+    PrivateConstructor,
+    Reexport,
+    Ambiguous,
+}
+
+impl LookupError {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Private | Self::PrivateConstructor => "private-import",
+            Self::Reexport => "restricted-reexport",
+            Self::Ambiguous => "ambiguous-glob",
+        }
+    }
+
+    pub(crate) fn message(self, path: &str) -> String {
+        match self {
+            Self::Private => format!("unknown or private item '{path}'"),
+            Self::PrivateConstructor => format!("cannot construct '{path}' with a private field"),
+            Self::Reexport => format!("cannot re-export restricted item '{path}'"),
+            Self::Ambiguous => format!("ambiguous glob import '{path}'"),
+        }
+    }
+}
+
+pub(crate) struct Resolution {
+    db: database::Database,
+    keys: BTreeMap<Crate, String>,
+    modules: BTreeMap<DefinitionPath, ModuleId>,
+    roots: Vec<ModuleId>,
+    imports: BTreeMap<ImportId, Import>,
+    globs: BTreeMap<ModuleId, Vec<ModuleDefId>>,
+}
+
+impl Resolution {
+    pub(super) fn new(db: database::Database, keys: BTreeMap<Crate, &str>) -> Self {
+        let mut resolution = Self {
+            db,
+            keys: keys
+                .into_iter()
+                .map(|(id, key)| (id, key.to_owned()))
+                .collect(),
+            modules: BTreeMap::new(),
+            roots: Vec::new(),
+            imports: BTreeMap::new(),
+            globs: BTreeMap::new(),
+        };
+        for &krate in resolution.keys.keys() {
+            let db = &resolution.db;
+            let map = crate_def_map(db, krate);
+            resolution.roots.push(map.crate_root(db));
+            let inactive: HashSet<_> = map
+                .diagnostics()
+                .iter()
+                .filter_map(|diagnostic| match &diagnostic.kind {
+                    DefDiagnosticKind::UnconfiguredCode { ast_id, .. } => Some(*ast_id),
+                    _ => None,
+                })
+                .collect();
+            for (id, data) in map.modules() {
+                resolution
+                    .modules
+                    .insert(module_path(db, &resolution.keys, id.into()), id);
+                // The pinned collector does not populate ItemScope::use_decls.
+                // Its retained entries give origins for expanded imports. Also
+                // walk the module's own use items to find globs that lost every
+                // binding to another import.
+                let mut uses = HashSet::new();
+                for (_, items) in data.scope.entries() {
+                    uses.extend(
+                        Namespace::ALL
+                            .into_iter()
+                            .filter_map(|ns| ns.binding(items)?.origin?.use_()),
+                    );
+                }
+                let source = data.definition_source(db);
+                let items = match source.value {
+                    ModuleSource::SourceFile(file) => Some(file.items()),
+                    ModuleSource::Module(module) => module.item_list().map(|items| items.items()),
+                    ModuleSource::BlockExpr(_) => None,
+                };
+                let ids = source.file_id.ast_id_map(db);
+                for item in items.into_iter().flatten() {
+                    if let ast::Item::Use(item) = item {
+                        let ast_id = ra_ap_hir::InFile::new(source.file_id, ids.ast_id(&item));
+                        if !inactive.contains(&ast_id.erase()) {
+                            uses.insert(
+                                ItemLoc {
+                                    container: id,
+                                    id: ast_id,
+                                }
+                                .intern(db),
+                            );
+                        }
+                    }
+                }
+                for use_id in uses {
+                    collect_imports(db, id, use_id, &mut resolution.imports);
+                }
+            }
+        }
+        for import in resolution.imports.values().filter(|import| import.glob) {
+            if let Ok(Some(target)) =
+                resolution.path(import.module, &import.path, Namespace::Type, false)
+            {
+                resolution
+                    .globs
+                    .entry(import.module)
+                    .or_default()
+                    .push(target.def);
+            }
+        }
+        resolution
+    }
+
+    pub(super) fn database(&self) -> &database::Database {
+        &self.db
+    }
+
+    pub(super) fn modules(&self) -> impl Iterator<Item = (&DefinitionPath, ModuleId)> {
+        self.modules.iter().map(|(path, &id)| (path, id))
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        unit: &str,
+        module: &str,
+        spelling: &str,
+        namespace: Namespace,
+    ) -> Result<Option<DefinitionPath>, LookupError> {
+        let Some(&module) = self.modules.get(&DefinitionPath {
+            crate_key: Some(unit.to_owned()),
+            segments: module
+                .split("::")
+                .filter(|segment| !segment.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }) else {
+            return Ok(None);
+        };
+        let path = mod_path(spelling);
+        self.path(module, &path, namespace, true).map(|binding| {
+            binding.map(|binding| definition_path(&self.db, &self.keys, binding.def.into()))
+        })
+    }
+
+    pub(crate) fn exports(&self) -> (BTreeMap<DefinitionPath, Vec<Export>>, Vec<AmbiguousExport>) {
+        let db = &self.db;
+        let mut exports = BTreeMap::new();
+        let mut ambiguous = Vec::new();
+        let mut pending = self.roots.clone();
+        let mut visited = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let module_path = module_path(db, &self.keys, id.into());
+            let mut rows = Vec::new();
+            for (name, scope) in id.def_map(db)[id].scope.entries() {
+                let public = scope.filter_visibility(|visibility| visibility == Visibility::Public);
+                for namespace in Namespace::ALL {
+                    let Some(binding) = namespace.binding(public) else {
+                        continue;
+                    };
+                    match self.check_binding(id, name, namespace, binding, &mut HashSet::new()) {
+                        Ok(()) => {
+                            if let ModuleDefId::ModuleId(child) = binding.def {
+                                pending.push(child);
+                            }
+                            rows.push(export(
+                                db,
+                                &self.keys,
+                                name.as_str(),
+                                namespace,
+                                binding.def.into(),
+                            ));
+                        }
+                        Err(LookupError::Ambiguous) => ambiguous.push(AmbiguousExport {
+                            module: module_path.clone(),
+                            name: name.as_str().into(),
+                            namespace,
+                        }),
+                        Err(_) => {}
+                    }
+                }
+            }
+            rows.sort();
+            exports.insert(module_path, rows);
+        }
+        ambiguous.sort();
+        (exports, ambiguous)
+    }
+
+    pub(crate) fn import_diagnostics(&self) -> Vec<FrontendDiagnostic> {
+        let mut diagnostics = Vec::new();
+        let db = &self.db;
+        for import in self.imports.values() {
+            let mut failure = None;
+            let mut valid = false;
+            for namespace in Namespace::ALL {
+                if namespace != Namespace::Type && (import.type_only || import.glob) {
+                    continue;
+                }
+                match self.path(import.module, &import.path, namespace, true) {
+                    Ok(Some(binding))
+                        if import.glob || permits(db, binding.visibility, import.visibility) =>
+                    {
+                        valid = true
+                    }
+                    Ok(Some(_)) => {
+                        failure.get_or_insert(LookupError::Reexport);
+                    }
+                    Err(LookupError::Ambiguous) => {
+                        failure = Some(LookupError::Ambiguous);
+                        break;
+                    }
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                    Ok(None) => {}
+                }
+            }
+            if let Some(error) = failure.filter(|error| !valid || *error == LookupError::Ambiguous)
+            {
+                let path = import.path.display_verbatim(db).to_string();
+                diagnostics.push(self.diagnostic(import.module, error, &path));
+            }
+        }
+        diagnostics.sort();
+        diagnostics
+    }
+
+    // RA resolves each prefix, including the extern prelude and crate-relative
+    // paths. Keep the original caller's visibility when a prefix enters
+    // another crate, where DefMap continues in that crate's context.
+    fn path(
+        &self,
+        module: ModuleId,
+        path: &ModPath,
+        namespace: Namespace,
+        check_imports: bool,
+    ) -> Result<Option<Binding>, LookupError> {
+        self.path_with_stack(module, path, namespace, check_imports, &mut HashSet::new())
+    }
+
+    fn path_with_stack(
+        &self,
+        module: ModuleId,
+        path: &ModPath,
+        namespace: Namespace,
+        check_imports: bool,
+        active: &mut HashSet<(ModuleId, Name, Namespace)>,
+    ) -> Result<Option<Binding>, LookupError> {
+        let db = &self.db;
+        let resolver = module.resolver(db);
+        let mut prefix = ModPath::from_kind(path.kind);
+        let segments = path.segments();
+        if segments.is_empty() {
+            return Ok(namespace.binding(resolver.resolve_module_path_in_items(db, path)));
+        }
+        let mut scope = match path.kind {
+            PathKind::Plain => Some(module),
+            PathKind::Abs => None,
+            _ => match resolver
+                .resolve_module_path_in_items(db, &prefix)
+                .take_types()
+            {
+                Some(ModuleDefId::ModuleId(id)) => Some(id),
+                _ => None,
+            },
+        };
+        for (index, name) in segments.iter().enumerate() {
+            prefix.push_segment(name.clone());
+            let last = index + 1 == segments.len();
+            let ns = if last { namespace } else { Namespace::Type };
+            let items = resolver.resolve_module_path_in_items(db, &prefix);
+            let scoped = scope.and_then(|id| ns.binding(id.def_map(db)[id].scope.get(name)));
+            if let Some(inaccessible) =
+                scoped.filter(|binding| !resolver.is_visible(db, binding.visibility))
+            {
+                if ns == Namespace::Value
+                    && matches!(
+                        inaccessible.def,
+                        ModuleDefId::AdtId(ra_ap_hir_def::AdtId::StructId(_))
+                    )
+                    && items.types.is_some_and(|item| {
+                        item.def == inaccessible.def && resolver.is_visible(db, item.vis)
+                    })
+                {
+                    return Err(LookupError::PrivateConstructor);
+                }
+                return Err(LookupError::Private);
+            }
+            let Some(binding) = ns.binding(items) else {
+                return Ok(None);
+            };
+            if !resolver.is_visible(db, binding.visibility) {
+                return Err(LookupError::Private);
+            }
+            if let (true, Some(id), Some(candidate)) = (
+                check_imports,
+                scope,
+                scoped.filter(|candidate| candidate.def == binding.def),
+            ) {
+                self.check_binding(id, name, ns, candidate, active)?;
+            }
+            if last {
+                return Ok(Some(binding));
+            }
+            scope = match binding.def {
+                ModuleDefId::ModuleId(id) => Some(id),
+                _ => None,
+            };
+        }
+        Ok(None)
+    }
+
+    fn check_binding(
+        &self,
+        module: ModuleId,
+        name: &Name,
+        ns: Namespace,
+        binding: Binding,
+        active: &mut HashSet<(ModuleId, Name, Namespace)>,
+    ) -> Result<(), LookupError> {
+        match binding.origin {
+            Some(ImportOrExternCrate::Glob(_)) => {
+                let mut candidates = HashSet::new();
+                self.glob_candidates(
+                    module,
+                    name,
+                    ns,
+                    &mut candidates,
+                    &mut HashSet::new(),
+                    active,
+                )?;
+                if candidates.len() > 1 {
+                    return Err(LookupError::Ambiguous);
+                }
+                // RA can retain a binding from an inaccessible external glob.
+                if !candidates.contains(&binding.def) {
+                    return Err(LookupError::Private);
+                }
+            }
+            Some(ImportOrExternCrate::Import(id)) if active.insert((module, name.clone(), ns)) => {
+                let result = if let Some(import) = self.imports.get(&id) {
+                    match self.path_with_stack(import.module, &import.path, ns, true, active) {
+                        Ok(Some(target))
+                            if !permits(&self.db, target.visibility, import.visibility) =>
+                        {
+                            Err(LookupError::Reexport)
+                        }
+                        result => result.map(|_| ()),
+                    }
+                } else {
+                    Ok(())
+                };
+                active.remove(&(module, name.clone(), ns));
+                result?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // ItemScope retains only one glob result. Follow the RA glob origins to
+    // collect distinct upstream definitions, keeping its per-namespace
+    // decision that declarations and explicit imports shadow glob candidates.
+    fn glob_candidates(
+        &self,
+        module: ModuleId,
+        name: &Name,
+        ns: Namespace,
+        candidates: &mut HashSet<ModuleDefId>,
+        visited: &mut HashSet<ModuleId>,
+        active: &mut HashSet<(ModuleId, Name, Namespace)>,
+    ) -> Result<(), LookupError> {
+        if !visited.insert(module) {
+            return Ok(());
+        }
+        let db = &self.db;
+        let resolver = module.resolver(db);
+        for source in self.globs.get(&module).into_iter().flatten() {
+            match *source {
+                ModuleDefId::ModuleId(id) => {
+                    let Some(binding) = ns
+                        .binding(id.def_map(db)[id].scope.get(name))
+                        .filter(|binding| resolver.is_visible(db, binding.visibility))
+                    else {
+                        continue;
+                    };
+                    if matches!(binding.origin, Some(ImportOrExternCrate::Glob(_))) {
+                        self.glob_candidates(id, name, ns, candidates, visited, active)?;
+                    } else if self.check_binding(id, name, ns, binding, active).is_ok() {
+                        candidates.insert(binding.def);
+                    }
+                }
+                ModuleDefId::AdtId(ra_ap_hir_def::AdtId::EnumId(id)) => {
+                    if let Some(&(variant, _)) =
+                        id.enum_variants(db)
+                            .variants
+                            .get(name)
+                            .filter(|(_, shape)| {
+                                ns == Namespace::Type
+                                    || (ns == Namespace::Value && shape.has_value_ns_ctor())
+                            })
+                    {
+                        candidates.insert(variant.into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn diagnostic(
+        &self,
+        module: ModuleId,
+        error: LookupError,
+        spelling: &str,
+    ) -> FrontendDiagnostic {
+        FrontendDiagnostic {
+            site: DiagnosticSite::Module(module_path(&self.db, &self.keys, module.into())),
+            code: error.code(),
+            message: error.message(spelling),
+            is_error: true,
+        }
+    }
+
+    pub(super) fn ambiguity_diagnostics(
+        &self,
+        files: &[database::InputFile<'_>],
+    ) -> Vec<FrontendDiagnostic> {
+        if self.globs.is_empty() {
+            return Vec::new();
+        }
+        let db = &self.db;
+        let sem = ra_ap_hir::Semantics::new(db);
+        let mut diagnostics = Vec::new();
+        for file in files {
+            let spans = HirFileId::from(file.id).span_map(db);
+            for path in sem
+                .parse(file.id)
+                .syntax()
+                .descendants()
+                .filter_map(ast::Path::cast)
+            {
+                let Some(parent) = path.syntax().parent() else {
+                    continue;
+                };
+                let namespace = match parent.kind() {
+                    ra_ap_syntax::SyntaxKind::PATH_TYPE
+                    | ra_ap_syntax::SyntaxKind::RECORD_EXPR
+                    | ra_ap_syntax::SyntaxKind::RECORD_PAT => Namespace::Type,
+                    ra_ap_syntax::SyntaxKind::PATH_EXPR
+                    | ra_ap_syntax::SyntaxKind::PATH_PAT
+                    | ra_ap_syntax::SyntaxKind::TUPLE_STRUCT_PAT => Namespace::Value,
+                    _ => continue,
+                };
+                let Some(scope) = sem.scope(path.syntax()) else {
+                    continue;
+                };
+                let module = scope.module().into();
+                let Some(mod_path) = ModPath::from_src(db, path.clone(), &mut |range| {
+                    spans.span_for_range(range).ctx
+                }) else {
+                    continue;
+                };
+                if matches!(
+                    self.path(module, &mod_path, namespace, true),
+                    Err(LookupError::Ambiguous)
+                ) && !matches!(
+                    sem.resolve_path(&path),
+                    Some(
+                        ra_ap_hir::PathResolution::Local(_)
+                            | ra_ap_hir::PathResolution::TypeParam(_)
+                            | ra_ap_hir::PathResolution::ConstParam(_)
+                    )
+                ) {
+                    let spelling = path.syntax().text().to_string();
+                    diagnostics.push(self.diagnostic(module, LookupError::Ambiguous, &spelling));
+                }
+            }
+        }
+        diagnostics
+    }
+}
+
+fn permits(db: &database::Database, actual: Visibility, requested: Visibility) -> bool {
+    match (actual, requested) {
+        (Visibility::Public, _) => true,
+        (_, Visibility::Public) => false,
+        (actual, Visibility::Module(module, _)) => module.resolver(db).is_visible(db, actual),
+        (Visibility::PubCrate(owner), Visibility::PubCrate(requester)) => owner == requester,
+        (Visibility::Module(..), Visibility::PubCrate(_)) => false,
+    }
+}
+
+fn mod_path(spelling: &str) -> ModPath {
+    let absolute = spelling.starts_with("::");
+    let mut segments = spelling
+        .trim_start_matches("::")
+        .split("::")
+        .map(str::trim)
+        .peekable();
+    let kind = if absolute {
+        PathKind::Abs
+    } else {
+        match segments.peek().copied() {
+            Some("crate") => {
+                segments.next();
+                PathKind::Crate
+            }
+            Some("self" | "super") => {
+                let mut levels = u8::from(segments.next() == Some("super"));
+                while segments.next_if_eq(&"super").is_some() {
+                    levels = levels.saturating_add(1);
+                }
+                PathKind::Super(levels)
+            }
+            _ => PathKind::Plain,
+        }
+    };
+    ModPath::from_segments(
+        kind,
+        segments
+            .filter(|name| !name.is_empty())
+            .map(|name| Name::new_root(name.strip_prefix("r#").unwrap_or(name))),
+    )
+}
+
+fn collect_imports(
+    db: &database::Database,
+    module: ModuleId,
+    use_id: UseId,
+    imports: &mut BTreeMap<ImportId, Import>,
+) {
+    let loc = use_id.lookup(db);
+    let source = loc.id.to_node(db);
+    let Some(tree) = source.use_tree() else {
+        return;
+    };
+    if tree
+        .syntax()
+        .descendants()
+        .any(|node| node.kind() == ra_ap_syntax::SyntaxKind::ERROR)
+        || (tree.star_token().is_some() && tree.rename().is_some())
+    {
+        return;
+    }
+    let visibility = visibility_from_ast(db, module, loc.id.with_value(source.visibility()));
+    let trees = use_id.child_source(db);
+    let spans = loc.id.file_id.span_map(db);
+    for (idx, tree) in trees.value.iter() {
+        if tree.use_tree_list().is_some() {
+            continue;
+        }
+        let glob = tree.star_token().is_some();
+        let mut parts = tree
+            .syntax()
+            .ancestors()
+            .filter_map(ast::UseTree::cast)
+            .filter_map(|tree| tree.path())
+            .collect::<Vec<_>>();
+        let type_only = parts.len() > 1 && parts[0].syntax().text() == "self";
+        if type_only {
+            parts.remove(0);
+        }
+        let mut parts = parts.into_iter().rev();
+        let mut lower =
+            |part| ModPath::from_src(db, part, &mut |range| spans.span_for_range(range).ctx);
+        let Some(mut path) = parts.next().and_then(&mut lower) else {
+            continue;
+        };
+        for part in parts.filter_map(&mut lower) {
+            if let (PathKind::Super(levels), PathKind::Super(more)) = (&mut path.kind, part.kind) {
+                *levels = levels.saturating_add(more);
+            }
+            path.extend(part.segments().iter().cloned());
+        }
+        imports.insert(
+            ImportId { use_: use_id, idx },
+            Import {
+                module,
+                path,
+                visibility,
+                glob,
+                type_only,
+            },
+        );
+    }
+}

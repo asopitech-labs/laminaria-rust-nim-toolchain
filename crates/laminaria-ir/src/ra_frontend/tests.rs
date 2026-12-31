@@ -128,3 +128,124 @@ fn missing_field_blocks_analysis_even_when_inference_is_not_erroneous() {
         .unwrap();
     assert!(!InferenceResult::of(&db, def).is_erroneous());
 }
+
+#[test]
+fn private_external_intermediate_module_cannot_be_reexported() {
+    let mut input = closure(
+        "pub use upstream::hidden::Secret as Stolen;
+         pub use upstream::PubSecret as Legitimate;",
+        DEP_MODULE,
+    );
+    input[1].files = BTreeMap::from([(
+        "src/lib.rs",
+        "mod hidden { pub struct Secret; } pub use hidden::Secret as PubSecret;",
+    )]);
+    let result = analyze(&input).unwrap();
+    assert!(
+        result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.is_error
+                && diagnostic.code == "private-import"
+                && diagnostic.message.contains("upstream::hidden::Secret")
+        }),
+        "{:?}",
+        result.diagnostics
+    );
+    let rows = &result.exports[&path("app@1", &[])];
+    assert!(!rows.iter().any(|row| row.name == "Stolen"));
+    assert!(
+        rows.iter()
+            .any(|row| row.name == "Legitimate"
+                && row.target == path("wire@2", &["hidden", "Secret"]))
+    );
+}
+
+#[test]
+fn restricted_declaration_cannot_be_reexported_publicly() {
+    let input = closure(
+        "mod private { pub(crate) struct Internal; }
+         pub use private::Internal as Leaked;
+         pub(crate) use private::Internal as Allowed;",
+        DEP_MODULE,
+    );
+    let result = analyze(&input).unwrap();
+    assert!(
+        result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.is_error
+                && diagnostic.code == "restricted-reexport"
+                && diagnostic.message.contains("private::Internal")
+        }),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(!result.exports[&path("app@1", &[])]
+        .iter()
+        .any(|row| row.name == "Leaked"));
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "restricted-reexport")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn external_glob_collision_is_diagnosed_when_used() {
+    let dependencies = ["a", "b"].map(|name| CrateInput {
+        key: name,
+        name,
+        edition: "2021",
+        root: "lib.rs",
+        files: BTreeMap::from([("lib.rs", "pub struct Same; pub struct Generic<T>(pub T);")]),
+        dependencies: BTreeMap::new(),
+    });
+    let mut inputs = Vec::from(dependencies);
+    inputs.push(CrateInput {
+        key: "app",
+        name: "app",
+        edition: "2021",
+        root: "lib.rs",
+        files: BTreeMap::from([("lib.rs", "pub use a::*; pub use b::*;")]),
+        dependencies: BTreeMap::from([("a", "a"), ("b", "b")]),
+    });
+    let unused = analyze(&inputs).unwrap();
+    assert!(!unused.has_errors(), "{:?}", unused.diagnostics);
+    assert_eq!(unused.ambiguous_exports.len(), 4);
+    assert!(!unused.exports[&path("app", &[])]
+        .iter()
+        .any(|row| row.name == "Same"));
+
+    let source = "pub use a::*; pub use b::*;
+        pub fn read(_: Same, _: Generic<i32>) { let _ = Same; }";
+    inputs[2].files.insert("lib.rs", source);
+    let used = analyze(&inputs).unwrap();
+    assert!(
+        used.diagnostics.iter().any(|diagnostic| {
+            diagnostic.is_error
+                && diagnostic.code == "ambiguous-glob"
+                && diagnostic.message.contains("'Same'")
+        }),
+        "{:?}",
+        used.diagnostics
+    );
+    assert!(
+        used.diagnostics.iter().any(|diagnostic| {
+            diagnostic.is_error
+                && diagnostic.code == "ambiguous-glob"
+                && diagnostic.message.contains("'Generic<i32>'")
+        }),
+        "{:?}",
+        used.diagnostics
+    );
+    inputs[2].files.insert(
+        "lib.rs",
+        "pub use b::*; pub use a::*; pub use a::{Same, Generic}; pub fn read(_: Same) {}",
+    );
+    let shadowed = analyze(&inputs).unwrap();
+    assert!(!shadowed.has_errors(), "{:?}", shadowed.diagnostics);
+    assert!(shadowed.ambiguous_exports.is_empty());
+    assert!(shadowed.exports[&path("app", &[])]
+        .iter()
+        .any(|row| row.name == "Same" && row.target == path("a", &["Same"])));
+}

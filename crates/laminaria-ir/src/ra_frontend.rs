@@ -1,13 +1,15 @@
-//! Experimental name-resolution and diagnostic boundary for an owned Rust closure.
+//! Name resolution and diagnostics for a LAMINARIA-owned Rust closure.
 //! Each analysis builds a fresh database and returns only LAMINARIA-owned values.
 
 mod database;
+mod resolution;
 
-use std::collections::{BTreeMap, HashSet};
+pub(crate) use resolution::Resolution;
+
+use std::collections::BTreeMap;
 
 use ra_ap_base_db::Crate;
-use ra_ap_hir::{Adt, AnyDiagnostic, AssocItem, ItemInNs, Module, ModuleDef, Visibility};
-use ra_ap_hir_def::{nameres::crate_def_map, ModuleId};
+use ra_ap_hir::{Adt, AnyDiagnostic, AssocItem, Module, ModuleDef};
 
 /// Paths are slash-separated and relative to this crate's source root. The
 /// caller supplies the already-resolved crate keys and extern-prelude aliases.
@@ -27,7 +29,7 @@ pub struct DefinitionPath {
     pub segments: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Namespace {
     Type,
     Value,
@@ -79,12 +81,20 @@ pub struct FrontendDiagnostic {
     pub is_error: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AmbiguousExport {
+    pub module: DefinitionPath,
+    pub name: String,
+    pub namespace: Namespace,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Analysis {
     /// All crate roots and modules reachable through their public exports.
     /// Module aliases point at these canonical rows, so alias cycles are finite.
     /// This is an export and trait-member projection for the A6 experiment.
     pub exports: BTreeMap<DefinitionPath, Vec<Export>>,
+    pub ambiguous_exports: Vec<AmbiguousExport>,
     pub diagnostics: Vec<FrontendDiagnostic>,
 }
 
@@ -100,9 +110,11 @@ impl Analysis {
 /// source text and edition as inputs and uses empty cfg/env and no sysroot.
 pub fn analyze(crates: &[CrateInput<'_>]) -> Result<Analysis, String> {
     let database::Closure { db, keys, files } = database::build(crates)?;
-    let mut diagnostics = Vec::new();
-    for file in files {
-        for error in file.id.parse(&db).errors() {
+    let resolution = Resolution::new(db, keys);
+    let db = resolution.database();
+    let mut diagnostics = resolution.import_diagnostics();
+    for file in &files {
+        for error in file.id.parse(db).errors() {
             diagnostics.push(FrontendDiagnostic {
                 site: DiagnosticSite::File {
                     crate_key: file.crate_key.to_owned(),
@@ -117,37 +129,31 @@ pub fn analyze(crates: &[CrateInput<'_>]) -> Result<Analysis, String> {
         }
     }
 
-    let mut pending = Vec::new();
-    for &krate in keys.keys() {
-        let map = crate_def_map(&db, krate);
-        pending.push(map.crate_root(&db));
-        for (id, _) in map.modules() {
-            let module = Module::from(id);
-            let mut found = Vec::new();
-            module.diagnostics(&db, &mut found, false);
-            let path = module_path(&db, &keys, module);
-            diagnostics.extend(found.into_iter().map(|item| diagnostic(&path, item)));
-        }
+    for (path, id) in resolution.modules() {
+        let mut found = Vec::new();
+        Module::from(id).diagnostics(db, &mut found, false);
+        diagnostics.extend(found.into_iter().map(|item| diagnostic(path, item)));
     }
+    diagnostics.extend(resolution.ambiguity_diagnostics(&files));
     diagnostics.sort();
-
-    let mut exports = BTreeMap::new();
-    let mut visited = HashSet::new();
-    while let Some(id) = pending.pop() {
-        if visited.insert(id) {
-            let rows = module_exports(&db, &keys, id, &mut pending)?;
-            exports.insert(module_path(&db, &keys, id.into()), rows);
-        }
-    }
+    let (exports, ambiguous_exports) = resolution.exports();
     Ok(Analysis {
         exports,
+        ambiguous_exports,
         diagnostics,
     })
 }
 
+impl Resolution {
+    pub(crate) fn for_sources(crates: &[CrateInput<'_>]) -> Result<Self, String> {
+        let database::Closure { db, keys, .. } = database::build(crates)?;
+        Ok(Self::new(db, keys))
+    }
+}
+
 fn module_path(
     db: &database::Database,
-    keys: &BTreeMap<Crate, &str>,
+    keys: &BTreeMap<Crate, String>,
     module: Module,
 ) -> DefinitionPath {
     DefinitionPath {
@@ -159,54 +165,9 @@ fn module_path(
     }
 }
 
-fn module_exports(
-    db: &database::Database,
-    keys: &BTreeMap<Crate, &str>,
-    id: ModuleId,
-    pending: &mut Vec<ModuleId>,
-) -> Result<Vec<Export>, String> {
-    let module = Module::from(id);
-    let mut rows = Vec::new();
-    for (name, scope) in id.def_map(db)[id].scope.entries() {
-        let public = scope.filter_visibility(|vis| vis == Visibility::Public);
-        if public.is_none() {
-            continue;
-        }
-        // The scope supplies visibility; the module resolver supplies the
-        // Rust lookup result, with aliases, glob precedence and namespaces.
-        let resolved: Vec<_> = module
-            .resolve_mod_path(db, [name.clone()])
-            .into_iter()
-            .flatten()
-            .collect();
-        for (entry, _) in public.iter_items() {
-            let entry = ItemInNs::from(entry);
-            if !resolved.contains(&entry) {
-                return Err(format!(
-                    "public name `{}` did not resolve in {:?}",
-                    name.symbol(),
-                    module_path(db, keys, module)
-                ));
-            }
-            let namespace = match entry {
-                ItemInNs::Types(_) => Namespace::Type,
-                ItemInNs::Values(_) => Namespace::Value,
-                ItemInNs::Macros(_) => Namespace::Macro,
-            };
-            let def = entry.into_module_def();
-            if let ModuleDef::Module(child) = def {
-                pending.push(child.into());
-            }
-            rows.push(export(db, keys, name.symbol().as_str(), namespace, def));
-        }
-    }
-    rows.sort();
-    Ok(rows)
-}
-
 fn export(
     db: &database::Database,
-    keys: &BTreeMap<Crate, &str>,
+    keys: &BTreeMap<Crate, String>,
     name: &str,
     namespace: Namespace,
     def: ModuleDef,
@@ -237,38 +198,39 @@ fn export(
         ModuleDef::BuiltinType(_) => ItemKind::Primitive,
         ModuleDef::Macro(_) => ItemKind::Macro,
     };
-    let target = if let ModuleDef::Module(module) = def {
-        module_path(db, keys, module)
-    } else {
-        let mut target = def.module(db).map_or_else(
-            || DefinitionPath {
-                crate_key: None,
-                segments: Vec::new(),
-            },
-            |module| module_path(db, keys, module),
-        );
-        if let ModuleDef::EnumVariant(variant) = def {
-            target.segments.push(
-                variant
-                    .parent_enum(db)
-                    .name(db)
-                    .symbol()
-                    .as_str()
-                    .to_owned(),
-            );
-        }
-        if let Some(name) = def.name(db) {
-            target.segments.push(name.symbol().as_str().to_owned());
-        }
-        target
-    };
     Export {
         name: name.to_owned(),
         namespace,
-        target,
+        target: definition_path(db, keys, def),
         kind,
         trait_items,
     }
+}
+
+fn definition_path(
+    db: &database::Database,
+    keys: &BTreeMap<Crate, String>,
+    def: ModuleDef,
+) -> DefinitionPath {
+    if let ModuleDef::Module(module) = def {
+        return module_path(db, keys, module);
+    }
+    let mut target = def.module(db).map_or_else(
+        || DefinitionPath {
+            crate_key: None,
+            segments: Vec::new(),
+        },
+        |module| module_path(db, keys, module),
+    );
+    if let ModuleDef::EnumVariant(variant) = def {
+        target
+            .segments
+            .push(variant.parent_enum(db).name(db).as_str().to_owned());
+    }
+    if let Some(name) = def.name(db) {
+        target.segments.push(name.as_str().to_owned());
+    }
+    target
 }
 
 fn diagnostic(path: &DefinitionPath, item: AnyDiagnostic<'_>) -> FrontendDiagnostic {
