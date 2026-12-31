@@ -8048,11 +8048,11 @@ fn llvm_ir_backend_generic_trait_boundaries_are_diagnosed_before_codegen() {
 }
 
 #[test]
-fn llvm_ir_backend_ir_version_30_invalidates_v29_cache() {
+fn llvm_ir_backend_ir_version_31_invalidates_v30_cache() {
     use laminaria_run::llvm_handoff::NativeBackend;
     use sha2::{Digest, Sha256};
 
-    if run_with_native_tools_only("llvm_ir_backend_ir_version_30_invalidates_v29_cache") {
+    if run_with_native_tools_only("llvm_ir_backend_ir_version_31_invalidates_v30_cache") {
         return;
     }
     let fixture = Fixture::new();
@@ -8087,11 +8087,11 @@ fn llvm_ir_backend_ir_version_30_invalidates_v29_cache() {
         }
         format!("{:x}", digest.finalize())
     };
-    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"30"));
+    assert_eq!(fixture.backend().cache_fingerprint(), fingerprint(b"31"));
     let path = fixture.cas().join("handoff-state.v1.json");
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    envelope["payload"]["backend"] = fingerprint(b"29").into();
+    envelope["payload"]["backend"] = fingerprint(b"30").into();
     // Keep the ledger checksummed and leave the previous objects on disk.
     let checksum: [u8; 32] =
         Sha256::digest(serde_json::to_vec(&envelope["payload"]).unwrap()).into();
@@ -8103,6 +8103,20 @@ fn llvm_ir_backend_ir_version_30_invalidates_v29_cache() {
     assert!(rebuilt.relinked);
     assert_eq!(exit_code(&rebuilt.executable), 24);
     fixture.assert_calls(1, 1);
+
+    let item = item_tools(&fixture)
+        .build_sources(
+            &[laminaria_ir::rust_frontend::RustGraphUnit {
+                name: "app",
+                source_file: Path::new("app.rs"),
+                source: "fn main() -> i32 { 24 }",
+                dependencies: &[],
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(item.rebuilt, [("main".into(), DirtyReason::NewUnit)].into());
+    assert_eq!(exit_code(&item.executable), 24);
 }
 
 #[test]
@@ -8171,4 +8185,264 @@ fn llvm_ir_backend_disjoint_impl_headers_share_a_receiver_family() {
     let again = handoff.build_rust_workspace(&manifest, "app").unwrap();
     assert_eq!(exit_code(&again.executable), 33);
     assert!(again.instantiations.keys().eq(result.instantiations.keys()));
+}
+
+fn item_tools(fixture: &Fixture) -> laminaria_run::llvm_handoff::items::ItemHandoff {
+    use laminaria_run::llvm_handoff::items::ItemHandoff;
+
+    ItemHandoff::new(
+        LlvmIrBackend {
+            llvm_bin: "/usr/lib/llvm-14/bin".into(),
+            scratch: fixture.root.join("scratch"),
+        },
+        &fixture.cas(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn llvm_ir_backend_step27b_shared_instance_and_private_scopes() {
+    use laminaria_ir::rust_frontend::{RustConfiguration, RustGraphUnit};
+    use laminaria_run::llvm_handoff::items::ItemHandoff;
+
+    if run_with_native_tools_only("llvm_ir_backend_step27b_shared_instance_and_private_scopes") {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.install_tools();
+    let handoff = ItemHandoff::new(fixture.backend(), &fixture.cas()).unwrap();
+    let log = fixture.root.join("calls");
+    fs::write(&log, "").unwrap();
+    let mut config = RustConfiguration::host();
+    config.features.insert("selected".into());
+    let configs = BTreeMap::from([("common", config)]);
+    let build = |common| {
+        handoff
+            .build_sources(
+                &[
+                    RustGraphUnit {
+                        name: "common",
+                        source_file: Path::new("common.rs"),
+                        source: common,
+                        dependencies: &[],
+                    },
+                    RustGraphUnit {
+                        name: "left",
+                        source_file: Path::new("left.rs"),
+                        source: "fn value() -> i32 { 21 } pub fn left() -> i32 { common::id(value()) }",
+                        dependencies: &["common"],
+                    },
+                    RustGraphUnit {
+                        name: "right",
+                        source_file: Path::new("right.rs"),
+                        source: "fn value() -> i32 { 21 } pub fn right() -> i32 { common::id(value()) }",
+                        dependencies: &["common"],
+                    },
+                    RustGraphUnit {
+                        name: "app",
+                        source_file: Path::new("app.rs"),
+                        source: "fn main() -> i32 { left::left() + right::right() }",
+                        dependencies: &["left", "right"],
+                    },
+                ],
+                &configs,
+            )
+            .unwrap()
+    };
+    let result = build("pub fn id<T>(x: T) -> T { x }");
+    assert_eq!(exit_code(&result.executable), 42);
+    assert_eq!(result.instances.len(), 1);
+    assert_eq!(
+        result.instances.keys().next().unwrap().enabled_features,
+        ["selected"]
+    );
+    assert_eq!(result.rebuilt.len(), 6);
+    assert_ne!(
+        result.symbols["left::value"],
+        result.symbols["right::value"]
+    );
+    assert_eq!(result.metrics.index.count, 8);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().filter(|line| *line == "llc").count(), 6);
+    assert_eq!(calls.lines().filter(|line| *line == "ld.lld").count(), 1);
+    assert!(!calls.lines().any(|line| line == "clang"), "{calls}");
+    let warm = build("pub fn id<T>(x: T) -> T { x }");
+    assert_eq!(warm.object_hits, 6);
+    assert!(!warm.relinked);
+    assert_eq!(warm.metrics.index.count, 0);
+    assert_eq!(fs::read_to_string(log).unwrap(), calls);
+}
+
+#[test]
+fn llvm_ir_backend_step27b_body_and_abi_edits() {
+    use laminaria_ir::rust_frontend::RustGraphUnit;
+
+    if run_with_native_tools_only("llvm_ir_backend_step27b_body_and_abi_edits") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let first = "fn private(v: i32) -> i32 { v as i32 + 1 }
+                 fn wrapper() -> i32 { private(40) }
+                 fn unrelated() -> i32 { 1 }
+                 fn main() -> i32 { wrapper() + unrelated() }";
+    let build = |input| {
+        handoff
+            .build_sources(
+                &[RustGraphUnit {
+                    name: "app",
+                    source_file: Path::new("app.rs"),
+                    source: input,
+                    dependencies: &[],
+                }],
+                &BTreeMap::new(),
+            )
+            .unwrap()
+    };
+    let cold = build(first);
+    let edited = first.replace("+ 1 }", "+ 2 }");
+    let body = build(&edited);
+    assert_eq!(exit_code(&cold.executable), 42);
+    assert_eq!(exit_code(&body.executable), 43);
+    assert_eq!(
+        body.rebuilt,
+        [("app::private".into(), DirtyReason::BodyOnly)].into()
+    );
+    assert_eq!(body.symbols["app::wrapper"], cold.symbols["app::wrapper"]);
+
+    let edited = edited.replace("private(v: i32)", "private(v: i64)");
+    let abi = build(&edited);
+    assert_eq!(exit_code(&abi.executable), 43);
+    assert_eq!(
+        abi.rebuilt,
+        [
+            ("app::private".into(), DirtyReason::InterfaceChanged),
+            ("app::wrapper".into(), DirtyReason::InterfaceChanged),
+        ]
+        .into()
+    );
+    assert_eq!(abi.symbols["main"], cold.symbols["main"]);
+}
+
+#[test]
+fn llvm_ir_backend_step27b_derive_cfg_and_layout_inputs() {
+    use laminaria_ir::rust_frontend::{RustConfiguration, RustDeriveCrate, RustGraphUnit};
+
+    if run_with_native_tools_only("llvm_ir_backend_step27b_derive_cfg_and_layout_inputs") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let clean_fixture = Fixture::new();
+    let clean = item_tools(&clean_fixture);
+    let program = r#"
+        #![no_std]
+        use error_macros::Error as Failure;
+        mod packet {
+            #[cfg(not(feature = "wide"))]
+            #[derive(super::Failure)]
+            pub struct Broken;
+            #[cfg(feature = "wide")]
+            #[derive(super::Failure)]
+            pub struct Broken { pub code: i32 }
+        }
+        fn check<T: std::error::Error>(_value: &T) -> i32 { 40 }
+        fn main() -> i32 {
+            #[cfg(not(feature = "wide"))]
+            let value = packet::Broken;
+            #[cfg(feature = "wide")]
+            let value = packet::Broken { code: 5 };
+            let values: Vec<packet::Broken> = Vec::new();
+            check(&value) + values.len() as i32 + 2
+        }
+    "#;
+    let inputs = [
+        RustGraphUnit {
+            name: "std",
+            source_file: Path::new("std.rs"),
+            source: "pub mod error { pub trait Error {} }",
+            dependencies: &[],
+        },
+        RustGraphUnit {
+            name: "app",
+            source_file: Path::new("app.rs"),
+            source: program,
+            dependencies: &["std"],
+        },
+    ];
+    let mut config = RustConfiguration::host();
+    config.derive_dependencies.insert(
+        "error_macros".into(),
+        ("thiserror_impl_locked".into(), RustDeriveCrate::Thiserror),
+    );
+    let cold = handoff
+        .build_sources(&inputs, &[("app", config.clone())].into())
+        .unwrap();
+    assert_eq!(exit_code(&cold.executable), 42);
+    config.features.insert("wide".into());
+    let configurations = [("app", config)].into();
+    let edited = handoff.build_sources(&inputs, &configurations).unwrap();
+    let fresh = clean.build_sources(&inputs, &configurations).unwrap();
+    assert!(edited.rebuilt.contains_key("main"));
+    assert_eq!(
+        edited.instances.keys().next().unwrap().enabled_features,
+        ["wide"]
+    );
+    assert_eq!(exit_code(&edited.executable), 42);
+    assert_eq!(
+        fs::read(edited.executable).unwrap(),
+        fs::read(fresh.executable).unwrap()
+    );
+}
+
+#[test]
+fn llvm_ir_backend_step27b_workspace_script_and_shared_static() {
+    if run_with_native_tools_only("llvm_ir_backend_step27b_workspace_script_and_shared_static") {
+        return;
+    }
+    let fixture = Fixture::new();
+    write_rust_workspace_fixture(
+        &fixture,
+        &[(
+            "app",
+            &[],
+            r#"
+            static CODE: i32 = 21;
+            fn left() -> &'static i32 { &CODE }
+            fn right() -> &'static i32 { &CODE }
+            #[cfg(from_build)]
+            fn main() -> i32 { *left() + *right() }
+        "#,
+        )],
+    );
+    write_workspace_file(
+        &fixture.root,
+        "app/build.rs",
+        r#"fn main() { println!("cargo:rustc-cfg=from_build"); }"#,
+    );
+    let handoff = item_tools(&fixture);
+    let build = || {
+        handoff
+            .build_workspace(
+                &fixture.root.join("Cargo.toml"),
+                "app",
+                &RustWorkspaceFeatures::default(),
+                &[],
+            )
+            .unwrap()
+    };
+    let first = build();
+    assert_eq!(exit_code(&first.executable), 42);
+    assert_eq!(first.symbols.len(), 4);
+    assert_eq!(
+        first
+            .symbols
+            .keys()
+            .filter(|name| name.starts_with("static "))
+            .count(),
+        1
+    );
+    let second = build();
+    assert_eq!(second.object_hits, 4);
+    assert!(!second.relinked);
 }

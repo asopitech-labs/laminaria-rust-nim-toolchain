@@ -17,6 +17,8 @@ struct Directives {
     env: BTreeMap<String, String>,
     paths: BTreeSet<PathBuf>,
     variables: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    link: Vec<String>,
 }
 
 impl Directives {
@@ -49,6 +51,9 @@ impl Directives {
                 "rerun-if-env-changed" => {
                     validate_env_key(value, line)?;
                     result.variables.insert(value.to_owned());
+                }
+                _ if name.starts_with("rustc-link-") || name == "rustc-flags" => {
+                    result.link.push(line.into());
                 }
                 _ => (),
             }
@@ -125,6 +130,12 @@ impl ScriptOutput {
 struct ScriptWork {
     executions: usize,
     compilations: usize,
+}
+
+pub(super) struct PreparedWorkspace<'a> {
+    sources: Vec<Source<'a>>,
+    pub(super) graph: LoweredRustGraph,
+    work: ScriptWork,
 }
 
 struct Source<'a> {
@@ -289,6 +300,22 @@ impl LlvmHandoff<LlvmIrBackend> {
         &mut self,
         crates: &[RustWorkspaceCrate],
     ) -> io::Result<BuildResult> {
+        let PreparedWorkspace {
+            sources,
+            graph,
+            work,
+        } = self.prepare_workspace(crates, None)?;
+        let mut result = compile(self, &sources, graph, false)?;
+        result.build_script_executions = work.executions;
+        result.build_script_compilations = work.compilations;
+        Ok(result)
+    }
+
+    pub(super) fn prepare_workspace<'a>(
+        &self,
+        crates: &'a [RustWorkspaceCrate],
+        item_path: Option<&items::ItemHandoff>,
+    ) -> io::Result<PreparedWorkspace<'a>> {
         for unit in crates {
             if unit.proc_macro_boundary == RustProcMacroBoundary::Unsupported {
                 let reason = RustDeriveCrate::for_package_name(&unit.package_name)
@@ -331,8 +358,19 @@ impl LlvmHandoff<LlvmIrBackend> {
                     let libs = closure(crates, unit.build_dependencies.values(), false)
                         .map(|lib| Source::new(lib, outputs.get(&lib.manifest), &target, &native))
                         .collect();
-                    let output =
-                        self.run_build_script(unit, script, libs, &target, &native, &mut work)?;
+                    let output = self.run_build_script(
+                        unit, script, libs, &target, &native, &mut work, item_path,
+                    )?;
+                    if item_path.is_some() && !output.receipt.directives.link.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "{}: unsupported item link input: {}",
+                                unit.package_name,
+                                output.receipt.directives.link.join(", ")
+                            ),
+                        ));
+                    }
                     outputs.insert(unit.manifest.clone(), output);
                 }
             }
@@ -341,12 +379,14 @@ impl LlvmHandoff<LlvmIrBackend> {
             .map(|unit| Source::new(unit, outputs.get(&unit.manifest), &target, &native))
             .collect::<Vec<_>>();
         let graph = lower(&sources, &target)?;
-        let mut result = compile(self, &sources, graph, false)?;
-        result.build_script_executions = work.executions;
-        result.build_script_compilations = work.compilations;
-        Ok(result)
+        Ok(PreparedWorkspace {
+            sources,
+            graph,
+            work,
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_build_script<'a>(
         &self,
         unit: &'a RustWorkspaceCrate,
@@ -355,6 +395,7 @@ impl LlvmHandoff<LlvmIrBackend> {
         target: &str,
         native: &BTreeMap<&str, Option<RustDeriveCrate>>,
         work: &mut ScriptWork,
+        item_path: Option<&items::ItemHandoff>,
     ) -> io::Result<ScriptOutput> {
         let manifest_dir = unit.manifest.parent().unwrap();
         fs::create_dir_all(&self.cas)?;
@@ -438,19 +479,28 @@ impl LlvmHandoff<LlvmIrBackend> {
             }
         }
 
-        let mut native = LlvmHandoff::new(self.backend.clone(), cache.join("native"));
-        let build = compile(&mut native, &sources, graph, true).map_err(diagnostic)?;
-        work.compilations += build
-            .rebuilt
-            .iter()
-            .filter(|(name, _)| name == SCRIPT_UNIT)
-            .count();
-        native.evict_stale_cas()?;
+        let executable = if let Some(items) = item_path {
+            let native = items.with_cas(&cache.join("native"));
+            let build = native.build(&graph.into_items()?).map_err(diagnostic)?;
+            work.compilations += usize::from(build.rebuilt.contains_key("main"));
+            native.evict_stale()?;
+            build.executable
+        } else {
+            let mut native = LlvmHandoff::new(self.backend.clone(), cache.join("native"));
+            let build = compile(&mut native, &sources, graph, true).map_err(diagnostic)?;
+            work.compilations += build
+                .rebuilt
+                .iter()
+                .filter(|(name, _)| name == SCRIPT_UNIT)
+                .count();
+            native.evict_stale_cas()?;
+            build.executable
+        };
 
         remove_cache_entry(&receipt_path)?;
         remove_cache_entry(&out_dir)?;
         fs::create_dir_all(&out_dir)?;
-        let result = Command::new(&build.executable)
+        let result = Command::new(executable)
             .current_dir(manifest_dir)
             .env_clear()
             .envs(&environment)

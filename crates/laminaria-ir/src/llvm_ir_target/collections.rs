@@ -11,6 +11,7 @@ pub(super) struct Runtime {
     pub(super) foreign_conflict: Option<String>,
     literals: BTreeMap<Vec<u8>, usize>,
     statics: BTreeMap<String, ConstantValue>,
+    external_statics: bool,
     malloc: bool,
     realloc: bool,
     free: bool,
@@ -19,7 +20,29 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn declarations(self, out: &mut String) -> io::Result<()> {
+    pub(super) fn new(external_statics: bool) -> Self {
+        Self {
+            external_statics,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn record_static(&mut self, name: &str, value: &ConstantValue) {
+        if !self.external_statics {
+            match value {
+                ConstantValue::Str(text) => {
+                    self.literal(text.as_bytes());
+                }
+                ConstantValue::Bytes(bytes) => {
+                    self.literal(bytes);
+                }
+                _ => {}
+            }
+        }
+        self.statics.insert(name.to_owned(), value.clone());
+    }
+
+    pub(super) fn declarations(self, out: &mut String, own_statics: bool) -> io::Result<()> {
         if let Some(name) = &self.foreign_conflict {
             return Err(invalid(format!(
                 "conflicting extern C declarations for '{name}'"
@@ -47,6 +70,16 @@ impl Runtime {
             out.push_str("\"\n");
         }
         for (name, value) in &self.statics {
+            if self.external_statics {
+                writeln!(
+                    out,
+                    "{} = external hidden constant {}",
+                    static_symbol(name),
+                    llvm_type(&value.ty())
+                )
+                .unwrap();
+                continue;
+            }
             let initializer = match value {
                 ConstantValue::Integer(value, _) => value.to_string(),
                 ConstantValue::WideInteger(value, _) => value.bits().to_string(),
@@ -56,9 +89,14 @@ impl Runtime {
                 ConstantValue::Str(value) => self.static_view(value.as_bytes()),
                 ConstantValue::Bytes(value) => self.static_view(value),
             };
+            let linkage = if own_statics {
+                "hidden"
+            } else {
+                "linkonce_odr hidden"
+            };
             writeln!(
                 out,
-                "{} = linkonce_odr hidden constant {} {initializer}",
+                "{} = {linkage} constant {} {initializer}",
                 static_symbol(name),
                 llvm_type(&value.ty())
             )
@@ -716,16 +754,7 @@ impl Function<'_> {
             }
             Bytes(value, array) => self.bytes(value, *array),
             StaticRef(name, value) => {
-                match value {
-                    ConstantValue::Str(text) => {
-                        self.runtime.literal(text.as_bytes());
-                    }
-                    ConstantValue::Bytes(bytes) => {
-                        self.runtime.literal(bytes);
-                    }
-                    _ => {}
-                }
-                self.runtime.statics.insert(name.clone(), value.clone());
+                self.runtime.record_static(name, value);
                 Operand::new(ValueType::reference(value.ty(), false), static_symbol(name))
             }
 

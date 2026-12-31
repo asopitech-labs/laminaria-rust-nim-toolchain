@@ -27,6 +27,15 @@ pub struct LoweredModule {
 
 impl LoweredModule {
     pub fn emit_llvm_ir(&self) -> io::Result<String> {
+        self.emit(false)
+    }
+
+    /// Emit an item whose immutable named statics have their own producers.
+    pub fn emit_item_llvm_ir(&self) -> io::Result<String> {
+        self.emit(true)
+    }
+
+    fn emit(&self, external_statics: bool) -> io::Result<String> {
         validate_module(&self.program, &self.imports)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let mut signatures = self.imports.clone();
@@ -90,7 +99,7 @@ impl LoweredModule {
             .unwrap();
         }
         let mut needs_trap = false;
-        let mut runtime = Runtime::default();
+        let mut runtime = Runtime::new(external_statics);
         for (name, fact) in &self.program.functions {
             let exported = self.exports.contains(name);
             let is_entry = name == "main" && exported;
@@ -188,9 +197,17 @@ impl LoweredModule {
         if needs_trap {
             output.push_str("\ndeclare void @llvm.trap()\n");
         }
-        runtime.declarations(&mut output)?;
+        runtime.declarations(&mut output, false)?;
         Ok(output)
     }
+}
+
+pub fn emit_static_llvm_ir(name: &str, value: &ConstantValue) -> io::Result<String> {
+    let mut output = String::from("source_filename = \"laminaria\"\n");
+    let mut runtime = Runtime::default();
+    runtime.record_static(name, value);
+    runtime.declarations(&mut output, true)?;
+    Ok(output)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

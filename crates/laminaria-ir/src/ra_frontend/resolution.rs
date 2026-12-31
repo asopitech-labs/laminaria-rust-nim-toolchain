@@ -119,14 +119,17 @@ pub(crate) struct Resolution {
 
 pub(crate) type DeriveOutputs = BTreeMap<String, Vec<(String, DeriveOutput)>>;
 
+#[derive(serde::Serialize)]
 pub(crate) struct DeriveOutput {
     pub owner: String,
     pub attribute: usize,
     pub index: u32,
     pub provider: derives::RustDeriveCrate,
+    pub input: String,
     pub items: Vec<DeriveItem>,
 }
 
+#[derive(serde::Serialize)]
 pub(crate) enum DeriveItem {
     Item(String),
     Block { module: String, text: String },
@@ -529,12 +532,13 @@ impl Resolution {
                     Some((
                         (adt.syntax().text_range().start(), index, derive_index),
                         adt.name()?.text().to_string(),
+                        adt.syntax().clone(),
                         call,
                     ))
                 })
                 .collect::<Vec<_>>();
-            calls.sort_by_key(|(order, _, _)| *order);
-            for ((_, attribute, index), owner, call) in calls {
+            calls.sort_by_key(|(order, ..)| *order);
+            for ((_, attribute, index), owner, adt, call) in calls {
                 let expansion = call.parse_macro_expansion(db);
                 let file = HirFileId::from(call);
                 let render = |node| {
@@ -578,6 +582,11 @@ impl Resolution {
                         attribute,
                         index,
                         provider,
+                        input: adt
+                            .text()
+                            .to_string()
+                            .parse::<proc_macro2::TokenStream>()
+                            .map_or_else(|_| adt.text().to_string(), |tokens| tokens.to_string()),
                         items,
                     },
                 ));

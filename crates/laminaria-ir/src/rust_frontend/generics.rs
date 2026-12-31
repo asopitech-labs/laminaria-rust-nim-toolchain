@@ -55,6 +55,10 @@ pub struct LoweredRustGraph {
     pub units: Vec<(PublicInterface, RustGraphModule)>,
     pub requests: Vec<InstantiationRequest>,
     pub instances: BTreeMap<InstantiationKey, RustGraphModule>,
+    pub(super) expansions: crate::ra_frontend::DeriveOutputs,
+    pub(super) templates: BTreeMap<String, String>,
+    pub(super) declared_layouts: TypeLayouts,
+    pub(super) trait_facts: Vec<RustItemFact>,
 }
 
 pub(super) type DefinitionScopes<'a> =
@@ -80,6 +84,7 @@ pub(super) struct GenericGraph {
     methods: RefCell<BTreeMap<String, GenericMethod>>,
     instantiations: RefCell<Instantiations>,
     target: String,
+    features: RefCell<BTreeMap<String, Vec<String>>>,
 }
 
 #[derive(Clone)]
@@ -349,7 +354,7 @@ fn lower_graph<'a>(
 ) -> LoweringResult<LoweredRustGraph> {
     let graph = &GenericGraph::for_target(target);
     let mut modules: Vec<(PublicInterface, RustGraphModule)> = Vec::new();
-    let mut owners = BTreeMap::new();
+    let mut templates = BTreeMap::new();
     let definition_scopes = std::rc::Rc::new(RefCell::new(BTreeMap::new()));
     let mut positions = BTreeMap::new();
     let mut exported_macros = BTreeMap::new();
@@ -406,6 +411,10 @@ fn lower_graph<'a>(
             None => SourceTree::read(unit.path, &unit.aliases, unit.entry_point, &mut preprocess)?,
         };
         let included_files = preprocess.included_files();
+        graph.features.borrow_mut().insert(
+            name.into(),
+            unit.configuration.features.iter().cloned().collect(),
+        );
         let macros = preprocess.exports;
         exported_macros.insert(name.to_owned(), macros);
         positions.insert(name, prepared.len());
@@ -416,9 +425,13 @@ fn lower_graph<'a>(
             units: modules,
             requests: Vec::new(),
             instances: BTreeMap::new(),
+            expansions: BTreeMap::new(),
+            templates: BTreeMap::new(),
+            declared_layouts: TypeLayouts::default(),
+            trait_facts: Vec::new(),
         });
     }
-    let (resolution, mut expansions) =
+    let (resolution, expansions) =
         resolve_source_trees(prepared.iter().map(|(unit, source, _)| {
             (
                 unit.name,
@@ -433,12 +446,8 @@ fn lower_graph<'a>(
         if let Some(error) = resolution.import_errors(name).next() {
             return Err(vec![error]);
         }
-        derives::apply_native_expansions(
-            name,
-            &mut source,
-            &resolution,
-            expansions.remove(name).unwrap_or_default(),
-        )?;
+        let outputs = expansions.get(name).map(Vec::as_slice).unwrap_or_default();
+        derives::apply_native_expansions(name, &mut source, &resolution, outputs)?;
         source.resolution = Some(resolution.clone());
         let dependencies = unit.aliases.iter().map(|(_, owner)| *owner);
         let mut imports = PublicInterface::default();
@@ -508,7 +517,10 @@ fn lower_graph<'a>(
         let mut module = project_module(lowered.program, &owner.signatures)?;
         module.included_files = included_files;
         module.source_files = source.source_files;
-        owners.insert(name, owner);
+        for (id, template) in owner.templates {
+            let location = owner.locations[&id].clone();
+            templates.insert(owned_name(name, &id), (name, location, template));
+        }
         modules.push((lowered.interface, module));
     }
 
@@ -518,12 +530,10 @@ fn lower_graph<'a>(
             break;
         };
         let key = request.key;
-        let (unit, name) = key.declaration_id.split_once("::").unwrap();
-        let owner = &owners[unit];
-        let mut names = owner.names.clone();
-        let location = &owner.locations[name];
+        let (scope, location, template) = &templates[&key.declaration_id];
+        let mut names = definition_scopes.borrow()[*scope].clone();
         names.module.clone_from(&location.module);
-        let mut function = owner.templates[name].clone();
+        let mut function = template.clone();
         let arguments = {
             let mut state = graph.instantiations.borrow_mut();
             state.current = Some(key.clone());
@@ -553,7 +563,7 @@ fn lower_graph<'a>(
         function.sig.generics = syn::Generics::default();
         let (params, signature) = lower_fn_signature(&function, &names)?;
         let symbol = instance_symbol(&key);
-        let mut signatures = owner.signatures.clone();
+        let mut signatures = (*names.defined_signatures).clone();
         signatures.insert(symbol.clone(), signature.clone());
         let mut layouts = TypeLayouts::default();
         for ty in signature.types() {
@@ -595,10 +605,23 @@ fn lower_graph<'a>(
                 })
         })
         .collect();
+    let declared_layouts = std::mem::take(&mut *graph.layouts.borrow_mut());
     Ok(LoweredRustGraph {
         units: modules,
         requests,
         instances,
+        expansions,
+        templates: templates
+            .into_iter()
+            .map(|(id, (_, _, template))| {
+                (id, quote::ToTokens::into_token_stream(template).to_string())
+            })
+            .collect(),
+        declared_layouts,
+        trait_facts: graph
+            .traits
+            .item_facts()
+            .map_err(|error| vec![unsupported_shape(error.to_string(), Span::call_site())])?,
     })
 }
 
@@ -608,21 +631,47 @@ fn project_module(
     mut program: Program,
     signatures: &BTreeMap<String, FnSignature>,
 ) -> LoweringResult<RustGraphModule> {
-    let mut imports = BTreeMap::new();
+    let (imports, layouts) = project_inputs(
+        program.functions.values(),
+        |id| program.functions.contains_key(id),
+        signatures,
+        &program.layouts,
+    )
+    .map_err(|error| vec![unsupported_shape(error, Span::call_site())])?;
+    program.layouts = layouts;
+    crate::validate::validate_module(&program, &imports)
+        .map_err(|error| vec![unsupported_shape(error.to_string(), Span::call_site())])?;
+    Ok(RustGraphModule {
+        program,
+        imports,
+        included_files: BTreeMap::new(),
+        source_files: BTreeMap::new(),
+    })
+}
+
+pub(super) fn project_inputs<'a>(
+    functions: impl Iterator<Item = &'a FnFact>,
+    owns: impl Fn(&str) -> bool,
+    signatures: &BTreeMap<String, FnSignature>,
+    available: &TypeLayouts,
+) -> Result<(BTreeMap<String, FnSignature>, TypeLayouts), String> {
+    let mut callees = BTreeSet::new();
     let mut types = Vec::new();
-    for fact in program.functions.values() {
+    for fact in functions {
         types.extend(fact.signature().types().cloned());
         fact.body.walk_exprs(&mut |expr| match expr {
-            Expr::Call(FnId(id), _, _) | Expr::Try(_, Some(FnId(id)), _)
-                if !program.functions.contains_key(id) =>
-            {
-                imports.insert(id.clone(), signatures[id].clone());
+            Expr::Call(FnId(id), _, _) | Expr::Try(_, Some(FnId(id)), _) if !owns(id) => {
+                callees.insert(id.clone());
             }
             Expr::Struct(id, ..) => types.push(ValueType::Struct(id.clone())),
             Expr::Variant(id, ..) => types.push(ValueType::Enum(id.clone())),
             Expr::PreludeVariant(ty, ..) | Expr::Loop { result: ty, .. } | Expr::Cast(_, ty, _) => {
                 types.push(ty.clone())
             }
+            Expr::Collection(CollectionOp::Array(ty) | CollectionOp::VecNew(ty), ..) => {
+                types.push(ty.clone());
+            }
+            Expr::Collection(CollectionOp::StaticRef(_, value), ..) => types.push(value.ty()),
             Expr::Collection(
                 CollectionOp::Library(crate::types::LibraryOp::ForeignCall(function)),
                 _,
@@ -631,9 +680,16 @@ fn project_module(
                 types.extend(function.signature.types().cloned());
             }
             Expr::Collection(
-                CollectionOp::Library(crate::types::LibraryOp::Pointer(
-                    crate::types::PointerOp::Null(ty),
-                )),
+                CollectionOp::Library(
+                    crate::types::LibraryOp::Pointer(
+                        crate::types::PointerOp::Null(ty)
+                        | crate::types::PointerOp::Data { element: ty, .. },
+                    )
+                    | crate::types::LibraryOp::TableNew(ty)
+                    | crate::types::LibraryOp::Lock(_, ty)
+                    | crate::types::LibraryOp::Cell(crate::types::CellOp::AsPtr(ty))
+                    | crate::types::LibraryOp::Trap(ty),
+                ),
                 _,
                 _,
             ) => {
@@ -645,8 +701,8 @@ fn project_module(
                 _,
             ) => {
                 for FnId(id) in methods {
-                    if !program.functions.contains_key(id) {
-                        imports.insert(id.clone(), signatures[id].clone());
+                    if !owns(id) {
+                        callees.insert(id.clone());
                     }
                 }
             }
@@ -660,22 +716,21 @@ fn project_module(
             _ => {}
         });
     }
+    let imports = callees
+        .into_iter()
+        .map(|id| {
+            let signature = signatures
+                .get(&id)
+                .ok_or_else(|| format!("unresolved ABI for '{id}'"))?;
+            Ok((id, signature.clone()))
+        })
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
     types.extend(imports.values().flat_map(FnSignature::types).cloned());
     let mut layouts = TypeLayouts::default();
     for ty in types {
-        layouts
-            .include(&ty, &program.layouts)
-            .map_err(|error| vec![unsupported_shape(error, Span::call_site())])?;
+        layouts.include(&ty, available)?;
     }
-    program.layouts = layouts;
-    crate::validate::validate_module(&program, &imports)
-        .map_err(|error| vec![unsupported_shape(error.to_string(), Span::call_site())])?;
-    Ok(RustGraphModule {
-        program,
-        imports,
-        included_files: BTreeMap::new(),
-        source_files: BTreeMap::new(),
-    })
+    Ok((imports, layouts))
 }
 
 /// Canonical qualified names plus unqualified names of the current unit.
@@ -1958,7 +2013,10 @@ impl GenericGraph {
                 })
                 .collect(),
             abi_target: self.target.clone(),
-            enabled_features: Vec::new(),
+            enabled_features: id
+                .split_once("::")
+                .and_then(|(owner, _)| self.features.borrow().get(owner).cloned())
+                .unwrap_or_default(),
         };
         let mut state = self.instantiations.borrow_mut();
         let mut ancestor = state.current.as_ref();

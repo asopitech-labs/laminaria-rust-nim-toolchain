@@ -12,6 +12,8 @@ mod build_script;
 #[cfg(target_os = "linux")]
 pub mod cargo;
 #[cfg(target_os = "linux")]
+pub mod items;
+#[cfg(target_os = "linux")]
 mod projection;
 #[cfg(target_os = "linux")]
 mod workspace;
@@ -1122,6 +1124,9 @@ pub struct LlvmIrBackend {
 }
 
 #[cfg(target_os = "linux")]
+const IR_OUTPUT_VERSION: &[u8] = b"31";
+
+#[cfg(target_os = "linux")]
 impl LlvmIrBackend {
     fn lower<'a>(
         owner: &str,
@@ -1260,8 +1265,12 @@ impl LlvmIrBackend {
     }
 
     fn codegen(&self, module: laminaria_ir::llvm_ir_target::LoweredModule) -> io::Result<Scratch> {
+        self.codegen_ir(&module.emit_llvm_ir()?)
+    }
+
+    fn codegen_ir(&self, ir: &str) -> io::Result<Scratch> {
         let scratch = Scratch::new(&self.scratch)?;
-        fs::write(scratch.0.join("unit.ll"), module.emit_llvm_ir()?)?;
+        fs::write(scratch.0.join("unit.ll"), ir)?;
         for (tool, args) in [
             ("llvm-as", &["unit.ll", "-o", "unit.bc"][..]),
             ("opt", &["-O2", "unit.bc", "-o", "optimized.bc"]),
@@ -1291,7 +1300,6 @@ impl NativeBackend for LlvmIrBackend {
     fn cache_fingerprint(&self) -> String {
         // Bump when frontend lowering, IR emission, or native tool arguments
         // change the artifacts produced from the same handoff inputs.
-        const IR_OUTPUT_VERSION: &[u8] = b"30";
         let mut identity = Sha256::new();
         add_field(&mut identity, std::any::type_name::<Self>().as_bytes());
         add_field(&mut identity, IR_OUTPUT_VERSION);

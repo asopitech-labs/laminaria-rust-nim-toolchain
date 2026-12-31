@@ -11,10 +11,15 @@ use std::sync::Arc;
 use super::CrateInput;
 
 /// Host-side expansion code available for a resolved proc-macro dependency.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
 pub enum RustDeriveCrate {
     Serde,
     Thiserror,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl RustDeriveCrate {
@@ -89,6 +94,8 @@ enum Derive {
 
 impl Derive {
     fn expand_tokens(self, input: &str) -> syn::Result<proc_macro2::TokenStream> {
+        #[cfg(test)]
+        EXPANSIONS.set(EXPANSIONS.get() + 1);
         let input = syn::parse_str(input)?;
         match self {
             Self::Serialize => laminaria_serde_derive::derive_serialize(input),

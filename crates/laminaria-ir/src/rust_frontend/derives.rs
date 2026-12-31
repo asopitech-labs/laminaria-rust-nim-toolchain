@@ -10,15 +10,15 @@ pub(super) fn apply_native_expansions(
     unit: &str,
     source: &mut SourceTree,
     resolution: &modules::ResolvedCrates,
-    outputs: Vec<(String, crate::ra_frontend::DeriveOutput)>,
+    outputs: &[(String, crate::ra_frontend::DeriveOutput)],
 ) -> Result<()> {
     use crate::ra_frontend::{DeriveItem, DeriveOutput};
     use syn::punctuated::Punctuated;
 
-    let mut by_item = BTreeMap::<_, BTreeMap<_, DeriveOutput>>::new();
+    let mut by_item = BTreeMap::<_, BTreeMap<_, &DeriveOutput>>::new();
     for (module, output) in outputs {
         by_item
-            .entry((module, output.owner.clone()))
+            .entry((module.clone(), output.owner.clone()))
             .or_default()
             .insert((output.attribute, output.index as usize), output);
     }
@@ -121,13 +121,13 @@ pub(super) fn apply_native_expansions(
         ));
     }
     for (module, path, span, output) in generated {
-        for item in output.items {
+        for item in &output.items {
             let (name, items) = match item {
                 DeriveItem::Item(text) => {
-                    (module.clone(), vec![parse_generated::<Item>(&text, span)?])
+                    (module.clone(), vec![parse_generated::<Item>(text, span)?])
                 }
                 DeriveItem::Block { module, text } => {
-                    let block = parse_generated::<syn::Block>(&text, span)?;
+                    let block = parse_generated::<syn::Block>(text, span)?;
                     let items = block
                         .stmts
                         .into_iter()
@@ -148,7 +148,7 @@ pub(super) fn apply_native_expansions(
                         })
                         .filter_map(std::result::Result::transpose)
                         .collect::<Result<Vec<_>>>()?;
-                    (module, items)
+                    (module.clone(), items)
                 }
             };
             source.files.push(modules::SourceModule {

@@ -28,6 +28,7 @@ mod declarations;
 mod derives;
 mod generics;
 mod io;
+mod item_graph;
 mod iterators;
 mod library;
 mod logging;
@@ -49,6 +50,7 @@ pub use generics::{
     RustCrateInspection, RustCrateSource, RustGraphModule, RustGraphUnit,
 };
 use generics::{GenericGraph, Owner};
+pub use item_graph::{RustItem, RustItemFact, RustItemGraph};
 use modules::{ExternalNames, ModuleScopes, Namespace, SourceTree};
 pub use preprocess::RustConfiguration;
 

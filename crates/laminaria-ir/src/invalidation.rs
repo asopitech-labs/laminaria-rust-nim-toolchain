@@ -163,6 +163,8 @@ pub enum DirtyReason {
     /// The private implementation changed while the interface stayed equal.
     BodyOnly,
     ArtifactMissing,
+    /// A different LLVM build or code generation configuration is selected.
+    ToolChanged,
 }
 
 #[cfg(test)]

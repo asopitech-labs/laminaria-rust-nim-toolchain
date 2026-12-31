@@ -43,6 +43,39 @@ pub(super) struct Traits {
     active_constants: RefCell<BTreeSet<(String, String, String)>>,
 }
 
+impl Traits {
+    pub(super) fn item_facts(&self) -> std::io::Result<Vec<RustItemFact>> {
+        let mut facts = Vec::new();
+        for (id, declaration) in self.declarations.borrow().iter() {
+            facts.push(RustItemFact {
+                kind: "trait",
+                declaration: id.clone(),
+                payload: serde_json::to_vec(declaration)?,
+            });
+        }
+        for ((trait_id, receiver), items) in self.implementations.borrow().iter() {
+            facts.push(RustItemFact {
+                kind: "trait-impl",
+                declaration: format!("{trait_id} for {receiver}"),
+                payload: serde_json::to_vec(items)?,
+            });
+        }
+        for (trait_id, families) in self.generic_implementations.borrow().iter() {
+            for scheme in families.values().flatten() {
+                facts.push(RustItemFact {
+                    kind: "generic-impl-scheme",
+                    declaration: format!(
+                        "{trait_id} for {}",
+                        serde_json::to_string(&scheme.receiver)?
+                    ),
+                    payload: serde_json::to_vec(scheme.as_ref())?,
+                });
+            }
+        }
+        Ok(facts)
+    }
+}
+
 fn error(message: impl Into<String>, span: Span) -> Vec<LoweringError> {
     vec![unsupported_shape(message, span)]
 }
