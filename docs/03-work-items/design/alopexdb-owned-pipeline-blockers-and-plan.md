@@ -1,6 +1,7 @@
 # alopexDB 全体を LAMINARIA 独自フロントエンド・共有グラフ・LLVM 受け渡しで速く・小さくビルドするための設計と 3 フェーズ計画
 
 - 改訂：2026-12-29（JST）。2026-12-29 14:16 JST のオーナー確定方針を反映。
+- Step 2.9a 以降の型付きフロントエンド、公開 CLI の移行と全体計測は [Step 2.9a の移行計画](../../02-research-areas/compiler/step-29a-typed-frontend.md#移行の合格条件) に従う。[コンパイラ所有契約](../../01-foundations/compiler-ownership-contract.md#frontend-component-reuse-and-semantic-ownership) が再利用する部品との境界を定める。
 - 正本とする既存の全体設計（再発明せず本計画の土台にする）：
   - **全体設計思想**：一つの型付き依存グラフ上での増分・同時解決（`docs/01-foundations/joint-symbol-schedule-layout-design_ja.md`、near-term program「one typed dependency graph with incremental joint resolution」）。
   - **エンティティモデル（[#71](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/71)・[#82](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/82)）**：`docs/02-research-areas/compiler/laminaria-entity-model_ja.md` が確定した Rust 側 10 エンティティ（`Cgu` を意図的に除外）と **A0〜A12**、Nim 側 **N1〜N9**（[#76](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/76)）、foreign-native **F1〜F6**（[#71](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/71)・[#73](https://github.com/asopitech-labs/laminaria-rust-nim-toolchain/issues/73)）。
@@ -58,12 +59,12 @@
 | 独自 Rust / Nim フロントエンド | `crates/laminaria-ir/src/{rust_frontend,nim_frontend,rust_generic_demand,rust_generic_fold}.rs`、`origin/codex/product-persistent-ir` | `rustc`/`nim` を呼ばずにソースから直接 `Program` へ下ろす（`product-persistent-ir` に単位条件分岐・式文・通常 `main` 返却の拡張あり） |
 | 共有グラフ中核（#86/#87） | `crates/laminaria-ir/src/{monomorphization,invalidation,monomorphization_invalidation_link}.rs` | `InstantiationKey`・`MonomorphizationWorklist`・`DirtyReason` が `main` 統合済み |
 | クロスエコシステム発見（A1/N1/F1） | `crates/laminaria-ir/src/{discover,rust_dependency_discover,cfg_predicate,nim_export_discover,nimble_*_discover,c_header_discover,foreign_discover,ffi_reachability}.rs` | Cargo/`rustc`/`nimble`/`cc` を呼ばずに依存・`cfg`・C ヘッダ・FFI 到達性を発見可能 |
-| 共有グラフ実行骨格 & 形式モデル | `crates/laminaria-run/src/llvm_handoff.rs`（`LlvmHandoff<B: NativeBackend>`）、`formal/tla/compiler/LlvmHandoffBoundary.tla`（`9ce3659`）、`crates/laminaria-plan` + `nim-planner` | 6 不変条件・6/6 変異検出を TLA+ で検証済み。`LlvmHandoff` 本体はバックエンド非依存（※ただし現在接続されている `RustcNativeBackend` / `CargoBackend` は `rustc` 依存のため本線から廃止・置換対象） |
+| 共有グラフ実行骨格 & 形式モデル | `crates/laminaria-run/src/llvm_handoff.rs` と `llvm_handoff/items.rs`、`formal/tla/compiler/LlvmHandoffBoundary.tla`（`9ce3659`）、`crates/laminaria-plan` + `nim-planner` | 6 不変条件・6/6 変異検出を TLA+ で検証済み。Step 2.9a 時点の所有項目経路は `ItemHandoff` から `LlvmIrBackend` を使う。 |
 | コンテナ内 LLVM ツールチェーン | `laminaria-bootstrap:latest` | Debian LLVM 14.0.6（`opt`・`llc`・`llvm-as`・`llvm-link`・`clang`・`ld.lld`・`libLLVM-14.so.1`）完備。`llvm-14-dev`（C API ヘッダ）のみ未導入 |
 
 ### alopexDB 全体（Rust + Nim + C/C++）を Cargo/rustc なしでビルドするために不足している構成要素
 
-1. **A9 LLVM IR 出力器と `LlvmIrBackend`（最優先の入口）**：現在 `laminaria-ir` には `wasm_target.rs`・`native_x86_64.rs`・`native_aarch64.rs` しかなく、**共通 IR → LLVM IR（`.ll`/`.bc`）出力器が存在しない**。まずここを実装し、`LlvmHandoff` を `rustc` 非依存の `opt` + `llc` + `ld.lld` 経路へ切り替える。
+1. **A9 LLVM IR 出力器と `LlvmIrBackend`**：計画当初の入口は共通 IR から LLVM IR を直接出力して `opt` + `llc` + `ld.lld` に渡すことだった。Step 2.9a 時点では `llvm_ir_target.rs`、`ItemHandoff`、`LlvmIrBackend` がこの所有項目経路を実装している。公開 CLI の `build` は Step 2.9d′ で接続する。
 2. **A1〜A6 独自 Rust フロントエンドの言語カバレッジ拡張（最大の技術課題）**：現在の `rust_frontend.rs` は `SUBSET.md` の極小サブセットと fixture 専用認識器にとどまる。実クレート（`alopex-core`・`alopex-sql`・`alopex-cli` と推移依存）を `rustc` なしで通すには、モジュール解決・`macro_rules!`／proc-macro 実行・`cfg` 評価・構造体／列挙型／ジェネリック／トレイト／クロージャの型検査と ABI レイアウト・所有権／Drop 意味論・`build.rs` の独自グラフ実行・`core`/`alloc`/`std` の IR／オブジェクト供給を段階的に実装する必要がある。
 3. **N1〜N9（Nim）および F1〜F6（C/C++）の LLVM 受け渡し統合**：`alopex-sql` の Nim 連鎖と `aws-lc-sys` 等の C 依存を、Cargo を介さずに `laminaria-ir` / `clang -emit-llvm` 経由で A12（`ld.lld`）へ合流させる。
 4. **セッション横断の永続 CAS と `disk_tiering`**：現在プロセス内メモリにとどまる `LlvmHandoff` 状態をディスク永続化し、`origin/codex/issue67-real-artifact-comparison` の `SharedSymbolGraph` / `disk_tiering` 知見を取り込んで不要生成物を安全に回収する。
@@ -100,7 +101,7 @@
 
 - **Step 2.1（最初の実装ステップ）：独自共通 IR → LLVM IR（`.ll`）出力器と `LlvmIrBackend` の接続**
   - `crates/laminaria-ir` に `llvm_ir_target.rs` を追加し、`Program` → 有効な LLVM IR テキスト（`.ll`）を直接生成する（`rustc`・Cargo 一切不使用）。
-  - `crates/laminaria-run/src/llvm_handoff.rs` に `LlvmIrBackend`（`opt` + `llc -filetype=obj` + `ld.lld`）を実装し、`RustcNativeBackend` / `CargoBackend` を本線から外す。
+  - `crates/laminaria-run/src/llvm_handoff.rs` の `LlvmIrBackend`（`opt` + `llc -filetype=obj` + `ld.lld`）で共通 IR の所有項目をコンパイルし、直接リンクする。Step 2.9a 時点の項目単位の受け渡しには `ItemHandoff` を使う。
   - **正しさ検証（小さな複数ユニット反例）**：(a) 非インライン本体のみの編集で下流 A6/A10 再実行 0 件かつ `ld.lld` 再リンク後の実行結果一致、(b) 公開署名・ジェネリック・インライン変更で下流へ正しく伝播、(c) 複数ユニットから参照される同一 `InstantiationKey` の LLVM コンパイルが最大 1 回、(d) CAS 退避後も生存生成物が破損しないこと。
 - **Step 2.2：永続 CAS・セッション横断状態・`run_compiler_work_plan` 統合**
   - `LlvmHandoff` の状態と CAS をディスク永続化し、別セッション再開時にも `BodyOnly` 再利用と安全な退避（`disk_tiering`）が機能することをテストで検証。

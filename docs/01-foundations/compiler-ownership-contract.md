@@ -39,7 +39,8 @@ LAMINARIA must derive semantic facts from supported source constructs, not requi
 | --- | --- | --- |
 | Package metadata/candidate acquisition | Cargo/Nimble/C/C++ metadata, manifests, lockfiles, source acquisition, registry and system-library facts | Inputs to the LAMINARIA resolver |
 | Cross-ecosystem dependency resolution and discharge | LAMINARIA jointly solves version, feature, target, host/target, source-semantic, language/intermediate-IR, ABI, symbol, artifact, and link constraints in one typed graph | The closure required by the native executable, each obligation's discharge/externalization, and explanations for selections/rejections |
-| Lexical/syntactic parsing | A parsing library, a parser generator, or an existing compiler's own lexer/parser logic, used purely as a syntax-only component (tokens, concrete/abstract syntax tree, source positions) | A syntax tree, not meaning |
+| Lexical/syntactic parsing | A parsing library, a parser generator, or reusable lexer/parser logic | Tokens, syntax trees and source positions |
+| Rust frontend semantic computation | Standalone libraries may compute name resolution, type inference and trait resolution | Results for LAMINARIA to validate and convert into its shared graph |
 | Reference / baseline | Existing compilers, LLVM and build systems in explicitly selected comparison experiments | Behavior and costs under the tested reference contract |
 | External bootstrap | Existing tools build the initial research executable | A starting executable, not independent compiler self-hosting |
 | Delegated-build baseline | Current coarse Cargo/Nim project-build and self-build experiments | Planner/process integration and baseline measurements only |
@@ -62,28 +63,36 @@ Some C++ facilities have no pre-existing linkable symbol. Templates, inline/head
 
 The canonical requirements, graph model and vertical-slice acceptance are defined in [Nim C/C++ library integration](../02-research-areas/compiler/nim-c-cpp-library-integration.md).
 
-**Lexical/syntactic parsing reuse, precisely bounded.** Reuse limited to producing
-tokens, a concrete/abstract syntax tree, and source positions is permitted —
-including a parsing library (e.g. Rust's `syn`), a parser generator, or an
-existing compiler's own lexer/parser logic studied and adapted as a syntax-only
-component. This does not by itself establish compiler ownership and does not
-extend to name resolution, type inference/checking, ownership/effect
-interpretation, constant evaluation, owned-IR construction, analysis,
-transformation, work partitioning, scheduling, or code generation — all of
-which remain LAMINARIA's own responsibility. An already semantically-analyzed
-representation (a typed AST, HIR, MIR, or equivalent) is not "just parsing" and
-must not become a required input. Invoking `rustc`'s or Nim's own compiler
-execution to obtain an AST is never a required entry point on the production
-path — a reused parsing component must be one LAMINARIA controls directly
-(in-process or a library dependency it invokes, not an opaque external
-compiler process), including its execution unit, parallelism, and memory
-lifetime. Macro expansion and compile-time execution are not covered by "just
-parsing"; they need their own explicit implementation contract, and an
-unsupported case returns a diagnostic rather than being silently skipped or
-delegated. A reused parsing dependency is not exempted from LAMINARIA's own
-eventual self-build target merely because it sits at the syntax layer.
+## Frontend component reuse and semantic ownership
 
-LLVM/Cranelift/GCC projection may be studied as a **comparison experiment**. Making LLVM optional or invoking it as a library does not by itself establish compiler ownership. Existing-compiler orchestration, modified upstream compilers, and finer-grained invocation of their passes are not substitutes for the independent path. Reuse of algorithms or libraries is evaluated by the responsibilities actually retained; this contract neither mandates rewriting every utility nor grants an unexamined backend exception. Runtime, assembler and linker boundaries need explicit design and evidence and must not conceal delegated compilation.
+LAMINARIA may use standalone components such as `rustc_lexer` and `ra_ap_*` as library
+dependencies, including for name resolution, type inference and trait
+resolution. LAMINARIA supplies source and configuration and controls the
+work unit, parallelism and memory lifetime. Study existing implementations
+and reuse or port suitable parts on their merits.
+
+LAMINARIA owns acceptance of supported source semantics and diagnostics,
+incremental invalidation, lowering to owned IR, and the LLVM handoff (A9).
+The authoritative state is the shared graph's content-addressed A6 semantic
+items and A7 instantiations, with one producer per `InstantiationKey` across
+the closure. Convert external results and identities at the A6 boundary.
+rust-analyzer IDs and Salsa state are disposable analysis state. The
+canonical facts, dependency edges and A7 ownership survive their disposal.
+Macro expansion and compile-time execution require explicit implementation
+contracts. Unsupported input produces a LAMINARIA diagnostic. Reused
+libraries remain part of the eventual self-build target.
+
+The product build pipeline must never invoke `rustc` or Cargo, load
+`rustc_driver`, or use `RUSTC_WRAPPER`. LLVM owns optimization and code
+generation (A10), and `ld.lld` is the single convergence linker (A12).
+Runtime, assembler and linker boundaries require explicit contracts.
+
+This boundary follows the owner's directions of 2026-12-31 at **08:42 JST**
+(study, reuse or port existing implementations), **08:43 JST** (allow
+standalone library components such as `rustc_lexer` and `ra_ap_*`, with
+`rustc_driver` and `rustc` still prohibited), and **17:46 JST** (avoid
+recreating Cargo + rustc, keep authoritative state in LAMINARIA's shared
+graph, and convert foreign IDs and state at the boundary).
 
 Reference behavior is not an oracle for undefined behavior or an unsupported language contract. Record the semantic contract first and preserve discrepancies and uncertainty.
 
