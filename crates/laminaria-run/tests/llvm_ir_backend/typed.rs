@@ -1,5 +1,85 @@
 use super::{item_tools, Fixture};
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use laminaria_run::llvm_handoff::items::ItemBuild;
+
+fn files(path: &Path) -> BTreeSet<PathBuf> {
+    fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+fn item_cas(build: &ItemBuild) -> &Path {
+    build.executable.parent().unwrap().parent().unwrap()
+}
+
+fn read_item_index(build: &ItemBuild) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(item_cas(build).join("current.json")).unwrap()).unwrap()
+}
+
+fn assert_cluster_artifacts(build: &ItemBuild) {
+    let root = item_cas(build);
+    let entries = files(root);
+    let expected: BTreeSet<_> = ["lock", "facts", "blobs", "actions.pack", "current.json"]
+        .into_iter()
+        .map(|name| root.join(name))
+        .collect();
+    // Host build effects have their own graph and store.
+    assert_eq!(
+        entries
+            .into_iter()
+            .filter(|path| !path.ends_with("host"))
+            .collect::<BTreeSet<_>>(),
+        expected,
+    );
+    assert_eq!(files(&root.join("facts")).len(), 1);
+    assert_eq!(
+        fs::metadata(root.join("actions.pack")).unwrap().len(),
+        64 * (build.groups.len() as u64 + 1)
+    );
+
+    let objects: BTreeSet<_> = build.symbols.values().cloned().collect();
+    assert_eq!(build.groups.len(), objects.len());
+    let mut blobs = objects.clone();
+    blobs.insert(build.executable.clone());
+    assert_eq!(files(&root.join("blobs")), blobs);
+    for group in &build.groups {
+        let path = &build.symbols[&group[0]];
+        assert!(group.iter().all(|name| &build.symbols[name] == path));
+        let output = Command::new("/usr/lib/llvm-14/bin/llvm-nm")
+            .args(["--extern-only", "--defined-only"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let symbols = String::from_utf8(output.stdout).unwrap();
+        let definitions = symbols
+            .lines()
+            .map(|line| line.splitn(3, ' ').nth(2).unwrap().to_owned())
+            .collect::<BTreeSet<_>>();
+        let planned = group
+            .iter()
+            .map(|name| {
+                if name == "main" {
+                    name.clone()
+                } else {
+                    format!("laminaria.{name}")
+                }
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(definitions, planned, "{}", path.display());
+    }
+}
 
 #[test]
 fn step29b_pinned_sources_share_a7_objects() {
@@ -25,6 +105,7 @@ fn step29b_pinned_sources_share_a7_objects() {
                 .env(CHILD, mode)
                 .env("TMPDIR", &tmp.root)
                 .env("RAYON_NUM_THREADS", "2")
+                .env("PATH", "/usr/bin:/bin")
                 .output()
                 .unwrap()
         };
@@ -63,7 +144,7 @@ fn step29b_pinned_sources_share_a7_objects() {
     if std::env::var(CHILD).as_deref() == Ok("limited") {
         // Start the same real source analysis before initializing LLVM.
         // The worker dies in this process rather than publishing partial A6 state.
-        let _ = Snapshot::new(crates).analyze(sources::CORE, BUDGET);
+        let _ = Snapshot::new(sources::CORE, crates).analyze(BUDGET);
         return;
     }
     let serde_path = scratch.join("serde_core-1.0.228");
@@ -113,13 +194,27 @@ fn step29b_pinned_sources_share_a7_objects() {
             RustConfiguration::for_target(TARGET),
         )
     };
+    const RIGHT: &str = r#"
+        #![feature(can_vector)]
+        use std::io::Read;
+        fn enabled() -> bool { true }
+        pub fn read() -> bool {
+            let reader = left::Reader;
+            if reader.is_read_vectored() { false } else { core::convert::identity(enabled()) }
+        }
+    "#;
+    let right_dependencies = [
+        ("core", sources::CORE),
+        ("std", sources::STD),
+        ("left", "left"),
+    ];
     crates.extend([
         source("left", r#"
             #![feature(can_vector)]
             extern crate alloc;
             use serde_core::Deserializer;
             use std::io::Read;
-            struct Reader;
+            pub struct Reader;
             impl Read for Reader {
                 fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Ok(0) }
             }
@@ -134,89 +229,246 @@ fn step29b_pinned_sources_share_a7_objects() {
             fn unused() { unsupported_macro!(); }
         "#, &[("core", sources::CORE), ("alloc", sources::ALLOC), ("std", sources::STD),
             ("serde_core", sources::SERDE)]),
-        source("right", "pub fn read() -> bool { core::convert::identity(true) }",
-            &[("core", sources::CORE)]),
+        source("right", RIGHT, &right_dependencies),
         source("entry", "fn main() -> i32 { if left::read() { if right::read() { 17 } else { 91 } } else { 92 } }",
             &[("left", "left"), ("right", "right")]),
     ]);
 
-    let first = Snapshot::new(crates.clone());
-    let pending = first.analyze("entry", BUDGET).unwrap();
-    let metrics = pending.metrics;
-    let graph = first.publish(pending).unwrap();
-    let unchanged = first.analyze("entry", BUDGET).unwrap();
-    assert_eq!(unchanged.metrics.bodies, 0);
-    assert!(std::sync::Arc::ptr_eq(
-        &graph,
-        &first.publish(unchanged).unwrap()
-    ));
-    let wanted = graph
-        .requests
-        .iter()
-        .find(|request| {
-            request.key.declaration_id == "core@1.98.1::convert::identity"
-                && request.key.type_arguments == ["bool"]
-        })
-        .unwrap()
-        .key
-        .clone();
-    assert_eq!(
-        graph
+    let scopes = crates.len();
+    let first = Snapshot::new("entry", crates.clone());
+    let build = handoff.build_typed(&first, BUDGET).unwrap();
+    let metrics = build.analysis;
+    let cold = build.native;
+    let cached = first.analyze(BUDGET).unwrap();
+    assert_eq!(cached.metrics.name_scopes, 0);
+    assert!(cached.metrics.prepared_bodies.is_empty());
+    assert!(cached.metrics.projected_bodies.is_empty());
+    let graph = first.publish(cached).unwrap();
+    assert_eq!(metrics.name_scopes, scopes);
+
+    let consumers: BTreeSet<&str> = ["left::read", "right::read"].into();
+    for declaration in [
+        "core@1.98.1::convert::identity",
+        "std@1.98.1::io::Read::is_read_vectored",
+    ] {
+        let matches = |symbol: &str| {
+            if declaration.starts_with("core") {
+                symbol == declaration
+            } else {
+                symbol == declaration
+                    || (symbol.contains("std@1.98.1::io::Read")
+                        && symbol.ends_with("::is_read_vectored"))
+            }
+        };
+        let demands: Vec<_> = graph
             .requests
             .iter()
-            .filter(|request| request.key == wanted)
-            .count(),
-        2
-    );
+            .filter(|request| {
+                consumers.contains(request.requesting_declaration.as_str())
+                    && matches(&request.key.declaration_id)
+                    && (request.key.declaration_id != "core@1.98.1::convert::identity"
+                        || request.key.type_arguments == ["bool"])
+            })
+            .collect();
+        assert_eq!(demands.len(), 2, "{declaration}");
+        assert_eq!(demands[0].key, demands[1].key);
+        assert_eq!(
+            demands
+                .iter()
+                .map(|request| request.requesting_declaration.as_str())
+                .collect::<BTreeSet<_>>(),
+            consumers
+        );
+        let key = &demands[0].key;
+        let producer = graph
+            .items()
+            .iter()
+            .find(|(_, item)| item.instance.as_ref() == Some(key))
+            .unwrap()
+            .0;
+        assert_eq!(
+            metrics
+                .prepared_bodies
+                .iter()
+                .filter(|name| name.as_str() == declaration)
+                .count(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .projected_bodies
+                .iter()
+                .filter(|name| *name == producer)
+                .count(),
+            1
+        );
+        assert_eq!(cold.instances[key], cold.symbols[producer]);
+        for consumer in &consumers {
+            assert!(graph.items()[*consumer].callees.contains(producer));
+        }
+    }
     assert!(graph.items().values().any(|item| item
         .instance
         .as_ref()
         .is_some_and(|key| key.type_arguments == ["alloc@1.98.1::alloc::Global"])));
-    assert!(graph
-        .items()
-        .values()
-        .any(|item| item.instance.as_ref().is_some_and(|key| key
-            .declaration_id
-            .contains("serde_core@1.0.228::de::Deserializer")
-            && key.declaration_id.ends_with("::is_human_readable"))));
-    assert!(graph.items().values().any(|item| item
-        .instance
-        .as_ref()
-        .is_some_and(|key| key.declaration_id.contains("std@1.98.1::io::Read")
-            && key.declaration_id.ends_with("::is_read_vectored"))));
-    assert!(metrics.bodies < 12);
-    let cold = handoff.build(&graph).unwrap();
+    assert!(metrics
+        .prepared_bodies
+        .iter()
+        .any(|name| name == "serde_core@1.0.228::de::Deserializer::is_human_readable"));
+    assert_eq!(metrics.projected_bodies.len(), graph.items().len());
     assert_eq!(
-        cold.instances.keys().filter(|key| **key == wanted).count(),
-        1
+        metrics.projected_bodies.len(),
+        metrics.prepared_bodies.len() + 1
     );
-    assert!(cold.instances[&wanted].is_file());
+    assert!(!metrics
+        .prepared_bodies
+        .iter()
+        .any(|name| name.ends_with("::unused")));
+
+    assert_eq!(cold.metrics.group_splits, 0);
+    assert_eq!(cold.metrics.group_misses, cold.groups.len());
+    assert!(cold.metrics.worker_launches > 0);
+    assert!(cold.groups.len() < cold.symbols.len(), "{:?}", cold.groups);
+    assert!(
+        cold.groups.iter().any(|group| group
+            .iter()
+            .any(|name| name.starts_with("left::") || name.starts_with("right::"))
+            && group
+                .iter()
+                .any(|name| name.starts_with("core@") || name.contains("std@"))),
+        "{:?}",
+        cold.groups
+    );
+    assert_cluster_artifacts(&cold);
+    assert_eq!(cold.metrics.objects.count as usize, cold.groups.len());
     assert_eq!(
         Command::new(&cold.executable).status().unwrap().code(),
         Some(17)
     );
 
-    crates.reverse();
-    // Rewrite one body without changing its canonical IR, and rebuild RA
-    // with the opposite input order. The LLVM cache must hit in both cases.
-    let right = 1;
-    crates[right] = source(
-        "right",
-        "pub fn read() -> bool { (core::convert::identity(true)) }",
-        &[("core", sources::CORE)],
+    let unchanged = handoff.build_typed(&first, BUDGET).unwrap();
+    assert!(unchanged.analysis.prepared_bodies.is_empty());
+    assert_eq!(unchanged.native.metrics.group_misses, 0);
+    assert_eq!(unchanged.native.metrics.worker_launches, 0);
+    assert!(!unchanged.native.relinked);
+
+    let before = read_item_index(&cold);
+    let fact_rows = before["facts"].as_array().unwrap();
+    assert!(fact_rows.iter().all(|row| matches!(
+        row[0].as_str(),
+        Some("abi" | "body" | "typed-observations" | "layout")
+    )));
+    for kind in ["abi", "body", "typed-observations"] {
+        let items = fact_rows
+            .iter()
+            .filter(|row| row[0] == kind)
+            .map(|row| row[1].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            items,
+            graph.items().keys().map(String::as_str).collect::<Vec<_>>()
+        );
+    }
+    // Change one of two bodies in the same crate and rebuild RA in the
+    // opposite input order. A9 item identity and A10 group identity are
+    // checked independently, since other members of the group may re-emit.
+    let edited = RIGHT.replace(
+        "fn enabled() -> bool { true }",
+        "fn enabled() -> bool { false }",
     );
-    let rebuilt = Snapshot::new(crates);
-    let pending = rebuilt.analyze("entry", BUDGET).unwrap();
-    let graph = rebuilt.publish(pending).unwrap();
-    let warm = handoff.build(&graph).unwrap();
-    assert_eq!(cold.instances, warm.instances);
-    assert!(warm.rebuilt.is_empty());
-    assert!(!warm.relinked);
+    crates[scopes - 2] = source("right", &edited, &right_dependencies);
+    crates.reverse();
+    let rebuilt = Snapshot::new("entry", crates);
+    let edited_build = handoff.build_typed(&rebuilt, BUDGET).unwrap();
+    let warm_analysis = edited_build.analysis;
+    let warm = edited_build.native;
+    let after = read_item_index(&warm);
+    // RA's incomplete dependency capture makes an edited revision a new
+    // analysis. A9 and A10 independently reuse unaffected content addresses.
+    assert_eq!(warm_analysis.name_scopes, scopes);
+    assert_eq!(
+        warm_analysis.prepared_bodies.len(),
+        metrics.prepared_bodies.len()
+    );
+    assert_eq!(cold.groups, warm.groups);
+    assert_eq!(warm.metrics.group_splits, 0);
+    assert_eq!(warm.metrics.group_misses, 1);
+    assert_eq!(warm.metrics.objects.count, 1);
+    assert!(warm.object_hits > 0);
+    assert!(warm.relinked);
+    assert_eq!(
+        Command::new(&warm.executable).status().unwrap().code(),
+        Some(91)
+    );
+    let target = "right::enabled";
+    let members: BTreeSet<_> = cold
+        .groups
+        .iter()
+        .find(|group| group.iter().any(|name| name == target))
+        .unwrap()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        warm.rebuilt
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        members
+    );
+    for name in cold.symbols.keys() {
+        let old = &before["symbols"][name];
+        let new = &after["symbols"][name];
+        assert_eq!(old["abi_inputs"], new["abi_inputs"], "{name}");
+        assert_eq!(old["a9"] != new["a9"], name == target, "{name}");
+        assert_eq!(
+            old["action"] != new["action"],
+            members.contains(name.as_str()),
+            "{name}"
+        );
+        if !members.contains(name.as_str()) {
+            assert_eq!(cold.symbols[name], warm.symbols[name], "{name}");
+        }
+    }
+    let observations = |index: &serde_json::Value| -> BTreeMap<String, String> {
+        index["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row[0] == "typed-observations")
+            .map(|row| {
+                (
+                    row[1].as_str().unwrap().to_owned(),
+                    row[2].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let old_reads = observations(&before);
+    let new_reads = observations(&after);
+    assert_eq!(
+        old_reads.keys().collect::<Vec<_>>(),
+        new_reads.keys().collect::<Vec<_>>()
+    );
+    for (name, address) in old_reads {
+        assert_eq!(address != new_reads[&name], name == target, "{name}");
+    }
+    handoff.evict_stale().unwrap();
+    assert!(!cold.executable.exists());
+    assert!(!cold.symbols[target].exists());
+    assert_cluster_artifacts(&warm);
     let rss = fs::read_to_string("/proc/self/status").unwrap();
     let peak = rss.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
     println!(
-        "step29b name tables: {:?}, bodies: {}, {}",
-        metrics.name_tables, metrics.bodies, peak
+        "step29b cold: {} scopes, {} prepared declarations, {} A9 bodies, {} LLVM clusters, {} objects, names {:?}, {peak}",
+        metrics.name_scopes, metrics.prepared_bodies.len(), metrics.projected_bodies.len(),
+        cold.groups.len(), cold.metrics.objects.count, metrics.name_tables,
+    );
+    println!(
+        "step29b edit: {} prepared declarations, {} LLVM misses, {} unchanged symbol receipts",
+        warm_analysis.prepared_bodies.len(),
+        warm.metrics.group_misses,
+        warm.object_hits
     );
 }
 
@@ -250,26 +502,26 @@ fn step29b_typed_counterexamples() {
     }
 
     let snapshot = |source: &str| {
-        Snapshot::new(vec![OwnedCrate::from_input(
-            laminaria_ir::ra_frontend::CrateInput {
-                key: "entry",
-                name: "entry",
-                edition: "2021",
-                root: "lib.rs",
-                files: [("lib.rs", source)].into(),
-                dependencies: BTreeMap::new(),
-            },
-            RustConfiguration::for_target(TARGET),
-        )])
+        Snapshot::new(
+            "entry",
+            vec![OwnedCrate::from_input(
+                laminaria_ir::ra_frontend::CrateInput {
+                    key: "entry",
+                    name: "entry",
+                    edition: "2021",
+                    root: "lib.rs",
+                    files: [("lib.rs", source)].into(),
+                    dependencies: BTreeMap::new(),
+                },
+                RustConfiguration::for_target(TARGET),
+            )],
+        )
     };
-    let rejected = |view: &Snapshot| match view.analyze("entry", BUDGET) {
+    let rejected = |view: &Snapshot| match view.analyze(BUDGET) {
         Ok(_) => panic!("invalid program admitted"),
         Err(error) => error,
     };
-    let resolve = |view: &Snapshot| {
-        view.publish(view.analyze("entry", BUDGET).unwrap())
-            .unwrap()
-    };
+    let resolve = |view: &Snapshot| view.publish(view.analyze(BUDGET).unwrap()).unwrap();
     let missing_name = "mod facade {} fn main() -> i32 { facade::read() }";
     let error = rejected(&snapshot(missing_name));
     let report = error
@@ -292,6 +544,29 @@ fn step29b_typed_counterexamples() {
     assert!(resolve(&snapshot(reexport)).items()["main"]
         .callees
         .contains("entry::provider::read"));
+    let shared = snapshot(reexport);
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| shared.analyze(BUDGET).unwrap());
+        let right = shared.analyze(BUDGET).unwrap();
+        (left.join().unwrap(), right)
+    });
+    assert_eq!(left.metrics.name_scopes + right.metrics.name_scopes, 1);
+    assert!(std::sync::Arc::ptr_eq(
+        &shared.publish(left).unwrap(),
+        &shared.publish(right).unwrap(),
+    ));
+
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let cold = handoff.build_typed(&shared, BUDGET).unwrap().native;
+    let equivalent = reexport.replace("{ 17 }", "{ (17) }");
+    let warm = handoff
+        .build_typed(&snapshot(&equivalent), BUDGET)
+        .unwrap()
+        .native;
+    assert_eq!(warm.metrics.group_misses, 0);
+    assert_eq!(cold.symbols, warm.symbols);
+    assert!(!warm.relinked);
 
     let trait_use = "struct Packet;
         trait Read { fn read(&self) -> i32 { 17 } }
@@ -359,28 +634,31 @@ fn step29b_typed_counterexamples() {
 
     let mut generated_config = RustConfiguration::for_target(TARGET);
     generated_config.custom_cfg.push("script_selected".into());
-    let generated = Snapshot::new(vec![OwnedCrate::from_input(
-        laminaria_ir::ra_frontend::CrateInput {
-            key: "entry",
-            name: "entry",
-            edition: "2021",
-            root: "lib.rs",
-            files: [
-                (
-                    "lib.rs",
-                    r#"#[path = "$out/produced.rs"] mod generated;
+    let generated = Snapshot::new(
+        "entry",
+        vec![OwnedCrate::from_input(
+            laminaria_ir::ra_frontend::CrateInput {
+                key: "entry",
+                name: "entry",
+                edition: "2021",
+                root: "lib.rs",
+                files: [
+                    (
+                        "lib.rs",
+                        r#"#[path = "$out/produced.rs"] mod generated;
                     fn main() -> i32 { generated::read() }"#,
-                ),
-                (
-                    "$out/produced.rs",
-                    "#[cfg(any(missing, script_selected))] pub fn read() -> i32 { 17 }",
-                ),
-            ]
-            .into(),
-            dependencies: BTreeMap::new(),
-        },
-        generated_config,
-    )]);
+                    ),
+                    (
+                        "$out/produced.rs",
+                        "#[cfg(any(missing, script_selected))] pub fn read() -> i32 { 17 }",
+                    ),
+                ]
+                .into(),
+                dependencies: BTreeMap::new(),
+            },
+            generated_config,
+        )],
+    );
     let graph = resolve(&generated);
     let observation = graph
         .facts
@@ -408,7 +686,7 @@ fn step29b_typed_counterexamples() {
     let pending = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             started.wait();
-            original.analyze("entry", BUDGET).unwrap()
+            original.analyze(BUDGET).unwrap()
         });
         started.wait();
         let edited = snapshot(&reexport.replace("17", "18"));

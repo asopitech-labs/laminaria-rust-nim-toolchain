@@ -19,7 +19,8 @@ use crate::rust_frontend::{RustConfiguration, RustItemGraph};
 pub use reads::{Dependency, DependencySet, RejectedDemand};
 
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
-pub const DATA_LAYOUT: &str = "e-m:e-p270:32:32-p271:32:32-p272:64:64-f80:128-n8:16:32:64-S128";
+pub const DATA_LAYOUT: &str =
+    "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
 
 #[derive(Clone)]
 pub struct OwnedCrate {
@@ -140,56 +141,53 @@ impl OwnedCrate {
     }
 }
 
-/// The snapshot is the authority for source, cfg and generated effects. An
-/// analysis result retains the snapshot identity only until publication.
+/// One artifact demand over an immutable, already resolved dependency closure.
+/// Crate entries supply language scopes within this view.
 #[derive(Clone)]
 pub struct Snapshot(Arc<Revision>);
 
 struct Revision {
+    entry_crate: String,
     crates: Box<[OwnedCrate]>,
-    published: Mutex<BTreeMap<String, Arc<RustItemGraph>>>,
+    analyzed: Mutex<Option<Arc<RustItemGraph>>>,
 }
 
 pub struct Pending {
     input: Snapshot,
-    entry: String,
     graph: Arc<RustItemGraph>,
     pub metrics: Metrics,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Default)]
 pub struct Metrics {
     pub name_tables: Duration,
-    pub bodies: usize,
+    pub name_scopes: usize,
+    /// Declared bodies prepared from RA inference in this analysis.
+    pub prepared_bodies: Vec<String>,
+    /// Concrete bodies projected by the shared demand queue and A7 worklist.
+    pub projected_bodies: Vec<String>,
 }
 
 impl Snapshot {
-    pub fn new(crates: Vec<OwnedCrate>) -> Self {
+    pub fn new(entry_crate: &str, crates: Vec<OwnedCrate>) -> Self {
         Self(Arc::new(Revision {
+            entry_crate: entry_crate.into(),
             crates: crates.into(),
-            published: Mutex::new(BTreeMap::new()),
+            analyzed: Mutex::new(None),
         }))
     }
 
     /// Only demanded definitions and their transitive callees request body
     /// inference. DefMap creation and signature queries may read other items.
-    pub fn analyze(&self, entry_crate: &str, budget_bytes: u64) -> io::Result<Pending> {
-        if let Some(graph) = self
-            .0
-            .published
-            .lock()
-            .map_err(invalid)?
-            .get(entry_crate)
-            .cloned()
-        {
+    pub fn analyze(&self, budget_bytes: u64) -> io::Result<Pending> {
+        // A second caller requesting the same closure joins the result of the
+        // first analysis, even before either caller publishes it.
+        let mut analyzed = self.0.analyzed.lock().map_err(invalid)?;
+        if let Some(graph) = analyzed.as_ref() {
             return Ok(Pending {
                 input: self.clone(),
-                entry: entry_crate.into(),
-                graph,
-                metrics: Metrics {
-                    name_tables: Duration::ZERO,
-                    bodies: 0,
-                },
+                graph: graph.clone(),
+                metrics: Metrics::default(),
             });
         }
         require_memory_limit(budget_bytes)?;
@@ -205,12 +203,14 @@ impl Snapshot {
             database::build_configured(&inputs, &BTreeMap::new(), &configs, Some(DATA_LAYOUT))
                 .map_err(invalid)?;
         let db = &closure.db;
+        let mut metrics = Metrics::default();
         for &krate in closure.keys.keys() {
-            // Construct the shared crate-level name table without module diagnostics
-            // (those walk bodies and trigger inference).
+            // Populate the name scopes in one database. Module diagnostics
+            // would walk bodies and trigger inference eagerly.
             let _ = ra_ap_hir_def::nameres::crate_def_map(db, krate);
+            metrics.name_scopes += 1;
         }
-        let name_tables = started.elapsed();
+        metrics.name_tables = started.elapsed();
         let source_by_key = self
             .0
             .crates
@@ -218,15 +218,18 @@ impl Snapshot {
             .map(|item| (item.key.as_str(), item))
             .collect();
         let sem = Semantics::new(db);
-        let (graph, bodies) = lowering::lower(&sem, &closure, &source_by_key, entry_crate)?;
+        let graph = Arc::new(lowering::lower(
+            &sem,
+            &closure,
+            &source_by_key,
+            &self.0.entry_crate,
+            &mut metrics,
+        )?);
+        *analyzed = Some(graph.clone());
         Ok(Pending {
             input: self.clone(),
-            entry: entry_crate.into(),
-            graph: Arc::new(graph),
-            metrics: Metrics {
-                name_tables,
-                bodies,
-            },
+            graph,
+            metrics,
         })
     }
 
@@ -239,14 +242,7 @@ impl Snapshot {
                 "typed analysis snapshot changed",
             ));
         }
-        Ok(self
-            .0
-            .published
-            .lock()
-            .map_err(invalid)?
-            .entry(pending.entry)
-            .or_insert(pending.graph)
-            .clone())
+        Ok(pending.graph)
     }
 }
 

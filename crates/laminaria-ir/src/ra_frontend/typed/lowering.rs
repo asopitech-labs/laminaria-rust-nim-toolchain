@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
+use std::rc::Rc;
 
 use ra_ap_base_db::Crate;
 use ra_ap_hir::{
@@ -12,7 +13,7 @@ use ra_ap_syntax::{
 };
 
 use super::super::{database, Namespace};
-use super::{invalid, Dependency, DependencySet, OwnedCrate, RejectedDemand, TARGET};
+use super::{invalid, Dependency, DependencySet, Metrics, OwnedCrate, RejectedDemand, TARGET};
 use crate::monomorphization::{
     AdmissionOutcome, InstantiationKey, InstantiationRequest, MonomorphizationWorklist,
 };
@@ -29,6 +30,15 @@ struct Demand<'db> {
     arguments: BTreeMap<String, Type<'db>>,
 }
 
+struct PreparedBody<'db> {
+    block: ast::BlockExpr,
+    parameters: Vec<String>,
+    bindings: HashMap<Local<'db>, Place>,
+    reads: DependencySet,
+    provenance: Provenance,
+    inference_valid: bool,
+}
+
 struct Lowerer<'a, 'db> {
     sem: &'a Semantics<'db, database::Database>,
     db: &'db database::Database,
@@ -41,6 +51,8 @@ struct Lowerer<'a, 'db> {
     instances: BTreeMap<String, InstantiationKey>,
     scheduled: BTreeSet<String>,
     definitions: BTreeMap<String, (Function, FnSignature)>,
+    prepared: HashMap<Function, Rc<PreparedBody<'db>>>,
+    metrics: &'a mut Metrics,
     worklist: MonomorphizationWorklist,
     requests: Vec<InstantiationRequest>,
 }
@@ -50,7 +62,8 @@ pub(super) fn lower<'a, 'db>(
     closure: &'db database::Closure<'db>,
     crates: &'a BTreeMap<&'db str, &'db OwnedCrate>,
     entry_crate: &str,
-) -> io::Result<(RustItemGraph, usize)> {
+    metrics: &'a mut Metrics,
+) -> io::Result<RustItemGraph> {
     let db = &closure.db;
     let krate = closure
         .keys
@@ -77,6 +90,8 @@ pub(super) fn lower<'a, 'db>(
         instances: Default::default(),
         scheduled: Default::default(),
         definitions: Default::default(),
+        prepared: Default::default(),
+        metrics,
         worklist: MonomorphizationWorklist::new(),
         facts: Vec::new(),
         requests: Vec::new(),
@@ -112,10 +127,7 @@ pub(super) fn lower<'a, 'db>(
             break;
         }
     }
-    let bodies = this.program.functions.len();
-    let graph =
-        RustItemGraph::from_typed_bodies(this.program, this.instances, this.requests, this.facts)?;
-    Ok((graph, bodies))
+    RustItemGraph::from_typed_bodies(this.program, this.instances, this.requests, this.facts)
 }
 
 impl<'db> Lowerer<'_, 'db> {
@@ -345,31 +357,48 @@ impl<'db> Lowerer<'_, 'db> {
         })
     }
 
-    fn body(&mut self, demand: Demand<'db>) -> io::Result<()> {
-        let id = demand.function;
+    fn prepare_body(&mut self, id: Function, symbol: &str) -> io::Result<PreparedBody<'db>> {
+        let declaration = match id
+            .as_assoc_item(self.db)
+            .map(|item| item.container(self.db))
+        {
+            Some(AssocItemContainer::Trait(trait_)) => {
+                format!(
+                    "{}::{}",
+                    self.path(ModuleDef::Trait(trait_))?,
+                    id.name(self.db).as_str()
+                )
+            }
+            Some(AssocItemContainer::Impl(implementation)) => {
+                let head = self.head(&implementation.self_ty(self.db))?;
+                let owner = match implementation.trait_(self.db) {
+                    Some(trait_) => {
+                        format!("impl<{} for {head}>", self.path(ModuleDef::Trait(trait_))?)
+                    }
+                    None => head,
+                };
+                format!("{owner}::{}", id.name(self.db).as_str())
+            }
+            None => self.path(ModuleDef::Function(id))?,
+        };
         let syntax = self
             .sem
             .source(id)
-            .ok_or_else(|| invalid(format!("body source unavailable: {}", demand.symbol)))?
+            .ok_or_else(|| invalid(format!("body source unavailable: {symbol}")))?
             .value;
         if id.is_unsafe(self.db)
             || id.is_async(self.db)
             || syntax.abi().is_some()
-            || matches!(demand.signature.result, ValueType::Ref { .. })
             || syntax.generic_param_list().is_some_and(|list| {
                 list.generic_params()
                     .any(|param| matches!(param, ast::GenericParam::ConstParam(_)))
             })
         {
-            return Err(invalid(format!(
-                "unsupported qualifiers on {}",
-                demand.symbol
-            )));
+            return Err(invalid(format!("unsupported qualifiers on {symbol}")));
         }
         if !unconstrained_generics(&syntax) {
             return Err(invalid(format!(
-                "generic bounds require a proven substitution: {}",
-                demand.symbol
+                "generic bounds require a proven substitution: {symbol}"
             )));
         }
         let body_id = ra_ap_hir_def::FunctionId::try_from(id)
@@ -393,9 +422,6 @@ impl<'db> Lowerer<'_, 'db> {
             bindings.insert(local, Place::Param(names.len()));
             names.push(name);
         }
-        if names.len() != demand.signature.params.len() {
-            return Err(invalid("inferred ABI has wrong arity"));
-        }
         let mut reads = DependencySet::default();
         let tokens = syntax
             .syntax()
@@ -405,7 +431,7 @@ impl<'db> Lowerer<'_, 'db> {
             .map(|token| token.text().to_owned())
             .collect::<Vec<_>>();
         reads.record(
-            Dependency::Tokens(demand.symbol.clone()),
+            Dependency::Tokens(declaration.clone()),
             Some(&serde_json::to_vec(&tokens)?),
         );
         let krate = Crate::from(id.module(self.db).krate(self.db));
@@ -458,8 +484,42 @@ impl<'db> Lowerer<'_, 'db> {
         }
         let block = syntax
             .body()
-            .ok_or_else(|| invalid(format!("missing body: {}", demand.symbol)))?;
-        let body = match self.block(&demand, &block, &mut bindings, &mut reads) {
+            .ok_or_else(|| invalid(format!("missing body: {symbol}")))?;
+        self.metrics.prepared_bodies.push(declaration);
+        Ok(PreparedBody {
+            block,
+            parameters: names,
+            bindings,
+            reads,
+            provenance,
+            inference_valid: !inference.has_errors
+                && !inference.has_type_mismatches()
+                && inference.diagnostics().is_empty(),
+        })
+    }
+
+    fn body(&mut self, demand: Demand<'db>) -> io::Result<()> {
+        if matches!(demand.signature.result, ValueType::Ref { .. }) {
+            return Err(invalid(format!(
+                "unsupported return ABI on {}",
+                demand.symbol
+            )));
+        }
+        let prepared = if let Some(body) = self.prepared.get(&demand.function) {
+            body.clone()
+        } else {
+            // RA query IDs and the source map stay in this one closure's DB.
+            // Concrete A7 demands only instantiate this prepared declaration.
+            let body = Rc::new(self.prepare_body(demand.function, &demand.symbol)?);
+            self.prepared.insert(demand.function, body.clone());
+            body
+        };
+        if prepared.parameters.len() != demand.signature.params.len() {
+            return Err(invalid("inferred ABI has wrong arity"));
+        }
+        let mut bindings = prepared.bindings.clone();
+        let mut reads = prepared.reads.clone();
+        let body = match self.block(&demand, &prepared.block, &mut bindings, &mut reads) {
             Ok(body) => body,
             Err(cause) => {
                 return Err(io::Error::new(
@@ -472,10 +532,7 @@ impl<'db> Lowerer<'_, 'db> {
                 ))
             }
         };
-        if inference.has_errors
-            || inference.has_type_mismatches()
-            || !inference.diagnostics().is_empty()
-        {
+        if !prepared.inference_valid {
             return Err(invalid(format!(
                 "{}: invalid inference result",
                 demand.symbol
@@ -483,14 +540,20 @@ impl<'db> Lowerer<'_, 'db> {
         }
         let fact = FnFact {
             name: demand.symbol.clone(),
-            params: names.into_iter().zip(demand.signature.params).collect(),
+            params: prepared
+                .parameters
+                .iter()
+                .cloned()
+                .zip(demand.signature.params)
+                .collect(),
             return_type: demand.signature.result,
             body,
-            provenance,
+            provenance: prepared.provenance.clone(),
         };
         // RA does not expose all reads (e.g. expansions and trait obligations).
         // These rows explain selection, but only the canonical body/ABI can
         // feed A9. The action address alone cannot replay this A6 analysis.
+        self.metrics.projected_bodies.push(demand.symbol.clone());
         self.facts.push(RustItemFact {
             kind: "typed-observations",
             declaration: demand.symbol,

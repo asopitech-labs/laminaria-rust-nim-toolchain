@@ -4,6 +4,7 @@ use super::{
     IR_OUTPUT_VERSION,
 };
 use laminaria_ir::invalidation::DirtyReason;
+use laminaria_ir::ra_frontend::typed::{self, DATA_LAYOUT, TARGET};
 use laminaria_ir::rust_frontend::{
     lower_rust_graph_configured, RustConfiguration, RustGraphUnit, RustItemGraph,
 };
@@ -28,8 +29,6 @@ use pack::{sync_directory, Packs};
 use worker::Worker;
 
 const SCHEMA: &str = "item-handoff-v3";
-const TARGET: &str = "x86_64-unknown-linux-gnu";
-const DATA_LAYOUT: &str = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
 
 /// One owner of the active item snapshot. An OS lock covers claims,
 /// publication, linking and eviction, and is released on process exit.
@@ -101,6 +100,12 @@ pub struct ItemBuild {
     pub instances: BTreeMap<laminaria_ir::monomorphization::InstantiationKey, PathBuf>,
     pub symbols: BTreeMap<String, PathBuf>,
     pub groups: Vec<Vec<String>>,
+}
+
+#[derive(Debug)]
+pub struct TypedItemBuild {
+    pub analysis: typed::Metrics,
+    pub native: ItemBuild,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -253,6 +258,24 @@ impl ItemHandoff {
     pub fn build(&self, graph: &RustItemGraph) -> io::Result<ItemBuild> {
         let _claim = self.lock()?;
         self.build_snapshot(graph, None, &[])
+    }
+
+    /// Analyze one closure and schedule the shared graph's clusters.
+    /// Execution modes for handoff experiments do not apply to this route.
+    pub fn build_typed(
+        &self,
+        source: &typed::Snapshot,
+        budget_bytes: u64,
+    ) -> io::Result<TypedItemBuild> {
+        // Serialize the active build from source analysis through receipt
+        // publication, as in build_workspace and evict_stale.
+        let _claim = self.lock()?;
+        let mut pending = source.analyze(budget_bytes)?;
+        let analysis = std::mem::take(&mut pending.metrics);
+        let graph = source.publish(pending)?;
+        let handoff = self.clone().with_execution(ItemExecution::ClusterWorkers);
+        let native = handoff.build_snapshot(&graph, None, &[])?;
+        Ok(TypedItemBuild { analysis, native })
     }
 
     fn build_snapshot(
