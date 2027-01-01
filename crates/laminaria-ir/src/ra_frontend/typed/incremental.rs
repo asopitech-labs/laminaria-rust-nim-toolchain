@@ -15,7 +15,8 @@ use super::declarations::{self, short_name, DeclarationDelta, DeclarationStamp};
 use super::literals::LiteralStamp;
 use super::reads::{DependencySet, Fingerprint};
 use super::{
-    invalid, Analysis, Artifact, ArtifactRoots, Diagnostic, LibraryRoots, OwnedCrate, TARGET,
+    invalid, Analysis, Artifact, ArtifactRoots, Diagnostic, LibraryRoots, OwnedCrate,
+    RestampedFile, TARGET,
 };
 use crate::monomorphization::{InstantiationKey, InstantiationRequest};
 use crate::rust_frontend::{item_graph::RustItemFact, RustItemGraph};
@@ -227,7 +228,11 @@ fn file_stamp(
 }
 
 impl Inputs {
-    pub(super) fn capture(crates: &[OwnedCrate], previous: Option<&Self>) -> io::Result<Self> {
+    pub(super) fn capture(
+        crates: &[OwnedCrate],
+        previous: Option<&Self>,
+        restamped: &mut Vec<RestampedFile>,
+    ) -> io::Result<Self> {
         let mut scopes = BTreeMap::new();
         for source in crates {
             if source.configuration.target_os != "linux" {
@@ -280,7 +285,15 @@ impl Inputs {
                     path.clone(),
                     match file {
                         Some(stamp) => stamp.clone(),
-                        None => file_stamp(text, content, edition, source.sysroot)?,
+                        None => {
+                            let stamp = file_stamp(text, content, edition, source.sysroot)?;
+                            restamped.push(RestampedFile {
+                                owner: source.key.clone(),
+                                path: path.clone(),
+                                opaque: stamp.opaque_reads,
+                            });
+                            stamp
+                        }
                     },
                 );
             }
@@ -914,6 +927,7 @@ impl Cache {
             shifts,
             updated,
             stale_closures,
+            invalidated_scopes: changes.scopes.clone(),
             changed_public_scopes: changes
                 .scopes
                 .into_iter()
@@ -936,6 +950,7 @@ pub(super) struct Replay<'a> {
     shifts: BTreeMap<&'a str, (SourcePosition, SourcePosition)>,
     updated: BTreeMap<&'a str, CachedItem>,
     stale_closures: BTreeSet<&'a str>,
+    pub(super) invalidated_scopes: BTreeSet<String>,
     diagnostic_owners: BTreeSet<String>,
     changed_public_scopes: BTreeSet<String>,
 }

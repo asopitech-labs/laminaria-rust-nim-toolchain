@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 mod artifact;
 mod cluster;
+mod native_demand;
 mod pack;
 mod worker;
 
@@ -111,6 +112,10 @@ pub struct ItemMetrics {
     pub group_misses: usize,
     pub group_splits: usize,
     pub llvm_items: usize,
+    /// Definitions inspected by LLVM for shared return proofs without emitting objects.
+    pub llvm_summary_items: usize,
+    /// Generated object paths passed to the artifact linker on cache misses.
+    pub link_object_inputs: usize,
     pub fsyncs: u64,
 }
 
@@ -743,10 +748,7 @@ impl ItemHandoff {
         worker: &mut Option<Worker>,
         launches: &AtomicU64,
     ) -> io::Result<Vec<u8>> {
-        let (source, body) = fragment.split_once('\n').expect("LLVM source header");
-        let ir = format!(
-            "{source}\ntarget datalayout = \"{DATA_LAYOUT}\"\ntarget triple = \"{TARGET}\"\n{body}"
-        );
+        let ir = target_ir(fragment);
         if worker.is_none() {
             *worker = Some(Worker::start(&self.worker, profile, launches)?);
         }
@@ -758,6 +760,11 @@ impl ItemHandoff {
             }
         }
     }
+}
+
+fn target_ir(fragment: &str) -> String {
+    let (source, body) = fragment.split_once('\n').expect("LLVM source header");
+    format!("{source}\ntarget datalayout = \"{DATA_LAYOUT}\"\ntarget triple = \"{TARGET}\"\n{body}")
 }
 
 struct Job<'a> {

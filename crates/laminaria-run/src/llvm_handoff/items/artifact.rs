@@ -2,6 +2,7 @@
 use super::*;
 use laminaria_ir::llvm_ir_target::LoweredModule;
 use laminaria_ir::ra_frontend::typed::{self, ArtifactKind, ArtifactRoots};
+use native_demand::{retained_references, NativeDemand};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Receipt {
@@ -54,7 +55,7 @@ pub struct TypedRevision(u64);
 pub struct ArtifactBuild {
     pub path: PathBuf,
     filename: String,
-    /// Object containing just the native ABI entry adapters.
+    /// Object containing the native ABI entry adapters, possibly fused with the entry.
     pub object: PathBuf,
     pub item_objects: BTreeMap<String, PathBuf>,
     pub items: BTreeSet<String>,
@@ -79,6 +80,8 @@ pub struct TypedItemBuild {
     pub artifacts: BTreeMap<String, ArtifactBuild>,
     pub diagnostics: Vec<typed::Diagnostic>,
     pub metrics: ItemMetrics,
+    /// Graph items sent to LLVM for this build, excluding artifact adapters.
+    pub llvm_inputs: BTreeSet<String>,
 }
 
 impl ItemHandoff {
@@ -200,26 +203,70 @@ impl ItemHandoff {
         let mut metrics = ItemMetrics::default();
         let nodes = graph.items().keys().map(String::as_str).collect();
         let (mut facts, statics) = Self::describe_items(graph, &nodes, &mut packs, &mut next)?;
-        let jobs = nodes
-            .into_iter()
-            .chain(statics.iter().map(String::as_str))
-            .map(|name| Job::new(vec![name], &next, &self.llvm, Some(self.typed_codegen)))
-            .collect();
+        let native_demand = if libraries.values().all(Vec::is_empty) {
+            NativeDemand::prepare(
+                self,
+                graph,
+                artifacts,
+                (&before, &next),
+                &mut packs,
+                &mut metrics,
+            )?
+        } else {
+            NativeDemand::default()
+        };
+        if let Some(FactRow(kind, name, digest)) = native_demand.proof_fact {
+            register_fact(&mut facts, &kind, &name, digest)?;
+        }
+        let mut emissions = BTreeMap::new();
+        let mut pending: BTreeSet<_> = statics.iter().map(String::as_str).collect();
         let mut newly_emitted = BTreeSet::new();
-        for (job, object, emitted) in self.compile(graph, &mut packs, &mut metrics, &next, jobs)? {
-            let name = job.members[0];
-            let row = next.symbols.get_mut(name).expect("planned item");
-            row.action = job.key;
-            row.object = object;
-            if emitted {
-                newly_emitted.insert(name);
+        for (name, roots) in artifacts {
+            let emission = Emission::new(graph, roots, &next)?;
+            if let Some(fused) = native_demand.fused.get(name) {
+                pending.extend(fused.references.iter().copied());
+                let row = next.symbols.get_mut(fused.name).expect("fused root");
+                row.action = fused.action;
+                row.object = fused.object;
+                if fused.emitted {
+                    newly_emitted.insert(fused.name);
+                }
+            } else {
+                pending.extend(emission.members.iter().copied());
+            }
+            emissions.insert(name, emission);
+        }
+        let mut native_edges = BTreeMap::new();
+        let mut ready = BTreeSet::new();
+        while !pending.is_empty() {
+            let jobs = std::mem::take(&mut pending)
+                .into_iter()
+                .filter(|name| ready.insert(*name))
+                .map(|name| Job::new(vec![name], &next, &self.llvm, Some(self.typed_codegen)))
+                .collect::<Vec<_>>();
+            for (job, object, emitted) in
+                self.compile(graph, &mut packs, &mut metrics, &next, jobs)?
+            {
+                let name = job.members[0];
+                let row = next.symbols.get_mut(name).expect("planned item");
+                row.action = job.key;
+                row.object = object;
+                if emitted {
+                    newly_emitted.insert(name);
+                }
+                if !native_demand.fused.is_empty() {
+                    let references = retained_references(graph, &self.blob_path(&object))?;
+                    pending.extend(references.difference(&ready).copied());
+                    native_edges.insert(name, references);
+                }
             }
         }
         let launches = AtomicU64::new(0);
         let mut worker = None;
         let mut results = BTreeMap::new();
         let built = (|| {
-            for (name, roots) in artifacts {
+            for (name, mut emission) in emissions {
+                let roots = emission.roots;
                 let filename = match roots.kind {
                     ArtifactKind::Cdylib => format!("lib{name}.so"),
                     ArtifactKind::Staticlib => format!("lib{name}.a"),
@@ -228,8 +275,22 @@ impl ItemHandoff {
                 let native = NativeLinkInputs::from_libraries(
                     libraries.get(name).map_or(&[], Vec::as_slice),
                 )?;
-                let mut emission = Emission::new(graph, roots, &next)?;
-                emission.run(self, &mut worker, &launches, &mut packs, &mut metrics)?;
+                let members = if let Some(fused) = native_demand.fused.get(name) {
+                    emission.action = fused.action;
+                    emission.object = fused.object;
+                    emission.emitted = fused.emitted;
+                    let mut members = BTreeSet::from([fused.name]);
+                    let mut pending = fused.references.iter().copied().collect::<Vec<_>>();
+                    while let Some(symbol) = pending.pop() {
+                        if members.insert(symbol) {
+                            pending.extend(native_edges[symbol].iter().copied());
+                        }
+                    }
+                    members
+                } else {
+                    emission.run(self, &mut worker, &launches, &mut packs, &mut metrics)?;
+                    emission.members.clone()
+                };
                 let native_key = if native.args.is_empty() {
                     None
                 } else {
@@ -237,8 +298,7 @@ impl ItemHandoff {
                     register_fact(&mut facts, "native-link-inputs", name, digest)?;
                     Some(digest)
                 };
-                let item_rows = emission
-                    .members
+                let item_rows = members
                     .iter()
                     .copied()
                     .map(str::to_owned)
@@ -250,7 +310,12 @@ impl ItemHandoff {
                     .collect::<BTreeMap<_, _>>();
                 let units = item_rows.values().cloned().collect::<Vec<_>>();
                 let objects = std::iter::once(emission.object)
-                    .chain(units.iter().map(|unit| unit.1))
+                    .chain(
+                        units
+                            .iter()
+                            .map(|unit| unit.1)
+                            .filter(|object| *object != emission.object),
+                    )
                     .collect::<Vec<_>>();
                 let (seal_action, output, sealed) = self.seal_artifact(
                     (roots.kind, &filename),
@@ -277,10 +342,7 @@ impl ItemHandoff {
                         filename,
                         object: self.blob_path(&emission.object),
                         emitted: emission.emitted
-                            || emission
-                                .members
-                                .iter()
-                                .any(|name| newly_emitted.contains(name)),
+                            || members.iter().any(|name| newly_emitted.contains(name)),
                         items: emission.members.into_iter().map(str::to_owned).collect(),
                         item_objects: item_rows
                             .into_iter()
@@ -310,6 +372,7 @@ impl ItemHandoff {
             diagnostics: typed_analysis.diagnostics.clone(),
             artifacts: results,
             metrics,
+            llvm_inputs: newly_emitted.into_iter().map(str::to_owned).collect(),
         })
     }
 
@@ -368,6 +431,7 @@ impl ItemHandoff {
             metrics.transient.record(fs::metadata(&archive_path)?);
             fs::read(archive_path)?
         } else {
+            metrics.link_object_inputs += object_paths.len();
             self.runtime
                 .link_elf(&self.backend, &object_paths, &native.args, metrics, soname)?
         };

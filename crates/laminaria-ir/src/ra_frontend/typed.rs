@@ -185,6 +185,10 @@ pub struct Pending {
 
 #[derive(Debug, Default)]
 pub struct Metrics {
+    pub cache_loaded: bool,
+    pub restamped_files: Vec<RestampedFile>,
+    /// Entire owners invalidated before item reads are compared.
+    pub invalidated_scopes: BTreeSet<String>,
     pub database_built: bool,
     pub name_tables: Duration,
     pub name_scopes: usize,
@@ -194,8 +198,18 @@ pub struct Metrics {
     pub prepared_bodies: Vec<String>,
     /// Concrete bodies projected by the shared demand queue and A7 worklist.
     pub projected_bodies: Vec<String>,
+    /// Concrete generic instances lowered by A7, excluding replay.
+    pub monomorphized_bodies: Vec<String>,
     /// Concrete owned bodies replayed without requesting RA body inference.
     pub reused_bodies: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct RestampedFile {
+    pub owner: String,
+    pub path: String,
+    /// The stamp cannot be used to prove item-local effects.
+    pub opaque: bool,
 }
 
 impl Snapshot {
@@ -238,10 +252,20 @@ impl Snapshot {
         previous: Option<&Cache>,
         check_revision: impl FnOnce([u8; 32]) -> io::Result<()>,
     ) -> io::Result<(Pending, Cache)> {
-        let inputs = incremental::Inputs::capture(&self.0.crates, previous.map(Cache::inputs))?;
+        let mut restamped_files = Vec::new();
+        let inputs = incremental::Inputs::capture(
+            &self.0.crates,
+            previous.map(Cache::inputs),
+            &mut restamped_files,
+        )?;
         check_revision(inputs.digest()?)?;
         let replay = previous.map(|cache| cache.replay(&inputs));
-        let pending = self.analyze_with(budget_bytes, replay.as_ref())?;
+        let mut pending = self.analyze_with(budget_bytes, replay.as_ref())?;
+        pending.metrics.cache_loaded = previous.is_some();
+        pending.metrics.restamped_files = restamped_files;
+        if let Some(replay) = &replay {
+            pending.metrics.invalidated_scopes = replay.invalidated_scopes.clone();
+        }
         let mut cache = Cache::new(inputs, self.0.artifacts.clone(), &pending.analysis);
         if let Some(replay) = &replay {
             cache.preserve_requests(replay)?;

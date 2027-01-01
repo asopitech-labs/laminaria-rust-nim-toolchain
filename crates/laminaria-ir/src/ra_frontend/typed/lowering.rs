@@ -750,6 +750,11 @@ impl<'db> Lowerer<'_, 'db> {
             demand.symbol.clone(),
             incremental::origin(owner, &prepared.provenance.source_file, prepared.direct),
         );
+        if self.instances.contains_key(&demand.symbol) {
+            self.metrics
+                .monomorphized_bodies
+                .push(demand.symbol.clone());
+        }
         self.metrics.projected_bodies.push(demand.symbol.clone());
         self.facts.push(RustItemFact {
             kind: "typed-observations",

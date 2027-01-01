@@ -8,6 +8,11 @@ use std::{
 
 use laminaria_run::llvm_handoff::items::{ArtifactBuild, TypedItemBuild};
 
+#[path = "typed_impact.rs"]
+mod impact;
+#[path = "typed_demand_fixture.rs"]
+mod native_fixture;
+
 fn files(path: &Path) -> BTreeSet<PathBuf> {
     fs::read_dir(path)
         .unwrap()
@@ -1771,8 +1776,8 @@ fn step29c_keeps_aot_codegen_profiles_distinct_in_one_cas() {
 
 #[test]
 fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
-    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
-    use laminaria_run::llvm_handoff::items::ItemExecution;
+    use laminaria_ir::ra_frontend::typed::Snapshot;
+    use laminaria_run::llvm_handoff::items::{ItemExecution, TypedCodegenProfile};
 
     const TEST: &str = "typed::step29c_projects_thirty_two_artifacts_from_single_llvm_producers";
     const CHILD: &str = "LAMINARIA_STEP29C_LLVM_CHILD";
@@ -1789,61 +1794,117 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
     } else {
         ItemExecution::ClusterWorkers
     };
-    let mut source = String::new();
-    for i in 1..=shared {
-        use std::fmt::Write;
-        if 2 * i < shared {
-            writeln!(
-                source,
-                "fn shared{i}() -> i32 {{ let _left = shared{}(); shared{}() }}",
-                2 * i,
-                2 * i + 1
-            )
-            .unwrap();
-        } else if 2 * i <= shared {
-            writeln!(source, "fn shared{i}() -> i32 {{ shared{}() }}", 2 * i).unwrap();
-        } else {
-            writeln!(source, "fn shared{i}() -> i32 {{ 0 }}").unwrap();
-        }
-    }
-    let mut artifacts = BTreeMap::new();
-    for i in 0..32 {
-        use std::fmt::Write;
-        writeln!(
-            source,
-            "fn entry{i}() -> i32 {{ let _value = shared1(); {i} }}"
-        )
-        .unwrap();
-        artifacts.insert(format!("out{i}"), Artifact::Bin(format!("entry::entry{i}")));
-    }
+    let used = std::env::var_os("LAMINARIA_STEP29C_USE_RESULT").is_some();
+    let (source, artifacts) = native_fixture::workload(shared, used);
     let fixture = Fixture::new();
+    let profile = measurement_codegen();
     let handoff = item_tools(&fixture)
         .with_execution(execution)
-        .with_typed_codegen(measurement_codegen());
-    let view = Snapshot::for_artifacts(vec![typed_source("entry", &source)], artifacts);
+        .with_typed_codegen(profile);
+    let view = || Snapshot::for_artifacts(vec![typed_source("entry", &source)], artifacts.clone());
     let start = std::time::Instant::now();
-    let build = handoff.build_typed(&view, TYPED_BUDGET).unwrap();
+    let build = handoff.build_typed(&view(), TYPED_BUDGET).unwrap();
     let elapsed = start.elapsed();
     assert_eq!(build.analysis.prepared_bodies.len(), shared + 32);
-    assert_eq!(build.metrics.llvm_items, shared + 32);
-    assert_eq!(build.metrics.group_misses, shared + 64);
-    for i in 1..=shared {
-        let symbol = format!("entry::shared{i}");
-        let paths = build
-            .artifacts
-            .values()
-            .map(|artifact| &artifact.item_objects[&symbol])
-            .collect::<BTreeSet<_>>();
-        assert_eq!(paths.len(), 1, "{symbol}");
+    if profile == TypedCodegenProfile::Optimized {
+        assert_eq!(build.metrics.llvm_summary_items, shared);
+        assert_eq!(build.metrics.llvm_items, 32);
+        assert_eq!(build.metrics.link_object_inputs, 32);
+        assert_eq!(build.metrics.objects.count, 32);
+        for (i, artifact) in (0..32).map(|i| (i, &build.artifacts[&format!("out{i}")])) {
+            assert_eq!(
+                artifact.item_objects,
+                [(format!("entry::entry{i}"), artifact.object.clone())].into()
+            );
+        }
+    } else {
+        assert_eq!(build.metrics.llvm_items, shared + 32);
+        assert_eq!(build.metrics.group_misses, shared + 64);
     }
     for i in 0..32 {
         let artifact = &build.artifacts[&format!("out{i}")];
         assert_eq!(artifact.items.len(), shared + 1);
-        assert_eq!(
-            Command::new(&artifact.path).status().unwrap().code(),
-            Some(i)
-        );
+        native_fixture::check_output(&artifact.path, used, i);
     }
-    println!("step29c artifacts=32 shared={shared} scheduling={execution:?} elapsed={elapsed:?} llvm_items={} worker_launches={} stored_objects_bytes={}",
-        build.metrics.llvm_items, build.metrics.worker_launches, build.metrics.objects.logical);
+    if std::env::var_os("LAMINARIA_STEP29C_NATIVE_MEASURE").is_none() {
+        let warm = handoff.build_typed(&view(), TYPED_BUDGET).unwrap();
+        assert_eq!(warm.metrics.llvm_summary_items, 0);
+        assert_eq!(warm.metrics.llvm_items, 0);
+        assert_eq!(warm.metrics.link_object_inputs, 0);
+    }
+    println!("step29c artifacts=32 shared={shared} used={used} scheduling={execution:?} elapsed={elapsed:?} llvm_items={} llvm_summary_items={} worker_launches={} stored_objects_bytes={} stored_objects_allocated={} link_object_inputs={}",
+        build.metrics.llvm_items, build.metrics.llvm_summary_items, build.metrics.worker_launches, build.metrics.objects.logical, build.metrics.objects.allocated, build.metrics.link_object_inputs);
+}
+
+#[test]
+fn step29c_native_demand_follows_the_residual_elf_and_revokes_a_proof() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+
+    const TEST: &str = "typed::step29c_native_demand_follows_the_residual_elf_and_revokes_a_proof";
+    const CHILD: &str = "LAMINARIA_STEP29C_NATIVE_DEMAND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let source = "unsafe extern \"C\" { safe fn putchar(c: i32) -> i32; }
+        fn pure() -> i32 { 1 }
+        fn native() -> i32 { putchar(66) }
+        fn retained() -> i32 { native() }
+        fn main() -> i32 { let _ignored = pure(); retained() }
+        fn second() -> i32 { let _ignored = pure(); retained() }";
+    let view = |source| {
+        Snapshot::for_artifacts(
+            vec![typed_source("entry", source)],
+            [
+                ("first".into(), Artifact::Bin("entry::main".into())),
+                ("second".into(), Artifact::Test("entry::second".into())),
+            ]
+            .into(),
+        )
+    };
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let cold = handoff.build_typed(&view(source), TYPED_BUDGET).unwrap();
+    assert_eq!(cold.metrics.llvm_summary_items, 3);
+    assert_eq!(
+        cold.llvm_inputs,
+        [
+            "entry::main",
+            "entry::native",
+            "entry::retained",
+            "entry::second"
+        ]
+        .map(str::to_owned)
+        .into()
+    );
+    assert_eq!(
+        cold.artifacts["first"].item_objects["entry::retained"],
+        cold.artifacts["second"].item_objects["entry::retained"]
+    );
+    for artifact in cold.artifacts.values() {
+        assert!(artifact.items.contains("entry::pure"));
+        assert!(!artifact.item_objects.contains_key("entry::pure"));
+        let output = Command::new(&artifact.path).output().unwrap();
+        assert_eq!(output.status.code(), Some(66));
+        assert_eq!(output.stdout, b"B");
+    }
+
+    // The changed shared body still returns the same value. The new
+    // proof is checked, but the entry objects read the same proof value.
+    let equivalent = source.replace("{ 1 }", "{ if true { 1 } else { 2 } }");
+    let warm = handoff
+        .build_typed(&view(&equivalent), TYPED_BUDGET)
+        .unwrap();
+    assert_eq!(warm.metrics.llvm_summary_items, 3);
+    assert!(warm.llvm_inputs.is_empty());
+    assert_eq!(warm.metrics.link_object_inputs, 0);
+
+    let effects = source.replace("{ 1 }", "{ putchar(65) }");
+    let changed = handoff.build_typed(&view(&effects), TYPED_BUDGET).unwrap();
+    assert!(changed.llvm_inputs.contains("entry::pure"));
+    for artifact in changed.artifacts.values() {
+        let output = Command::new(&artifact.path).output().unwrap();
+        assert_eq!(output.status.code(), Some(66));
+        assert_eq!(output.stdout, b"AB");
+    }
 }

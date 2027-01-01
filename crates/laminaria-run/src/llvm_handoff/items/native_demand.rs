@@ -1,0 +1,220 @@
+//! A10 optimizes shared definitions as IR before materializing native demand.
+use super::*;
+use laminaria_ir::llvm_ir_target::ScalarReturn;
+use laminaria_ir::ra_frontend::typed::ArtifactRoots;
+use laminaria_ir::types::ValueType;
+use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+
+#[derive(Default)]
+pub(super) struct NativeDemand<'g> {
+    pub(super) fused: BTreeMap<String, NativeRoot<'g>>,
+    pub(super) proof_fact: Option<FactRow>,
+}
+
+pub(super) struct NativeRoot<'g> {
+    pub(super) name: &'g str,
+    pub(super) action: Fingerprint,
+    pub(super) object: Fingerprint,
+    pub(super) emitted: bool,
+    pub(super) references: BTreeSet<&'g str>,
+}
+
+impl<'g> NativeDemand<'g> {
+    pub(super) fn prepare(
+        handoff: &ItemHandoff,
+        graph: &'g RustItemGraph,
+        artifacts: &'g BTreeMap<String, ArtifactRoots>,
+        (previous, snapshot): (&Snapshot, &Snapshot),
+        packs: &mut Packs<'_>,
+        metrics: &mut ItemMetrics,
+    ) -> io::Result<Self> {
+        let mut result = Self::default();
+        if artifacts.len() < 2
+            || handoff.typed_codegen != TypedCodegenProfile::Optimized
+            || graph.items().values().any(|item| !item.statics.is_empty())
+        {
+            return Ok(result);
+        }
+        let mut roots = BTreeMap::new();
+        for (artifact, view) in artifacts {
+            let Some(root) = view.exports.get("main") else {
+                continue;
+            };
+            if view.kind.is_executable()
+                && view.exports.len() == 1
+                && graph.signature(root).result == ValueType::I32
+            {
+                roots.insert(artifact.as_str(), root.as_str());
+            }
+        }
+        if roots.len() < 2 {
+            return Ok(result);
+        }
+        // A fused definition is private to the corresponding native main.
+        // Exclude a root requested by any other artifact (even an archive).
+        let mut users = BTreeMap::<&str, usize>::new();
+        for view in artifacts.values() {
+            for member in graph.reachable_from(view.exports.values().map(String::as_str))? {
+                *users.entry(member).or_default() += 1;
+            }
+        }
+        roots.retain(|_, root| users[root] == 1);
+        let sought: BTreeSet<_> = roots
+            .values()
+            .flat_map(|root| &graph.items()[*root].callees)
+            .map(String::as_str)
+            .filter(|callee| users[callee] > 1)
+            .collect();
+        if sought.is_empty() {
+            return Ok(result);
+        }
+        let members = graph.reachable_from(sought.iter().copied())?;
+        if members.iter().any(|name| {
+            let signature = graph.signature(name);
+            signature.result != ValueType::I32
+                || signature.params.iter().any(|ty| *ty != ValueType::I32)
+                || !graph.items()[*name].layouts.is_empty()
+        }) {
+            return Ok(result);
+        }
+        let launches = AtomicU64::new(0);
+        let wanted = serde_json::to_vec(&sought)?;
+        let mut fields = vec![handoff.llvm.as_slice(), wanted.as_slice()];
+        fields.extend(
+            members
+                .iter()
+                .map(|name| snapshot.symbols[*name].a9.as_slice()),
+        );
+        let key = hex(&address(b"typed-native-return-proofs-v1", &fields));
+        let proofs = match previous
+            .facts
+            .iter()
+            .find(|FactRow(kind, name, _)| kind == "native-return-proofs" && name == &key)
+            .and_then(|FactRow(_, _, blob)| packs.payload(blob, "native-return-proofs"))
+        {
+            Some(data) => serde_json::from_slice(data)?,
+            None => {
+                let members = members.into_iter().collect::<Vec<_>>();
+                let module = graph.module_for(&members)?;
+                let ir = target_ir(&module.emit_typed_item_llvm_ir(&[])?);
+                let bytes = Worker::start_summary(&handoff.worker, &launches)?.summarize(&ir)?;
+                metrics.llvm_summary_items += members.len();
+                decode_proofs(&bytes, &sought)?
+            }
+        };
+        let digest = packs.fact("native-return-proofs", &serde_json::to_vec(&proofs)?);
+        result.proof_fact = Some(FactRow("native-return-proofs".into(), key, digest));
+        let mut worker = None;
+        for (artifact, root) in roots {
+            let applicable = graph.items()[root]
+                .callees
+                .iter()
+                .filter_map(|callee| Some((callee.as_str(), *proofs.get(callee)?)))
+                .collect::<BTreeMap<_, _>>();
+            if applicable.is_empty() {
+                continue;
+            }
+            let evidence = serde_json::to_vec(&applicable)?;
+            let action = address(
+                b"typed-native-executable-root-v1",
+                &[&handoff.llvm, &snapshot.symbols[root].a9, &evidence],
+            );
+            let (object, emitted) = if let Some(object) = packs.get(action, false) {
+                (object, false)
+            } else {
+                let ir = graph
+                    .module_for(&[root])?
+                    .emit_typed_executable_root(root, &applicable)?;
+                let bytes = handoff.emit_module(
+                    &ir,
+                    TypedCodegenProfile::Optimized,
+                    &mut worker,
+                    &launches,
+                )?;
+                metrics.llvm_items += 1;
+                metrics.group_misses += 1;
+                (packs.put(action, &bytes, false, metrics)?, true)
+            };
+            result.fused.insert(
+                artifact.into(),
+                NativeRoot {
+                    name: root,
+                    action,
+                    object,
+                    emitted,
+                    references: retained_references(graph, &handoff.blob_path(&object))?,
+                },
+            );
+        }
+        metrics.worker_launches += launches.load(Ordering::Relaxed);
+        Ok(result)
+    }
+}
+
+/// Only owned ELF symbols matter here. CRT and undefined foreign names
+/// continue through the ordinary native linker.
+pub(super) fn retained_references<'g>(
+    graph: &'g RustItemGraph,
+    path: &Path,
+) -> io::Result<BTreeSet<&'g str>> {
+    let data = fs::read(path)?;
+    let file = object::read::elf::ElfFile64::<object::Endianness>::parse(data.as_slice())
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut references = BTreeSet::new();
+    for section in file.sections() {
+        for (_, relocation) in section.relocations() {
+            let RelocationTarget::Symbol(index) = relocation.target() else {
+                continue;
+            };
+            let symbol = file
+                .symbol_by_index(index)
+                .map_err(|error| invalid(error.to_string()))?;
+            if !symbol.is_undefined() {
+                continue;
+            }
+            let name = symbol.name().map_err(|error| invalid(error.to_string()))?;
+            if let Some((owned, _)) = name
+                .strip_prefix("laminaria.")
+                .and_then(|name| graph.items().get_key_value(name))
+            {
+                references.insert(owned.as_str());
+            }
+        }
+    }
+    Ok(references)
+}
+
+fn decode_proofs(
+    mut bytes: &[u8],
+    wanted: &BTreeSet<&str>,
+) -> io::Result<BTreeMap<String, ScalarReturn>> {
+    let mut proofs = BTreeMap::new();
+    while !bytes.is_empty() {
+        let (head, tail) = bytes
+            .split_at_checked(9)
+            .ok_or_else(|| invalid("proof header"))?;
+        let value = i32::from_le_bytes(head[1..5].try_into().unwrap());
+        let length = u32::from_le_bytes(head[5..9].try_into().unwrap()) as usize;
+        let (name, remaining) = tail
+            .split_at_checked(length)
+            .ok_or_else(|| invalid("proof name"))?;
+        bytes = remaining;
+        let name = std::str::from_utf8(name).map_err(|error| invalid(error.to_string()))?;
+        if let Some(name) = name
+            .strip_prefix("laminaria.")
+            .filter(|name| wanted.contains(name))
+        {
+            let value = match head[0] {
+                1 => ScalarReturn::Constant(value),
+                2 => ScalarReturn::Argument(
+                    usize::try_from(value).map_err(|error| invalid(error.to_string()))?,
+                ),
+                _ => return Err(invalid("proof kind")),
+            };
+            if proofs.insert(name.into(), value).is_some() {
+                return Err(invalid("duplicate proof"));
+            }
+        }
+    }
+    Ok(proofs)
+}

@@ -81,9 +81,28 @@ impl Worker {
         profile: TypedCodegenProfile,
         launches: &AtomicU64,
     ) -> io::Result<Self> {
+        Self::start_mode(scratch, profile, launches, None)
+    }
+
+    pub(super) fn start_summary(scratch: &Scratch, launches: &AtomicU64) -> io::Result<Self> {
+        Self::start_mode(
+            scratch,
+            TypedCodegenProfile::Optimized,
+            launches,
+            Some("summary"),
+        )
+    }
+
+    fn start_mode(
+        scratch: &Scratch,
+        profile: TypedCodegenProfile,
+        launches: &AtomicU64,
+        mode: Option<&str>,
+    ) -> io::Result<Self> {
         let mut child = Command::new(scratch.0.join(PROGRAM))
             .arg(TARGET)
             .arg(profile.worker_arg())
+            .args(mode)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -98,6 +117,14 @@ impl Worker {
     /// A normal LLVM rejection is a reply, leaving the worker reusable.
     /// A broken pipe discards this worker so the next independent job can run.
     pub(super) fn emit(&mut self, ir: &str) -> io::Result<io::Result<Vec<u8>>> {
+        self.request(ir, 0)
+    }
+
+    pub(super) fn summarize(&mut self, ir: &str) -> io::Result<Vec<u8>> {
+        self.request(ir, 2)?
+    }
+
+    fn request(&mut self, ir: &str, expected: u8) -> io::Result<io::Result<Vec<u8>>> {
         let input = self.input.as_mut().expect("live worker");
         input.write_all(&(ir.len() as u64).to_le_bytes())?;
         input.write_all(ir.as_bytes())?;
@@ -113,8 +140,8 @@ impl Worker {
         bytes.resize(length, 0);
         output.read_exact(&mut bytes)?;
         match header[0] {
-            0 if bytes.starts_with(b"\x7fELF") => Ok(Ok(bytes)),
             1 => Ok(Err(invalid(String::from_utf8_lossy(&bytes)))),
+            tag if tag == expected && (tag == 2 || bytes.starts_with(b"\x7fELF")) => Ok(Ok(bytes)),
             _ => Err(invalid("invalid LLVM worker reply")),
         }
     }

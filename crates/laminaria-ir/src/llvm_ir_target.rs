@@ -25,9 +25,16 @@ pub struct LoweredModule {
     pub imports: BTreeMap<String, FnSignature>,
 }
 
+/// An exact scalar return read from optimized LLVM IR.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub enum ScalarReturn {
+    Constant(i32),
+    Argument(usize),
+}
+
 impl LoweredModule {
     pub fn emit_llvm_ir(&self) -> io::Result<String> {
-        self.emit(false, &[], "linkonce_odr hidden", false)
+        self.emit(false, &[], "linkonce_odr hidden", false, &BTreeMap::new())
     }
 
     /// Emit an item whose immutable named statics have their own producers.
@@ -39,14 +46,14 @@ impl LoweredModule {
         &self,
         owned_statics: &[(&str, &ConstantValue)],
     ) -> io::Result<String> {
-        self.emit(true, owned_statics, "hidden", false)
+        self.emit(true, owned_statics, "hidden", false, &BTreeMap::new())
     }
 
     pub fn emit_typed_item_llvm_ir(
         &self,
         owned_statics: &[(&str, &ConstantValue)],
     ) -> io::Result<String> {
-        self.emit(true, owned_statics, "hidden", true)
+        self.emit(true, owned_statics, "hidden", true, &BTreeMap::new())
     }
 
     /// Emit the native ABI adapters for an artifact. The graph functions are
@@ -62,6 +69,29 @@ impl LoweredModule {
             ));
         }
         let mut ir = self.emit_item_llvm_ir()?;
+        self.append_artifact_adapters(&mut ir, exports, executable)?;
+        Ok(ir)
+    }
+
+    /// Optimize an exclusive executable entry together with its native adapter.
+    /// Verified scalar summaries are inline-only definitions of its imports.
+    pub fn emit_typed_executable_root(
+        mut self,
+        root: &str,
+        proofs: &BTreeMap<&str, ScalarReturn>,
+    ) -> io::Result<String> {
+        self.exports.clear();
+        let mut ir = self.emit(true, &[], "internal", false, proofs)?;
+        self.append_artifact_adapters(&mut ir, &[("main".into(), root.into())].into(), true)?;
+        Ok(ir)
+    }
+
+    fn append_artifact_adapters(
+        &self,
+        ir: &mut String,
+        exports: &BTreeMap<String, String>,
+        executable: bool,
+    ) -> io::Result<()> {
         for (name, target) in exports {
             if name.is_empty()
                 || name.starts_with("laminaria.")
@@ -75,6 +105,13 @@ impl LoweredModule {
             let declaration = self
                 .imports
                 .get(target)
+                .cloned()
+                .or_else(|| {
+                    self.program
+                        .functions
+                        .get(target)
+                        .map(|body| body.signature())
+                })
                 .ok_or_else(|| invalid(format!("missing artifact root {target}")))?;
             if !declaration.params.iter().all(|ty| *ty == ValueType::I32)
                 || !matches!(declaration.result, ValueType::I32 | ValueType::Unit)
@@ -111,7 +148,7 @@ impl LoweredModule {
             }
             ir.push_str("}\n");
         }
-        Ok(ir)
+        Ok(())
     }
 
     fn emit(
@@ -120,6 +157,7 @@ impl LoweredModule {
         owned_statics: &[(&str, &ConstantValue)],
         static_linkage: &str,
         hidden_exports: bool,
+        proofs: &BTreeMap<&str, ScalarReturn>,
     ) -> io::Result<String> {
         validate_module(&self.program, &self.imports)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -168,6 +206,30 @@ impl LoweredModule {
             writeln!(output, " }}").unwrap();
         }
         for (name, signature) in &self.imports {
+            if let Some(proof) = proofs.get(name.as_str()) {
+                if signature.result != ValueType::I32
+                    || signature.params.iter().any(|ty| *ty != ValueType::I32)
+                {
+                    return Err(invalid("non-scalar signature for a scalar return proof"));
+                }
+                let params = (0..signature.params.len())
+                    .map(|i| format!("i32 %arg{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let value = match proof {
+                    ScalarReturn::Constant(value) => value.to_string(),
+                    ScalarReturn::Argument(i) if *i < signature.params.len() => {
+                        format!("%arg{i}")
+                    }
+                    ScalarReturn::Argument(_) => return Err(invalid("invalid proof argument")),
+                };
+                writeln!(
+                    output,
+                    "define available_externally i32 {}({params}) alwaysinline nounwind readnone willreturn {{ ret i32 {value} }}",
+                    symbol(name, true)
+                ).unwrap();
+                continue;
+            }
             let params = signature
                 .params
                 .iter()
