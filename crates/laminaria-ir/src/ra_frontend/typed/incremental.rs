@@ -416,6 +416,32 @@ struct ItemEvidence {
     requests: Vec<InstantiationRequest>,
 }
 
+impl ItemEvidence {
+    fn relocate(&mut self, shift: Option<(SourcePosition, SourcePosition)>) {
+        let Some((old, new)) = shift.filter(|(old, new)| old != new) else {
+            return;
+        };
+        let Some(file) = &self.origin.file else {
+            return;
+        };
+        let source_file = Path::new(&self.origin.owner).join(file);
+        let relocate = |pos: &mut SourcePosition| {
+            if *pos >= old {
+                if pos.line == old.line {
+                    pos.column = pos.column - old.column + new.column;
+                }
+                pos.line = pos.line - old.line + new.line;
+            }
+        };
+        for span in &mut self.trace {
+            if span.source_file == source_file {
+                relocate(&mut span.span.start);
+                relocate(&mut span.span.end);
+            }
+        }
+    }
+}
+
 /// The body and observations have the same payloads as the A9 fact rows.
 /// GC can root these addresses from either the frontend or the handoff.
 pub struct ItemPayloads<'a> {
@@ -441,31 +467,13 @@ impl CachedItem {
         shift: Option<(SourcePosition, SourcePosition)>,
     ) -> io::Result<ReusableItem> {
         let mut body = self.body.clone();
-        let mut trace = self.evidence.trace.iter();
+        let mut evidence = self.evidence.clone();
+        evidence.relocate(shift);
+        let mut trace = evidence.trace.into_iter();
         let mut missing = false;
-        let source_file = self
-            .evidence
-            .origin
-            .file
-            .as_ref()
-            .map(|file| Path::new(&self.evidence.origin.owner).join(file));
         body.visit_provenance_mut(|span| {
             if let Some(original) = trace.next() {
-                *span = original.clone();
-                if let Some((old, new)) =
-                    shift.filter(|_| source_file.as_ref() == Some(&span.source_file))
-                {
-                    let relocate = |pos: &mut SourcePosition| {
-                        if *pos >= old {
-                            if pos.line == old.line {
-                                pos.column = pos.column - old.column + new.column;
-                            }
-                            pos.line = pos.line - old.line + new.line;
-                        }
-                    };
-                    relocate(&mut span.span.start);
-                    relocate(&mut span.span.end);
-                }
+                *span = original;
             } else {
                 missing = true;
             }
@@ -476,11 +484,11 @@ impl CachedItem {
         Ok(ReusableItem {
             body,
             instance: self.instance.clone(),
-            origin: self.evidence.origin.clone(),
-            callees: self.evidence.callees.clone(),
+            origin: evidence.origin,
+            callees: evidence.callees,
             observations: self.observations.clone(),
-            layouts: self.evidence.layouts.clone(),
-            requests: self.evidence.requests.clone(),
+            layouts: evidence.layouts,
+            requests: evidence.requests,
         })
     }
 }
@@ -591,34 +599,25 @@ impl Cache {
         }
     }
 
-    pub(super) fn preserve_requests(&mut self, previous: &Self) -> io::Result<()> {
-        if self.input != previous.input {
-            return Ok(());
-        }
+    pub(super) fn preserve_requests(&mut self, replay: &Replay<'_>) -> io::Result<()> {
+        let previous = replay.cache;
+        let mut pending = Vec::new();
         for (name, request) in &previous.requests {
-            if !self.requests.contains_key(name) {
+            if !self.requests.contains_key(name) && replay.request_reusable(name, request) {
+                let roots = &previous.roots[name];
+                pending.extend(roots.exports.values().cloned());
                 self.requests.insert(name.clone(), request.clone());
-                self.roots
-                    .insert(name.clone(), previous.roots[name].clone());
+                self.roots.insert(name.clone(), roots.clone());
             }
         }
-        // Keep only producers reachable from a live request. A redefined
-        // artifact name can replace its roots without pinning unreachable bodies.
-        let mut seen = BTreeSet::new();
-        let mut pending: Vec<_> = self
-            .roots
-            .values()
-            .flat_map(|root| root.exports.values())
-            .cloned()
-            .collect();
         while let Some(name) = pending.pop() {
-            if !seen.insert(name.clone()) {
+            // Requested items already include their transitive dependencies.
+            if self.items.contains_key(&name) {
                 continue;
             }
-            let item = self
-                .items
-                .entry(name.clone())
-                .or_insert_with(|| previous.items[&name].clone());
+            let mut item = previous.items[&name].clone();
+            item.evidence
+                .relocate(replay.shifts.get(name.as_str()).copied());
             for ty in &item.evidence.layouts {
                 if !self.layouts.types().any(|present| present == *ty) {
                     self.layouts
@@ -627,8 +626,8 @@ impl Cache {
                 }
             }
             pending.extend(item.evidence.callees.iter().cloned());
+            self.items.insert(name, item);
         }
-        self.items.retain(|name, _| seen.contains(name));
         Ok(())
     }
 
@@ -706,6 +705,17 @@ impl Cache {
                 }
             }
         }
+        // A ready artifact requires every reachable item to be current.
+        // A caller can still reuse its own body when only a callee changed.
+        let mut stale_closures = dirty.clone();
+        let mut queue = VecDeque::from_iter(dirty.iter().copied());
+        while let Some(name) = queue.pop_front() {
+            for &caller in callers.get(name).into_iter().flatten() {
+                if stale_closures.insert(caller) {
+                    queue.push_back(caller);
+                }
+            }
+        }
         // A certified narrow scope contains only direct functions. Those
         // declarations cannot add or remove the recorded import diagnostics.
         let name_inputs_unchanged = changes.scopes.is_empty();
@@ -735,10 +745,16 @@ impl Cache {
             cache: self,
             dirty,
             shifts,
+            stale_closures,
             changed_public_scopes: changes
-                .narrow
+                .scopes
                 .into_iter()
-                .filter_map(|(owner, change)| change.exports_changed.then_some(owner))
+                .chain(
+                    changes
+                        .narrow
+                        .into_iter()
+                        .filter_map(|(owner, change)| change.exports_changed.then_some(owner)),
+                )
                 .collect(),
             diagnostics: (name_inputs_unchanged && (locations_unchanged || identical_inputs))
                 .then_some(&self.diagnostics),
@@ -750,6 +766,7 @@ pub(super) struct Replay<'a> {
     cache: &'a Cache,
     dirty: BTreeSet<&'a str>,
     shifts: BTreeMap<&'a str, (SourcePosition, SourcePosition)>,
+    stale_closures: BTreeSet<&'a str>,
     diagnostics: Option<&'a [Diagnostic]>,
     changed_public_scopes: BTreeSet<String>,
 }
@@ -774,20 +791,28 @@ impl Replay<'_> {
         &self.cache.layouts
     }
 
+    fn request_reusable(&self, name: &str, request: &Artifact) -> bool {
+        self.cache.requests.get(name) == Some(request)
+            && !matches!(
+                request,
+                Artifact::Cdylib(LibraryRoots::Crate(owner))
+                    | Artifact::Staticlib(LibraryRoots::Crate(owner))
+                    if self.changed_public_scopes.contains(owner)
+            )
+            && self.cache.roots[name]
+                .exports
+                .values()
+                .all(|root| !self.stale_closures.contains(root.as_str()))
+    }
+
     pub(super) fn restore(
         &self,
         requests: &BTreeMap<String, Artifact>,
     ) -> io::Result<Option<Analysis>> {
         if self.diagnostics.is_none()
-            || requests.iter().any(|(name, request)| {
-                self.cache.requests.get(name) != Some(request)
-                    || matches!(
-                        request,
-                        Artifact::Cdylib(LibraryRoots::Crate(owner))
-                            | Artifact::Staticlib(LibraryRoots::Crate(owner))
-                            if self.changed_public_scopes.contains(owner)
-                    )
-            })
+            || requests
+                .iter()
+                .any(|(name, request)| !self.request_reusable(name, request))
         {
             return Ok(None);
         }

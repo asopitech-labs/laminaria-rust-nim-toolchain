@@ -46,6 +46,24 @@ pub struct ItemHandoff {
     worker: Arc<Scratch>,
     worker_files: GeneratedFiles,
     execution: ItemExecution,
+    typed_codegen: TypedCodegenProfile,
+}
+
+/// LLVM code generation policy for typed AOT item bodies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TypedCodegenProfile {
+    Baseline,
+    #[default]
+    Optimized,
+}
+
+impl TypedCodegenProfile {
+    fn worker_arg(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Optimized => "optimized",
+        }
+    }
 }
 
 /// Object boundaries and process scheduling are independent of item identity.
@@ -206,6 +224,7 @@ impl ItemHandoff {
             worker: Arc::new(worker),
             worker_files,
             execution: ItemExecution::default(),
+            typed_codegen: TypedCodegenProfile::default(),
         })
     }
 
@@ -216,6 +235,11 @@ impl ItemHandoff {
 
     pub fn with_execution(mut self, execution: ItemExecution) -> Self {
         self.execution = execution;
+        self
+    }
+
+    pub fn with_typed_codegen(mut self, profile: TypedCodegenProfile) -> Self {
+        self.typed_codegen = profile;
         self
     }
 
@@ -317,7 +341,7 @@ impl ItemHandoff {
         packs.flush_facts(&mut metrics)?;
         let jobs = groups
             .into_iter()
-            .map(|members| Job::new(members, &next, &self.llvm, false))
+            .map(|members| Job::new(members, &next, &self.llvm, None))
             .collect();
         let results = self.compile(graph, &mut packs, &mut metrics, &next, jobs)?;
         let mut groups: Vec<Vec<String>> = Vec::with_capacity(results.len());
@@ -612,11 +636,9 @@ impl ItemHandoff {
                         metrics.group_splits += 1;
                         // Retry independently even within a recursive SCC.
                         // Each singleton imports the other members' stable ABI.
-                        queue.extend(
-                            job.members.into_iter().map(|member| {
-                                Job::new(vec![member], snapshot, &self.llvm, job.typed)
-                            }),
-                        );
+                        queue.extend(job.members.into_iter().map(|member| {
+                            Job::new(vec![member], snapshot, &self.llvm, job.profile)
+                        }));
                     }
                 }
                 Ok(())
@@ -648,7 +670,7 @@ impl ItemHandoff {
         if !parallel || count < 2 {
             let mut worker = None;
             for job in jobs {
-                let typed = job.typed;
+                let typed = job.profile.is_some();
                 let result = self.emit_job(graph, &job, &mut worker, launches);
                 accept(job, result)?;
                 if !parallel && !typed {
@@ -706,17 +728,18 @@ impl ItemHandoff {
             })
             .collect::<Vec<_>>();
         let module = graph.module_for(&functions)?;
-        let fragment = if job.typed {
+        let fragment = if job.profile.is_some() {
             module.emit_typed_item_llvm_ir(&statics)?
         } else {
             module.emit_item_group_llvm_ir(&statics)?
         };
-        self.emit_module(&fragment, worker, launches)
+        self.emit_module(&fragment, job.profile.unwrap_or_default(), worker, launches)
     }
 
     fn emit_module(
         &self,
         fragment: &str,
+        profile: TypedCodegenProfile,
         worker: &mut Option<Worker>,
         launches: &AtomicU64,
     ) -> io::Result<Vec<u8>> {
@@ -725,7 +748,7 @@ impl ItemHandoff {
             "{source}\ntarget datalayout = \"{DATA_LAYOUT}\"\ntarget triple = \"{TARGET}\"\n{body}"
         );
         if worker.is_none() {
-            *worker = Some(Worker::start(&self.worker, launches)?);
+            *worker = Some(Worker::start(&self.worker, profile, launches)?);
         }
         match worker.as_mut().expect("started worker").emit(&ir) {
             Ok(reply) => reply,
@@ -739,22 +762,37 @@ impl ItemHandoff {
 
 struct Job<'a> {
     members: Vec<&'a str>,
-    typed: bool,
+    profile: Option<TypedCodegenProfile>,
     key: Fingerprint,
 }
 
 impl<'a> Job<'a> {
-    fn new(members: Vec<&'a str>, snapshot: &Snapshot, llvm: &Fingerprint, typed: bool) -> Self {
+    fn new(
+        members: Vec<&'a str>,
+        snapshot: &Snapshot,
+        llvm: &Fingerprint,
+        profile: Option<TypedCodegenProfile>,
+    ) -> Self {
         let inputs = members
             .iter()
             .map(|symbol| snapshot.symbols[*symbol].a9)
             .collect::<Vec<_>>();
         let mut fields = vec![llvm.as_slice()];
+        if let Some(profile) = profile {
+            fields.push(profile.worker_arg().as_bytes());
+        }
         fields.extend(inputs.iter().map(Fingerprint::as_slice));
         Self {
             members,
-            typed,
-            key: address(if typed { b"typed-A10-v1" } else { b"A10" }, &fields),
+            profile,
+            key: address(
+                if profile.is_some() {
+                    b"typed-A10-v2"
+                } else {
+                    b"A10"
+                },
+                &fields,
+            ),
         }
     }
 }

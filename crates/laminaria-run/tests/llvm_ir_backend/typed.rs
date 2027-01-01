@@ -177,7 +177,8 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     } else {
         item_tools(&fixture)
     }
-    .with_execution(ItemExecution::Items);
+    .with_execution(ItemExecution::Items)
+    .with_typed_codegen(measurement_codegen());
     let mut projection = [(
         RustCrateSource {
             name: sources::SERDE,
@@ -1091,7 +1092,7 @@ fn step29c_body_and_signature_propagation_survive_restart() {
     const PHASE: &str = "LAMINARIA_STEP29C_TEST_PHASE";
     let Some(store) = std::env::var_os(CAS) else {
         let fixture = Fixture::new();
-        for phase in ["cold", "resume"] {
+        for phase in ["cold", "resume", "rejoin"] {
             assert_child(typed_child(TEST).env(CAS, fixture.cas()).env(PHASE, phase));
         }
         return;
@@ -1121,7 +1122,8 @@ fn step29c_body_and_signature_propagation_survive_restart() {
         &cas,
     )
     .unwrap();
-    if std::env::var(PHASE).as_deref() == Ok("cold") {
+    let phase = std::env::var(PHASE).unwrap();
+    if phase == "cold" {
         let cold = handoff
             .build_typed(&view(original, true), TYPED_BUDGET)
             .unwrap();
@@ -1133,6 +1135,51 @@ fn step29c_body_and_signature_propagation_survive_restart() {
             cold.artifacts["spare"].path.as_os_str().as_encoded_bytes(),
         )
         .unwrap();
+        return;
+    }
+
+    let edited = original.replace("{ 17 }", "{\n18 }");
+    let equivalent = edited.replace("18 }", "(18) }");
+    let signature = equivalent.replace("leaf() -> i32", "leaf() -> i64");
+    let spare = PathBuf::from(fs::read_to_string(cas.join("spare-path")).unwrap());
+    if phase == "rejoin" {
+        let rejoin_view = view(&signature, true);
+        let rejoined = handoff.build_typed(&rejoin_view, TYPED_BUDGET).unwrap();
+        assert!(!rejoined.analysis.database_built);
+        assert_eq!(rejoined.analysis.reused_bodies.len(), 4);
+        assert_eq!(rejoined.metrics.llvm_items, 0);
+        assert_eq!(rejoined.artifacts["spare"].path, spare);
+
+        let replay = rejoin_view
+            .publish(rejoin_view.analyze(TYPED_BUDGET).unwrap())
+            .unwrap();
+        let cold_view = view(&signature, true);
+        let cold = cold_view
+            .publish(cold_view.analyze(TYPED_BUDGET).unwrap())
+            .unwrap();
+        assert_eq!(
+            replay.graph.items()["app::spare"].body,
+            cold.graph.items()["app::spare"].body
+        );
+
+        let spare_edit = signature.replace("{ 8 }", "{ 12 }");
+        let subset = handoff
+            .build_typed(&view(&spare_edit, false), TYPED_BUDGET)
+            .unwrap();
+        assert!(!subset.analysis.database_built);
+        assert_eq!(subset.metrics.llvm_items, 0);
+        let rejoined = handoff
+            .build_typed(&view(&spare_edit, true), TYPED_BUDGET)
+            .unwrap();
+        assert_eq!(rejoined.analysis.prepared_bodies, ["app::spare"]);
+        assert_eq!(rejoined.metrics.llvm_items, 1);
+        assert_eq!(
+            Command::new(&rejoined.artifacts["spare"].path)
+                .status()
+                .unwrap()
+                .code(),
+            Some(12)
+        );
         return;
     }
 
@@ -1150,7 +1197,6 @@ fn step29c_body_and_signature_propagation_survive_restart() {
     assert_eq!(restarted_both.analysis.reused_bodies.len(), 4);
     assert_eq!(restarted_both.metrics.llvm_items, 0);
     let stale = handoff.typed_revision().unwrap();
-    let edited = original.replace("{ 17 }", "{\n18 }");
     let edit_view = view(&edited, true);
     let edit = handoff
         .build_typed_at(stale, &edit_view, TYPED_BUDGET, &BTreeMap::new())
@@ -1189,14 +1235,12 @@ fn step29c_body_and_signature_propagation_survive_restart() {
         std::io::ErrorKind::Interrupted
     );
 
-    let equivalent = edited.replace("18 }", "(18) }");
     let same = handoff
         .build_typed(&view(&equivalent, false), TYPED_BUDGET)
         .unwrap();
     assert_eq!(same.analysis.prepared_bodies, ["app::leaf"]);
     assert_eq!(same.metrics.llvm_items, 0);
     assert!(!same.artifacts["app"].sealed);
-    let signature = equivalent.replace("leaf() -> i32", "leaf() -> i64");
     let changed = handoff
         .build_typed(&view(&signature, false), TYPED_BUDGET)
         .unwrap();
@@ -1219,7 +1263,6 @@ fn step29c_body_and_signature_propagation_survive_restart() {
         Some(9)
     );
     handoff.evict_stale().unwrap();
-    let spare = PathBuf::from(fs::read_to_string(cas.join("spare-path")).unwrap());
     assert_eq!(Command::new(spare).status().unwrap().code(), Some(8));
     assert!(restarted_both.artifacts["spare"]
         .item_objects
@@ -1428,6 +1471,111 @@ fn step29c_replays_explicit_roots_without_freezing_library_exports() {
     assert!(!only_app.analysis.database_built);
     assert!(only_app.analysis.prepared_bodies.is_empty());
     assert_eq!(only_app.metrics.llvm_items, 0);
+    let distribution = handoff
+        .build_typed(&view(UNREAD, true), TYPED_BUDGET)
+        .unwrap();
+    assert!(distribution.analysis.database_built);
+    assert!(distribution.analysis.prepared_bodies.is_empty());
+    assert!(!distribution.artifacts["distribution"]
+        .items
+        .contains("app::helper"));
+}
+
+fn measurement_codegen() -> laminaria_run::llvm_handoff::items::TypedCodegenProfile {
+    use laminaria_run::llvm_handoff::items::TypedCodegenProfile;
+    if std::env::var_os("LAMINARIA_STEP29C_BASELINE").is_some() {
+        TypedCodegenProfile::Baseline
+    } else {
+        TypedCodegenProfile::Optimized
+    }
+}
+
+#[test]
+fn step29c_keeps_aot_codegen_profiles_distinct_in_one_cas() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, LibraryRoots, Snapshot};
+    use laminaria_run::llvm_handoff::items::TypedCodegenProfile;
+
+    const TEST: &str = "typed::step29c_keeps_aot_codegen_profiles_distinct_in_one_cas";
+    const CHILD: &str = "LAMINARIA_STEP29C_PROFILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let view = || {
+        Snapshot::for_artifacts(
+            vec![typed_source(
+                "app",
+                "fn gate() -> bool { true }
+                 pub fn value() -> i32 { if gate() { 26 } else { 5 } }
+                 fn main() -> i32 { value() }",
+            )],
+            [
+                ("app".into(), Artifact::Bin("app::main".into())),
+                ("check".into(), Artifact::Test("app::main".into())),
+                (
+                    "shared".into(),
+                    Artifact::Cdylib(LibraryRoots::Crate("app".into())),
+                ),
+                (
+                    "distribution".into(),
+                    Artifact::Staticlib(LibraryRoots::Crate("app".into())),
+                ),
+            ]
+            .into(),
+        )
+    };
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture).with_typed_codegen(TypedCodegenProfile::Baseline);
+    let baseline = handoff.build_typed(&view(), TYPED_BUDGET).unwrap();
+    assert_eq!(baseline.analysis.prepared_bodies.len(), 3);
+    assert_eq!(baseline.metrics.llvm_items, 3);
+    assert_eq!(
+        baseline.artifacts["app"].item_objects["app::value"],
+        baseline.artifacts["distribution"].item_objects["app::value"]
+    );
+
+    let optimized_handoff = item_tools(&fixture);
+    let optimized = optimized_handoff
+        .build_typed(&view(), TYPED_BUDGET)
+        .unwrap();
+    assert!(!optimized.analysis.database_built);
+    assert_eq!(optimized.analysis.reused_bodies.len(), 3);
+    assert_eq!(optimized.metrics.llvm_items, 3);
+    assert_eq!(optimized.metrics.group_misses, 3);
+    assert_ne!(
+        optimized.artifacts["app"].item_objects["app::value"],
+        baseline.artifacts["app"].item_objects["app::value"]
+    );
+    for name in ["app", "check"] {
+        for build in [&baseline, &optimized] {
+            assert_eq!(
+                Command::new(&build.artifacts[name].path)
+                    .status()
+                    .unwrap()
+                    .code(),
+                Some(26)
+            );
+        }
+    }
+    for name in ["shared", "distribution"] {
+        assert_eq!(
+            baseline.artifacts[name].object,
+            optimized.artifacts[name].object
+        );
+        assert!(
+            named_symbols(&optimized.artifacts[name].object, &["--defined-only"]).contains("value")
+        );
+    }
+    let baseline_again = handoff.build_typed(&view(), TYPED_BUDGET).unwrap();
+    assert_eq!(baseline_again.metrics.llvm_items, 0);
+    let optimized_again = optimized_handoff
+        .build_typed(&view(), TYPED_BUDGET)
+        .unwrap();
+    assert_eq!(optimized_again.metrics.llvm_items, 0);
+    assert_eq!(
+        optimized_again.artifacts["app"].path,
+        optimized.artifacts["app"].path
+    );
 }
 
 #[test]
@@ -1478,7 +1626,9 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
         artifacts.insert(format!("out{i}"), Artifact::Bin(format!("entry::entry{i}")));
     }
     let fixture = Fixture::new();
-    let handoff = item_tools(&fixture).with_execution(execution);
+    let handoff = item_tools(&fixture)
+        .with_execution(execution)
+        .with_typed_codegen(measurement_codegen());
     let view = Snapshot::for_artifacts(vec![typed_source("entry", &source)], artifacts);
     let start = std::time::Instant::now();
     let build = handoff.build_typed(&view, TYPED_BUDGET).unwrap();

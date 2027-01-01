@@ -76,9 +76,14 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn start(scratch: &Scratch, launches: &AtomicU64) -> io::Result<Self> {
+    pub(super) fn start(
+        scratch: &Scratch,
+        profile: TypedCodegenProfile,
+        launches: &AtomicU64,
+    ) -> io::Result<Self> {
         let mut child = Command::new(scratch.0.join(PROGRAM))
             .arg(TARGET)
+            .arg(profile.worker_arg())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;

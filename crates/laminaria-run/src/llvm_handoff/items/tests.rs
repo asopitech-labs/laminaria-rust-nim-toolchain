@@ -245,7 +245,8 @@ fn step27c_worker_keeps_servicing_requests_after_llvm_rejection() {
     let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
     let item = handoff(&scratch);
     let launches = AtomicU64::new(0);
-    let mut worker = Worker::start(&item.worker, &launches).unwrap();
+    let mut worker =
+        Worker::start(&item.worker, TypedCodegenProfile::Optimized, &launches).unwrap();
     let error = worker.emit("invalid LLVM IR").unwrap().unwrap_err();
     assert!(error.to_string().contains("expected top-level entity"));
     let ir = format!("target triple = \"{TARGET}\"\ndefine i32 @main() {{ ret i32 42 }}\n");

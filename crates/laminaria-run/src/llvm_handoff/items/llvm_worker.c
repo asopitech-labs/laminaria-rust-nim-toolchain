@@ -17,7 +17,7 @@ typedef struct LLVMOpaqueTargetMachine *Machine;
 typedef struct LLVMOpaquePassBuilderOptions *Options;
 typedef struct LLVMOpaqueError *Error;
 
-enum { CodeGenDefault = 2, RelocPIC = 2, CodeModelDefault = 0, ObjectFile = 1 };
+enum { CodeGenNone = 0, CodeGenDefault = 2, RelocPIC = 2, CodeModelDefault = 0, ObjectFile = 1 };
 
 extern void LLVMInitializeX86TargetInfo(void);
 extern void LLVMInitializeX86Target(void);
@@ -51,7 +51,7 @@ static int reply(unsigned char failed, const char *data, uint64_t length) {
            fflush(stdout) == 0;
 }
 
-static int emit(Machine machine, const char *ir, size_t size) {
+static int emit(Machine machine, const char *pipeline, const char *ir, size_t size) {
     Context context = LLVMContextCreate();
     Buffer input = LLVMCreateMemoryBufferWithMemoryRangeCopy(ir, size, "laminaria");
     Module module = NULL;
@@ -65,7 +65,7 @@ static int emit(Machine machine, const char *ir, size_t size) {
         LLVMDisposeMessage(message);
         message = NULL;
         Options options = LLVMCreatePassBuilderOptions();
-        Error error = LLVMRunPasses(module, "default<O2>", machine, options);
+        Error error = LLVMRunPasses(module, pipeline, machine, options);
         LLVMDisposePassBuilderOptions(options);
         if (error) {
             char *details = LLVMGetErrorMessage(error);
@@ -90,7 +90,18 @@ static int emit(Machine machine, const char *ir, size_t size) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
+    if (argc != 3) {
+        return 2;
+    }
+    int level;
+    const char *pipeline;
+    if (!strcmp(argv[2], "baseline")) {
+        level = CodeGenNone;
+        pipeline = "default<O0>";
+    } else if (!strcmp(argv[2], "optimized")) {
+        level = CodeGenDefault;
+        pipeline = "default<O2>";
+    } else {
         return 2;
     }
     LLVMInitializeX86TargetInfo();
@@ -105,7 +116,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     Machine machine = LLVMCreateTargetMachine(target, argv[1], "generic", "",
-                                              CodeGenDefault, RelocPIC, CodeModelDefault);
+                                              level, RelocPIC, CodeModelDefault);
     if (!machine) {
         return 2;
     }
@@ -121,7 +132,7 @@ int main(int argc, char **argv) {
             break;
         }
         char *ir = malloc(length);
-        if (!ir || fread(ir, 1, length, stdin) != length || !emit(machine, ir, length)) {
+        if (!ir || fread(ir, 1, length, stdin) != length || !emit(machine, pipeline, ir, length)) {
             status = 2;
         }
         free(ir);

@@ -239,8 +239,8 @@ impl Snapshot {
         let replay = previous.map(|cache| cache.replay(&inputs));
         let pending = self.analyze_with(budget_bytes, replay.as_ref())?;
         let mut cache = Cache::new(inputs, self.0.artifacts.clone(), &pending.analysis);
-        if let Some(previous) = previous {
-            cache.preserve_requests(previous)?;
+        if let Some(replay) = &replay {
+            cache.preserve_requests(replay)?;
         }
         Ok((pending, cache))
     }

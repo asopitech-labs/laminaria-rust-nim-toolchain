@@ -203,7 +203,7 @@ impl ItemHandoff {
         let jobs = nodes
             .into_iter()
             .chain(statics.iter().map(String::as_str))
-            .map(|name| Job::new(vec![name], &next, &self.llvm, true))
+            .map(|name| Job::new(vec![name], &next, &self.llvm, Some(self.typed_codegen)))
             .collect();
         let mut newly_emitted = BTreeSet::new();
         for (job, object, emitted) in self.compile(graph, &mut packs, &mut metrics, &next, jobs)? {
@@ -474,7 +474,7 @@ impl<'a> Emission<'a> {
         };
         let ir =
             module.emit_artifact_adapters(&self.roots.exports, self.roots.kind.is_executable())?;
-        let data = handoff.emit_module(&ir, worker, launches)?;
+        let data = handoff.emit_module(&ir, TypedCodegenProfile::Optimized, worker, launches)?;
         self.object = packs.put(self.action, &data, false, metrics)?;
         self.emitted = true;
         metrics.group_misses += 1;
