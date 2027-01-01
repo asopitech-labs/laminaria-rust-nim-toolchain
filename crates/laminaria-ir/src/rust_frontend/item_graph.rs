@@ -133,13 +133,18 @@ impl RustItemGraph {
     /// A10 may fuse functions across scope boundaries without changing the
     /// A9 projections or the externally visible linkage of any member.
     pub fn module_for(&self, symbols: &[&str]) -> io::Result<LoweredModule> {
-        self.module_from_items(symbols, |name| self.items.get(name))
+        self.module_from_items(
+            symbols,
+            |name| self.items.get(name),
+            |name| self.signature(name),
+        )
     }
 
     fn module_from_items<'a>(
         &'a self,
         symbols: &[&str],
         item: impl Fn(&str) -> Option<&'a RustItem>,
+        signature: impl Fn(&str) -> &'a FnSignature,
     ) -> io::Result<LoweredModule> {
         let exports = symbols
             .iter()
@@ -157,7 +162,7 @@ impl RustItemGraph {
             }
             program.insert(item.body.clone());
             for callee in item.callees.iter().filter(|name| !exports.contains(*name)) {
-                imports.insert(callee.clone(), self.signature(callee).clone());
+                imports.insert(callee.clone(), signature(callee).clone());
             }
         }
         Ok(LoweredModule {

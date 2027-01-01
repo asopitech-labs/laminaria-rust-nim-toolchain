@@ -311,11 +311,21 @@ impl ItemHandoff {
         let analysis = std::mem::take(&mut pending.metrics);
         let typed_analysis = source.publish(pending)?;
         let typed_graph = &typed_analysis.graph;
-        let codegen =
-            typed_graph.codegen_items(self.typed_codegen == TypedCodegenProfile::Optimized)?;
+        let artifacts = &typed_analysis.artifacts;
+        let optimized = self.typed_codegen == TypedCodegenProfile::Optimized;
+        let closed = self.objcopy.is_some()
+            && libraries.values().all(Vec::is_empty)
+            && artifacts.values().all(|view| view.kind.is_executable());
+        let mut codegen = typed_graph.codegen_items(optimized)?;
+        if optimized && closed && artifacts.len() > 1 {
+            codegen.project_shared_executables(
+                artifacts
+                    .values()
+                    .map(|view| view.exports.values().map(String::as_str)),
+            )?;
+        }
         let graph = &codegen;
         let object_workspace = packs.pack_objects(&self.backend.scratch)?;
-        let artifacts = &typed_analysis.artifacts;
         for (name, inputs) in libraries {
             let artifact = artifacts.get(name).ok_or_else(|| {
                 invalid(format!(
@@ -394,7 +404,15 @@ impl ItemHandoff {
                 generation,
             },
         );
-        let nodes = graph.items().keys().map(String::as_str).collect();
+        let nodes = if graph.has_projections() {
+            graph.reachable_from(
+                artifacts
+                    .values()
+                    .flat_map(|view| view.exports.values().map(String::as_str)),
+            )?
+        } else {
+            graph.items().keys().map(String::as_str).collect()
+        };
         let (mut facts, statics) = Self::describe_items(graph, &nodes, &mut packs, &mut next)?;
         let native_demand = if libraries.values().all(Vec::is_empty) {
             NativeDemand::prepare(
@@ -415,8 +433,18 @@ impl ItemHandoff {
         let mut pending: BTreeSet<_> = statics.iter().map(String::as_str).collect();
         let mut newly_emitted = BTreeSet::new();
         let mut llvm_inputs = BTreeSet::new();
+        let private_entries = if graph.shares_bodies() && native_demand.fused.is_empty() {
+            private_executable_entries(graph, &nodes, artifacts)
+        } else {
+            BTreeSet::new()
+        };
         for (name, roots) in artifacts {
-            let emission = Emission::new(graph, roots, &next)?;
+            let entry = roots
+                .exports
+                .get("main")
+                .map(String::as_str)
+                .filter(|name| private_entries.contains(name));
+            let emission = Emission::new(graph, roots, &next, entry)?;
             if let Some(fused) = native_demand.fused.get(name) {
                 pending.extend(fused.references.iter().copied());
                 let row = next.symbols.get_mut(fused.name).expect("fused root");
@@ -427,7 +455,13 @@ impl ItemHandoff {
                     llvm_inputs.insert(fused.name);
                 }
             } else {
-                pending.extend(emission.members.iter().copied());
+                pending.extend(
+                    emission
+                        .members
+                        .iter()
+                        .copied()
+                        .filter(|name| Some(*name) != emission.entry),
+                );
             }
             emissions.insert(name, emission);
         }
@@ -441,9 +475,7 @@ impl ItemHandoff {
                 emissions
                     .values()
                     .map(|emission| (&emission.members, emission.roots)),
-                self.objcopy.is_some()
-                    && libraries.values().all(Vec::is_empty)
-                    && artifacts.values().all(|view| view.kind.is_executable()),
+                closed,
             );
             let mut bodies = BTreeMap::<_, Vec<_>>::new();
             for name in terminals {
@@ -514,6 +546,16 @@ impl ItemHandoff {
                         emission.emitted = fused.emitted;
                     } else {
                         emission.run(self, &mut worker, &launches, &mut packs, &mut metrics)?;
+                        if let Some(root) = emission.entry {
+                            let row = next.symbols.get_mut(root).expect("executable entry");
+                            row.action = emission.action;
+                            row.object = emission.object;
+                            if emission.emitted {
+                                newly_emitted.insert(root);
+                                llvm_inputs.insert(root);
+                                metrics.llvm_items += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -791,9 +833,51 @@ fn restore_cache(packs: &Packs<'_>, receipt: &FrontendReceipt) -> io::Result<Opt
     typed::Cache::decode(manifest, items)
 }
 
+fn private_executable_entries<'a>(
+    graph: &'a CodegenItems<'_>,
+    nodes: &BTreeSet<&str>,
+    artifacts: &'a BTreeMap<String, ArtifactRoots>,
+) -> BTreeSet<&'a str> {
+    use laminaria_ir::types::{CollectionOp, Expr, LibraryOp};
+
+    let mut imported = BTreeSet::new();
+    for &name in nodes {
+        let item = graph.item(name);
+        imported.extend(item.callees.iter().map(String::as_str));
+        // Foreign declarations can name the native symbol explicitly.
+        let mut names = Vec::new();
+        item.body.body.walk_exprs(&mut |expr| {
+            if let Expr::Collection(CollectionOp::Library(LibraryOp::ForeignCall(function)), _, _) =
+                expr
+            {
+                if let Some(owned) = function.symbol.strip_prefix("laminaria.") {
+                    names.push(owned.to_owned());
+                }
+            }
+        });
+        for name in names {
+            if let Some((symbol, _)) = graph.items().get_key_value(&name) {
+                imported.insert(symbol.as_str());
+            }
+        }
+    }
+    let mut requests = BTreeMap::<_, usize>::new();
+    for view in artifacts.values() {
+        for entry in view.exports.values() {
+            *requests.entry(entry.as_str()).or_default() += 1;
+        }
+    }
+    requests
+        .into_iter()
+        .filter(|(name, times)| *times == 1 && !imported.contains(name))
+        .map(|(name, _)| name)
+        .collect()
+}
+
 struct Emission<'a> {
-    graph: &'a RustItemGraph,
+    graph: &'a CodegenItems<'a>,
     roots: &'a ArtifactRoots,
+    entry: Option<&'a str>,
     members: BTreeSet<&'a str>,
     typed_members: Option<BTreeSet<&'a str>>,
     statics: BTreeSet<&'a str>,
@@ -807,8 +891,14 @@ impl<'a> Emission<'a> {
         graph: &'a CodegenItems<'_>,
         roots: &'a ArtifactRoots,
         snapshot: &Snapshot,
+        entry: Option<&'a str>,
     ) -> io::Result<Self> {
         let members = graph.reachable_from(roots.exports.values().map(String::as_str))?;
+        let entry = entry.filter(|_| {
+            members
+                .iter()
+                .any(|member| graph.is_shared_producer(member))
+        });
         let typed_members = graph
             .has_projections()
             .then(|| {
@@ -829,13 +919,21 @@ impl<'a> Emission<'a> {
                 .collect::<Vec<_>>(),
         )?;
         fields.push(&signatures);
+        let action = match entry {
+            Some(root) => address(
+                b"typed-executable-entry-adapter",
+                &[&snapshot.llvm, &snapshot.symbols[root].a9],
+            ),
+            None => address(b"typed-artifact-adapter-v1", &fields),
+        };
         Ok(Self {
             graph,
             roots,
+            entry,
             members,
             typed_members,
             statics,
-            action: address(b"typed-artifact-adapter-v1", &fields),
+            action,
             object: [0; 32],
             emitted: false,
         })
@@ -853,18 +951,23 @@ impl<'a> Emission<'a> {
             self.object = digest;
             return Ok(());
         }
-        let module = LoweredModule {
-            program: Default::default(),
-            imports: self
-                .roots
-                .exports
-                .values()
-                .map(|name| (name.clone(), self.graph.signature(name).clone()))
-                .collect(),
-            exports: Default::default(),
+        let ir = if let Some(root) = self.entry {
+            self.graph
+                .module_for(&[root])?
+                .emit_typed_executable_root(root, &BTreeMap::new())?
+        } else {
+            let module = LoweredModule {
+                program: Default::default(),
+                imports: self
+                    .roots
+                    .exports
+                    .values()
+                    .map(|name| (name.clone(), self.graph.signature(name).clone()))
+                    .collect(),
+                exports: Default::default(),
+            };
+            module.emit_artifact_adapters(&self.roots.exports, self.roots.kind.is_executable())?
         };
-        let ir =
-            module.emit_artifact_adapters(&self.roots.exports, self.roots.kind.is_executable())?;
         let data = handoff.emit_module(&ir, TypedCodegenProfile::Optimized, worker, launches)?;
         self.object = packs.put_object(self.action, &data, metrics)?;
         self.emitted = true;

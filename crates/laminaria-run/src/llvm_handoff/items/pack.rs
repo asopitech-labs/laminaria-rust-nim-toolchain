@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 
 type Facts = BTreeMap<Fingerprint, Vec<u8>>;
 const OBJECT_PACK: &str = "objects-";
+const FACT_ROWS: &str = "rows-";
 const PACKED: &[u8] = b"LAMINARIA-DEFLATE\0";
 const MAX_PACK_COUNT: usize = 8;
 const MAX_UNROOTED_BLOB_ALLOCATION: u64 = 512 * 1024;
@@ -37,12 +38,15 @@ impl<'a> Packs<'a> {
         for entry in fs::read_dir(root.join("facts"))? {
             let entry = entry?;
             let bytes = fs::read(entry.path())?;
-            if hex(&Sha256::digest(&bytes).into()) != entry.file_name().to_string_lossy() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let rows_only = name.strip_prefix(FACT_ROWS);
+            if hex(&Sha256::digest(&bytes).into()) != rows_only.unwrap_or(&name) {
                 // A corrupted pack cannot satisfy a fact. Current inputs
                 // recreate any required rows and GC drops the old pack.
                 continue;
             }
-            decode_facts(&unpack(&bytes)?, &mut facts)?;
+            decode_facts(&unpack(&bytes)?, &mut facts, rows_only.is_none())?;
             fact_packs += 1;
         }
         let mut objects = Facts::new();
@@ -58,7 +62,7 @@ impl<'a> Packs<'a> {
             };
             let bytes = fs::read(entry.path())?;
             if hex(&Sha256::digest(&bytes).into()) == digest {
-                decode_facts(&unpack(&bytes)?, &mut objects)?;
+                decode_facts(&unpack(&bytes)?, &mut objects, true)?;
                 object_packs += 1;
             }
         }
@@ -456,7 +460,11 @@ fn active_facts(active: &Snapshot) -> impl Iterator<Item = Fingerprint> + '_ {
 }
 
 fn write_facts(root: &Path, facts: &Facts, metrics: &mut ItemMetrics) -> io::Result<String> {
-    write_pack(root, "facts", "", facts, metrics, |m| &mut m.facts)
+    let mut data = Vec::new();
+    for row in facts.values() {
+        framed(&mut data, row);
+    }
+    write_packed_bytes(root, "facts", FACT_ROWS, &data, metrics, |m| &mut m.facts)
 }
 
 fn write_pack(
@@ -472,7 +480,18 @@ fn write_pack(
         data.extend_from_slice(digest);
         framed(&mut data, bytes);
     }
-    let data = compact(&data);
+    write_packed_bytes(root, directory, prefix, &data, metrics, files)
+}
+
+fn write_packed_bytes(
+    root: &Path,
+    directory: &str,
+    prefix: &str,
+    data: &[u8],
+    metrics: &mut ItemMetrics,
+    files: fn(&mut ItemMetrics) -> &mut GeneratedFiles,
+) -> io::Result<String> {
+    let data = compact(data);
     let digest = Sha256::digest(&data).into();
     let name = format!("{prefix}{}", hex(&digest));
     let directory = root.join(directory);
@@ -533,17 +552,21 @@ pub(super) fn remove_stages(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn decode_facts(mut data: &[u8], facts: &mut Facts) -> io::Result<()> {
+fn decode_facts(mut data: &[u8], facts: &mut Facts, includes_digest: bool) -> io::Result<()> {
     while !data.is_empty() {
-        let (header, rest) = data
-            .split_at_checked(40)
+        let (stored, rest) = data
+            .split_at_checked(if includes_digest { 32 } else { 0 })
             .ok_or_else(|| invalid("fact pack header"))?;
-        let digest = header[..32].try_into().unwrap();
-        let length = u64::from_le_bytes(header[32..].try_into().unwrap()) as usize;
+        let (length, rest) = rest
+            .split_at_checked(8)
+            .ok_or_else(|| invalid("fact pack length"))?;
+        let length = usize::try_from(u64::from_le_bytes(length.try_into().unwrap()))
+            .map_err(|_| invalid("fact pack row exceeds address space"))?;
         let (row, rest) = rest
             .split_at_checked(length)
             .ok_or_else(|| invalid("fact pack row"))?;
-        if digest != Fingerprint::from(Sha256::digest(row)) {
+        let digest = Fingerprint::from(Sha256::digest(row));
+        if includes_digest && stored != digest {
             return Err(invalid("fact pack row digest"));
         }
         facts.entry(digest).or_insert_with(|| row.to_vec());
@@ -568,4 +591,42 @@ pub(super) fn sync_directory(dir: &Path, metrics: &mut ItemMetrics) -> io::Resul
     File::open(dir)?.sync_all()?;
     metrics.fsyncs += 1;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_fact_packs_from_both_formats() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        for directory in ["facts", "blobs"] {
+            fs::create_dir(scratch.0.join(directory)).unwrap();
+        }
+        let old = b"existing body".to_vec();
+        let new = b"edited body".to_vec();
+        let old_id = Sha256::digest(&old).into();
+        let new_id = Sha256::digest(&new).into();
+        let mut metrics = ItemMetrics::default();
+
+        write_pack(
+            &scratch.0,
+            "facts",
+            "",
+            &[(old_id, old.clone())].into(),
+            &mut metrics,
+            |m| &mut m.facts,
+        )
+        .unwrap();
+        write_facts(
+            &scratch.0,
+            &[(old_id, old.clone()), (new_id, new.clone())].into(),
+            &mut metrics,
+        )
+        .unwrap();
+
+        let packs = Packs::open(&scratch.0).unwrap();
+        assert_eq!(packs.fact_packs, 2);
+        assert_eq!(packs.facts, [(old_id, old), (new_id, new)].into());
+    }
 }

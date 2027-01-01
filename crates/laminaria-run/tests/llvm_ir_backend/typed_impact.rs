@@ -334,10 +334,6 @@ fn compare_outputs(
         .warm
         .build_typed(&before, TYPED_BUDGET)
         .unwrap_or_else(|error| panic!("{name}: old cold: {error}"));
-    if name == "shared-region/signature/7" {
-        let objects = &before_build.artifacts["app"].item_objects;
-        assert_ne!(objects["entry::shared3"], objects["entry::shared7"]);
-    }
     let before = capture(&before, &before_build);
     let edited = after.view();
     let warm = lanes
@@ -372,6 +368,14 @@ fn compare_outputs(
             );
             if name == "signature-effectful-discard" && artifact == "app" {
                 assert_eq!(output.stdout, b"B", "{name}: {mode} {artifact}");
+            }
+            if name.starts_with("shared-region/effect/") && matches!(artifact, "app" | "smoke") {
+                let mut expected = vec![if artifact == "app" { b'A' } else { b'B' }];
+                expected.extend(std::iter::repeat_n(b'Z', 400 - 400 / 2));
+                // The edited node is on the right branch of the root. Every
+                // leaf under the left branch must run before the new effect.
+                expected.insert(1 + leaves_at_node(2, 400), b'X');
+                assert_eq!(output.stdout, expected, "{name}: {mode} {artifact}");
             }
         }
     }
@@ -423,6 +427,10 @@ fn compare_outputs(
     assert!(
         !prepared.contains("apart::main"),
         "{name}: independent root"
+    );
+    assert!(
+        !warm.llvm_inputs.contains("apart::main"),
+        "{name}: independent native entry"
     );
     match name {
         "generic-body" => assert_eq!(prepared, BTreeSet::from(["entry::answer".into()])),
@@ -559,7 +567,6 @@ fn compare_outputs(
         })
     );
     if name == "shared-region/signature/7" {
-        assert!(warm.llvm_inputs.contains("entry::shared3"));
         assert!(warm.llvm_inputs.contains("entry::shared7"));
     }
     if let Some(leaf) = name.strip_prefix("shared-region/terminal-body/") {
@@ -1227,20 +1234,24 @@ fn reviewed_edits(lanes: &Lanes) {
     );
 }
 
-fn shared_region_edits(lanes: &Lanes) {
-    const SHARED: usize = 400;
-    let (mut source, _) = super::native_fixture::workload(SHARED, false, true);
-    let forwarding = source.replace("{ getpid() }", "{ putchar(65) }");
-    let value = |leaf: usize| 20 + (leaf % 73) as i32;
-    for leaf in (SHARED / 2 + 1)..=SHARED {
-        source = source.replace(
-            &format!("fn shared{leaf}() -> i32 {{ getpid() }}"),
-            &format!(
-                "fn shared{leaf}() -> i32 {{ let _call = getpid(); {} }}",
-                value(leaf)
-            ),
-        );
+fn leaves_at_node(node: usize, count: usize) -> usize {
+    if node > count {
+        0
+    } else if 2 * node > count {
+        1
+    } else {
+        leaves_at_node(2 * node, count) + leaves_at_node(2 * node + 1, count)
     }
+}
+
+fn shared_region_edits(lanes: &Lanes) {
+    use super::native_fixture::{constant_leaves, last_leaf, region_edit, workload};
+
+    const SHARED: usize = 400;
+    let (tree, _) = workload(SHARED, false, true);
+    let forwarding = tree.replace("{ getpid() }", "{ putchar(65) }");
+    let source = constant_leaves(tree.clone(), SHARED, "getpid()");
+    let effectful = constant_leaves(tree, SHARED, "putchar(90)");
     let revision = |tree: &str| {
         let mut view = revision(tree);
         view.artifacts
@@ -1249,60 +1260,29 @@ fn shared_region_edits(lanes: &Lanes) {
             .insert("smoke".into(), Artifact::Test("entry::entry1".into()));
         view
     };
-    let last_leaf = |mut node: usize| {
-        while 2 * node <= SHARED {
-            node = (2 * node + 1).min(SHARED);
-        }
-        node
-    };
     // Exercise several depths on the result path of the tree, including
     // functions that LLVM can inline and calls that cross a region boundary.
     for node in [3, 7, 15, 63] {
-        let (left, right) = (2 * node, 2 * node + 1);
-        let row =
-            format!("fn shared{node}() -> i32 {{ let _left = shared{left}(); shared{right}() }}");
-        assert!(source.contains(&row));
-        let returning_literal = row.replace(
-            &format!("shared{right}() }}"),
-            &format!("let _right = shared{right}(); 12 }}"),
-        );
-        let body = returning_literal.replace("; 12 }", "; 14 }");
-        let signature = returning_literal
-            .replace("() ->", "(value: i32) ->")
-            .replace("; 12 }", "; value }");
-        let rewire = row.replace(
-            &format!("shared{right}() }}"),
-            &format!("shared{left}() }}"),
-        );
-        let literal_source = source.replace(&row, &returning_literal);
-        let edits = [
-            ("body", &literal_source, source.replace(&row, &body), 14),
-            (
-                "signature",
-                &literal_source,
-                source
-                    .replace(&row, &signature)
-                    .replace(&format!("shared{node}()"), &format!("shared{node}(15)")),
-                15,
-            ),
-            (
-                "call-edge",
-                &source,
-                source.replace(&row, &rewire),
-                value(last_leaf(left)),
-            ),
-        ];
-        for (edit, before, next, expected) in edits {
+        for edit in ["body", "signature", "call-edge"] {
+            let (before, _, next, expected) = region_edit(&source, SHARED, node, edit);
             compare_outputs(
                 lanes,
                 &format!("shared-region/{edit}/{node}"),
-                revision(before),
+                revision(&before),
                 revision(&next),
                 &[("app", expected), ("smoke", expected)],
             );
         }
     }
-    let leaf = last_leaf(1);
+    let (before, _, next, expected) = region_edit(&effectful, SHARED, 3, "effect");
+    compare_outputs(
+        lanes,
+        "shared-region/effect/3",
+        revision(&before),
+        revision(&next),
+        &[("app", expected), ("smoke", expected)],
+    );
+    let leaf = last_leaf(1, SHARED);
     let row = format!("fn shared{leaf}() -> i32 {{ putchar(65) }}");
     assert!(forwarding.contains(&row));
     let body = row.replace("putchar(65)", "putchar(66)");

@@ -508,8 +508,16 @@ impl ItemHandoff {
         for &symbol in nodes {
             let item = graph.item(symbol);
             statics.extend(item.statics.iter().map(String::as_str));
-            let body = packs.fact("body", &serde_json::to_vec(&(&item.body, &item.instance))?);
-            register_fact(&mut facts, "body", symbol, body)?;
+            let payload = serde_json::to_vec(&(&item.body, &item.instance))?;
+            let body = if graph.selected_body_is_projected(symbol) {
+                // A9 reads this projection as an action input. The typed
+                // receipt already retains the body needed to recompute it.
+                address(b"native-body-projection", &[&payload])
+            } else {
+                let body = packs.fact("body", &payload);
+                register_fact(&mut facts, "body", symbol, body)?;
+                body
+            };
             let mut abi = Sha256::new();
             hash_field(&mut abi, &signatures[symbol]);
             for callee in &item.callees {

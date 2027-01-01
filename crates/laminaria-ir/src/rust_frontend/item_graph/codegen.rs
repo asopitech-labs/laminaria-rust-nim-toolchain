@@ -1,13 +1,17 @@
 //! A9 reads the surviving codegen dependencies of a typed item.
 use super::{invalid, project_inputs, reachable_items, LoweredModule, RustItem, RustItemGraph};
-use crate::types::{Expr, FnFact, LocalId, Stmt, ValueType};
+use crate::types::{Expr, FnFact, FnSignature, LocalId, Stmt, ValueType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Deref;
 
+mod producers;
+
 pub struct CodegenItems<'a> {
     typed: &'a RustItemGraph,
     projected: BTreeMap<&'a str, RustItem>,
+    signatures: BTreeMap<&'a str, FnSignature>,
+    shared_producers: BTreeSet<&'a str>,
 }
 
 impl<'a> Deref for CodegenItems<'a> {
@@ -18,7 +22,7 @@ impl<'a> Deref for CodegenItems<'a> {
     }
 }
 
-impl CodegenItems<'_> {
+impl<'graph> CodegenItems<'graph> {
     fn get(&self, name: &str) -> Option<&RustItem> {
         self.projected
             .get(name)
@@ -29,6 +33,12 @@ impl CodegenItems<'_> {
         self.get(name).expect("item in the shared graph")
     }
 
+    pub fn signature(&self, name: &str) -> &FnSignature {
+        self.signatures
+            .get(name)
+            .unwrap_or_else(|| self.typed.signature(name))
+    }
+
     pub fn reachable_from<'a>(
         &'a self,
         roots: impl IntoIterator<Item = &'a str>,
@@ -37,17 +47,63 @@ impl CodegenItems<'_> {
     }
 
     pub fn module_for(&self, symbols: &[&str]) -> io::Result<LoweredModule> {
-        self.typed.module_from_items(symbols, |name| self.get(name))
+        self.typed
+            .module_from_items(symbols, |name| self.get(name), |name| self.signature(name))
     }
 
     pub fn has_projections(&self) -> bool {
         !self.projected.is_empty()
     }
+
+    pub fn selected_body_is_projected(&self, name: &str) -> bool {
+        self.projected.contains_key(name)
+    }
+
+    pub fn shares_bodies(&self) -> bool {
+        !self.shared_producers.is_empty()
+    }
+
+    pub fn is_shared_producer(&self, name: &str) -> bool {
+        self.shared_producers.contains(name)
+    }
+
+    fn store_projection(&mut self, name: &'graph str, body: FnFact) -> io::Result<()> {
+        let original = self.item(name);
+        if body == original.body {
+            return Ok(());
+        }
+        // A private signature can lose only a scalar result. This changes
+        // no named layout used by a caller, so use the typed signature table
+        // to collect layouts while retaining the projected import ABI.
+        let (imports, layouts) = project_inputs(
+            std::iter::once(&body),
+            |callee| callee == name,
+            &self.typed.signatures,
+            &self.typed.layouts,
+        )
+        .map_err(invalid)?;
+        self.projected.insert(
+            name,
+            RustItem {
+                body,
+                callees: imports.into_keys().collect(),
+                layouts: layouts.types().collect(),
+                instance: original.instance.clone(),
+                statics: original.statics.clone(),
+            },
+        );
+        Ok(())
+    }
 }
 
 impl RustItemGraph {
     pub fn codegen_items(&self, optimize: bool) -> io::Result<CodegenItems<'_>> {
-        let mut projected = BTreeMap::new();
+        let mut codegen = CodegenItems {
+            typed: self,
+            projected: BTreeMap::new(),
+            signatures: BTreeMap::new(),
+            shared_producers: BTreeSet::new(),
+        };
         if optimize {
             let mut inert_calls = BTreeSet::new();
             let mut empty_values = BTreeMap::new();
@@ -60,32 +116,12 @@ impl RustItemGraph {
                 }
             }
             for (name, item) in &self.items {
-                let Some(body) = project(item, &inert_calls, &empty_values) else {
-                    continue;
-                };
-                let (imports, layouts) = project_inputs(
-                    std::iter::once(&body),
-                    |callee| callee == name,
-                    &self.signatures,
-                    &self.layouts,
-                )
-                .map_err(invalid)?;
-                projected.insert(
-                    name.as_str(),
-                    RustItem {
-                        body,
-                        callees: imports.into_keys().collect(),
-                        layouts: layouts.types().collect(),
-                        instance: item.instance.clone(),
-                        statics: item.statics.clone(),
-                    },
-                );
+                if let Some(body) = project(item, &inert_calls, &empty_values) {
+                    codegen.store_projection(name, body)?;
+                }
             }
         }
-        Ok(CodegenItems {
-            typed: self,
-            projected,
-        })
+        Ok(codegen)
     }
 }
 

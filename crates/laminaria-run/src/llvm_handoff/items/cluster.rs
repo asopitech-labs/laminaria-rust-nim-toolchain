@@ -1,9 +1,13 @@
 //! Deterministic SCC condensation followed by sink-first reachability packing.
 use super::*;
 use laminaria_ir::ra_frontend::typed::ArtifactRoots;
+use laminaria_ir::types::ValueType;
 
 const LIMIT: usize = 8;
 const SHARED_REGION_LIMIT: usize = 128;
+// Each separate definition pays for a symbol and an unwind row in every
+// executable. Leave room for the entry, CRT and shared effect regions.
+const VALUE_PRODUCER_LIMIT: usize = 12;
 
 pub(super) struct SharedRegion<'a> {
     pub members: Vec<&'a str>,
@@ -68,20 +72,57 @@ where
     for terminal in &terminals {
         shared.remove(terminal);
     }
+    let produces_value = |name: &str| graph.signature(name).result != ValueType::Unit;
+    let mut views = BTreeMap::<&[usize], (usize, bool)>::new();
+    if graph.shares_bodies() {
+        for &name in &shared {
+            let (values, reduced) = views.entry(&users[name]).or_default();
+            *values += usize::from(produces_value(name));
+            *reduced |= graph.is_shared_producer(name);
+        }
+    }
+    let compact = |name: &str| {
+        !views.is_empty()
+            && views
+                .get(users[name].as_slice())
+                .is_some_and(|&(values, reduced)| reduced && values <= VALUE_PRODUCER_LIMIT)
+    };
+    // A reader can internalize calls within a short chain. Keep a result
+    // computed locally in its own work product so modifying it does not
+    // regenerate the chain or its effect providers.
+    shared.retain(|name| !compact(name) || !produces_value(name) || graph.reads_owned_result(name));
     let mut owner = BTreeMap::<&str, &str>::new();
     let mut packed = BTreeMap::<&str, Vec<&str>>::new();
     for mut members in components(graph, &shared).into_iter().rev() {
         let anchor = members[0];
+        let compact = compact(anchor);
+        let region_limit = if compact { LIMIT } else { SHARED_REGION_LIMIT };
         let callees = members
             .iter()
             .flat_map(|name| &graph.item(name).callees)
             .filter_map(|callee| owner.get(callee.as_str()).copied())
             .filter(|callee| users[callee] == users[anchor])
+            .filter(|callee| !compact || produces_value(callee) == produces_value(anchor))
+            .filter(|callee| {
+                !compact
+                    || packed[callee].iter().any(|member| {
+                        if roots.contains(member) {
+                            return false;
+                        }
+                        let mut outside = callers
+                            .get(member)
+                            .into_iter()
+                            .flatten()
+                            .filter(|caller| owner.get(**caller) != Some(callee))
+                            .peekable();
+                        outside.peek().is_some() && outside.all(|caller| members.contains(caller))
+                    })
+            })
             .collect::<BTreeSet<_>>();
         // Merge a complete set of adjacent regions when it fits. Splitting an
         // SCC, or merging across artifact demand sets, changes the link view.
         let size = members.len() + callees.iter().map(|name| packed[name].len()).sum::<usize>();
-        if size <= SHARED_REGION_LIMIT {
+        if size <= region_limit {
             for callee in callees {
                 members.extend(packed.remove(callee).expect("callee region"));
             }
