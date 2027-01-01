@@ -83,8 +83,10 @@ struct BodyStamp {
     bytes: Fingerprint,
     #[serde(default)]
     header: Fingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_function: Option<PublicFunction>,
     #[serde(skip)]
-    public_prefix: Option<PublicPrefix>,
+    visibility_tokens: Option<Fingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     literals: Option<LiteralStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,13 +95,11 @@ struct BodyStamp {
     mentions: BTreeSet<String>,
 }
 
-/// An edit observation, needed only while matching a newly parsed file
-/// against its previous private declaration.
-#[derive(Clone, PartialEq, Eq)]
-struct PublicPrefix {
+/// Coordinates and header from the `fn` token, independent of `pub`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PublicFunction {
     function: SourcePosition,
     header: Fingerprint,
-    tokens: Fingerprint,
 }
 
 #[derive(Clone, Copy)]
@@ -214,11 +214,15 @@ fn file_stamp(
         && tree.items().count() == functions.len()
         && tree.items().all(|item| matches!(item, ast::Item::Fn(_)));
     let mut direct_names = direct_module.then(BTreeMap::new);
-    let prior_headers = previous
-        .into_iter()
-        .flat_map(|file| &file.bodies)
-        .map(|body| body.header)
-        .collect::<BTreeSet<_>>();
+    let mut prior_bodies = BTreeMap::new();
+    for body in previous.into_iter().flat_map(|file| &file.bodies) {
+        if let Some(key) = body.key {
+            prior_bodies
+                .entry(key)
+                .and_modify(|matched| *matched = None)
+                .or_insert(Some(body));
+        }
+    }
     for (slot, (function, body)) in functions.into_iter().enumerate() {
         let start = usize::from(function.syntax().text_range().start());
         let from = usize::from(body.syntax().text_range().start());
@@ -235,33 +239,40 @@ fn file_stamp(
             .filter(|token| token.kind() == ra_ap_syntax::SyntaxKind::IDENT)
             .map(|token| canonical_identifier(token.text()).to_owned())
             .collect::<BTreeSet<_>>();
-        let public_start = if prior_headers.is_empty() {
-            None
-        } else {
-            declarations::public_function_start(&function)
-        };
-        let public_prefix = if let Some(start) = public_start {
-            let start = usize::from(start);
-            let header = hash(&content[start..from]);
-            if prior_headers.contains(&header) {
-                Some(PublicPrefix {
+        let key = declarations::body_key(&function);
+        let header = hash(&content[start..from]);
+        let public_function = declarations::public_function_start(&function)
+            .map(|start| {
+                let start = usize::from(start);
+                Ok::<_, io::Error>(PublicFunction {
                     function: position(content, start)?,
-                    header,
-                    tokens: hash(source_tokens(function.syntax())?),
+                    header: hash(&content[start..from]),
                 })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+            })
+            .transpose()?;
+        let visibility_tokens = key
+            .and_then(|key| prior_bodies.get(&key).copied().flatten())
+            .filter(|old| {
+                if let Some(public) = &public_function {
+                    old.public_function.is_none() && old.header == public.header
+                } else {
+                    function.visibility().is_none()
+                        && old
+                            .public_function
+                            .as_ref()
+                            .is_some_and(|public| public.header == header)
+                }
+            })
+            .map(|_| source_tokens(function.syntax()).map(hash))
+            .transpose()?;
         stamp.bodies.push(BodyStamp {
             start: position(content, start)?,
             bytes: hash(&content[from..to]),
-            header: hash(&content[start..from]),
-            public_prefix,
+            header,
+            public_function,
+            visibility_tokens,
             literals: LiteralStamp::capture(content, &function, &body),
-            key: declarations::body_key(&function),
+            key,
             mentions: mentions.clone(),
         });
         if let Some((names, name)) = direct_names.as_mut().zip(function.name()) {
@@ -399,7 +410,7 @@ impl Inputs {
                 |name| match (self.scopes.get(*name), older.scopes.get(*name)) {
                     (Some(new), Some(old)) if !new.has_surface_change(old) => false,
                     (Some(new), Some(old)) => {
-                        if let Some(delta) = new.changed_declarations(old) {
+                        if let Some(delta) = new.changed_declarations(old, name) {
                             if !delta.is_empty() {
                                 item_changes.push((name.as_str(), delta));
                             }
@@ -543,7 +554,7 @@ impl Scope {
         })
     }
 
-    fn changed_declarations(&self, old: &Self) -> Option<DeclarationDelta> {
+    fn changed_declarations(&self, old: &Self, owner: &str) -> Option<DeclarationDelta> {
         if self.settings != old.settings || !self.files.keys().eq(old.files.keys()) {
             return None;
         }
@@ -551,12 +562,11 @@ impl Scope {
         for (path, file) in &self.files {
             let before = &old.files[path];
             if file.content != before.content {
-                delta.extend(
-                    &file
-                        .declarations
-                        .as_ref()?
-                        .diff(before.declarations.as_ref()?)?,
-                );
+                delta.extend(&file.declarations.as_ref()?.diff(
+                    before.declarations.as_ref()?,
+                    owner,
+                    path,
+                )?);
             }
         }
         // A different file can contain an expansion that reads the changed source.
@@ -669,15 +679,45 @@ impl CachedItem {
         else {
             return true;
         };
-        body.key.is_none()
-            || (old.opaque_reads && !self.evidence.origin.direct)
+        let Some(key) = body.key else {
+            return true;
+        };
+        let origin = &self.evidence.origin;
+        (old.opaque_reads && !origin.direct)
             || !changes.signatures.is_disjoint(&body.mentions)
-            || !changes.visibility.is_disjoint(&body.mentions)
             || !changes.methods.is_disjoint(&body.mentions)
-            || self.evidence.callees.iter().any(|callee| {
-                changes.signatures.contains(short_name(callee))
-                    || changes.visibility.contains(short_name(callee))
+            || changes.visibility.iter().any(|change| {
+                let callees = || {
+                    self.evidence
+                        .callees
+                        .iter()
+                        .filter(|callee| short_name(callee) == change.name)
+                };
+                (body.mentions.contains(&change.name) || callees().next().is_some())
+                    && !(origin.direct
+                        && change.retains_reader(
+                            &origin.declaration.owner,
+                            origin.file.as_deref(),
+                            key,
+                        )
+                        // One file may define modules under different #[path]
+                        // declarations. The selected callee and the reader
+                        // must agree on the enclosing module in HIR as well.
+                        && callees().all(|callee| {
+                            callee.rsplit_once("::").is_some_and(|(module, _)| {
+                                origin
+                                    .declaration
+                                    .id
+                                    .strip_prefix(module)
+                                    .is_some_and(|tail| tail.starts_with("::"))
+                            })
+                        }))
             })
+            || self
+                .evidence
+                .callees
+                .iter()
+                .any(|callee| changes.signatures.contains(short_name(callee)))
             || self.evidence.requests.iter().any(|request| {
                 changes
                     .signatures
@@ -705,21 +745,22 @@ impl CachedItem {
     }
 
     fn with_public_visibility(&self, old: &BodyStamp, new: &BodyStamp) -> Option<Self> {
-        let public = new.public_prefix.as_ref()?;
-        if !self.evidence.origin.direct
-            || self.instance.is_some()
-            || old.header != public.header
-            || old.bytes != new.bytes
-        {
+        let tokens = new.visibility_tokens?;
+        if !self.evidence.origin.direct || self.instance.is_some() || old.bytes != new.bytes {
             return None;
         }
         let mut item = self.clone();
-        item.observations = DependencySet::with_tokens(&self.observations, public.tokens)?;
-        // Body spans keep their positions relative to `fn`. The whole
-        // declaration now starts at `pub`, which may be on another line.
+        item.observations = DependencySet::with_tokens(&self.observations, tokens)?;
+        // Body spans stay relative to `fn`; the declaration includes its visibility.
         item.evidence.relocate(Some(SourceShift {
-            from: old.start,
-            to: public.function,
+            from: old
+                .public_function
+                .as_ref()
+                .map_or(old.start, |public| public.function),
+            to: new
+                .public_function
+                .as_ref()
+                .map_or(new.start, |public| public.function),
             declaration_start: Some(new.start),
         }));
         Some(item)

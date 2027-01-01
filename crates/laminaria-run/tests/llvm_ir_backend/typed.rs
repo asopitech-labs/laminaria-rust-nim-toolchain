@@ -1845,9 +1845,10 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
         assert_eq!(build.metrics.llvm_items, 32);
         assert_eq!(build.metrics.link_object_inputs, 32);
         for (i, artifact) in (0..32).map(|i| (i, &build.artifacts[&format!("out{i}")])) {
+            assert_eq!(artifact.item_objects.len(), 1);
             assert_eq!(
-                artifact.item_objects,
-                [(format!("entry::entry{i}"), artifact.object.clone())].into()
+                artifact.item_objects[&format!("entry::entry{i}")],
+                artifact.object
             );
         }
     } else if profile == TypedCodegenProfile::Baseline {
@@ -2127,12 +2128,15 @@ fn step29c_packs_live_objects_and_collects_edit_history() {
     let shared_object = &original.artifacts["out0"].item_objects["entry::shared1"];
     assert!(shared_object.is_file());
     assert!(!named_symbols(&original.artifacts["out0"].path, &["--defined-only"]).is_empty());
-    assert_eq!(
+    assert!(std::ptr::eq(
         shared_object,
         &original.artifacts["out1"].item_objects["entry::shared1"]
-    );
+    ));
     let staged = cas.join(".stage-test");
     fs::write(&staged, b"incomplete").unwrap();
+    let staged_native = cas.join(".stage-native-test");
+    fs::create_dir(&staged_native).unwrap();
+    fs::write(staged_native.join("linked"), b"incomplete").unwrap();
     let workspaces = shared_object.parent().unwrap().parent().unwrap();
     let abandoned = workspaces.join("action-abandoned-test");
     fs::create_dir(&abandoned).unwrap();
@@ -2151,6 +2155,7 @@ fn step29c_packs_live_objects_and_collects_edit_history() {
         );
         assert!(files(&cas.join("facts")).len() <= 8);
         assert!(!staged.exists());
+        assert!(!staged_native.exists());
         assert!(!abandoned.exists());
         assert!(shared_object.is_file());
     }

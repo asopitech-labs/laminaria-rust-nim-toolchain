@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Range;
+use std::sync::Arc;
 
 use ra_ap_syntax::{
     ast::{self, HasAttrs, HasGenericParams, HasModuleItem, HasName, HasVisibility},
@@ -35,10 +36,37 @@ struct InherentImpl {
 #[derive(Clone, Default)]
 pub(super) struct DeclarationDelta {
     pub signatures: BTreeSet<String>,
-    pub visibility: BTreeSet<String>,
+    pub visibility: Vec<VisibilityChange>,
     pub methods: BTreeSet<String>,
     pub receivers: BTreeSet<String>,
     pub exports_changed: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct VisibilityChange {
+    pub name: String,
+    retained_readers: Option<Arc<Readers>>,
+}
+
+struct Readers {
+    owner: String,
+    file: String,
+    bodies: BTreeSet<Fingerprint>,
+}
+
+impl VisibilityChange {
+    pub(super) fn retains_reader(
+        &self,
+        owner: &str,
+        file: Option<&str>,
+        body: Fingerprint,
+    ) -> bool {
+        self.retained_readers.as_ref().is_some_and(|readers| {
+            readers.owner == owner
+                && Some(readers.file.as_str()) == file
+                && readers.bodies.contains(&body)
+        })
+    }
 }
 
 impl DeclarationDelta {
@@ -190,11 +218,12 @@ impl DeclarationStamp {
         true
     }
 
-    pub(super) fn diff(&self, old: &Self) -> Option<DeclarationDelta> {
+    pub(super) fn diff(&self, old: &Self, owner: &str, file: &str) -> Option<DeclarationDelta> {
         if self.context != old.context || !self.functions.keys().eq(old.functions.keys()) {
             return None;
         }
         let mut delta = DeclarationDelta::default();
+        let mut modules = BTreeMap::new();
         for (name, current) in &self.functions {
             let before = &old.functions[name];
             if current.visibility != before.visibility {
@@ -204,7 +233,19 @@ impl DeclarationStamp {
                 // Imports, re-exports and expansions still use the enclosing
                 // scope's conservative checks for a changed public surface.
                 if before.visibility.is_some() || current.visibility.as_deref() != Some("pub") {
-                    delta.visibility.insert(short_name(name).to_owned());
+                    let retained_readers = (before.visibility.as_deref() == Some("pub")
+                        && current.visibility.is_none())
+                    .then(|| {
+                        let (module, _) = name.rsplit_once("::").unwrap_or(("", name));
+                        modules
+                            .entry(module)
+                            .or_insert_with(|| Arc::new(self.retained_readers(module, owner, file)))
+                            .clone()
+                    });
+                    delta.visibility.push(VisibilityChange {
+                        name: short_name(name).to_owned(),
+                        retained_readers,
+                    });
                 }
             }
             if current.signature != before.signature {
@@ -225,6 +266,25 @@ impl DeclarationStamp {
             delta.receivers.insert(short_name(&row.receiver).to_owned());
         }
         Some(delta)
+    }
+
+    fn retained_readers(&self, module: &str, owner: &str, file: &str) -> Readers {
+        let prefix = format!("{module}::");
+        Readers {
+            owner: owner.to_owned(),
+            file: file.to_owned(),
+            bodies: self
+                .functions
+                .keys()
+                .filter(|path| module.is_empty() || path.starts_with(&prefix))
+                .map(|path| {
+                    let mut parts = path.rsplit("::");
+                    let mut key = vec![parts.next().unwrap().to_owned()];
+                    key.extend(parts.map(|module| format!("mod {module}")));
+                    body_key_digest(&key)
+                })
+                .collect(),
+        }
     }
 }
 
@@ -261,7 +321,11 @@ pub(super) fn body_key(function: &ast::Fn) -> Option<Fingerprint> {
             key.push(header.to_string());
         }
     }
-    Some(hash(serde_json::to_vec(&key).ok()?))
+    Some(body_key_digest(&key))
+}
+
+fn body_key_digest(key: &[String]) -> Fingerprint {
+    hash(serde_json::to_vec(key).expect("serializable body path"))
 }
 
 fn plain_func(function: &ast::Fn) -> bool {

@@ -148,6 +148,57 @@ pub struct TypedRevision {
     epoch: u64,
 }
 
+/// The object paths owned by one artifact view. Several rows can refer to
+/// the same physical object, including across different artifact views.
+#[derive(Clone, Debug, Default)]
+pub struct ArtifactObjects(BTreeMap<String, Arc<PathBuf>>);
+
+impl ArtifactObjects {
+    pub fn get(&self, name: &str) -> Option<&PathBuf> {
+        self.0.get(name).map(Arc::as_ref)
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &PathBuf)> {
+        self.into_iter()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0.values().map(Arc::as_ref)
+    }
+}
+
+impl std::ops::Index<&str> for ArtifactObjects {
+    type Output = PathBuf;
+
+    fn index(&self, name: &str) -> &Self::Output {
+        self.0[name].as_ref()
+    }
+}
+
+impl<'a> IntoIterator for &'a ArtifactObjects {
+    type Item = (&'a String, &'a PathBuf);
+    type IntoIter = std::iter::Map<
+        std::collections::btree_map::Iter<'a, String, Arc<PathBuf>>,
+        fn((&'a String, &'a Arc<PathBuf>)) -> Self::Item,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|(name, path)| (name, path.as_ref()))
+    }
+}
+
 #[derive(Debug)]
 pub struct ArtifactBuild {
     pub path: PathBuf,
@@ -156,7 +207,7 @@ pub struct ArtifactBuild {
     /// Packed object paths are materialized for the lifetime of this build result.
     pub object: PathBuf,
     /// Materialized item objects, whose filenames are their content addresses.
-    pub item_objects: BTreeMap<String, PathBuf>,
+    pub item_objects: ArtifactObjects,
     pub items: BTreeSet<String>,
     pub emitted: bool,
     pub sealed: bool,
@@ -447,10 +498,21 @@ impl ItemHandoff {
             }
         }
         let launches = AtomicU64::new(0);
-        let mut worker = None;
-        let mut results = BTreeMap::new();
+        let mut sealed_artifacts = Vec::new();
         let built = (|| {
-            for (name, mut emission) in emissions {
+            {
+                let mut worker = None;
+                for (name, emission) in &mut emissions {
+                    if let Some(fused) = native_demand.fused.get(name.as_str()) {
+                        emission.action = fused.action;
+                        emission.object = fused.object;
+                        emission.emitted = fused.emitted;
+                    } else {
+                        emission.run(self, &mut worker, &launches, &mut packs, &mut metrics)?;
+                    }
+                }
+            }
+            for (name, emission) in emissions {
                 let roots = emission.roots;
                 let filename = match roots.kind {
                     ArtifactKind::Cdylib => format!("lib{name}.so"),
@@ -460,10 +522,7 @@ impl ItemHandoff {
                 let native = NativeLinkInputs::from_libraries(
                     libraries.get(name).map_or(&[], Vec::as_slice),
                 )?;
-                let members = if let Some(fused) = native_demand.fused.get(name) {
-                    emission.action = fused.action;
-                    emission.object = fused.object;
-                    emission.emitted = fused.emitted;
+                let native_members = native_demand.fused.get(name).map(|fused| {
                     let mut members = BTreeSet::from([fused.name]);
                     let mut pending = fused.references.iter().copied().collect::<Vec<_>>();
                     while let Some(symbol) = pending.pop() {
@@ -472,11 +531,9 @@ impl ItemHandoff {
                         }
                     }
                     members
-                } else {
-                    emission.run(self, &mut worker, &launches, &mut packs, &mut metrics)?;
-                    emission.members.clone()
-                };
-                let object_path = packs.materialize_object(&emission.object, &mut metrics)?;
+                });
+                let members = native_members.as_ref().unwrap_or(&emission.members);
+                packs.materialize_object(&emission.object, &mut metrics)?;
                 let native_key = if native.args.is_empty() {
                     None
                 } else {
@@ -484,21 +541,25 @@ impl ItemHandoff {
                     register_fact(&mut facts, "native-link-inputs", name, digest)?;
                     Some(digest)
                 };
-                let item_rows = members
+                let ordered_objects = members
                     .iter()
                     .copied()
-                    .map(str::to_owned)
-                    .chain(emission.statics.iter().map(|name| format!("static {name}")))
+                    .map(std::borrow::Cow::Borrowed)
+                    .chain(
+                        emission
+                            .statics
+                            .iter()
+                            .map(|name| std::borrow::Cow::Owned(format!("static {name}"))),
+                    )
                     .map(|name| {
-                        let row = &next.symbols[&name];
+                        let row = &next.symbols[name.as_ref()];
                         (name, Unit(row.action, row.object))
                     })
                     .collect::<BTreeMap<_, _>>();
                 let mut addressed = BTreeSet::new();
-                let units = item_rows
-                    .values()
-                    .filter(|unit| addressed.insert(*unit))
-                    .cloned()
+                let units = ordered_objects
+                    .into_values()
+                    .filter(|unit| addressed.insert(unit.clone()))
                     .collect::<Vec<_>>();
                 let objects = std::iter::once(emission.object)
                     .chain(
@@ -509,7 +570,7 @@ impl ItemHandoff {
                     )
                     .collect::<Vec<_>>();
                 let mut definitions = String::new();
-                for &symbol in &members {
+                for &symbol in members {
                     if let Some(implementation) = implementations.get(symbol) {
                         writeln!(
                             definitions,
@@ -537,24 +598,7 @@ impl ItemHandoff {
                         units,
                     },
                 );
-                results.insert(
-                    name.clone(),
-                    ArtifactBuild {
-                        path: self.blob_path(&output),
-                        filename,
-                        object: object_path,
-                        emitted: emission.emitted
-                            || members.iter().any(|name| newly_emitted.contains(name)),
-                        items: emission.members.into_iter().map(str::to_owned).collect(),
-                        item_objects: item_rows
-                            .into_iter()
-                            .map(|(name, unit)| (name, packs.object_location(&unit.1)))
-                            .collect(),
-                        sealed,
-                        executable: roots.kind.is_executable(),
-                        _object_workspace: object_workspace.clone(),
-                    },
-                );
+                sealed_artifacts.push((name, filename, emission, native_members, (output, sealed)));
             }
             Ok::<_, io::Error>(())
         })();
@@ -562,6 +606,43 @@ impl ItemHandoff {
             packs.flush_actions(&mut metrics)?;
             return Err(error);
         }
+        // Expand per-artifact paths for the caller after all linkers have exited.
+        let mut object_paths = BTreeMap::new();
+        let results = sealed_artifacts
+            .into_iter()
+            .map(
+                |(name, filename, emission, native_members, (output, sealed))| {
+                    let members = native_members.as_ref().unwrap_or(&emission.members);
+                    let item_objects = members
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .chain(emission.statics.iter().map(|name| format!("static {name}")))
+                        .map(|name| {
+                            let object = next.symbols[&name].object;
+                            let path = object_paths
+                                .entry(object)
+                                .or_insert_with(|| Arc::new(packs.object_location(&object)));
+                            (name, path.clone())
+                        })
+                        .collect();
+                    (
+                        name.clone(),
+                        ArtifactBuild {
+                            path: self.blob_path(&output),
+                            filename,
+                            object: packs.object_location(&emission.object),
+                            emitted: emission.emitted
+                                || members.iter().any(|name| newly_emitted.contains(name)),
+                            items: emission.members.into_iter().map(str::to_owned).collect(),
+                            item_objects: ArtifactObjects(item_objects),
+                            sealed,
+                            executable: emission.roots.kind.is_executable(),
+                            _object_workspace: object_workspace.clone(),
+                        },
+                    )
+                },
+            )
+            .collect();
         next.facts = facts
             .into_iter()
             .filter(|((kind, _), _)| !matches!(kind.as_str(), "body" | "typed-observations"))
@@ -639,17 +720,15 @@ impl ItemHandoff {
             .iter()
             .map(|object| packs.object_location(object))
             .collect::<Vec<_>>();
-        let data = if archive {
-            let scratch = Scratch::new(&self.backend.scratch)?;
-            let archive_path = scratch.0.join("artifact.a");
+        let stage = Scratch::with_prefix(&self.root, ".stage-native")?;
+        let output = stage.0.join(if archive { "artifact.a" } else { "linked" });
+        if archive {
             run_command(
                 Command::new(self.backend.llvm_bin.join("llvm-ar"))
                     .arg("crsD")
-                    .arg(&archive_path)
+                    .arg(&output)
                     .args(&object_paths),
             )?;
-            metrics.transient.record(fs::metadata(&archive_path)?);
-            fs::read(archive_path)?
         } else {
             let script = definitions_key
                 .map(|key| packs.materialize_definitions(&key, definitions, metrics))
@@ -660,12 +739,16 @@ impl ItemHandoff {
                 &object_paths,
                 &native.args,
                 metrics,
-                (soname, script.as_deref()),
-                strip_static_symbols,
-            )?
-        };
+                ElfOutput {
+                    path: &output,
+                    soname,
+                    definitions: script.as_deref(),
+                    strip_static_symbols,
+                },
+            )?;
+        }
         native.verify()?;
-        let output = packs.put(action, &data, executable, metrics)?;
+        let output = packs.put_staged(action, &output, executable, metrics)?;
         Ok((action, output, true))
     }
 }

@@ -1626,11 +1626,15 @@ struct Scratch(PathBuf);
 #[cfg(target_os = "linux")]
 impl Scratch {
     fn new(root: &Path) -> io::Result<Self> {
+        Self::with_prefix(root, "action")
+    }
+
+    fn with_prefix(root: &Path, prefix: &str) -> io::Result<Self> {
         static NONCE: AtomicUsize = AtomicUsize::new(0);
         fs::create_dir_all(root)?;
         loop {
             let path = root.join(format!(
-                "action-{}-{}",
+                "{prefix}-{}-{}",
                 std::process::id(),
                 NONCE.fetch_add(1, Ordering::Relaxed)
             ));

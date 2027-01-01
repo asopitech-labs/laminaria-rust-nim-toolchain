@@ -24,6 +24,34 @@ fn source(text: &str) -> RustGraphUnit<'_> {
 }
 
 #[test]
+fn elf_linker_passes_oversized_arguments_in_a_response_file() {
+    let linker = Path::new(TOOLS).join("ld.lld");
+    if !linker.is_file() {
+        return;
+    }
+    let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+    let input = scratch.0.join("binary \"payload\"");
+    let output = scratch.0.join("relocatable object.o");
+    fs::write(&input, b"payload").unwrap();
+    // Linux bounds a single argument to 32 pages (at most 2 MiB).
+    let sysroot = format!("--sysroot=/{}", "x".repeat(2 * 1024 * 1024));
+    let mut metrics = ItemMetrics::default();
+    run_elf_linker(
+        Command::new(linker)
+            .arg(sysroot)
+            .args(["-m", "elf_x86_64", "-r", "--format=binary"])
+            .arg(&input)
+            .arg("-o")
+            .arg(&output),
+        &output,
+        &mut metrics,
+    )
+    .unwrap();
+    assert!(fs::read(output).unwrap().starts_with(b"\x7fELF"));
+    assert_eq!(metrics.transient.count, 1);
+}
+
+#[test]
 fn step27b_action_failure_releases_claim_and_retry_checks_receipt_digest() {
     if !Path::new(TOOLS).is_dir() {
         return;

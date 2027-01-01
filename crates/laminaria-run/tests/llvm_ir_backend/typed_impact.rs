@@ -370,7 +370,7 @@ fn compare_outputs(
     );
     match name {
         "generic-body" => assert_eq!(prepared, BTreeSet::from(["entry::answer".into()])),
-        "public-add" => {
+        "public-add" | "public-remove" | "public-remove-descendant" => {
             assert!(prepared.is_empty(), "{name}: visibility changed only");
             assert_eq!(analysis.projected_bodies.as_slice(), ["entry::api"]);
             assert!(analysis
@@ -1091,6 +1091,7 @@ fn step29c_edit_impact_against_clean_build() {
         fn consume(_mark: Mark) -> i32 { 7 }
         fn main() -> i32 { consume(Mark { a: Tag }) }";
     let public = "pub fn api() -> i32 { 8 } fn main() -> i32 { api() }";
+    let descendant = "pub\nfn api() -> i32 { 8 } mod child { pub fn read() -> i32 { super::api() } } fn main() -> i32 { child::read() }";
     let dispatch = "struct Tag;
         trait Read { fn read(&self) -> i32 { 10 } }
         impl Read for Tag {}
@@ -1191,6 +1192,12 @@ fn step29c_edit_impact_against_clean_build() {
             "public-remove",
             visibility(public),
             visibility(&public.replace("pub ", "")),
+            8,
+        ),
+        (
+            "public-remove-descendant",
+            visibility(descendant),
+            visibility(&descendant.replace("pub\n", "")),
             8,
         ),
         ("impl-add", revision(dispatch), revision(&inherent), 11),

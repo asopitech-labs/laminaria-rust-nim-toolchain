@@ -29,7 +29,7 @@ pub(super) fn build(backend: &LlvmIrBackend, lib: &Path) -> io::Result<(Scratch,
     let object = scratch.0.join("worker.o");
     let mut child = Command::new(backend.llvm_bin.join("clang"))
         .args([
-            "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c", "-c", "-", "-o",
+            "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", "-x", "c", "-c", "-", "-o",
         ])
         .arg(&object)
         .stdin(Stdio::piped())

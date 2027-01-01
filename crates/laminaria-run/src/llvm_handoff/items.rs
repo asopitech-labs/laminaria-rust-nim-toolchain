@@ -30,7 +30,7 @@ use super::{build_script::link, NativeLinkInputs};
 use pack::{sync_directory, Packs};
 use worker::Worker;
 
-pub use artifact::{ArtifactBuild, TypedItemBuild};
+pub use artifact::{ArtifactBuild, ArtifactObjects, TypedItemBuild};
 
 type FactIndex = BTreeMap<(String, String), Fingerprint>;
 
@@ -945,6 +945,13 @@ struct LinuxRuntime {
     identity: Fingerprint,
 }
 
+struct ElfOutput<'a> {
+    path: &'a Path,
+    soname: Option<&'a str>,
+    definitions: Option<&'a Path>,
+    strip_static_symbols: bool,
+}
+
 pub(super) fn link_native(
     backend: &LlvmIrBackend,
     objects: &[PathBuf],
@@ -1043,7 +1050,22 @@ impl LinuxRuntime {
         native: &[String],
         metrics: &mut ItemMetrics,
     ) -> io::Result<Vec<u8>> {
-        self.link_elf(backend, objects, native, metrics, (None, None), false)
+        let scratch = Scratch::new(&backend.scratch)?;
+        let path = scratch.0.join("linked");
+        self.link_elf(
+            backend,
+            objects,
+            native,
+            metrics,
+            ElfOutput {
+                path: &path,
+                soname: None,
+                definitions: None,
+                strip_static_symbols: false,
+            },
+        )?;
+        metrics.transient.record(fs::metadata(&path)?);
+        fs::read(path)
     }
 
     fn link_elf(
@@ -1052,32 +1074,10 @@ impl LinuxRuntime {
         objects: &[PathBuf],
         native: &[String],
         metrics: &mut ItemMetrics,
-        (soname, definitions): (Option<&str>, Option<&Path>),
-        strip_static_symbols: bool,
-    ) -> io::Result<Vec<u8>> {
-        let scratch = Scratch::new(&backend.scratch)?;
-        let output = scratch.0.join("linked");
-        let response = scratch.0.join("objects.rsp");
-        let materialize = Instant::now();
-        let mut input = Vec::new();
-        for object in objects {
-            input.push(b'"');
-            for byte in object.as_os_str().as_encoded_bytes() {
-                if matches!(byte, b'"' | b'\\') {
-                    input.push(b'\\');
-                }
-                input.push(*byte);
-            }
-            input.extend_from_slice(b"\"\n");
-        }
-        fs::write(&response, &input)?;
-        metrics.transient.record(fs::metadata(&response)?);
-        metrics.materialization += materialize.elapsed();
-        let start = Instant::now();
+        output: ElfOutput<'_>,
+    ) -> io::Result<()> {
         let mut command = Command::new(backend.llvm_bin.join("ld.lld"));
-        let mut response_arg = std::ffi::OsString::from("@");
-        response_arg.push(response);
-        if let Some(soname) = soname {
+        if let Some(soname) = output.soname {
             command
                 .args(Self::SHARED_FLAGS)
                 .args(["-soname", soname])
@@ -1085,11 +1085,11 @@ impl LinuxRuntime {
         } else {
             command.args(Self::FLAGS).args(&self.before);
         }
-        if strip_static_symbols {
+        if output.strip_static_symbols {
             command.arg(Self::STRIP_STATIC_SYMBOLS);
         }
-        command.arg(response_arg).args(native);
-        if let Some(definitions) = definitions {
+        command.args(objects).args(native);
+        if let Some(definitions) = output.definitions {
             command.arg("-T").arg(definitions);
         }
         command
@@ -1101,12 +1101,44 @@ impl LinuxRuntime {
             .arg("--as-needed")
             .arg(&self.after[5])
             .arg("--no-as-needed");
-        command.args(&self.after[6..]).arg("-o").arg(&output);
-        run_command(&mut command)?;
-        metrics.lld += start.elapsed();
-        metrics.transient.record(fs::metadata(&output)?);
-        fs::read(output)
+        command.args(&self.after[6..]).arg("-o").arg(output.path);
+        run_elf_linker(&mut command, output.path, metrics)
     }
+}
+
+fn run_elf_linker(
+    command: &mut Command,
+    output: &Path,
+    metrics: &mut ItemMetrics,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let result = run_command(command);
+    metrics.lld += start.elapsed();
+    if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::ArgumentListTooLong) {
+        return result;
+    }
+    let materialize = Instant::now();
+    let mut input = Vec::new();
+    for arg in command.get_args() {
+        input.push(b'"');
+        for &byte in arg.as_encoded_bytes() {
+            if matches!(byte, b'"' | b'\\') {
+                input.push(b'\\');
+            }
+            input.push(byte);
+        }
+        input.extend_from_slice(b"\"\n");
+    }
+    let response = output.with_extension("rsp");
+    fs::write(&response, &input)?;
+    metrics.transient.record(fs::metadata(&response)?);
+    metrics.materialization += materialize.elapsed();
+    let mut response_arg = std::ffi::OsString::from("@");
+    response_arg.push(response);
+    let start = Instant::now();
+    let result = run_command(Command::new(command.get_program()).arg(response_arg));
+    metrics.lld += start.elapsed();
+    result
 }
 
 fn tool_inputs(

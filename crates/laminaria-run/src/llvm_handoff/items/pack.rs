@@ -1,5 +1,6 @@
 use super::*;
 use std::borrow::Cow;
+use std::os::unix::fs::PermissionsExt;
 
 type Facts = BTreeMap<Fingerprint, Vec<u8>>;
 const OBJECT_PACK: &str = "objects-";
@@ -304,6 +305,45 @@ impl<'a> Packs<'a> {
         Ok(digest)
     }
 
+    pub(super) fn put_staged(
+        &mut self,
+        key: Fingerprint,
+        staged: &Path,
+        executable: bool,
+        metrics: &mut ItemMetrics,
+    ) -> io::Result<Fingerprint> {
+        // The linker or archiver has exited. Keep only a read descriptor
+        // here so another child can execute the inode as soon as it is named.
+        let mut file = File::open(staged)?;
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash)?;
+        let digest = hash.finalize().into();
+        self.verify_receipt(key, digest)?;
+        let path = blob_path(self.root, &digest);
+        if !matches_digest(&path, &digest) || (executable && !super::super::is_executable(&path)) {
+            let mode = if executable {
+                0o755
+            } else {
+                file.metadata()?.permissions().mode() & 0o666
+            };
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            file.sync_all()?;
+            metrics.fsyncs += 1;
+            fs::rename(staged, &path)?;
+            self.changed = true;
+            let files = if executable {
+                &mut metrics.executable
+            } else {
+                &mut metrics.objects
+            };
+            files.record(file.metadata()?);
+        } else {
+            metrics.transient.record(file.metadata()?);
+        }
+        self.changed |= self.receipts.insert(key, digest).is_none();
+        Ok(digest)
+    }
+
     fn verify_receipt(&self, key: Fingerprint, digest: Fingerprint) -> io::Result<()> {
         if let Some(expected) = self
             .receipts
@@ -488,10 +528,15 @@ pub(super) fn unpack(data: &[u8]) -> io::Result<Cow<'_, [u8]>> {
 pub(super) fn remove_stages(root: &Path) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(".stage-")
-            && entry.file_type()?.is_file()
-        {
-            fs::remove_file(entry.path())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".stage-") {
+            let kind = entry.file_type()?;
+            if kind.is_file() {
+                fs::remove_file(entry.path())?;
+            } else if name.starts_with(".stage-native-") && kind.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            }
         }
     }
     Ok(())
