@@ -5,19 +5,21 @@ use std::path::Path;
 use std::{io, mem};
 
 use ra_ap_syntax::{
-    ast::{self, HasAttrs, HasGenericParams, HasModuleItem, HasName},
+    ast::{self, HasAttrs, HasGenericParams, HasModuleItem, HasName, HasVisibility},
     AstNode, Edition, SourceFile,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::reads::Fingerprint;
-use super::{invalid, Analysis, Artifact, ArtifactRoots, Diagnostic, OwnedCrate, TARGET};
+use super::{
+    invalid, Analysis, Artifact, ArtifactRoots, Diagnostic, LibraryRoots, OwnedCrate, TARGET,
+};
 use crate::monomorphization::{InstantiationKey, InstantiationRequest};
 use crate::rust_frontend::{item_graph::RustItemFact, RustItemGraph};
 use crate::types::{FnFact, Program, Provenance, SourcePosition, ValueType};
 
-const SCHEMA: &str = "typed-incremental-v1/ra-0.0.374";
+const SCHEMA: &str = "typed-incremental-v2/ra-0.0.374";
 
 pub(super) fn hash(bytes: impl AsRef<[u8]>) -> Fingerprint {
     Sha256::digest(bytes).into()
@@ -50,6 +52,8 @@ struct DirectFunction {
     body: usize,
     header: Fingerprint,
     mentions: BTreeSet<String>,
+    #[serde(default)]
+    public: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +179,9 @@ fn file_stamp(
                     body: slot,
                     header: hash(&content[start..from]),
                     mentions,
+                    public: function.visibility().is_some_and(|visibility| {
+                        matches!(visibility.kind(), ast::VisibilityKind::Pub)
+                    }),
                 },
             );
             if !signature_is_direct || old.is_some() {
@@ -335,11 +342,16 @@ impl Inputs {
 
 struct Changes {
     scopes: BTreeSet<String>,
-    narrow: BTreeMap<String, BTreeSet<String>>,
+    narrow: BTreeMap<String, DirectChanges>,
+}
+
+struct DirectChanges {
+    names: BTreeSet<String>,
+    exports_changed: bool,
 }
 
 impl Scope {
-    fn changed_direct_names(&self, old: &Self) -> Option<BTreeSet<String>> {
+    fn changed_direct_names(&self, old: &Self) -> Option<DirectChanges> {
         if self.settings != old.settings
             || self.files.len() != 1
             || old.files.len() != 1
@@ -351,15 +363,21 @@ impl Scope {
         let (path, file) = self.files.first_key_value()?;
         let new = file.direct_names.as_ref()?;
         let old = old.files.get(path)?.direct_names.as_ref()?;
-        Some(
-            new.keys()
-                .chain(old.keys())
-                .filter(|name| {
-                    new.get(*name).map(|item| item.header) != old.get(*name).map(|item| item.header)
-                })
-                .cloned()
-                .collect(),
-        )
+        let mut names = BTreeSet::new();
+        let mut exports_changed = false;
+        for name in new.keys().chain(old.keys()) {
+            let before = old.get(name);
+            let after = new.get(name);
+            if before.map(|item| item.header) != after.map(|item| item.header) {
+                names.insert(name.clone());
+                exports_changed |=
+                    before.is_some_and(|item| item.public) != after.is_some_and(|item| item.public);
+            }
+        }
+        Some(DirectChanges {
+            names,
+            exports_changed,
+        })
     }
 
     fn has_surface_change(&self, old: &Self) -> bool {
@@ -650,7 +668,7 @@ impl Cache {
                         .strip_prefix("::")?;
                     let before = old.direct_names.as_ref()?.get(local)?;
                     let after = new.direct_names.as_ref()?.get(local)?;
-                    if !before.mentions.is_disjoint(changed) {
+                    if !before.mentions.is_disjoint(&changed.names) {
                         return None;
                     }
                     let (old, new) = (&old.bodies[before.body], &new.bodies[after.body]);
@@ -688,7 +706,9 @@ impl Cache {
                 }
             }
         }
-        let name_inputs_unchanged = changes.scopes.is_empty() && changes.narrow.is_empty();
+        // A certified narrow scope contains only direct functions. Those
+        // declarations cannot add or remove the recorded import diagnostics.
+        let name_inputs_unchanged = changes.scopes.is_empty();
         let locations_unchanged = self.diagnostics.iter().all(|diagnostic| {
             diagnostic.location.as_ref().is_some_and(|location| {
                 let file = location
@@ -715,6 +735,11 @@ impl Cache {
             cache: self,
             dirty,
             shifts,
+            changed_public_scopes: changes
+                .narrow
+                .into_iter()
+                .filter_map(|(owner, change)| change.exports_changed.then_some(owner))
+                .collect(),
             diagnostics: (name_inputs_unchanged && (locations_unchanged || identical_inputs))
                 .then_some(&self.diagnostics),
         }
@@ -726,6 +751,7 @@ pub(super) struct Replay<'a> {
     dirty: BTreeSet<&'a str>,
     shifts: BTreeMap<&'a str, (SourcePosition, SourcePosition)>,
     diagnostics: Option<&'a [Diagnostic]>,
+    changed_public_scopes: BTreeSet<String>,
 }
 
 impl Replay<'_> {
@@ -753,9 +779,15 @@ impl Replay<'_> {
         requests: &BTreeMap<String, Artifact>,
     ) -> io::Result<Option<Analysis>> {
         if self.diagnostics.is_none()
-            || requests
-                .iter()
-                .any(|(name, request)| self.cache.requests.get(name) != Some(request))
+            || requests.iter().any(|(name, request)| {
+                self.cache.requests.get(name) != Some(request)
+                    || matches!(
+                        request,
+                        Artifact::Cdylib(LibraryRoots::Crate(owner))
+                            | Artifact::Staticlib(LibraryRoots::Crate(owner))
+                            if self.changed_public_scopes.contains(owner)
+                    )
+            })
         {
             return Ok(None);
         }

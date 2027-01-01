@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use ra_ap_hir::{HirFileId, ModPath, Name, PathKind};
 use ra_ap_hir_def::{
@@ -11,7 +13,7 @@ use ra_ap_hir_def::{
     visibility::{visibility_from_ast, Visibility, VisibilityExplicitness},
     Intern, ItemLoc, Lookup, ModuleDefId, ModuleId, UseId,
 };
-use ra_ap_hir_expand::{MacroCallId, MacroCallKind};
+use ra_ap_hir_expand::{ErasedAstId, MacroCallId, MacroCallKind};
 use ra_ap_syntax::{
     ast::{self, AstNode, HasAttrs, HasModuleItem, HasName, HasVisibility},
     TextRange,
@@ -59,6 +61,7 @@ impl Namespace {
     }
 }
 
+#[derive(Clone)]
 struct Import {
     module: ModuleId,
     path: ModPath,
@@ -164,54 +167,12 @@ impl Resolution {
             let db = &resolution.db;
             let map = crate_def_map(db, krate);
             resolution.roots.push(map.crate_root(db));
-            let inactive: HashSet<_> = map
-                .diagnostics()
-                .iter()
-                .filter_map(|diagnostic| match &diagnostic.kind {
-                    DefDiagnosticKind::UnconfiguredCode { ast_id, .. } => Some(*ast_id),
-                    _ => None,
-                })
-                .collect();
-            for (id, data) in map.modules() {
+            let inactive = inactive_items(map.diagnostics());
+            for (id, _) in map.modules() {
                 resolution
                     .modules
                     .insert(module_path(db, &resolution.keys, id.into()), id);
-                // The pinned collector does not populate ItemScope::use_decls.
-                // Its retained entries give origins for expanded imports. Also
-                // walk the module's own use items to find globs that lost every
-                // binding to another import.
-                let mut uses = HashSet::new();
-                for (_, items) in data.scope.entries() {
-                    uses.extend(
-                        Namespace::ALL
-                            .into_iter()
-                            .filter_map(|ns| ns.binding(items)?.origin?.use_()),
-                    );
-                }
-                let source = data.definition_source(db);
-                let items = match source.value {
-                    ModuleSource::SourceFile(file) => Some(file.items()),
-                    ModuleSource::Module(module) => module.item_list().map(|items| items.items()),
-                    ModuleSource::BlockExpr(_) => None,
-                };
-                let ids = source.file_id.ast_id_map(db);
-                for item in items.into_iter().flatten() {
-                    if let ast::Item::Use(item) = item {
-                        let ast_id = ra_ap_hir::InFile::new(source.file_id, ids.ast_id(&item));
-                        if !inactive.contains(&ast_id.erase()) {
-                            uses.insert(
-                                ItemLoc {
-                                    container: id,
-                                    id: ast_id,
-                                }
-                                .intern(db),
-                            );
-                        }
-                    }
-                }
-                for use_id in uses {
-                    collect_imports(db, id, use_id, &mut resolution.imports);
-                }
+                collect_scope_imports(db, id, &inactive, &mut resolution.imports);
             }
         }
         for import in resolution.imports.values().filter(|import| import.glob) {
@@ -312,7 +273,14 @@ impl Resolution {
                     let Some(binding) = namespace.binding(public) else {
                         continue;
                     };
-                    match self.check_binding(id, name, namespace, binding, &mut HashSet::new()) {
+                    match self.check_binding(
+                        id,
+                        name,
+                        namespace,
+                        binding,
+                        &mut HashSet::new(),
+                        &mut |_| {},
+                    ) {
                         Ok(()) => {
                             if let ModuleDefId::ModuleId(child) = binding.def {
                                 pending.push(child);
@@ -632,190 +600,6 @@ impl Resolution {
         text
     }
 
-    // RA resolves each prefix, including the extern prelude and crate-relative
-    // paths. Keep the original caller's visibility when a prefix enters
-    // another crate, where DefMap continues in that crate's context.
-    fn path(
-        &self,
-        module: ModuleId,
-        path: &ModPath,
-        namespace: Namespace,
-        check_imports: bool,
-    ) -> Result<Option<Binding>, LookupError> {
-        self.path_with_stack(module, path, namespace, check_imports, &mut HashSet::new())
-    }
-
-    fn path_with_stack(
-        &self,
-        module: ModuleId,
-        path: &ModPath,
-        namespace: Namespace,
-        check_imports: bool,
-        active: &mut HashSet<(ModuleId, Name, Namespace)>,
-    ) -> Result<Option<Binding>, LookupError> {
-        let db = &self.db;
-        let resolver = module.resolver(db);
-        let mut prefix = ModPath::from_kind(path.kind);
-        let segments = path.segments();
-        if segments.is_empty() {
-            return Ok(namespace.binding(resolver.resolve_module_path_in_items(db, path)));
-        }
-        let mut scope = match path.kind {
-            PathKind::Plain => Some(module),
-            PathKind::Abs => None,
-            _ => match resolver
-                .resolve_module_path_in_items(db, &prefix)
-                .take_types()
-            {
-                Some(ModuleDefId::ModuleId(id)) => Some(id),
-                _ => None,
-            },
-        };
-        for (index, name) in segments.iter().enumerate() {
-            prefix.push_segment(name.clone());
-            let last = index + 1 == segments.len();
-            let ns = if last { namespace } else { Namespace::Type };
-            let items = resolver.resolve_module_path_in_items(db, &prefix);
-            let scoped = scope.and_then(|id| ns.binding(id.def_map(db)[id].scope.get(name)));
-            if let Some(inaccessible) =
-                scoped.filter(|binding| !resolver.is_visible(db, binding.visibility))
-            {
-                if ns == Namespace::Value
-                    && matches!(
-                        inaccessible.def,
-                        ModuleDefId::AdtId(ra_ap_hir_def::AdtId::StructId(_))
-                    )
-                    && items.types.is_some_and(|item| {
-                        item.def == inaccessible.def && resolver.is_visible(db, item.vis)
-                    })
-                {
-                    return Err(LookupError::PrivateConstructor);
-                }
-                return Err(LookupError::Private);
-            }
-            let Some(binding) = ns.binding(items) else {
-                return Ok(None);
-            };
-            if !resolver.is_visible(db, binding.visibility) {
-                return Err(LookupError::Private);
-            }
-            if let (true, Some(id), Some(candidate)) = (
-                check_imports,
-                scope,
-                scoped.filter(|candidate| candidate.def == binding.def),
-            ) {
-                self.check_binding(id, name, ns, candidate, active)?;
-            }
-            if last {
-                return Ok(Some(binding));
-            }
-            scope = match binding.def {
-                ModuleDefId::ModuleId(id) => Some(id),
-                _ => None,
-            };
-        }
-        Ok(None)
-    }
-
-    fn check_binding(
-        &self,
-        module: ModuleId,
-        name: &Name,
-        ns: Namespace,
-        binding: Binding,
-        active: &mut HashSet<(ModuleId, Name, Namespace)>,
-    ) -> Result<(), LookupError> {
-        match binding.origin {
-            Some(ImportOrExternCrate::Glob(_)) => {
-                let mut candidates = HashSet::new();
-                self.glob_candidates(
-                    module,
-                    name,
-                    ns,
-                    &mut candidates,
-                    &mut HashSet::new(),
-                    active,
-                )?;
-                if candidates.len() > 1 {
-                    return Err(LookupError::Ambiguous);
-                }
-                // RA can retain a binding from an inaccessible external glob.
-                if !candidates.contains(&binding.def) {
-                    return Err(LookupError::Private);
-                }
-            }
-            Some(ImportOrExternCrate::Import(id)) if active.insert((module, name.clone(), ns)) => {
-                let result = if let Some(import) = self.imports.get(&id) {
-                    match self.path_with_stack(import.module, &import.path, ns, true, active) {
-                        Ok(Some(target))
-                            if !permits(&self.db, target.visibility, import.visibility) =>
-                        {
-                            Err(LookupError::Reexport)
-                        }
-                        result => result.map(|_| ()),
-                    }
-                } else {
-                    Ok(())
-                };
-                active.remove(&(module, name.clone(), ns));
-                result?;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    // ItemScope retains only one glob result. Follow the RA glob origins to
-    // collect distinct upstream definitions, keeping its per-namespace
-    // decision that declarations and explicit imports shadow glob candidates.
-    fn glob_candidates(
-        &self,
-        module: ModuleId,
-        name: &Name,
-        ns: Namespace,
-        candidates: &mut HashSet<ModuleDefId>,
-        visited: &mut HashSet<ModuleId>,
-        active: &mut HashSet<(ModuleId, Name, Namespace)>,
-    ) -> Result<(), LookupError> {
-        if !visited.insert(module) {
-            return Ok(());
-        }
-        let db = &self.db;
-        let resolver = module.resolver(db);
-        for source in self.globs.get(&module).into_iter().flatten() {
-            match *source {
-                ModuleDefId::ModuleId(id) => {
-                    let Some(binding) = ns
-                        .binding(id.def_map(db)[id].scope.get(name))
-                        .filter(|binding| resolver.is_visible(db, binding.visibility))
-                    else {
-                        continue;
-                    };
-                    if matches!(binding.origin, Some(ImportOrExternCrate::Glob(_))) {
-                        self.glob_candidates(id, name, ns, candidates, visited, active)?;
-                    } else if self.check_binding(id, name, ns, binding, active).is_ok() {
-                        candidates.insert(binding.def);
-                    }
-                }
-                ModuleDefId::AdtId(ra_ap_hir_def::AdtId::EnumId(id)) => {
-                    if let Some(&(variant, _)) =
-                        id.enum_variants(db)
-                            .variants
-                            .get(name)
-                            .filter(|(_, shape)| {
-                                ns == Namespace::Type
-                                    || (ns == Namespace::Value && shape.has_value_ns_ctor())
-                            })
-                    {
-                        candidates.insert(variant.into());
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     fn diagnostic(
         &self,
         module: ModuleId,
@@ -886,6 +670,380 @@ impl Resolution {
             }
         }
         diagnostics
+    }
+}
+
+pub(super) struct LookupRead {
+    pub module: ModuleId,
+    pub namespace: Namespace,
+    pub name: Name,
+    pub definition: Option<ModuleDefId>,
+}
+
+#[derive(Default)]
+struct GlobSearch {
+    candidates: HashSet<ModuleDefId>,
+    visited: HashSet<ModuleId>,
+}
+
+/// Both frontends use the same path, visibility and glob checks. The legacy
+/// frontend supplies an eager index for all public exports and diagnostics.
+/// Typed A6 only opens the import tables reached by an evaluated path.
+trait LookupScopes {
+    fn database(&self) -> &database::Database;
+    fn import(&self, id: ImportId) -> Option<Import>;
+    fn glob_sources(&self, module: ModuleId) -> impl AsRef<[ModuleDefId]>;
+
+    // RA resolves each prefix, including the extern prelude and crate-relative
+    // paths. Keep the original caller's visibility when a prefix enters
+    // another crate, where DefMap continues in that crate's context.
+    fn path(
+        &self,
+        module: ModuleId,
+        path: &ModPath,
+        namespace: Namespace,
+        check_imports: bool,
+    ) -> Result<Option<Binding>, LookupError> {
+        self.path_with_stack(
+            module,
+            path,
+            namespace,
+            check_imports,
+            &mut HashSet::new(),
+            &mut |_| {},
+        )
+    }
+
+    fn path_with_stack(
+        &self,
+        module: ModuleId,
+        path: &ModPath,
+        namespace: Namespace,
+        check_imports: bool,
+        active: &mut HashSet<(ModuleId, Name, Namespace)>,
+        observe: &mut dyn FnMut(LookupRead),
+    ) -> Result<Option<Binding>, LookupError> {
+        let db = self.database();
+        let resolver = module.resolver(db);
+        let mut prefix = ModPath::from_kind(path.kind);
+        let segments = path.segments();
+        if segments.is_empty() {
+            return Ok(namespace.binding(resolver.resolve_module_path_in_items(db, path)));
+        }
+        let mut scope = match path.kind {
+            PathKind::Plain => Some(module),
+            PathKind::Abs => None,
+            _ => match resolver
+                .resolve_module_path_in_items(db, &prefix)
+                .take_types()
+            {
+                Some(ModuleDefId::ModuleId(id)) => Some(id),
+                _ => None,
+            },
+        };
+        for (index, name) in segments.iter().enumerate() {
+            prefix.push_segment(name.clone());
+            let last = index + 1 == segments.len();
+            let ns = if last { namespace } else { Namespace::Type };
+            let items = resolver.resolve_module_path_in_items(db, &prefix);
+            let scoped = scope.and_then(|id| {
+                let found = ns.binding(id.def_map(db)[id].scope.get(name));
+                observe(LookupRead {
+                    module: id,
+                    name: name.clone(),
+                    namespace: ns,
+                    definition: found.map(|binding| binding.def),
+                });
+                found
+            });
+            if let Some(inaccessible) =
+                scoped.filter(|binding| !resolver.is_visible(db, binding.visibility))
+            {
+                if ns == Namespace::Value
+                    && matches!(
+                        inaccessible.def,
+                        ModuleDefId::AdtId(ra_ap_hir_def::AdtId::StructId(_))
+                    )
+                    && items.types.is_some_and(|item| {
+                        item.def == inaccessible.def && resolver.is_visible(db, item.vis)
+                    })
+                {
+                    return Err(LookupError::PrivateConstructor);
+                }
+                return Err(LookupError::Private);
+            }
+            let Some(binding) = ns.binding(items) else {
+                return Ok(None);
+            };
+            if !resolver.is_visible(db, binding.visibility) {
+                return Err(LookupError::Private);
+            }
+            if let (true, Some(id), Some(candidate)) = (
+                check_imports,
+                scope,
+                scoped.filter(|candidate| candidate.def == binding.def),
+            ) {
+                self.check_binding(id, name, ns, candidate, active, observe)?;
+            }
+            if last {
+                return Ok(Some(binding));
+            }
+            scope = match binding.def {
+                ModuleDefId::ModuleId(id) => Some(id),
+                _ => None,
+            };
+        }
+        Ok(None)
+    }
+
+    fn check_binding(
+        &self,
+        module: ModuleId,
+        name: &Name,
+        ns: Namespace,
+        binding: Binding,
+        active: &mut HashSet<(ModuleId, Name, Namespace)>,
+        observe: &mut dyn FnMut(LookupRead),
+    ) -> Result<(), LookupError> {
+        match binding.origin {
+            Some(ImportOrExternCrate::Glob(_)) => {
+                let mut search = GlobSearch::default();
+                self.glob_candidates(module, name, ns, &mut search, active, observe)?;
+                if search.candidates.len() > 1 {
+                    return Err(LookupError::Ambiguous);
+                }
+                // RA can retain a binding from an inaccessible external glob.
+                if !search.candidates.contains(&binding.def) {
+                    return Err(LookupError::Private);
+                }
+            }
+            Some(ImportOrExternCrate::Import(id)) if active.insert((module, name.clone(), ns)) => {
+                let result = if let Some(import) = self.import(id) {
+                    match self.path_with_stack(
+                        import.module,
+                        &import.path,
+                        ns,
+                        true,
+                        active,
+                        observe,
+                    ) {
+                        Ok(Some(target))
+                            if !permits(self.database(), target.visibility, import.visibility) =>
+                        {
+                            Err(LookupError::Reexport)
+                        }
+                        result => result.map(|_| ()),
+                    }
+                } else {
+                    Ok(())
+                };
+                active.remove(&(module, name.clone(), ns));
+                result?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // ItemScope retains only one glob result. Follow the RA glob origins to
+    // collect distinct upstream definitions, keeping its per-namespace
+    // decision that declarations and explicit imports shadow glob candidates.
+    fn glob_candidates(
+        &self,
+        module: ModuleId,
+        name: &Name,
+        ns: Namespace,
+        search: &mut GlobSearch,
+        active: &mut HashSet<(ModuleId, Name, Namespace)>,
+        observe: &mut dyn FnMut(LookupRead),
+    ) -> Result<(), LookupError> {
+        if !search.visited.insert(module) {
+            return Ok(());
+        }
+        let db = self.database();
+        let resolver = module.resolver(db);
+        for &source in self.glob_sources(module).as_ref() {
+            match source {
+                ModuleDefId::ModuleId(id) => {
+                    let found = ns.binding(id.def_map(db)[id].scope.get(name));
+                    observe(LookupRead {
+                        module: id,
+                        name: name.clone(),
+                        namespace: ns,
+                        definition: found.map(|binding| binding.def),
+                    });
+                    let Some(binding) =
+                        found.filter(|binding| resolver.is_visible(db, binding.visibility))
+                    else {
+                        continue;
+                    };
+                    if matches!(binding.origin, Some(ImportOrExternCrate::Glob(_))) {
+                        self.glob_candidates(id, name, ns, search, active, observe)?;
+                    } else if self
+                        .check_binding(id, name, ns, binding, active, observe)
+                        .is_ok()
+                    {
+                        search.candidates.insert(binding.def);
+                    }
+                }
+                ModuleDefId::AdtId(ra_ap_hir_def::AdtId::EnumId(id)) => {
+                    if let Some(&(variant, _)) =
+                        id.enum_variants(db)
+                            .variants
+                            .get(name)
+                            .filter(|(_, shape)| {
+                                ns == Namespace::Type
+                                    || (ns == Namespace::Value && shape.has_value_ns_ctor())
+                            })
+                    {
+                        search.candidates.insert(variant.into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LookupScopes for Resolution {
+    fn database(&self) -> &database::Database {
+        &self.db
+    }
+
+    fn import(&self, id: ImportId) -> Option<Import> {
+        self.imports.get(&id).cloned()
+    }
+
+    fn glob_sources(&self, module: ModuleId) -> impl AsRef<[ModuleDefId]> {
+        self.globs
+            .get(&module)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+struct ScopeImports {
+    imports: BTreeMap<ImportId, Import>,
+    globs: Rc<[ModuleDefId]>,
+}
+
+pub(super) struct DemandLookup<'a> {
+    db: &'a database::Database,
+    scopes: RefCell<BTreeMap<ModuleId, Rc<ScopeImports>>>,
+}
+
+impl<'a> DemandLookup<'a> {
+    pub(super) fn new(db: &'a database::Database) -> Self {
+        Self {
+            db,
+            scopes: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn observe(
+        &self,
+        module: ModuleId,
+        path: &ModPath,
+        namespace: Namespace,
+        observe: &mut dyn FnMut(LookupRead),
+    ) -> Result<(), LookupError> {
+        self.path_with_stack(module, path, namespace, true, &mut HashSet::new(), observe)
+            .map(|_| ())
+    }
+
+    fn scope(&self, module: ModuleId) -> Rc<ScopeImports> {
+        if let Some(scope) = self.scopes.borrow().get(&module) {
+            return Rc::clone(scope);
+        }
+        let inactive = inactive_items(module.def_map(self.db).diagnostics());
+        let mut imports = BTreeMap::new();
+        collect_scope_imports(self.db, module, &inactive, &mut imports);
+        // With import checking disabled, path uses the RA resolver without
+        // recursively building import tables. Candidate checks happen later.
+        let globs = imports
+            .values()
+            .filter(|import| import.glob)
+            .filter_map(|import| {
+                self.path(module, &import.path, Namespace::Type, false)
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.def)
+            })
+            .collect();
+        let scope = Rc::new(ScopeImports { imports, globs });
+        self.scopes.borrow_mut().insert(module, Rc::clone(&scope));
+        scope
+    }
+}
+
+impl LookupScopes for DemandLookup<'_> {
+    fn database(&self) -> &database::Database {
+        self.db
+    }
+
+    fn import(&self, id: ImportId) -> Option<Import> {
+        let module = id.use_.lookup(self.db).container;
+        self.scope(module).imports.get(&id).cloned()
+    }
+
+    fn glob_sources(&self, module: ModuleId) -> impl AsRef<[ModuleDefId]> {
+        Rc::clone(&self.scope(module).globs)
+    }
+}
+
+fn inactive_items(
+    diagnostics: &[ra_ap_hir_def::nameres::diagnostics::DefDiagnostic],
+) -> HashSet<ErasedAstId> {
+    diagnostics
+        .iter()
+        .filter_map(|diagnostic| match &diagnostic.kind {
+            DefDiagnosticKind::UnconfiguredCode { ast_id, .. } => Some(*ast_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn collect_scope_imports(
+    db: &database::Database,
+    module: ModuleId,
+    inactive: &HashSet<ErasedAstId>,
+    imports: &mut BTreeMap<ImportId, Import>,
+) {
+    let data = &module.def_map(db)[module];
+    // ItemScope retains origins of expanded imports. Source use items also
+    // expose globs whose bindings were all shadowed or are still absent.
+    let mut uses = HashSet::new();
+    for (_, items) in data.scope.entries() {
+        uses.extend(
+            Namespace::ALL
+                .into_iter()
+                .filter_map(|ns| ns.binding(items)?.origin?.use_()),
+        );
+    }
+    let source = data.definition_source(db);
+    let items = match source.value {
+        ModuleSource::SourceFile(file) => Some(file.items()),
+        ModuleSource::Module(module) => module.item_list().map(|items| items.items()),
+        ModuleSource::BlockExpr(_) => None,
+    };
+    let ids = source.file_id.ast_id_map(db);
+    for item in items.into_iter().flatten() {
+        if let ast::Item::Use(item) = item {
+            let ast_id = ra_ap_hir::InFile::new(source.file_id, ids.ast_id(&item));
+            if !inactive.contains(&ast_id.erase()) {
+                uses.insert(
+                    ItemLoc {
+                        container: module,
+                        id: ast_id,
+                    }
+                    .intern(db),
+                );
+            }
+        }
+    }
+    for use_id in uses {
+        collect_imports(db, module, use_id, imports);
     }
 }
 

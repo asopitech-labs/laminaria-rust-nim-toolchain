@@ -1229,7 +1229,8 @@ fn step29c_body_and_signature_propagation_survive_restart() {
 
 #[test]
 fn step29c_name_glob_and_impl_additions_invalidate_selection() {
-    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+    use laminaria_ir::ra_frontend::typed::{Artifact, Dependency, RejectedDemand, Snapshot};
+    use laminaria_ir::ra_frontend::Namespace;
 
     const TEST: &str = "typed::step29c_name_glob_and_impl_additions_invalidate_selection";
     const CHILD: &str = "LAMINARIA_STEP29C_SELECTION_CHILD";
@@ -1302,6 +1303,131 @@ fn step29c_name_glob_and_impl_additions_invalidate_selection() {
             assert!(!built.artifacts["other"].sealed);
         }
     }
+
+    let unambiguous = "mod base { pub fn read() -> i32 { 23 } }
+        mod alternate {}
+        mod facade { pub use crate::base::*; pub use crate::alternate::*; }
+        fn main() -> i32 { facade::read() }";
+    let original = view(unambiguous);
+    let built = handoff.build_typed(&original, TYPED_BUDGET).unwrap();
+    let graph = original
+        .publish(original.analyze(TYPED_BUDGET).unwrap())
+        .unwrap();
+    let observation = graph
+        .graph
+        .facts
+        .iter()
+        .find(|fact| fact.declaration == "entry::main")
+        .unwrap();
+    type ObservationPayload = ([u8; 32], Vec<(Dependency, Option<[u8; 32]>)>);
+    let (_, rows): ObservationPayload = serde_json::from_slice(&observation.payload).unwrap();
+    let empty = Dependency::LookupBinding {
+        module: "entry::alternate".into(),
+        namespace: Namespace::Value,
+        name: "read".into(),
+    };
+    assert!(rows
+        .iter()
+        .any(|(input, value)| *input == empty && value.is_none()));
+
+    let ambiguous = unambiguous.replace(
+        "mod alternate {}",
+        "mod alternate { pub fn read() -> i32 { 24 } }",
+    );
+    let error = handoff
+        .build_typed(&view(&ambiguous), TYPED_BUDGET)
+        .unwrap_err();
+    let rejected = error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<RejectedDemand>()
+        .unwrap();
+    assert!(rejected.cause.to_string().contains("ambiguous glob import"));
+    assert!(rejected
+        .reads
+        .rows()
+        .iter()
+        .any(|(input, value)| **input == empty && value.is_some()));
+    assert_eq!(
+        Command::new(&built.artifacts["app"].path)
+            .status()
+            .unwrap()
+            .code(),
+        Some(23)
+    );
+}
+
+#[test]
+fn step29c_replays_explicit_roots_without_freezing_library_exports() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, LibraryRoots, Snapshot};
+
+    const TEST: &str = "typed::step29c_replays_explicit_roots_without_freezing_library_exports";
+    const CHILD: &str = "LAMINARIA_STEP29C_ROOT_READS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let view = |text, include_distribution| {
+        let mut requests = BTreeMap::from([("app".into(), Artifact::Bin("app::main".into()))]);
+        if include_distribution {
+            requests.insert(
+                "distribution".into(),
+                Artifact::Staticlib(LibraryRoots::Crate("app".into())),
+            );
+        }
+        Snapshot::for_artifacts(vec![typed_source("app", text)], requests)
+    };
+    const BEFORE: &str = "fn main() -> i32 { existing() } pub fn existing() -> i32 { 7 }";
+    const UNREAD: &str = "fn main() -> i32 { existing() } pub fn existing() -> i32 { 7 }
+        fn helper() -> i32 { 11 }";
+    const EXPORTED: &str = "fn main() -> i32 { existing() } pub fn existing() -> i32 { 7 }
+        pub fn helper() -> i32 { 11 }";
+    handoff
+        .build_typed(&view(BEFORE, true), TYPED_BUDGET)
+        .unwrap();
+    let previous = handoff
+        .build_typed(&view(UNREAD, true), TYPED_BUDGET)
+        .unwrap();
+    assert!(!previous.analysis.database_built);
+    assert!(previous.analysis.prepared_bodies.is_empty());
+    assert_eq!(previous.metrics.llvm_items, 0);
+    assert!(!previous.artifacts["distribution"]
+        .items
+        .contains("app::helper"));
+
+    let crossing = handoff
+        .build_typed(&view(EXPORTED, true), TYPED_BUDGET)
+        .unwrap();
+    assert!(crossing.analysis.database_built);
+    assert_eq!(crossing.analysis.prepared_bodies, ["app::helper"]);
+    assert_eq!(crossing.metrics.llvm_items, 1);
+    assert_eq!(
+        crossing.artifacts["app"].path,
+        previous.artifacts["app"].path
+    );
+    assert_eq!(
+        named_symbols(
+            &crossing.artifacts["distribution"].object,
+            &["--defined-only"]
+        ),
+        ["existing".into(), "helper".into()].into()
+    );
+
+    let revision = handoff.typed_revision().unwrap();
+    let only_app = handoff
+        .build_typed_at(
+            revision,
+            &view(UNREAD, false),
+            TYPED_BUDGET,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert!(!only_app.analysis.database_built);
+    assert!(only_app.analysis.prepared_bodies.is_empty());
+    assert_eq!(only_app.metrics.llvm_items, 0);
 }
 
 #[test]

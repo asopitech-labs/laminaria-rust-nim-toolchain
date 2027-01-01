@@ -29,6 +29,11 @@ pub enum Dependency {
         namespace: Namespace,
         name: String,
     },
+    LookupBinding {
+        module: String,
+        namespace: Namespace,
+        name: String,
+    },
     Impl {
         trait_id: String,
         self_head: String,
@@ -59,7 +64,7 @@ impl DependencySet {
     }
 
     pub fn action(&self) -> Fingerprint {
-        let bytes = serde_json::to_vec(&("typed-frontend-v1", "ra-0.0.374", self.rows()))
+        let bytes = serde_json::to_vec(&("typed-frontend-v2", "ra-0.0.374", self.rows()))
             .expect("owned dependency rows are serializable");
         Sha256::digest(bytes).into()
     }

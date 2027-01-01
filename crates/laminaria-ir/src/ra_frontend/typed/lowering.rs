@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use ra_ap_base_db::Crate;
 use ra_ap_hir::{
-    AsAssocItem, AssocItem, AssocItemContainer, Function, HasVisibility, Impl, Local, ModuleDef,
-    PathResolution, Semantics, Type,
+    AsAssocItem, AssocItem, AssocItemContainer, Function, HasVisibility, Impl, Local, ModPath,
+    ModuleDef, PathResolution, Semantics, Type,
 };
 use ra_ap_hir_expand::{FileRange, InFile};
 use ra_ap_syntax::{
@@ -13,7 +13,11 @@ use ra_ap_syntax::{
     AstNode, Edition, SyntaxNode,
 };
 
-use super::super::{database, Namespace};
+use super::super::{
+    database,
+    resolution::{DemandLookup, LookupError},
+    Namespace,
+};
 use super::{
     artifacts::{self, Demands},
     incremental::{self, Origin, Replay},
@@ -49,6 +53,7 @@ struct PreparedBody<'db> {
 struct Lowerer<'a, 'db> {
     sem: &'a Semantics<'db, database::Database>,
     db: &'db database::Database,
+    lookups: DemandLookup<'db>,
     closure: &'a database::Closure<'db>,
     crates: &'a BTreeMap<&'db str, &'db OwnedCrate>,
     program: Program,
@@ -79,6 +84,7 @@ pub(super) fn lower<'a, 'db>(
     let mut this = Lowerer {
         sem,
         db,
+        lookups: DemandLookup::new(db),
         closure,
         crates,
         program: Program::default(),
@@ -1170,6 +1176,51 @@ impl<'db> Lowerer<'_, 'db> {
             _ => None,
         };
         reads.record(key, target.as_deref().map(str::as_bytes));
+        // Block scopes have no owned module key. Their structural changes are
+        // covered by the conservative source stamp.
+        let scope = self
+            .sem
+            .scope(path.syntax())
+            .map(|scope| ra_ap_hir_def::ModuleId::from(scope.module()))
+            .filter(|scope| scope.block(self.db).is_none());
+        if let Some(scope) = scope {
+            let file = self.sem.hir_file_for(path.syntax());
+            let spans = file.span_map(self.db);
+            if let Some(module_path) = ModPath::from_src(self.db, path.clone(), &mut |range| {
+                spans.span_for_range(range).ctx
+            }) {
+                let checked =
+                    self.lookups
+                        .observe(scope, &module_path, Namespace::Value, &mut |read| {
+                            let Ok(module) = self.path(ModuleDef::Module(read.module.into()))
+                            else {
+                                return;
+                            };
+                            let value = match read.definition {
+                                Some(definition) => {
+                                    let Ok(path) = self.path(definition.into()) else {
+                                        return;
+                                    };
+                                    Some(path)
+                                }
+                                None => None,
+                            };
+                            reads.record(
+                                Dependency::LookupBinding {
+                                    module,
+                                    namespace: read.namespace,
+                                    name: read.name.as_str().into(),
+                                },
+                                value.as_deref().map(str::as_bytes),
+                            );
+                        });
+                if let Err(LookupError::Ambiguous) = checked {
+                    return Err(invalid(
+                        LookupError::Ambiguous.message(&path.syntax().text().to_string()),
+                    ));
+                }
+            }
+        }
         result.ok_or_else(|| invalid(format!("unresolved name {}", name.text())))
     }
 
