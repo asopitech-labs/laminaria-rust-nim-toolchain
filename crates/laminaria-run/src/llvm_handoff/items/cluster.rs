@@ -34,11 +34,40 @@ where
             callers.entry(callee.as_str()).or_default().push(caller);
         }
     }
-    let shared = users
+    let mut shared = users
         .iter()
         .filter(|(_, artifacts)| artifacts.len() > 1)
         .map(|(&name, _)| name)
         .collect::<BTreeSet<_>>();
+    let terminal_candidates = if bind_terminals {
+        shared
+            .iter()
+            .copied()
+            .filter(|name| {
+                let item = &graph.items()[*name];
+                !roots.contains(name)
+                    && item.instance.is_none()
+                    && item.callees.is_empty()
+                    && item.statics.is_empty()
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.')
+                    })
+                    && !references_owned_function(&item.body.body)
+            })
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
+    // A forwarding call has no local result to propagate into the caller.
+    // Leave other leaf computations available to the region optimizer.
+    let mut terminals = terminal_candidates
+        .iter()
+        .copied()
+        .filter(|name| forwards_external_result(&graph.items()[*name].body.body))
+        .collect::<BTreeSet<_>>();
+    for terminal in &terminals {
+        shared.remove(terminal);
+    }
     let mut owner = BTreeMap::<&str, &str>::new();
     let mut packed = BTreeMap::<&str, Vec<&str>>::new();
     for mut members in components(graph, &shared).into_iter().rev() {
@@ -62,7 +91,6 @@ where
         packed.insert(anchor, members);
     }
     let mut regions = Vec::new();
-    let mut standalone = Vec::new();
     for (anchor, members) in packed {
         let exports = members
             .iter()
@@ -79,28 +107,37 @@ where
         if exports.len() < members.len() {
             regions.push(SharedRegion { members, exports });
         } else {
-            standalone.extend(members);
+            terminals.extend(
+                members
+                    .into_iter()
+                    .filter(|name| terminal_candidates.contains(name)),
+            );
         }
     }
-    let terminals = if bind_terminals {
-        standalone
-            .into_iter()
-            .filter(|name| {
-                let item = &graph.items()[*name];
-                !roots.contains(name)
-                    && item.instance.is_none()
-                    && item.callees.is_empty()
-                    && item.statics.is_empty()
-                    && name.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.')
-                    })
-                    && !references_owned_function(&item.body.body)
-            })
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
     (regions, terminals)
+}
+
+fn forwards_external_result(body: &laminaria_ir::types::Stmt) -> bool {
+    use laminaria_ir::types::{CollectionOp, Expr, LibraryOp, Stmt};
+
+    let Stmt::Return(
+        Expr::Collection(CollectionOp::Library(LibraryOp::ForeignCall(_)), args, _),
+        _,
+    ) = body
+    else {
+        return false;
+    };
+    args.iter().all(|arg| {
+        matches!(
+            arg,
+            Expr::Param(..)
+                | Expr::IntLit(..)
+                | Expr::WideIntLit(..)
+                | Expr::BoolLit(..)
+                | Expr::FloatLit(..)
+                | Expr::CharLit(..)
+        )
+    })
 }
 
 fn references_owned_function(body: &laminaria_ir::types::Stmt) -> bool {

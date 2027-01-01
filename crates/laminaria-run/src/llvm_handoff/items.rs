@@ -21,6 +21,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod artifact;
+mod bindings;
 mod cluster;
 mod native_demand;
 mod pack;
@@ -43,6 +44,7 @@ pub struct ItemHandoff {
     backend: LlvmIrBackend,
     root: PathBuf,
     llvm: Fingerprint,
+    objcopy: Option<Fingerprint>,
     runtime: LinuxRuntime,
     worker: Arc<Scratch>,
     worker_files: GeneratedFiles,
@@ -229,11 +231,18 @@ impl ItemHandoff {
             &mut files,
         )?;
         let runtime = LinuxRuntime::resolve(&backend.llvm_bin, &mut files)?;
+        let objcopy = backend
+            .llvm_bin
+            .join("llvm-objcopy")
+            .try_exists()?
+            .then(|| tool_inputs(&backend.llvm_bin, &["llvm-objcopy"], &[], &mut files))
+            .transpose()?;
         let (worker, worker_files) = worker::build(&backend, &library, &runtime)?;
         Ok(Self {
             backend,
             root: std::path::absolute(cas)?.join(SCHEMA),
             llvm,
+            objcopy,
             runtime,
             worker: Arc::new(worker),
             worker_files,
@@ -848,7 +857,18 @@ struct Job<'a> {
 }
 
 fn terminal_name(implementation: &Fingerprint) -> String {
-    format!("body.{}", hex(implementation))
+    const BASE64URL: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut name = String::from("body.");
+    for chunk in implementation.chunks(3) {
+        let mut bytes = [0; 4];
+        bytes[1..1 + chunk.len()].copy_from_slice(chunk);
+        let packed = u32::from_be_bytes(bytes);
+        for shift in [18, 12, 6, 0].into_iter().take(chunk.len() + 1) {
+            name.push(char::from(BASE64URL[((packed >> shift) & 63) as usize]));
+        }
+    }
+    name
 }
 
 impl<'a> Job<'a> {
@@ -948,7 +968,6 @@ struct LinuxRuntime {
 struct ElfOutput<'a> {
     path: &'a Path,
     soname: Option<&'a str>,
-    definitions: Option<&'a Path>,
     strip_static_symbols: bool,
 }
 
@@ -1062,7 +1081,6 @@ impl LinuxRuntime {
             ElfOutput {
                 path: &path,
                 soname: None,
-                definitions: None,
                 strip_static_symbols: false,
             },
         )?;
@@ -1091,9 +1109,6 @@ impl LinuxRuntime {
             command.arg(Self::STRIP_STATIC_SYMBOLS);
         }
         command.args(objects).args(native);
-        if let Some(definitions) = output.definitions {
-            command.arg("-T").arg(definitions);
-        }
         command
             .arg("--as-needed")
             .args(&self.after[..2])

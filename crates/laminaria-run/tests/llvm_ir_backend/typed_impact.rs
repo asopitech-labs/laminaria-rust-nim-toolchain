@@ -542,6 +542,13 @@ fn compare_outputs(
         assert!(warm.llvm_inputs.contains("entry::shared3"));
         assert!(warm.llvm_inputs.contains("entry::shared7"));
     }
+    if let Some(leaf) = name.strip_prefix("shared-region/terminal-body/") {
+        assert_eq!(warm.llvm_inputs, [format!("entry::shared{leaf}")].into());
+        assert_eq!(warm.metrics.llvm_summary_items, 0);
+    }
+    if let Some(resources) = region_resources {
+        assert_eq!(resources["largest_executable"], 8192, "{name}");
+    }
     for (stage, row) in [("A6", a6), ("A7", a7), ("LLVM", llvm)] {
         assert!(row.missing.is_empty(), "{name}: {stage}: {:?}", row.missing);
     }
@@ -1190,6 +1197,7 @@ fn reviewed_edits(lanes: &Lanes) {
 fn shared_region_edits(lanes: &Lanes) {
     const SHARED: usize = 400;
     let (mut source, _) = super::native_fixture::workload(SHARED, false, true);
+    let forwarding = source.replace("{ getpid() }", "{ putchar(65) }");
     let value = |leaf: usize| 20 + (leaf % 73) as i32;
     for leaf in (SHARED / 2 + 1)..=SHARED {
         source = source.replace(
@@ -1208,11 +1216,11 @@ fn shared_region_edits(lanes: &Lanes) {
             .insert("smoke".into(), Artifact::Test("entry::entry1".into()));
         view
     };
-    let result = |mut node: usize| {
+    let last_leaf = |mut node: usize| {
         while 2 * node <= SHARED {
             node = (2 * node + 1).min(SHARED);
         }
-        value(node)
+        node
     };
     // Exercise several depths on the result path of the tree, including
     // functions that LLVM can inline and calls that cross a region boundary.
@@ -1248,7 +1256,7 @@ fn shared_region_edits(lanes: &Lanes) {
                 "call-edge",
                 &source,
                 source.replace(&row, &rewire),
-                result(left),
+                value(last_leaf(left)),
             ),
         ];
         for (edit, before, next, expected) in edits {
@@ -1260,6 +1268,30 @@ fn shared_region_edits(lanes: &Lanes) {
                 &[("app", expected), ("smoke", expected)],
             );
         }
+    }
+    let leaf = last_leaf(1);
+    let row = format!("fn shared{leaf}() -> i32 {{ putchar(65) }}");
+    assert!(forwarding.contains(&row));
+    let body = row.replace("putchar(65)", "putchar(66)");
+    let signature = forwarding
+        .replace(
+            &row,
+            &format!("fn shared{leaf}(value: i32) -> i32 {{ putchar(value) }}"),
+        )
+        .replace(&format!("shared{leaf}()"), &format!("shared{leaf}(67)"));
+    let edge = row.replace("putchar(65)", &format!("shared{}()", leaf - 1));
+    for (kind, edited, result) in [
+        ("terminal-body", forwarding.replace(&row, &body), 66),
+        ("terminal-signature", signature, 67),
+        ("terminal-edge", forwarding.replace(&row, &edge), 65),
+    ] {
+        compare_outputs(
+            lanes,
+            &format!("shared-region/{kind}/{leaf}"),
+            revision(&forwarding),
+            revision(&edited),
+            &[("app", result), ("smoke", result)],
+        );
     }
 }
 

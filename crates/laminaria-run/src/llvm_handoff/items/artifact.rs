@@ -3,7 +3,6 @@ use super::*;
 use laminaria_ir::llvm_ir_target::LoweredModule;
 use laminaria_ir::ra_frontend::typed::{self, ArtifactKind, ArtifactRoots};
 use native_demand::{retained_references, NativeDemand};
-use std::fmt::Write as _;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Receipt {
@@ -438,7 +437,8 @@ impl ItemHandoff {
                 emissions
                     .values()
                     .map(|emission| (&emission.members, emission.roots)),
-                libraries.values().all(Vec::is_empty)
+                self.objcopy.is_some()
+                    && libraries.values().all(Vec::is_empty)
                     && artifacts.values().all(|view| view.kind.is_executable()),
             );
             let mut bodies = BTreeMap::<_, Vec<_>>::new();
@@ -446,7 +446,7 @@ impl ItemHandoff {
                 let body = &graph.items()[name].body;
                 let ir = serde_json::to_vec(&(&body.params, &body.return_type, &body.body))?;
                 let key = address(
-                    b"typed-A10-terminal-v1",
+                    b"typed-A10-terminal-v2",
                     &[&self.llvm, &next.symbols[name].abi_inputs, &ir],
                 );
                 implementations.insert(name, key);
@@ -497,6 +497,7 @@ impl ItemHandoff {
                 }
             }
         }
+        let mut bindings = bindings::LinkBindings::new(graph, implementations, self.objcopy);
         let launches = AtomicU64::new(0);
         let mut sealed_artifacts = Vec::new();
         let built = (|| {
@@ -569,22 +570,11 @@ impl ItemHandoff {
                             .filter(|object| *object != emission.object),
                     )
                     .collect::<Vec<_>>();
-                let mut definitions = String::new();
-                for &symbol in members {
-                    if let Some(implementation) = implementations.get(symbol) {
-                        writeln!(
-                            definitions,
-                            "HIDDEN(\"laminaria.{symbol}\" = \"laminaria.{}\");",
-                            terminal_name(implementation)
-                        )
-                        .unwrap();
-                    }
-                }
                 let (seal_action, output, sealed) = self.seal_artifact(
                     (roots.kind, &filename),
                     &objects,
                     &native,
-                    (native_key, &definitions),
+                    (native_key, &mut bindings),
                     &mut packs,
                     &mut metrics,
                 )?;
@@ -673,7 +663,7 @@ impl ItemHandoff {
         (kind, filename): (ArtifactKind, &str),
         objects: &[Fingerprint],
         native: &NativeLinkInputs,
-        (native_key, definitions): (Option<Fingerprint>, &str),
+        (native_key, bindings): (Option<Fingerprint>, &mut bindings::LinkBindings<'_>),
         packs: &mut Packs<'_>,
         metrics: &mut ItemMetrics,
     ) -> io::Result<(Fingerprint, Fingerprint, bool)> {
@@ -689,8 +679,9 @@ impl ItemHandoff {
             self.runtime.identity
         };
         let kind_key = serde_json::to_vec(&kind)?;
+        bindings.prepare(objects, packs)?;
         let mut fields = vec![tool.as_slice(), kind_key.as_slice()];
-        fields.extend(objects.iter().map(Fingerprint::as_slice));
+        fields.extend(objects.iter().map(|object| bindings.key(object).as_slice()));
         let soname = matches!(kind, ArtifactKind::Cdylib).then_some(filename);
         if let Some(soname) = soname {
             fields.extend(
@@ -701,11 +692,6 @@ impl ItemHandoff {
             fields.push(soname.as_bytes());
         }
         fields.extend(native_key.iter().map(Fingerprint::as_slice));
-        let definitions_key = (!definitions.is_empty())
-            .then(|| address(b"typed-link-definitions-v1", &[definitions.as_bytes()]));
-        if let Some(key) = &definitions_key {
-            fields.extend([b"typed-link-definitions".as_slice(), key.as_slice()]);
-        }
         let executable = kind.is_executable();
         let strip_static_symbols = executable && self.strip_typed_executables;
         if strip_static_symbols {
@@ -718,8 +704,8 @@ impl ItemHandoff {
         }
         let object_paths = objects
             .iter()
-            .map(|object| packs.object_location(object))
-            .collect::<Vec<_>>();
+            .map(|object| bindings.materialize(object, &self.backend, packs, metrics))
+            .collect::<io::Result<Vec<_>>>()?;
         let stage = Scratch::with_prefix(&self.root, ".stage-native")?;
         let output = stage.0.join(if archive { "artifact.a" } else { "linked" });
         if archive {
@@ -730,9 +716,6 @@ impl ItemHandoff {
                     .args(&object_paths),
             )?;
         } else {
-            let script = definitions_key
-                .map(|key| packs.materialize_definitions(&key, definitions, metrics))
-                .transpose()?;
             metrics.link_object_inputs += object_paths.len();
             self.runtime.link_elf(
                 &self.backend,
@@ -742,7 +725,6 @@ impl ItemHandoff {
                 ElfOutput {
                     path: &output,
                     soname,
-                    definitions: script.as_deref(),
                     strip_static_symbols,
                 },
             )?;

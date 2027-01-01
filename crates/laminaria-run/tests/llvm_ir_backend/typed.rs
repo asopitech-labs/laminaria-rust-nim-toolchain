@@ -1855,7 +1855,12 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
         assert_eq!(build.metrics.llvm_items, shared + 32);
         assert_eq!(build.metrics.group_misses, shared + 64);
     } else if shared >= 4 {
-        assert_eq!(build.metrics.llvm_items, shared + 32);
+        let expected = if retained {
+            shared / 2 + 33
+        } else {
+            shared + 32
+        };
+        assert_eq!(build.metrics.llvm_items, expected);
         assert_eq!(build.metrics.llvm_summary_items, 0);
         let first = &build.artifacts["out0"].item_objects;
         for artifact in build.artifacts.values() {
@@ -1878,19 +1883,22 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
     }
     println!("step29c artifacts=32 shared={shared} used={used} retained={retained} scheduling={execution:?} elapsed={elapsed:?} llvm_items={} llvm_summary_items={} worker_launches={} stored_objects_bytes={} stored_objects_allocated={} cas_allocated={} link_object_inputs={} fsyncs={}",
         build.metrics.llvm_items, build.metrics.llvm_summary_items, build.metrics.worker_launches, build.metrics.objects.logical, build.metrics.objects.allocated, build.metrics.cas_allocated, build.metrics.link_object_inputs, build.metrics.fsyncs);
+    let largest_output = |build: &laminaria_run::llvm_handoff::items::TypedItemBuild| {
+        use std::os::unix::fs::MetadataExt;
+        build
+            .artifacts
+            .values()
+            .map(|artifact| fs::metadata(&artifact.path).unwrap().blocks() * 512)
+            .max()
+            .unwrap()
+    };
     println!(
         "step29c CAS parts facts={} index={} executables={} transient={} output_allocated={}",
         build.metrics.facts.allocated,
         build.metrics.index.allocated,
         build.metrics.executable.allocated,
         build.metrics.transient.allocated,
-        {
-            use std::os::unix::fs::MetadataExt;
-            fs::metadata(&build.artifacts["out0"].path)
-                .unwrap()
-                .blocks()
-                * 512
-        },
+        largest_output(&build),
     );
     if retained {
         let (leaf, edited) = native_fixture::edit_leaf(&source, shared);
@@ -1898,16 +1906,23 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
         let warm = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
         let elapsed = start.elapsed();
         assert!(warm.llvm_inputs.contains(&format!("entry::shared{leaf}")));
-        if profile == TypedCodegenProfile::Optimized && shared >= 400 {
-            assert!(warm.llvm_inputs.len() < shared);
+        if profile == TypedCodegenProfile::Optimized && shared >= 4 {
+            assert_eq!(warm.llvm_inputs, [format!("entry::shared{leaf}")].into());
+            if matches!(shared, 30 | 62 | 400) {
+                for built in [&build, &warm] {
+                    assert!(largest_output(built) <= 8192);
+                }
+            }
         }
         assert_eq!(warm.metrics.llvm_summary_items, 0);
         for i in 0..32 {
             native_fixture::check_output(&warm.artifacts[&format!("out{i}")].path, true, i, true);
         }
         println!(
-            "step29c edited elapsed={elapsed:?} llvm_items={} cas_allocated={}",
-            warm.metrics.llvm_items, warm.metrics.cas_allocated
+            "step29c edited elapsed={elapsed:?} llvm_items={} cas_allocated={} output_allocated={}",
+            warm.metrics.llvm_items,
+            warm.metrics.cas_allocated,
+            largest_output(&warm)
         );
         if measure.is_some_and(|mode| mode != "build-only") {
             handoff.evict_stale().unwrap();
@@ -1971,7 +1986,7 @@ fn step29c_shared_region_uses_the_exact_artifact_membership() {
         left.item_objects["entry::left_leaf"],
         left.item_objects["entry::left_same"]
     );
-    assert_eq!(
+    assert_ne!(
         left.item_objects["entry::left"],
         left.item_objects["entry::left_leaf"]
     );
@@ -1998,15 +2013,9 @@ fn step29c_shared_region_uses_the_exact_artifact_membership() {
         "left_leaf() -> i32 { putchar(66)",
     );
     let warm = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
-    assert_eq!(
-        warm.llvm_inputs,
-        ["left", "left_inner", "left_leaf", "left_same"]
-            .into_iter()
-            .map(|name| format!("entry::{name}"))
-            .collect()
-    );
+    assert_eq!(warm.llvm_inputs, ["entry::left_leaf".to_owned()].into());
     assert_eq!(warm.metrics.llvm_summary_items, 0);
-    assert_ne!(
+    assert_eq!(
         warm.artifacts["left_only"].item_objects["entry::left"].file_name(),
         left.item_objects["entry::left"].file_name()
     );
@@ -2121,7 +2130,7 @@ fn step29c_packs_live_objects_and_collects_edit_history() {
     let cas = item_cas(&original.artifacts["out0"]).to_owned();
     assert_eq!(original.metrics.objects.count, 1);
     assert!(original.metrics.worker_launches <= 3);
-    assert_eq!(original.llvm_inputs.len(), shared + 3);
+    assert_eq!(original.llvm_inputs.len(), shared / 2 + 4);
     let shared_object = &original.artifacts["out0"].item_objects["entry::shared1"];
     assert!(shared_object.is_file());
     assert!(!named_symbols(&original.artifacts["out0"].path, &["--defined-only"]).is_empty());

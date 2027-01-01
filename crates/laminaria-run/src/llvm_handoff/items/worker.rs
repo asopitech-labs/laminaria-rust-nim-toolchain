@@ -68,7 +68,6 @@ pub(super) fn build(
         ElfOutput {
             path: &program,
             soname: None,
-            definitions: None,
             strip_static_symbols: false,
         },
     )?;
