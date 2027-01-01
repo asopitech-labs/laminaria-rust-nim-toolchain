@@ -3,6 +3,7 @@ use super::*;
 use laminaria_ir::llvm_ir_target::LoweredModule;
 use laminaria_ir::ra_frontend::typed::{self, ArtifactKind, ArtifactRoots};
 use native_demand::{retained_references, NativeDemand};
+use std::fmt::Write as _;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Receipt {
@@ -359,6 +360,7 @@ impl ItemHandoff {
         let mut emissions = BTreeMap::new();
         let mut pending: BTreeSet<_> = statics.iter().map(String::as_str).collect();
         let mut newly_emitted = BTreeSet::new();
+        let mut llvm_inputs = BTreeSet::new();
         for (name, roots) in artifacts {
             let emission = Emission::new(graph, roots, &next)?;
             if let Some(fused) = native_demand.fused.get(name) {
@@ -368,6 +370,7 @@ impl ItemHandoff {
                 row.object = fused.object;
                 if fused.emitted {
                     newly_emitted.insert(fused.name);
+                    llvm_inputs.insert(fused.name);
                 }
             } else {
                 pending.extend(emission.members.iter().copied());
@@ -375,15 +378,36 @@ impl ItemHandoff {
             emissions.insert(name, emission);
         }
         let mut shared_jobs = Vec::new();
+        let mut implementations = BTreeMap::new();
         // A fused root discovers native demand from the emitted relocations.
         // Until those edges are known, keep that route's per-item precision.
         if self.typed_codegen == TypedCodegenProfile::Optimized && native_demand.fused.is_empty() {
-            for region in cluster::shared_regions(
+            let (regions, terminals) = cluster::shared_regions(
                 graph,
                 emissions
                     .values()
                     .map(|emission| (&emission.members, emission.roots)),
-            ) {
+                libraries.values().all(Vec::is_empty)
+                    && artifacts.values().all(|view| view.kind.is_executable()),
+            );
+            let mut bodies = BTreeMap::<_, Vec<_>>::new();
+            for name in terminals {
+                let body = &graph.items()[name].body;
+                let ir = serde_json::to_vec(&(&body.params, &body.return_type, &body.body))?;
+                let key = address(
+                    b"typed-A10-terminal-v1",
+                    &[&self.llvm, &next.symbols[name].abi_inputs, &ir],
+                );
+                implementations.insert(name, key);
+                bodies.entry(key).or_default().push(name);
+                pending.remove(name);
+            }
+            shared_jobs.extend(
+                bodies
+                    .into_iter()
+                    .map(|(key, names)| Job::terminal(names, key)),
+            );
+            for region in regions {
                 for member in &region.members {
                     pending.remove(member);
                 }
@@ -403,6 +427,9 @@ impl ItemHandoff {
             for (job, object, emitted) in
                 self.compile(graph, &mut packs, &mut metrics, &next, jobs)?
             {
+                if emitted {
+                    llvm_inputs.extend(job.inputs().iter().copied());
+                }
                 for &name in &job.members {
                     let row = next.symbols.get_mut(name).expect("planned item");
                     row.action = job.key;
@@ -481,11 +508,22 @@ impl ItemHandoff {
                             .filter(|object| *object != emission.object),
                     )
                     .collect::<Vec<_>>();
+                let mut definitions = String::new();
+                for &symbol in &members {
+                    if let Some(implementation) = implementations.get(symbol) {
+                        writeln!(
+                            definitions,
+                            "HIDDEN(\"laminaria.{symbol}\" = \"laminaria.{}\");",
+                            terminal_name(implementation)
+                        )
+                        .unwrap();
+                    }
+                }
                 let (seal_action, output, sealed) = self.seal_artifact(
                     (roots.kind, &filename),
                     &objects,
                     &native,
-                    native_key,
+                    (native_key, &definitions),
                     &mut packs,
                     &mut metrics,
                 )?;
@@ -545,7 +583,7 @@ impl ItemHandoff {
             diagnostics: typed_analysis.diagnostics.clone(),
             artifacts: results,
             metrics,
-            llvm_inputs: newly_emitted.into_iter().map(str::to_owned).collect(),
+            llvm_inputs: llvm_inputs.into_iter().map(str::to_owned).collect(),
         })
     }
 
@@ -554,7 +592,7 @@ impl ItemHandoff {
         (kind, filename): (ArtifactKind, &str),
         objects: &[Fingerprint],
         native: &NativeLinkInputs,
-        native_key: Option<Fingerprint>,
+        (native_key, definitions): (Option<Fingerprint>, &str),
         packs: &mut Packs<'_>,
         metrics: &mut ItemMetrics,
     ) -> io::Result<(Fingerprint, Fingerprint, bool)> {
@@ -582,6 +620,11 @@ impl ItemHandoff {
             fields.push(soname.as_bytes());
         }
         fields.extend(native_key.iter().map(Fingerprint::as_slice));
+        let definitions_key = (!definitions.is_empty())
+            .then(|| address(b"typed-link-definitions-v1", &[definitions.as_bytes()]));
+        if let Some(key) = &definitions_key {
+            fields.extend([b"typed-link-definitions".as_slice(), key.as_slice()]);
+        }
         let executable = kind.is_executable();
         let strip_static_symbols = executable && self.strip_typed_executables;
         if strip_static_symbols {
@@ -608,13 +651,16 @@ impl ItemHandoff {
             metrics.transient.record(fs::metadata(&archive_path)?);
             fs::read(archive_path)?
         } else {
+            let script = definitions_key
+                .map(|key| packs.materialize_definitions(&key, definitions, metrics))
+                .transpose()?;
             metrics.link_object_inputs += object_paths.len();
             self.runtime.link_elf(
                 &self.backend,
                 &object_paths,
                 &native.args,
                 metrics,
-                soname,
+                (soname, script.as_deref()),
                 strip_static_symbols,
             )?
         };

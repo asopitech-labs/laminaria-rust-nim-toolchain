@@ -2,7 +2,7 @@
 use super::*;
 use laminaria_ir::llvm_ir_target::ScalarReturn;
 use laminaria_ir::ra_frontend::typed::ArtifactRoots;
-use laminaria_ir::types::ValueType;
+use laminaria_ir::types::{CollectionOp, Expr, LibraryOp, ValueType};
 use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
 
 #[derive(Default)]
@@ -59,7 +59,7 @@ impl<'g> NativeDemand<'g> {
             }
         }
         roots.retain(|_, root| users[root] == 1);
-        let sought: BTreeSet<_> = roots
+        let mut sought: BTreeSet<_> = roots
             .values()
             .flat_map(|root| &graph.items()[*root].callees)
             .map(String::as_str)
@@ -68,7 +68,15 @@ impl<'g> NativeDemand<'g> {
         if sought.is_empty() {
             return Ok(result);
         }
-        let members = graph.reachable_from(sought.iter().copied())?;
+        let mut members = graph.reachable_from(sought.iter().copied())?;
+        let opaque = callers_of_foreign_functions(graph, &members);
+        if !sought.is_disjoint(&opaque) {
+            sought.retain(|name| !opaque.contains(name));
+            if sought.is_empty() {
+                return Ok(result);
+            }
+            members = graph.reachable_from(sought.iter().copied())?;
+        }
         if members.iter().any(|name| {
             let signature = graph.signature(name);
             signature.result != ValueType::I32
@@ -152,6 +160,39 @@ impl<'g> NativeDemand<'g> {
         metrics.worker_launches += launches.load(Ordering::Relaxed);
         Ok(result)
     }
+}
+
+fn callers_of_foreign_functions<'g>(
+    graph: &'g RustItemGraph,
+    members: &BTreeSet<&'g str>,
+) -> BTreeSet<&'g str> {
+    let mut callers = BTreeMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    for &name in members {
+        let item = &graph.items()[name];
+        for callee in &item.callees {
+            callers.entry(callee.as_str()).or_default().push(name);
+        }
+        let mut foreign = false;
+        item.body.body.walk_exprs(&mut |expr| {
+            foreign |= matches!(
+                expr,
+                Expr::Collection(CollectionOp::Library(LibraryOp::ForeignCall(_)), _, _)
+            );
+        });
+        if foreign {
+            pending.push(name);
+        }
+    }
+    // A return proof must also establish that the call can be dropped. An
+    // external call has no owned effect summary. Leave its callers native.
+    let mut opaque = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if opaque.insert(name) {
+            pending.extend(callers.get(name).into_iter().flatten().copied());
+        }
+    }
+    opaque
 }
 
 /// Only owned ELF symbols matter here. CRT and undefined foreign names

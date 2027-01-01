@@ -673,14 +673,14 @@ impl ItemHandoff {
                 }
             }
             metrics.group_misses += missing.len();
-            metrics.llvm_items += missing.iter().map(|job| job.members.len()).sum::<usize>();
+            metrics.llvm_items += missing.iter().map(|job| job.inputs().len()).sum::<usize>();
             self.compile_missing(graph, missing, &launches, |job, result| {
                 match result {
                     Ok(bytes) => {
                         let object = packs.put_object(job.key, &bytes, metrics)?;
                         completed.push((job, object, true));
                     }
-                    Err(error) if job.members.len() == 1 => {
+                    Err(error) if job.inputs().len() == 1 => {
                         errors.push(format!("{}: {error}", job.members[0]));
                     }
                     Err(_) => {
@@ -778,7 +778,7 @@ impl ItemHandoff {
         launches: &AtomicU64,
     ) -> io::Result<Vec<u8>> {
         let (statics, functions): (Vec<_>, Vec<_>) = job
-            .members
+            .inputs()
             .iter()
             .copied()
             .partition(|member| member.starts_with("static "));
@@ -790,6 +790,16 @@ impl ItemHandoff {
             })
             .collect::<Vec<_>>();
         let mut module = graph.module_for(&functions)?;
+        if let Some(implementation) = &job.implementation {
+            let mut body = module
+                .program
+                .functions
+                .remove(functions[0])
+                .expect("terminal body");
+            body.name = terminal_name(implementation);
+            module.exports = BTreeSet::from([body.name.clone()]);
+            module.program.insert(body);
+        }
         if let Some(exports) = &job.exports {
             module
                 .exports
@@ -833,7 +843,12 @@ struct Job<'a> {
     members: Vec<&'a str>,
     profile: Option<TypedCodegenProfile>,
     exports: Option<BTreeSet<&'a str>>,
+    implementation: Option<Fingerprint>,
     key: Fingerprint,
+}
+
+fn terminal_name(implementation: &Fingerprint) -> String {
+    format!("body.{}", hex(implementation))
 }
 
 impl<'a> Job<'a> {
@@ -856,6 +871,7 @@ impl<'a> Job<'a> {
             members,
             profile,
             exports: None,
+            implementation: None,
             key: address(
                 if profile.is_some() {
                     b"typed-A10-v2"
@@ -864,6 +880,24 @@ impl<'a> Job<'a> {
                 },
                 &fields,
             ),
+        }
+    }
+
+    fn inputs(&self) -> &[&'a str] {
+        if self.implementation.is_some() {
+            &self.members[..1]
+        } else {
+            &self.members
+        }
+    }
+
+    fn terminal(members: Vec<&'a str>, key: Fingerprint) -> Self {
+        Self {
+            members,
+            profile: Some(TypedCodegenProfile::Optimized),
+            exports: None,
+            implementation: Some(key),
+            key,
         }
     }
 
@@ -1009,7 +1043,7 @@ impl LinuxRuntime {
         native: &[String],
         metrics: &mut ItemMetrics,
     ) -> io::Result<Vec<u8>> {
-        self.link_elf(backend, objects, native, metrics, None, false)
+        self.link_elf(backend, objects, native, metrics, (None, None), false)
     }
 
     fn link_elf(
@@ -1018,7 +1052,7 @@ impl LinuxRuntime {
         objects: &[PathBuf],
         native: &[String],
         metrics: &mut ItemMetrics,
-        soname: Option<&str>,
+        (soname, definitions): (Option<&str>, Option<&Path>),
         strip_static_symbols: bool,
     ) -> io::Result<Vec<u8>> {
         let scratch = Scratch::new(&backend.scratch)?;
@@ -1055,6 +1089,9 @@ impl LinuxRuntime {
             command.arg(Self::STRIP_STATIC_SYMBOLS);
         }
         command.arg(response_arg).args(native);
+        if let Some(definitions) = definitions {
+            command.arg("-T").arg(definitions);
+        }
         command
             .arg("--as-needed")
             .args(&self.after[..2])

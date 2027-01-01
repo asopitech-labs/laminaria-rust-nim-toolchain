@@ -420,13 +420,27 @@ fn compare_outputs(
         analysis.monomorphized_bodies.iter().cloned().collect(),
         &Names::new(),
     );
-    let llvm = impact(
-        changes(&before.objects, &cold_rows.objects),
-        warm.llvm_inputs.clone(),
-        &Names::new(),
-    );
+    let changed_objects = changes(&before.objects, &cold_rows.objects);
+    // A physical object can already be present or be produced by another
+    // logical terminal with the same owned body. Its aliases are checked
+    // against the cold link above and need no additional LLVM input.
+    let available_objects = before
+        .objects
+        .values()
+        .chain(
+            warm.llvm_inputs
+                .iter()
+                .filter_map(|name| cold_rows.objects.get(name)),
+        )
+        .collect::<BTreeSet<_>>();
+    let rebound = changed_objects
+        .iter()
+        .filter(|name| available_objects.contains(&cold_rows.objects[*name]))
+        .cloned()
+        .collect();
+    let llvm = impact(changed_objects, warm.llvm_inputs.clone(), &rebound);
     assert_eq!(warm.metrics.llvm_items, llvm.processed.len(), "{name}");
-    assert_eq!(cold.metrics.llvm_items, cold_rows.objects.len(), "{name}");
+    assert_eq!(cold.metrics.llvm_items, cold.llvm_inputs.len(), "{name}");
     let scope_extra = a6
         .extra
         .iter()

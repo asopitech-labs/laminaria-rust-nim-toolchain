@@ -471,8 +471,8 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
         .flat_map(|artifact| artifact.item_objects.values())
         .collect::<BTreeSet<_>>();
     assert_eq!(build.metrics.group_misses, native_objects.len() + 2);
-    assert!(native_objects.len() < graph.items().len());
     assert_eq!(build.metrics.objects.count, 1);
+    assert!(!app.items.is_disjoint(&smoke.items));
     for name in app.items.intersection(&smoke.items) {
         assert_eq!(app.item_objects[name], smoke.item_objects[name], "{name}");
     }
@@ -1853,16 +1853,25 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
     } else if profile == TypedCodegenProfile::Baseline {
         assert_eq!(build.metrics.llvm_items, shared + 32);
         assert_eq!(build.metrics.group_misses, shared + 64);
-    } else {
-        assert_eq!(build.metrics.llvm_items, shared + 32);
-        assert_eq!(build.metrics.group_misses, 65);
-        assert_eq!(build.metrics.link_object_inputs, 96);
+    } else if shared >= 4 {
+        let internal = shared / 2;
+        assert_eq!(build.metrics.llvm_items, internal + 1 + 32);
+        assert_eq!(build.metrics.llvm_summary_items, 0);
+        assert_eq!(build.metrics.group_misses, 66);
+        assert_eq!(build.metrics.link_object_inputs, 128);
         let shared_object = &build.artifacts["out0"].item_objects["entry::shared1"];
+        let terminal_name = format!("entry::shared{}", internal + 1);
+        let terminal_object = &build.artifacts["out0"].item_objects[&terminal_name];
+        assert_ne!(shared_object, terminal_object);
         for artifact in build.artifacts.values() {
             for i in 1..=shared {
                 assert_eq!(
                     &artifact.item_objects[&format!("entry::shared{i}")],
-                    shared_object
+                    if i <= internal {
+                        shared_object
+                    } else {
+                        terminal_object
+                    }
                 );
             }
         }
@@ -1899,12 +1908,9 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
         let start = std::time::Instant::now();
         let warm = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
         let elapsed = start.elapsed();
-        let expected_inputs = if profile == TypedCodegenProfile::Optimized {
-            (1..=shared).map(|i| format!("entry::shared{i}")).collect()
-        } else {
-            [format!("entry::shared{leaf}")].into()
-        };
-        assert_eq!(warm.llvm_inputs, expected_inputs);
+        assert_eq!(warm.llvm_inputs, [format!("entry::shared{leaf}")].into());
+        assert_eq!(warm.metrics.llvm_items, 1);
+        assert_eq!(warm.metrics.llvm_summary_items, 0);
         for i in 0..32 {
             native_fixture::check_output(&warm.artifacts[&format!("out{i}")].path, true, i, true);
         }
@@ -1936,10 +1942,13 @@ fn step29c_shared_region_uses_the_exact_artifact_membership() {
     }
     let source = r#"
         unsafe extern "C" { safe fn putchar(c: i32) -> i32; }
+        fn left_same() -> i32 { putchar(65) }
         fn left_leaf() -> i32 { putchar(65) }
-        fn left() -> i32 { left_leaf() }
+        fn left_inner() -> i32 { let _same = left_same(); left_leaf() }
+        fn left() -> i32 { left_inner() }
         fn right_leaf() -> i32 { putchar(67) }
-        fn right() -> i32 { right_leaf() }
+        fn right_inner() -> i32 { right_leaf() }
+        fn right() -> i32 { right_inner() }
         fn both() -> i32 { let _left = left(); right() }
         fn left_only() -> i32 { left() }
         fn right_only() -> i32 { right() }
@@ -1961,45 +1970,132 @@ fn step29c_shared_region_uses_the_exact_artifact_membership() {
     let right = &cold.artifacts["right_only"];
     assert_eq!(
         left.item_objects["entry::left"],
-        both.item_objects["entry::left_leaf"]
+        both.item_objects["entry::left_inner"]
     );
     assert_eq!(
         right.item_objects["entry::right"],
-        both.item_objects["entry::right_leaf"]
+        both.item_objects["entry::right_inner"]
+    );
+    assert_eq!(
+        left.item_objects["entry::left_leaf"],
+        left.item_objects["entry::left_same"]
+    );
+    assert_ne!(
+        left.item_objects["entry::left"],
+        left.item_objects["entry::left_leaf"]
     );
     assert!(!left.item_objects.contains_key("entry::right"));
     assert!(!right.item_objects.contains_key("entry::left"));
-    for (artifact, boundary, leaf) in [(left, "left", "left_leaf"), (right, "right", "right_leaf")]
-    {
+    for (artifact, boundary, inner) in [
+        (left, "left", "left_inner"),
+        (right, "right", "right_inner"),
+    ] {
         let object = &artifact.item_objects[&format!("entry::{boundary}")];
         let boundary_symbol = format!("laminaria.entry::{boundary}");
-        let leaf_symbol = format!("laminaria.entry::{leaf}");
+        let inner_symbol = format!("laminaria.entry::{inner}");
         assert_eq!(
             named_symbols(object, &["--defined-only", "--extern-only"]),
             [boundary_symbol.clone()].into()
         );
-        assert!(!named_symbols(object, &["--defined-only"]).contains(&leaf_symbol));
+        assert!(!named_symbols(object, &["--defined-only"]).contains(&inner_symbol));
         let executable_symbols = named_symbols(&artifact.path, &["--defined-only"]);
         assert!(executable_symbols.contains(&boundary_symbol));
         assert!(executable_symbols.contains("main"));
     }
-    let edited = source.replace("putchar(65)", "putchar(66)");
+    let edited = source.replace(
+        "left_leaf() -> i32 { putchar(65)",
+        "left_leaf() -> i32 { putchar(66)",
+    );
     let warm = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
+    assert_eq!(warm.llvm_inputs, ["entry::left_leaf".into()].into());
+    assert_eq!(warm.metrics.llvm_summary_items, 0);
     assert_eq!(
-        warm.llvm_inputs,
-        ["entry::left".into(), "entry::left_leaf".into()].into()
+        warm.artifacts["left_only"].item_objects["entry::left"].file_name(),
+        left.item_objects["entry::left"].file_name()
     );
     assert_eq!(warm.artifacts["right_only"].path, right.path);
     assert!(!warm.artifacts["right_only"].sealed);
     for (name, stdout, exit) in [
-        ("both", &b"BC"[..], 67),
-        ("left_only", &b"B"[..], 66),
+        ("both", &b"ABC"[..], 67),
+        ("left_only", &b"AB"[..], 66),
         ("right_only", &b"C"[..], 67),
     ] {
         let output = Command::new(&warm.artifacts[name].path).output().unwrap();
         assert_eq!(output.stdout, stdout);
         assert_eq!(output.status.code(), Some(exit));
     }
+}
+
+#[test]
+fn step29c_relinks_when_only_a_terminal_binding_changes() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+
+    const TEST: &str = "typed::step29c_relinks_when_only_a_terminal_binding_changes";
+    const CHILD: &str = "LAMINARIA_STEP29C_TERMINAL_BINDING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let source = r#"
+        unsafe extern "C" { safe fn putchar(c: i32) -> i32; }
+        fn a() -> i32 { putchar(65) }
+        fn b() -> i32 { putchar(66) }
+        fn selected() -> i32 { putchar(65) }
+        fn inner() -> i32 { let _a = a(); let _b = b(); selected() }
+        fn shared() -> i32 { inner() }
+        fn first() -> i32 { shared() }
+        fn second() -> i32 { shared() }
+    "#;
+    let view = |text| {
+        Snapshot::for_artifacts(
+            vec![typed_source("entry", text)],
+            ["first", "second"]
+                .into_iter()
+                .map(|name| (name.into(), Artifact::Bin(format!("entry::{name}"))))
+                .collect(),
+        )
+    };
+    let fixture = Fixture::new();
+    let clean = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let original = handoff.build_typed(&view(source), TYPED_BUDGET).unwrap();
+    let edited = source.replace(
+        "selected() -> i32 { putchar(65)",
+        "selected() -> i32 { putchar(66)",
+    );
+    let warm = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
+    let cold = item_tools(&clean)
+        .build_typed(&view(&edited), TYPED_BUDGET)
+        .unwrap();
+    assert!(warm.llvm_inputs.is_empty());
+    assert_eq!(warm.metrics.llvm_summary_items, 0);
+    for (name, artifact) in &warm.artifacts {
+        let old = &original.artifacts[name].item_objects;
+        let new = &artifact.item_objects;
+        assert_eq!(old["entry::selected"], old["entry::a"]);
+        assert_eq!(new["entry::selected"], new["entry::b"]);
+        assert!(artifact.sealed);
+        assert_eq!(
+            fs::read(&artifact.path).unwrap(),
+            fs::read(&cold.artifacts[name].path).unwrap()
+        );
+        let output = Command::new(&artifact.path).output().unwrap();
+        assert_eq!(output.stdout, b"ABB");
+        assert_eq!(output.status.code(), Some(66));
+    }
+    let reordered = edited.replace("let _a = a(); let _b = b();", "let _b = b(); let _a = a();");
+    let warm = handoff
+        .build_typed(&view(&reordered), TYPED_BUDGET)
+        .unwrap();
+    assert_eq!(
+        warm.llvm_inputs,
+        ["entry::inner".into(), "entry::shared".into()].into()
+    );
+    let output = Command::new(&warm.artifacts["first"].path)
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"BAB");
+    assert_eq!(output.status.code(), Some(66));
 }
 
 #[test]
@@ -2027,7 +2123,7 @@ fn step29c_packs_live_objects_and_collects_edit_history() {
     let cas = item_cas(&original.artifacts["out0"]).to_owned();
     assert_eq!(original.metrics.objects.count, 1);
     assert!(original.metrics.worker_launches <= 3);
-    assert_eq!(original.llvm_inputs.len(), shared + 3);
+    assert_eq!(original.llvm_inputs.len(), shared / 2 + 4);
     let shared_object = &original.artifacts["out0"].item_objects["entry::shared1"];
     assert!(shared_object.is_file());
     assert!(!named_symbols(&original.artifacts["out0"].path, &["--defined-only"]).is_empty());
@@ -2185,7 +2281,7 @@ fn step29c_native_demand_follows_the_residual_elf_and_revokes_a_proof() {
     let fixture = Fixture::new();
     let handoff = item_tools(&fixture);
     let cold = handoff.build_typed(&view(source), TYPED_BUDGET).unwrap();
-    assert_eq!(cold.metrics.llvm_summary_items, 3);
+    assert_eq!(cold.metrics.llvm_summary_items, 1);
     assert_eq!(
         cold.llvm_inputs,
         [
@@ -2215,7 +2311,7 @@ fn step29c_native_demand_follows_the_residual_elf_and_revokes_a_proof() {
     let warm = handoff
         .build_typed(&view(&equivalent), TYPED_BUDGET)
         .unwrap();
-    assert_eq!(warm.metrics.llvm_summary_items, 3);
+    assert_eq!(warm.metrics.llvm_summary_items, 1);
     assert!(warm.llvm_inputs.is_empty());
     assert_eq!(warm.metrics.link_object_inputs, 0);
 

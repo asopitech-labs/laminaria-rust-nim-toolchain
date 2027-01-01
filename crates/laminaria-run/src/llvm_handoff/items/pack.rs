@@ -190,6 +190,24 @@ impl<'a> Packs<'a> {
         Ok(path)
     }
 
+    pub(super) fn materialize_definitions(
+        &self,
+        digest: &Fingerprint,
+        definitions: &str,
+        metrics: &mut ItemMetrics,
+    ) -> io::Result<PathBuf> {
+        let workspace = self.workspace.as_ref().expect("typed object workspace");
+        let path = workspace
+            .scratch
+            .0
+            .join(format!("definitions-{}.ld", hex(digest)));
+        if !path.try_exists()? {
+            fs::write(&path, definitions)?;
+            metrics.transient.record(fs::metadata(&path)?);
+        }
+        Ok(path)
+    }
+
     pub(super) fn fact(&mut self, kind: &str, payload: &[u8]) -> Fingerprint {
         let mut data = Vec::new();
         framed(&mut data, SCHEMA.as_bytes());

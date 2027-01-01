@@ -15,7 +15,8 @@ pub(super) struct SharedRegion<'a> {
 pub(super) fn shared_regions<'a, 'b>(
     graph: &'a RustItemGraph,
     demands: impl IntoIterator<Item = (&'b BTreeSet<&'a str>, &'a ArtifactRoots)>,
-) -> Vec<SharedRegion<'a>>
+    bind_terminals: bool,
+) -> (Vec<SharedRegion<'a>>, BTreeSet<&'a str>)
 where
     'a: 'b,
 {
@@ -38,6 +39,30 @@ where
         .filter(|(_, artifacts)| artifacts.len() > 1)
         .map(|(&name, _)| name)
         .collect::<BTreeSet<_>>();
+    let terminals = if bind_terminals {
+        let terminals = pending
+            .iter()
+            .copied()
+            .filter(|name| {
+                let item = &graph.items()[*name];
+                !roots.contains(name)
+                    && item.instance.is_none()
+                    && item.callees.is_empty()
+                    && item.statics.is_empty()
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.')
+                    })
+                    && callers.get(name).is_some_and(|callers| {
+                        callers.iter().any(|caller| users[caller] == users[name])
+                    })
+                    && !references_owned_function(&item.body.body)
+            })
+            .collect::<BTreeSet<_>>();
+        pending.retain(|name| !terminals.contains(name));
+        terminals
+    } else {
+        BTreeSet::new()
+    };
     let mut regions = Vec::new();
     while let Some(first) = pending.pop_first() {
         let mut members = BTreeSet::from([first]);
@@ -74,7 +99,19 @@ where
             });
         }
     }
-    regions
+    (regions, terminals)
+}
+
+fn references_owned_function(body: &laminaria_ir::types::Stmt) -> bool {
+    use laminaria_ir::types::Expr;
+
+    // The graph omits self edges. A terminal implementation can be renamed
+    // only when its owned IR has no reference to a logical function symbol.
+    let mut referenced = false;
+    body.walk_exprs(&mut |expr| {
+        referenced |= matches!(expr, Expr::Call(..) | Expr::Try(_, Some(_), _));
+    });
+    referenced
 }
 
 pub(super) fn groups<'a>(graph: &'a RustItemGraph, nodes: &BTreeSet<&'a str>) -> Vec<Vec<&'a str>> {
