@@ -35,6 +35,7 @@ struct InherentImpl {
 #[derive(Clone, Default)]
 pub(super) struct DeclarationDelta {
     pub signatures: BTreeSet<String>,
+    pub visibility: BTreeSet<String>,
     pub methods: BTreeSet<String>,
     pub receivers: BTreeSet<String>,
     pub exports_changed: bool,
@@ -43,6 +44,7 @@ pub(super) struct DeclarationDelta {
 impl DeclarationDelta {
     pub(super) fn is_empty(&self) -> bool {
         self.signatures.is_empty()
+            && self.visibility.is_empty()
             && self.methods.is_empty()
             && self.receivers.is_empty()
             && !self.exports_changed
@@ -50,6 +52,7 @@ impl DeclarationDelta {
 
     pub(super) fn extend(&mut self, other: &Self) {
         self.signatures.extend(other.signatures.iter().cloned());
+        self.visibility.extend(other.visibility.iter().cloned());
         self.methods.extend(other.methods.iter().cloned());
         self.receivers.extend(other.receivers.iter().cloned());
         self.exports_changed |= other.exports_changed;
@@ -136,21 +139,24 @@ impl DeclarationStamp {
                     {
                         continue;
                     }
-                    let at = function.syntax().text_range().start();
-                    let header = function
-                        .syntax()
-                        .text()
-                        .slice(..body.syntax().text_range().start() - at);
+                    let visibility = function.visibility();
+                    let at = visibility.as_ref().map_or_else(
+                        || function.syntax().text_range().start(),
+                        |vis| vis.syntax().text_range().end(),
+                    );
+                    let header = function.syntax().text().slice(
+                        at - function.syntax().text_range().start()
+                            ..body.syntax().text_range().start()
+                                - function.syntax().text_range().start(),
+                    );
                     let key = format!("{prefix}{}", canonical_identifier(name.text()));
                     if self
                         .functions
                         .insert(
                             key,
                             FunctionHeader {
-                                visibility: function
-                                    .visibility()
-                                    .map(|vis| vis.syntax().text().to_string()),
-                                signature: hash(header.to_string()),
+                                visibility: visibility.map(|vis| vis.syntax().text().to_string()),
+                                signature: hash(header.to_string().trim_start()),
                             },
                         )
                         .is_some()
@@ -191,7 +197,10 @@ impl DeclarationStamp {
         let mut delta = DeclarationDelta::default();
         for (name, current) in &self.functions {
             let before = &old.functions[name];
-            delta.exports_changed |= current.visibility != before.visibility;
+            if current.visibility != before.visibility {
+                delta.visibility.insert(short_name(name).to_owned());
+                delta.exports_changed = true;
+            }
             if current.signature != before.signature {
                 delta.signatures.insert(short_name(name).to_owned());
             }

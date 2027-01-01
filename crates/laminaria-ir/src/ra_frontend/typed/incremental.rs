@@ -23,7 +23,7 @@ use crate::monomorphization::{InstantiationKey, InstantiationRequest};
 use crate::rust_frontend::{item_graph::RustItemFact, RustItemGraph};
 use crate::types::{FnFact, Program, Provenance, SourcePosition, ValueType};
 
-const SCHEMA: &str = "typed-incremental-v5/ra-0.0.374";
+const SCHEMA: &str = "typed-incremental-v6/ra-0.0.374";
 
 pub(super) fn hash(bytes: impl AsRef<[u8]>) -> Fingerprint {
     Sha256::digest(bytes).into()
@@ -611,12 +611,12 @@ impl CachedItem {
         body.key.is_none()
             || (old.opaque_reads && !self.evidence.origin.direct)
             || !changes.signatures.is_disjoint(&body.mentions)
+            || !changes.visibility.is_disjoint(&body.mentions)
             || !changes.methods.is_disjoint(&body.mentions)
-            || self
-                .evidence
-                .callees
-                .iter()
-                .any(|callee| changes.signatures.contains(short_name(callee)))
+            || self.evidence.callees.iter().any(|callee| {
+                changes.signatures.contains(short_name(callee))
+                    || changes.visibility.contains(short_name(callee))
+            })
             || self.evidence.requests.iter().any(|request| {
                 changes
                     .signatures

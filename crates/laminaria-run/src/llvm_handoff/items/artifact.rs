@@ -136,24 +136,31 @@ pub(super) struct FrontendReceipt {
     #[serde(with = "digest_text")]
     source: Fingerprint,
     retired: BTreeSet<DigestRow>,
+    #[serde(default)]
+    generation: u64,
 }
 
 /// A publication claim read before the owner captures source inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TypedRevision(u64);
+pub struct TypedRevision {
+    generation: u64,
+    epoch: u64,
+}
 
 #[derive(Debug)]
 pub struct ArtifactBuild {
     pub path: PathBuf,
     filename: String,
     /// Object containing the native ABI entry adapters, possibly fused with the entry.
+    /// Packed object paths are materialized for the lifetime of this build result.
     pub object: PathBuf,
+    /// Materialized item objects, whose filenames are their content addresses.
     pub item_objects: BTreeMap<String, PathBuf>,
     pub items: BTreeSet<String>,
     pub emitted: bool,
     pub sealed: bool,
     executable: bool,
-    _object_workspace: Option<Arc<Scratch>>,
+    _object_workspace: Arc<pack::PackedObjects>,
 }
 
 impl ArtifactBuild {
@@ -192,7 +199,11 @@ impl ItemHandoff {
 
     pub fn typed_revision(&self) -> io::Result<TypedRevision> {
         let _claim = self.lock()?;
-        Ok(TypedRevision(self.snapshot()?.typed_generation))
+        let snapshot = self.snapshot()?;
+        Ok(TypedRevision {
+            generation: snapshot.typed_generation,
+            epoch: snapshot.typed_epoch,
+        })
     }
 
     pub fn build_typed_at(
@@ -214,17 +225,23 @@ impl ItemHandoff {
     ) -> io::Result<TypedItemBuild> {
         let _claim = self.lock()?;
         let before = self.snapshot()?;
-        if revision.is_some_and(|revision| revision.0 != before.typed_generation) {
-            return Err(stale_source());
-        }
         let scope = hex(&source.cache_scope()?);
         let previous = before.typed.get(&scope);
+        if revision.is_some_and(|revision| {
+            let generation = previous.map_or(0, |last| {
+                if last.generation == 0 {
+                    before.typed_generation
+                } else {
+                    last.generation
+                }
+            });
+            revision.epoch != before.typed_epoch || revision.generation < generation
+        }) {
+            return Err(stale_source());
+        }
         let mut metrics = ItemMetrics::default();
         pack::remove_stages(&self.root)?;
         let mut packs = Packs::open(&self.root)?;
-        if packs.needs_compaction(&before) {
-            packs.evict(&before, &mut metrics)?;
-        }
         let restored = previous
             .map(|receipt| restore_cache(&packs, receipt))
             .transpose()?
@@ -241,7 +258,7 @@ impl ItemHandoff {
         let analysis = std::mem::take(&mut pending.metrics);
         let typed_analysis = source.publish(pending)?;
         let graph = &typed_analysis.graph;
-        let object_workspace = packs.pack_objects(&self.backend.scratch, graph.items().len())?;
+        let object_workspace = packs.pack_objects(&self.backend.scratch)?;
         let artifacts = &typed_analysis.artifacts;
         for (name, inputs) in libraries {
             let artifact = artifacts.get(name).ok_or_else(|| {
@@ -260,12 +277,30 @@ impl ItemHandoff {
             artifacts: before.artifacts.clone(),
             typed: before.typed.clone(),
             typed_generation: before.typed_generation,
+            typed_epoch: before.typed_epoch,
             ..Snapshot::default()
         };
+        // Earlier indexes did not record the scope of artifact receipts.
+        // With one scope the owner is known. Other legacy receipts remain
+        // reusable by action address until GC, but have no named root.
+        next.artifacts = std::mem::take(&mut next.artifacts)
+            .into_iter()
+            .filter_map(|(name, receipt)| {
+                if name.contains('/') {
+                    Some((name, receipt))
+                } else if before.typed.len() == 1 {
+                    let (owner, _) = before.typed.first_key_value()?;
+                    Some((format!("{owner}/{name}"), receipt))
+                } else {
+                    None
+                }
+            })
+            .collect();
         let source_digest = cache.input_digest()?;
         let mut retired = previous
             .map(|last| last.retired.clone())
             .unwrap_or_default();
+        let mut generation = previous.map_or(0, |last| last.generation);
         if previous.is_none_or(|last| last.source != source_digest) {
             if let Some(last) = previous {
                 retired.insert(DigestRow(last.source));
@@ -275,6 +310,9 @@ impl ItemHandoff {
                 .typed_generation
                 .checked_add(1)
                 .ok_or_else(|| invalid("typed revision counter overflow"))?;
+            generation = next.typed_generation;
+        } else if generation == 0 {
+            generation = before.typed_generation;
         }
         let manifest = packs.fact("typed-source-manifest", &cache.encode_manifest()?);
         let mut items = BTreeMap::new();
@@ -290,12 +328,13 @@ impl ItemHandoff {
             );
         }
         next.typed.insert(
-            scope,
+            scope.clone(),
             FrontendReceipt {
                 manifest,
                 items,
                 source: source_digest,
                 retired,
+                generation,
             },
         );
         let nodes = graph.items().keys().map(String::as_str).collect();
@@ -425,7 +464,7 @@ impl ItemHandoff {
                     &mut metrics,
                 )?;
                 next.artifacts.insert(
-                    name.clone(),
+                    format!("{scope}/{name}"),
                     Receipt {
                         emit_action: emission.action,
                         object: emission.object,
@@ -461,20 +500,19 @@ impl ItemHandoff {
         }
         next.facts = facts
             .into_iter()
-            .filter(|((kind, _), _)| {
-                !packs.batches_objects() || !matches!(kind.as_str(), "body" | "typed-observations")
-            })
+            .filter(|((kind, _), _)| !matches!(kind.as_str(), "body" | "typed-observations"))
             .map(|((kind, name), blob)| FactRow(kind, name, blob))
             .collect();
-        if packs.batches_objects() {
-            // The shared graph roots body and observation facts. Artifact
-            // receipts already root each object's action and content address.
-            next.symbols.clear();
-        }
+        // The shared graph roots body and observation facts. Artifact
+        // receipts already root each object's action and content address.
+        next.symbols.clear();
         metrics.worker_launches += launches.load(Ordering::Relaxed);
         packs.flush_facts(&mut metrics)?;
         packs.flush_actions(&mut metrics)?;
         self.publish_snapshot(&before, &next, &mut metrics)?;
+        if packs.needs_compaction(&next)? {
+            packs.evict(&next, &mut metrics)?;
+        }
         metrics.cas_allocated = physical_allocation(&self.root)?;
         Ok(TypedItemBuild {
             analysis,
@@ -519,9 +557,7 @@ impl ItemHandoff {
         }
         fields.extend(native_key.iter().map(Fingerprint::as_slice));
         let executable = kind.is_executable();
-        let strip_static_symbols = executable
-            && objects.len() >= 64
-            && self.typed_codegen == TypedCodegenProfile::Optimized;
+        let strip_static_symbols = executable && self.strip_typed_executables;
         if strip_static_symbols {
             fields.push(LinuxRuntime::STRIP_STATIC_SYMBOLS.as_bytes());
         }

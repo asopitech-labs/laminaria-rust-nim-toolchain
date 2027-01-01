@@ -5,6 +5,13 @@ type Facts = BTreeMap<Fingerprint, Vec<u8>>;
 const OBJECT_PACK: &str = "objects-";
 const PACKED: &[u8] = b"LAMINARIA-DEFLATE\0";
 const MAX_PACK_COUNT: usize = 8;
+const MAX_UNROOTED_BLOB_ALLOCATION: u64 = 512 * 1024;
+
+#[derive(Debug)]
+pub(super) struct PackedObjects {
+    scratch: Scratch,
+    _lease: File,
+}
 
 /// All access is under the item CAS lock. Fact packs are immutable and
 /// deduplicate individual content addresses across generations. Receipts use
@@ -15,7 +22,7 @@ pub(super) struct Packs<'a> {
     pending: Facts,
     objects: Facts,
     pending_objects: Facts,
-    workspace: Option<Arc<Scratch>>,
+    workspace: Option<Arc<PackedObjects>>,
     fact_packs: usize,
     object_packs: usize,
     receipts: BTreeMap<Fingerprint, Fingerprint>,
@@ -86,24 +93,70 @@ impl<'a> Packs<'a> {
         })
     }
 
-    pub(super) fn needs_compaction(&self, active: &Snapshot) -> bool {
-        (self.fact_packs >= MAX_PACK_COUNT || self.object_packs >= MAX_PACK_COUNT)
-            && active_facts(active).all(|digest| self.facts.contains_key(&digest))
+    pub(super) fn needs_compaction(&self, active: &Snapshot) -> io::Result<bool> {
+        if self.fact_packs >= MAX_PACK_COUNT || self.object_packs >= MAX_PACK_COUNT {
+            return Ok(true);
+        }
+        let (live, _) = active_objects(active);
+        let live: BTreeSet<_> = live.iter().map(hex).collect();
+        let mut unrooted = 0;
+        for entry in fs::read_dir(self.root.join("blobs"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with(OBJECT_PACK) && !live.contains(name.as_ref()) {
+                unrooted += entry.metadata()?.blocks() * 512;
+                if unrooted >= MAX_UNROOTED_BLOB_ALLOCATION {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn batches_objects(&self) -> bool {
         self.workspace.is_some()
     }
 
-    pub(super) fn pack_objects(
-        &mut self,
-        scratch: &Path,
-        items: usize,
-    ) -> io::Result<Option<Arc<Scratch>>> {
-        if items >= 64 || !self.objects.is_empty() {
-            self.workspace = Some(Arc::new(Scratch::new(scratch)?));
+    pub(super) fn pack_objects(&mut self, scratch: &Path) -> io::Result<Arc<PackedObjects>> {
+        let cas = self.root.canonicalize()?;
+        let namespace = hex(&Sha256::digest(cas.as_os_str().as_encoded_bytes()).into());
+        let root = scratch.join(format!("typed-objects-{namespace}"));
+        fs::create_dir_all(&root)?;
+        // Creation and recovery are serialized by the CAS lock; the lease
+        // keeps returned object paths readable after the lock is released.
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir()
+                || !entry.file_name().to_string_lossy().starts_with("action-")
+            {
+                continue;
+            }
+            let dir = entry.path();
+            match File::options().write(true).open(dir.join("lease")) {
+                Ok(lease) => match lease.try_lock() {
+                    Ok(()) => (),
+                    Err(fs::TryLockError::WouldBlock) => continue,
+                    Err(fs::TryLockError::Error(error)) => return Err(error),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            if let Err(error) = fs::remove_dir_all(dir) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
         }
-        Ok(self.workspace.clone())
+        let scratch = Scratch::new(&root)?;
+        let lease = File::create_new(scratch.0.join("lease"))?;
+        lease.lock()?;
+        let workspace = Arc::new(PackedObjects {
+            scratch,
+            _lease: lease,
+        });
+        self.workspace = Some(workspace.clone());
+        Ok(workspace)
     }
 
     fn object_bytes(&self, digest: &Fingerprint) -> Option<&[u8]> {
@@ -115,7 +168,9 @@ impl<'a> Packs<'a> {
 
     pub(super) fn object_location(&self, digest: &Fingerprint) -> PathBuf {
         match &self.workspace {
-            Some(workspace) if self.object_bytes(digest).is_some() => workspace.0.join(hex(digest)),
+            Some(workspace) if self.object_bytes(digest).is_some() => {
+                workspace.scratch.0.join(hex(digest))
+            }
             _ => blob_path(self.root, digest),
         }
     }
@@ -167,6 +222,7 @@ impl<'a> Packs<'a> {
         if !self.pending.is_empty() {
             write_facts(self.root, &self.pending, metrics)?;
             self.facts.append(&mut self.pending);
+            self.fact_packs += 1;
         }
         Ok(())
     }
@@ -257,6 +313,7 @@ impl<'a> Packs<'a> {
                 |m| &mut m.objects,
             )?;
             self.objects.append(&mut self.pending_objects);
+            self.object_packs += 1;
         }
         if self.changed {
             sync_directory(&self.root.join("blobs"), metrics)?;
@@ -277,30 +334,16 @@ impl<'a> Packs<'a> {
     }
 
     pub(super) fn evict(&mut self, active: &Snapshot, metrics: &mut ItemMetrics) -> io::Result<()> {
-        let mut blobs = BTreeSet::from([active.executable]);
-        let mut actions = BTreeSet::from([active.link]);
-        for symbol in active.symbols.values() {
-            if symbol.object != [0; 32] {
-                blobs.insert(symbol.object);
-                actions.insert(symbol.action);
-            }
-        }
-        for artifact in active.artifacts.values() {
-            blobs.extend([artifact.object, artifact.output]);
-            actions.extend([artifact.emit_action, artifact.seal_action]);
-            for unit in &artifact.units {
-                actions.insert(unit.0);
-                blobs.insert(unit.1);
-            }
-        }
-        let mut retained = Facts::new();
-        for digest in active_facts(active).collect::<BTreeSet<_>>() {
-            let fact = self
-                .facts
-                .get(&digest)
-                .ok_or_else(|| invalid(format!("missing active fact {}", hex(&digest))))?;
-            retained.insert(digest, fact.clone());
-        }
+        let (blobs, actions) = active_objects(active);
+        let live_facts = active_facts(active).collect::<BTreeSet<_>>();
+        // Missing facts are cache misses for their owning scope. Retain the
+        // surviving rows even when an unrequested scope cannot be restored.
+        let retained = self
+            .facts
+            .iter()
+            .filter(|(digest, _)| live_facts.contains(*digest))
+            .map(|(digest, value)| (*digest, value.clone()))
+            .collect::<Facts>();
         let mut packs = BTreeSet::new();
         if !retained.is_empty() {
             packs.insert(write_facts(self.root, &retained, metrics)?);
@@ -326,6 +369,26 @@ impl<'a> Packs<'a> {
         }
         remove_except(&self.root.join("blobs"), &keep)
     }
+}
+
+fn active_objects(active: &Snapshot) -> (BTreeSet<Fingerprint>, BTreeSet<Fingerprint>) {
+    let mut blobs = BTreeSet::from([active.executable]);
+    let mut actions = BTreeSet::from([active.link]);
+    for symbol in active.symbols.values() {
+        if symbol.object != [0; 32] {
+            blobs.insert(symbol.object);
+            actions.insert(symbol.action);
+        }
+    }
+    for artifact in active.artifacts.values() {
+        blobs.extend([artifact.object, artifact.output]);
+        actions.extend([artifact.emit_action, artifact.seal_action]);
+        for unit in &artifact.units {
+            actions.insert(unit.0);
+            blobs.insert(unit.1);
+        }
+    }
+    (blobs, actions)
 }
 
 fn active_facts(active: &Snapshot) -> impl Iterator<Item = Fingerprint> + '_ {

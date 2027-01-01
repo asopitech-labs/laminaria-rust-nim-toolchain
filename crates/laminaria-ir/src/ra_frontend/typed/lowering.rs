@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use ra_ap_base_db::Crate;
 use ra_ap_hir::{
-    AsAssocItem, AssocItem, AssocItemContainer, Function, HasVisibility, Impl, Local, ModPath,
-    ModuleDef, PathResolution, Semantics, Type,
+    AsAssocItem, AssocItem, AssocItemContainer, Function, GenericDef, GenericParam, HasVisibility,
+    Impl, Local, ModPath, ModuleDef, PathResolution, Semantics, Type, TypeParam,
 };
 use ra_ap_hir_expand::{FileRange, InFile};
 use ra_ap_syntax::{
@@ -256,7 +256,22 @@ impl<'db> Lowerer<'_, 'db> {
         let implementation_owner = implementation.map(|item| crate_key(item.module(self.db)));
         let id = if let Some(implementation) = implementation {
             let module = self.path(ModuleDef::Module(implementation.module(self.db)))?;
-            let receiver = self.head(&implementation.self_ty(self.db))?;
+            let generics = GenericDef::Impl(implementation).params(self.db);
+            if generics
+                .iter()
+                .any(|param| matches!(param, GenericParam::ConstParam(_)))
+            {
+                return Err(invalid(
+                    "impl const parameters require a projected substitution",
+                ));
+            }
+            let receiver = self.type_identity(&implementation.self_ty(self.db), &|param| {
+                generics
+                    .iter()
+                    .position(|declared| *declared == GenericParam::TypeParam(param))
+                    .map(|slot| format!("${slot}"))
+                    .ok_or_else(|| invalid("type parameter is outside the selected impl"))
+            })?;
             let name = function.name(self.db);
             let name = canonical_identifier(name.as_str());
             match container {
@@ -291,11 +306,21 @@ impl<'db> Lowerer<'_, 'db> {
         ty: &Type<'db>,
         arguments: &BTreeMap<String, Type<'db>>,
     ) -> io::Result<String> {
-        if let Some(param) = ty.as_type_param(self.db) {
+        self.type_identity(ty, &|param| {
             let ty = arguments
                 .get(param.name(self.db).as_str())
                 .ok_or_else(|| invalid("unsubstituted type argument"))?;
-            return self.identity(ty);
+            self.identity(ty)
+        })
+    }
+
+    fn type_identity(
+        &self,
+        ty: &Type<'db>,
+        parameter: &impl Fn(TypeParam) -> io::Result<String>,
+    ) -> io::Result<String> {
+        if let Some(param) = ty.as_type_param(self.db) {
+            return parameter(param);
         }
         if let Some(builtin) = ty.as_builtin() {
             return Ok(builtin.name().as_str().into());
@@ -308,9 +333,9 @@ impl<'db> Lowerer<'_, 'db> {
             let args = type_arguments
                 .into_iter()
                 .map(|argument| {
-                    self.identity_with(
+                    self.type_identity(
                         &argument.ok_or_else(|| invalid("missing type argument"))?,
-                        arguments,
+                        parameter,
                     )
                 })
                 .collect::<io::Result<Vec<_>>>()?;
@@ -324,8 +349,25 @@ impl<'db> Lowerer<'_, 'db> {
             return Ok(format!(
                 "&{}{}",
                 if mutability.is_mut() { "mut " } else { "" },
-                self.identity_with(&inner, arguments)?
+                self.type_identity(&inner, parameter)?
             ));
+        }
+        let tuple = ty.tuple_fields(self.db);
+        if !tuple.is_empty() {
+            let fields = tuple
+                .iter()
+                .map(|field| self.type_identity(field, parameter))
+                .collect::<io::Result<Vec<_>>>()?;
+            return Ok(format!("({},)", fields.join(",")));
+        }
+        if let Some((element, length)) = ty.as_array(self.db) {
+            return Ok(format!(
+                "[{};{length}]",
+                self.type_identity(&element, parameter)?
+            ));
+        }
+        if let Some(element) = ty.as_slice() {
+            return Ok(format!("[{}]", self.type_identity(&element, parameter)?));
         }
         Err(invalid("type has no supported concrete identity"))
     }

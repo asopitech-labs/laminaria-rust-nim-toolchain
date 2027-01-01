@@ -48,6 +48,7 @@ pub struct ItemHandoff {
     worker_files: GeneratedFiles,
     execution: ItemExecution,
     typed_codegen: TypedCodegenProfile,
+    strip_typed_executables: bool,
 }
 
 /// LLVM code generation policy for typed AOT item bodies.
@@ -170,6 +171,8 @@ struct Snapshot {
     typed: BTreeMap<String, artifact::FrontendReceipt>,
     #[serde(default, skip_serializing_if = "is_zero")]
     typed_generation: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    typed_epoch: u64,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -236,6 +239,7 @@ impl ItemHandoff {
             worker_files,
             execution: ItemExecution::default(),
             typed_codegen: TypedCodegenProfile::default(),
+            strip_typed_executables: false,
         })
     }
 
@@ -251,6 +255,13 @@ impl ItemHandoff {
 
     pub fn with_typed_codegen(mut self, profile: TypedCodegenProfile) -> Self {
         self.typed_codegen = profile;
+        self
+    }
+
+    /// Request removal of static symbols and debug sections from typed
+    /// executable outputs, including explicit test drivers.
+    pub fn with_stripped_typed_executables(mut self, strip: bool) -> Self {
+        self.strip_typed_executables = strip;
         self
     }
 
@@ -315,16 +326,14 @@ impl ItemHandoff {
             return Err(invalid("native item graph has no main"));
         }
         let nodes = graph.reachable();
-        let before = match self.snapshot() {
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => Snapshot::default(),
-            result => result?,
-        };
+        let before = self.snapshot()?;
         let mut next = Snapshot {
             llvm: self.llvm,
             host_scripts,
             artifacts: before.artifacts.clone(),
             typed: before.typed.clone(),
             typed_generation: before.typed_generation,
+            typed_epoch: before.typed_epoch,
             ..Snapshot::default()
         };
         let mut metrics = ItemMetrics::default();
@@ -586,9 +595,31 @@ impl ItemHandoff {
     }
 
     fn snapshot(&self) -> io::Result<Snapshot> {
-        match fs::read(self.root.join("current.json")) {
-            Ok(bytes) => serde_json::from_slice(&pack::unpack(&bytes)?)
-                .map_err(|error| invalid(error.to_string())),
+        let path = self.root.join("current.json");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let decoded = pack::unpack(&bytes).and_then(|data| {
+                    serde_json::from_slice(&data).map_err(|error| invalid(error.to_string()))
+                });
+                match decoded {
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        use std::io::Read;
+                        let mut epoch = [0; 8];
+                        File::open("/dev/urandom")?.read_exact(&mut epoch)?;
+                        let next = Snapshot {
+                            typed_epoch: u64::from_ne_bytes(epoch).max(1),
+                            ..Snapshot::default()
+                        };
+                        self.publish_snapshot(
+                            &Snapshot::default(),
+                            &next,
+                            &mut ItemMetrics::default(),
+                        )?;
+                        Ok(next)
+                    }
+                    result => result,
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Snapshot::default()),
             Err(error) => Err(error),
         }

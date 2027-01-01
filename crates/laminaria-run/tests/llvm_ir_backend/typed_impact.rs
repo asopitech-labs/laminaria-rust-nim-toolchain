@@ -296,6 +296,16 @@ fn check_rows(name: &str, warm: &ResultRows, cold: &ResultRows) {
 }
 
 fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i32) {
+    compare_outputs(lanes, name, before, after, &[("app", exit)]);
+}
+
+fn compare_outputs(
+    lanes: &Lanes,
+    name: &str,
+    before: Revision,
+    after: Revision,
+    outputs: &[(&str, i32)],
+) {
     if std::env::var("LAMINARIA_TYPED_IMPACT_CASE").is_ok_and(|prefix| !name.starts_with(&prefix)) {
         return;
     }
@@ -323,7 +333,11 @@ fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i
     );
     check_rows(name, &warm_rows, &cold_rows);
     for (mode, build) in [("incremental", &warm), ("cold", &cold)] {
-        for (artifact, value) in [("app", exit), ("sibling", 31), ("apart", 37)] {
+        for (artifact, value) in outputs
+            .iter()
+            .copied()
+            .chain([("sibling", 31), ("apart", 37)])
+        {
             assert_eq!(
                 Command::new(&build.artifacts[artifact].path)
                     .status()
@@ -428,6 +442,99 @@ fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i
         assert!(row.missing.is_empty(), "{name}: {stage}: {:?}", row.missing);
     }
     lanes.clear();
+}
+
+fn specialized_edits(lanes: &Lanes) {
+    let cfg = || RustConfiguration::for_target(TARGET);
+    for (shape, declarations, first, second) in [
+        (
+            "concrete",
+            "pub struct W<T>(T);
+             impl W<i32> { pub fn get() -> i32 { 41 } }
+             impl W<bool> { pub fn get() -> i32 { 42 } }
+             pub type First = W<i32>; pub type Second = W<bool>;",
+            "W::<i32>",
+            "W::<bool>",
+        ),
+        (
+            "partial",
+            "pub struct P<A, B>(A, B);
+             impl<A> P<A, i32> { pub fn get() -> i32 { 41 } }
+             impl<B> P<B, bool> { pub fn get() -> i32 { 42 } }
+             pub type First = P<bool, i32>; pub type Second = P<bool, bool>;",
+            "P::<bool, i32>",
+            "P::<bool, bool>",
+        ),
+    ] {
+        for (location, qualifier) in [("local", ""), ("dependency", "provider::")] {
+            for (spelling, before, after) in
+                [("direct", first, second), ("alias", "First", "Second")]
+            {
+                let revision = |query: &str| {
+                    let entry = format!(
+                        "mod neighbor;
+                        fn sibling() -> i32 {{ neighbor::unaffected() }}
+                        fn main() -> i32 {{ {query} }}"
+                    );
+                    if qualifier.is_empty() {
+                        workspace(&format!("{declarations}\n{entry}"), cfg(), None)
+                    } else {
+                        workspace(&entry, cfg(), Some(("provider", "dep", declarations)))
+                    }
+                };
+                let before = format!("{qualifier}{before}::get()");
+                let after = format!("{qualifier}{after}::get()");
+                compare(
+                    lanes,
+                    &format!("specialization/{shape}/{location}/{spelling}"),
+                    revision(&before),
+                    revision(&after),
+                    42,
+                );
+                if spelling == "direct" {
+                    compare(
+                        lanes,
+                        &format!("specialization/{shape}/{location}/coexist"),
+                        revision(&before),
+                        revision(&format!("let _first = {before}; {after}")),
+                        42,
+                    );
+                }
+            }
+        }
+        for same_name in [false, true] {
+            let source = format!(
+                "{declarations}
+                fn main() -> i32 {{ {first}::get() }}
+                fn other() -> i32 {{ {second}::get() }}"
+            );
+            let name = if same_name { "app" } else { "other" };
+            let mut after = revision(&source);
+            after.artifacts.remove("app");
+            after
+                .artifacts
+                .insert(name.into(), Artifact::Bin("entry::other".into()));
+            compare_outputs(
+                lanes,
+                &format!("artifact-request/{shape}/{name}"),
+                revision(&source),
+                after,
+                &[(name, 42)],
+            );
+        }
+    }
+    let template = "struct G<T>(T); impl<A> G<A> { fn get() -> i32 { 43 } }";
+    compare(
+        lanes,
+        "generic-substitution/inherent",
+        revision(&format!(
+            "{template} fn main() -> i32 {{ G::<i32>::get() }}"
+        )),
+        revision(&format!(
+            "{template} fn main() -> i32 {{ G::<bool>::get() }}"
+        )),
+        43,
+    );
 }
 
 fn rejected(lanes: &Lanes, name: &str, before: Revision, after: Revision, message: &str) {
@@ -1171,4 +1278,5 @@ fn step29c_edit_impact_against_clean_build() {
     );
     reviewed_edits(&lanes);
     generated_edits(&lanes);
+    specialized_edits(&lanes);
 }

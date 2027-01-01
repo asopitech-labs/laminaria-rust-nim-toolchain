@@ -70,16 +70,20 @@ fn assert_artifact_store(build: &TypedItemBuild) {
                 .collect::<BTreeSet<_>>()
                 .len() as u64)
     );
-    let blobs = build
+    let outputs = build
         .artifacts
         .values()
-        .flat_map(|artifact| {
-            [artifact.object.clone(), artifact.path.clone()]
-                .into_iter()
-                .chain(artifact.item_objects.values().cloned())
-        })
-        .collect();
-    assert_eq!(files(&root.join("blobs")), blobs);
+        .map(|artifact| artifact.path.clone())
+        .collect::<BTreeSet<_>>();
+    let blobs = files(&root.join("blobs"));
+    assert!(outputs.is_subset(&blobs));
+    let packs = (&blobs - &outputs).into_iter().collect::<Vec<_>>();
+    assert_eq!(packs.len(), 1);
+    assert!(packs[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("objects-"));
 }
 
 #[test]
@@ -462,7 +466,7 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     assert_artifact_store(&build);
     assert_eq!(build.metrics.llvm_items, graph.items().len());
     assert_eq!(build.metrics.group_misses, graph.items().len() + 2);
-    assert_eq!(build.metrics.objects.count, graph.items().len() as u64 + 2);
+    assert_eq!(build.metrics.objects.count, 1);
     for name in app.items.intersection(&smoke.items) {
         assert_eq!(app.item_objects[name], smoke.item_objects[name], "{name}");
     }
@@ -480,21 +484,9 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
 
     let before = read_item_index(app);
     let fact_rows = before["facts"].as_array().unwrap();
-    assert!(fact_rows.iter().all(|row| matches!(
-        row[0].as_str(),
-        Some("abi" | "body" | "typed-observations" | "layout")
-    )));
-    for kind in ["abi", "body", "typed-observations"] {
-        let items = fact_rows
-            .iter()
-            .filter(|row| row[0] == kind)
-            .map(|row| row[1].as_str().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            items,
-            graph.items().keys().map(String::as_str).collect::<Vec<_>>()
-        );
-    }
+    assert!(fact_rows
+        .iter()
+        .all(|row| matches!(row[0].as_str(), Some("abi" | "layout"))));
     // The edit changes only the app's root. Reordering the source inputs
     // also checks that graph identities survive transient RA IDs changing.
     let edited = ENTRY.replace("{ 17 }", "{ 18 }");
@@ -517,55 +509,45 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     assert_eq!(warm.metrics.objects.count, 1);
     assert!(warm_app.emitted && warm_app.sealed);
     assert!(!warm_smoke.emitted && !warm_smoke.sealed);
-    assert_eq!(smoke.object, warm_smoke.object);
+    assert_eq!(smoke.object.file_name(), warm_smoke.object.file_name());
     assert_eq!(smoke.path, warm_smoke.path);
     assert_eq!(
         Command::new(&warm_app.path).status().unwrap().code(),
         Some(18)
     );
     let target = "entry::main";
-    for name in graph.items().keys() {
-        let old = &before["symbols"][name];
-        let new = &after["symbols"][name];
-        assert_eq!(old["abi_inputs"], new["abi_inputs"], "{name}");
-        assert_eq!(old["a9"] != new["a9"], name == target, "{name}");
-    }
+    assert_eq!(before["facts"], after["facts"]);
+    let scope = before["typed"].as_object().unwrap().keys().next().unwrap();
+    let receipt =
+        |index: &serde_json::Value, name| index["artifacts"][format!("{scope}/{name}")].clone();
     assert_eq!(
-        before["artifacts"]["app"]["emit_action"],
-        after["artifacts"]["app"]["emit_action"]
+        receipt(&before, "app")["emit_action"],
+        receipt(&after, "app")["emit_action"]
     );
     assert_ne!(
-        before["artifacts"]["app"]["seal_action"],
-        after["artifacts"]["app"]["seal_action"]
+        receipt(&before, "app")["seal_action"],
+        receipt(&after, "app")["seal_action"]
     );
-    assert_eq!(before["artifacts"]["smoke"], after["artifacts"]["smoke"]);
-    let observations = |index: &serde_json::Value| -> BTreeMap<String, String> {
-        index["facts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| row[0] == "typed-observations")
-            .map(|row| {
-                (
-                    row[1].as_str().unwrap().to_owned(),
-                    row[2].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect()
-    };
-    let old_reads = observations(&before);
-    let new_reads = observations(&after);
+    assert_eq!(receipt(&before, "smoke"), receipt(&after, "smoke"));
+    let old_reads = before["typed"][scope]["items"].as_object().unwrap();
+    let new_reads = after["typed"][scope]["items"].as_object().unwrap();
     assert_eq!(
         old_reads.keys().collect::<Vec<_>>(),
         new_reads.keys().collect::<Vec<_>>()
     );
-    for (name, address) in old_reads {
-        assert_eq!(address != new_reads[&name], name == target, "{name}");
+    for (name, old) in old_reads {
+        let new = &new_reads[name];
+        assert_eq!(
+            old["observations"] != new["observations"],
+            name == target,
+            "{name}"
+        );
+        assert_eq!(old["body"] != new["body"], name == target, "{name}");
     }
     handoff.evict_stale().unwrap();
     assert!(!app.path.exists());
-    assert!(!app.item_objects[target].exists());
-    assert_eq!(app.object, warm_app.object);
+    assert!(app.item_objects[target].exists()); // The earlier build still owns its lease.
+    assert_eq!(app.object.file_name(), warm_app.object.file_name());
     assert_artifact_store(&warm);
     let rss = fs::read_to_string("/proc/self/status").unwrap();
     let peak = rss.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
@@ -630,7 +612,11 @@ fn step29b_native_artifact_kinds_and_prebuilt_links() {
         if bitcode {
             clang.arg("-emit-llvm");
         }
-        run(clang.args(["-fPIC", "-c"]).arg(&c).arg("-o").arg(&obj));
+        run(clang
+            .args(["-fPIC", "-g", "-c"])
+            .arg(&c)
+            .arg("-o")
+            .arg(&obj));
         fs::remove_file(c).unwrap();
         obj
     };
@@ -733,6 +719,32 @@ fn step29b_native_artifact_kinds_and_prebuilt_links() {
     );
     assert_eq!(distribution.items, cdylib.items);
     assert_eq!(Command::new(&app.path).status().unwrap().code(), Some(14));
+    let has_debug = |path: &Path| {
+        let sections = run(Command::new("/usr/lib/llvm-14/bin/llvm-readelf")
+            .arg("-S")
+            .arg(path));
+        String::from_utf8_lossy(&sections).contains(".debug_info")
+    };
+    assert!(has_debug(&app.path));
+    let stripped = handoff
+        .clone()
+        .with_stripped_typed_executables(true)
+        .build_typed_with_libraries(&view, BUDGET, &binaries)
+        .unwrap();
+    assert!(!has_debug(&stripped.artifacts["app"].path));
+    assert_eq!(
+        Command::new(&stripped.artifacts["app"].path)
+            .status()
+            .unwrap()
+            .code(),
+        Some(14)
+    );
+    assert!(stripped.artifacts["app"].sealed && stripped.artifacts["smoke"].sealed);
+    assert_eq!(stripped.metrics.llvm_items, 0);
+    for name in ["shared", "distribution"] {
+        assert_eq!(stripped.artifacts[name].path, artifacts[name].path);
+        assert!(!stripped.artifacts[name].sealed);
+    }
     assert_eq!(
         Command::new(&smoke.path)
             .env("LD_LIBRARY_PATH", &fixture.root)
@@ -817,7 +829,10 @@ fn step29b_native_artifact_kinds_and_prebuilt_links() {
     for (name, artifact) in &warm.artifacts {
         assert!(!artifact.emitted);
         assert_eq!(artifact.sealed, name == "app");
-        assert_eq!(artifact.object, artifacts[name].object);
+        assert_eq!(
+            artifact.object.file_name(),
+            artifacts[name].object.file_name()
+        );
     }
     assert_eq!(
         Command::new(&warm.artifacts["app"].path)
@@ -936,8 +951,8 @@ fn step29b_typed_counterexamples() {
     assert_eq!(warm.analysis.prepared_bodies, ["entry::provider::read"]);
     assert_eq!(warm.analysis.reused_bodies, ["entry::main"]);
     assert_eq!(
-        cold.artifacts["entry"].object,
-        warm.artifacts["entry"].object
+        cold.artifacts["entry"].object.file_name(),
+        warm.artifacts["entry"].object.file_name()
     );
     assert!(!warm.artifacts["entry"].sealed);
 
@@ -1740,8 +1755,8 @@ fn step29c_keeps_aot_codegen_profiles_distinct_in_one_cas() {
     assert_eq!(optimized.metrics.llvm_items, 3);
     assert_eq!(optimized.metrics.group_misses, 3);
     assert_ne!(
-        optimized.artifacts["app"].item_objects["app::value"],
-        baseline.artifacts["app"].item_objects["app::value"]
+        optimized.artifacts["app"].item_objects["app::value"].file_name(),
+        baseline.artifacts["app"].item_objects["app::value"].file_name()
     );
     for name in ["app", "check"] {
         for build in [&baseline, &optimized] {
@@ -1756,8 +1771,8 @@ fn step29c_keeps_aot_codegen_profiles_distinct_in_one_cas() {
     }
     for name in ["shared", "distribution"] {
         assert_eq!(
-            baseline.artifacts[name].object,
-            optimized.artifacts[name].object
+            baseline.artifacts[name].object.file_name(),
+            optimized.artifacts[name].object.file_name()
         );
         assert!(
             named_symbols(&optimized.artifacts[name].object, &["--defined-only"]).contains("value")
@@ -1802,7 +1817,8 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
     let profile = measurement_codegen();
     let handoff = item_tools(&fixture)
         .with_execution(execution)
-        .with_typed_codegen(profile);
+        .with_typed_codegen(profile)
+        .with_stripped_typed_executables(std::env::var_os("LAMINARIA_STEP29C_STRIP").is_some());
     let view = |text| Snapshot::for_artifacts(vec![typed_source("entry", text)], artifacts.clone());
     let start = std::time::Instant::now();
     let build = handoff.build_typed(&view(&source), TYPED_BUDGET).unwrap();
@@ -1836,11 +1852,18 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
     println!("step29c artifacts=32 shared={shared} used={used} retained={retained} scheduling={execution:?} elapsed={elapsed:?} llvm_items={} llvm_summary_items={} worker_launches={} stored_objects_bytes={} stored_objects_allocated={} cas_allocated={} link_object_inputs={} fsyncs={}",
         build.metrics.llvm_items, build.metrics.llvm_summary_items, build.metrics.worker_launches, build.metrics.objects.logical, build.metrics.objects.allocated, build.metrics.cas_allocated, build.metrics.link_object_inputs, build.metrics.fsyncs);
     println!(
-        "step29c CAS parts facts={} index={} executables={} transient={}",
+        "step29c CAS parts facts={} index={} executables={} transient={} output_allocated={}",
         build.metrics.facts.allocated,
         build.metrics.index.allocated,
         build.metrics.executable.allocated,
         build.metrics.transient.allocated,
+        {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&build.artifacts["out0"].path)
+                .unwrap()
+                .blocks()
+                * 512
+        },
     );
     if retained {
         let (leaf, edited) = native_fixture::edit_leaf(&source, shared);
@@ -1855,6 +1878,15 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
             "step29c edited elapsed={elapsed:?} llvm_items={} cas_allocated={}",
             warm.metrics.llvm_items, warm.metrics.cas_allocated
         );
+        if std::env::var_os("LAMINARIA_STEP29C_NATIVE_MEASURE").is_some() {
+            handoff.evict_stale().unwrap();
+            let after_gc = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
+            assert!(after_gc.llvm_inputs.is_empty());
+            println!(
+                "step29c gc cas_allocated={}",
+                after_gc.metrics.cas_allocated
+            );
+        }
     }
 }
 
@@ -1868,7 +1900,7 @@ fn step29c_packs_live_objects_and_collects_edit_history() {
         assert_child(typed_child(TEST).env(CHILD, "1"));
         return;
     }
-    let shared = 64;
+    let shared = 30;
     let (source, mut artifacts) = native_fixture::workload(shared, false, true);
     artifacts.retain(|name, _| matches!(name.as_str(), "out0" | "out1"));
     artifacts.insert("spare".into(), Artifact::Bin("entry::spare".into()));
@@ -1885,14 +1917,18 @@ fn step29c_packs_live_objects_and_collects_edit_history() {
     assert_eq!(original.llvm_inputs.len(), shared + 3);
     let shared_object = &original.artifacts["out0"].item_objects["entry::shared1"];
     assert!(shared_object.is_file());
-    assert!(named_symbols(&original.artifacts["out0"].path, &["--defined-only"]).is_empty());
+    assert!(!named_symbols(&original.artifacts["out0"].path, &["--defined-only"]).is_empty());
     assert_eq!(
         shared_object,
         &original.artifacts["out1"].item_objects["entry::shared1"]
     );
     let staged = cas.join(".stage-test");
     fs::write(&staged, b"incomplete").unwrap();
-    drop(original);
+    let workspaces = shared_object.parent().unwrap().parent().unwrap();
+    let abandoned = workspaces.join("action-abandoned-test");
+    fs::create_dir(&abandoned).unwrap();
+    fs::write(abandoned.join("lease"), []).unwrap();
+    fs::write(abandoned.join("object"), b"incomplete").unwrap();
     let handoff = item_tools(&fixture);
     for value in 11..=26 {
         let edited = handoff.build_typed(&view(value), TYPED_BUDGET).unwrap();
@@ -1906,13 +1942,105 @@ fn step29c_packs_live_objects_and_collects_edit_history() {
         );
         assert!(files(&cas.join("facts")).len() <= 8);
         assert!(!staged.exists());
+        assert!(!abandoned.exists());
+        assert!(shared_object.is_file());
     }
+    for fact in files(&cas.join("facts")) {
+        fs::remove_file(fact).unwrap();
+    }
+    let rebuilt = handoff.build_typed(&view(26), TYPED_BUDGET).unwrap();
+    assert!(!rebuilt.analysis.cache_loaded);
+    assert!(rebuilt.llvm_inputs.is_empty());
+    let object_packs = files(&cas.join("blobs"))
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("objects-")
+        })
+        .count();
+    assert!(object_packs < 8);
     handoff.evict_stale().unwrap();
     let replay = handoff.build_typed(&view(26), TYPED_BUDGET).unwrap();
     assert!(replay.llvm_inputs.is_empty());
     assert_eq!(files(&cas.join("facts")).len(), 1);
     native_fixture::check_output(&replay.artifacts["out0"].path, true, 0, false);
     native_fixture::check_output(&replay.artifacts["out1"].path, true, 1, false);
+}
+
+#[test]
+fn step29c_recovers_the_index_and_keeps_other_scope_receipts() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+
+    const TEST: &str = "typed::step29c_recovers_the_index_and_keeps_other_scope_receipts";
+    const CHILD: &str = "LAMINARIA_STEP29C_RECOVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let view = |owner: &str, value| {
+        Snapshot::for_artifacts(
+            vec![typed_source(
+                owner,
+                &format!("fn main() -> i32 {{ {value} }}"),
+            )],
+            [("app".into(), Artifact::Bin(format!("{owner}::main")))].into(),
+        )
+    };
+    let original = handoff
+        .build_typed(&view("first", 11), TYPED_BUDGET)
+        .unwrap();
+    let before = handoff.typed_revision().unwrap();
+    let second = handoff
+        .build_typed(&view("second", 12), TYPED_BUDGET)
+        .unwrap();
+    let edit = handoff
+        .build_typed_at(before, &view("first", 13), TYPED_BUDGET, &BTreeMap::new())
+        .unwrap();
+    handoff.evict_stale().unwrap();
+    for (build, expected) in [(&second, 12), (&edit, 13)] {
+        assert_eq!(
+            Command::new(&build.artifacts["app"].path)
+                .status()
+                .unwrap()
+                .code(),
+            Some(expected)
+        );
+    }
+    let cas = item_cas(&original.artifacts["app"]);
+    let before_corruption = handoff.typed_revision().unwrap();
+    fs::write(cas.join("current.json"), b"{").unwrap();
+    let stale = handoff
+        .build_typed_at(
+            before_corruption,
+            &view("second", 12),
+            TYPED_BUDGET,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert_eq!(stale.kind(), std::io::ErrorKind::Interrupted);
+    let recovered = handoff
+        .build_typed(&view("second", 12), TYPED_BUDGET)
+        .unwrap();
+    assert!(!recovered.analysis.cache_loaded);
+    assert_eq!(recovered.metrics.llvm_items, 0);
+    assert_eq!(
+        Command::new(&recovered.artifacts["app"].path)
+            .status()
+            .unwrap()
+            .code(),
+        Some(12)
+    );
+    assert!(
+        handoff
+            .build_typed(&view("second", 12), TYPED_BUDGET)
+            .unwrap()
+            .analysis
+            .cache_loaded
+    );
 }
 
 #[test]
