@@ -139,6 +139,7 @@ fn shared_generic(source: &str) -> Revision {
 struct ResultRows {
     declared: BTreeMap<String, String>,
     typed: Rows,
+    native_inputs: Rows,
     observations: Rows,
     provenance: Rows,
     instances: Rows,
@@ -157,6 +158,7 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
     let graph = &analysis.graph;
     let mut declared = BTreeMap::new();
     let mut typed = Rows::new();
+    let mut native_inputs = Rows::new();
     let mut observations = Rows::new();
     let mut provenance = Rows::new();
     let mut instances = Rows::new();
@@ -190,6 +192,7 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
             instances.insert(symbol.clone(), ir.clone());
         }
         reads.retain(|(key, _)| !matches!(key, Dependency::Tokens(_)));
+        native_inputs.insert(symbol.clone(), ir.clone());
         typed.insert(symbol.clone(), encode(&(ir, reads)));
         let mut spans = vec![
             item.body.provenance.clone(),
@@ -214,6 +217,7 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
     ResultRows {
         declared,
         typed,
+        native_inputs,
         observations,
         provenance,
         instances,
@@ -314,6 +318,10 @@ fn compare_outputs(
         .warm
         .build_typed(&before, TYPED_BUDGET)
         .unwrap_or_else(|error| panic!("{name}: old cold: {error}"));
+    if name == "shared-region/signature/7" {
+        let objects = &before_build.artifacts["app"].item_objects;
+        assert_ne!(objects["entry::shared3"], objects["entry::shared7"]);
+    }
     let before = capture(&before, &before_build);
     let edited = after.view();
     let warm = lanes
@@ -433,12 +441,40 @@ fn compare_outputs(
                 .filter_map(|name| cold_rows.objects.get(name)),
         )
         .collect::<BTreeSet<_>>();
-    let rebound = changed_objects
+    let rebound = cold_rows
+        .objects
         .iter()
-        .filter(|name| available_objects.contains(&cold_rows.objects[*name]))
-        .cloned()
+        .filter(|(_, object)| available_objects.contains(object))
+        .map(|(name, _)| name.clone())
         .collect();
     let llvm = impact(changed_objects, warm.llvm_inputs.clone(), &rebound);
+    // A shared object can change for every member when only one member's
+    // logical input changed. Count the extra bodies separately from replay
+    // correctness, which is checked using the freshly generated objects.
+    let region_edit = name.starts_with("shared-region/");
+    let llvm_body_inputs = region_edit.then(|| {
+        let selected = impact(
+            changes(&before.native_inputs, &cold_rows.native_inputs),
+            warm.llvm_inputs.clone(),
+            &rebound,
+        );
+        assert!(
+            selected.missing.is_empty(),
+            "{name}: missing LLVM bodies: {:?}",
+            selected.missing
+        );
+        selected
+    });
+    let region_resources = region_edit.then(|| {
+        use std::os::unix::fs::MetadataExt;
+        serde_json::json!({
+            "edited_cas": warm.metrics.cas_allocated,
+            "cold_cas": cold.metrics.cas_allocated,
+            "largest_executable": outputs.iter().map(|(artifact, _)| {
+                fs::metadata(&warm.artifacts[*artifact].path).unwrap().blocks() * 512
+            }).max(),
+        })
+    });
     assert_eq!(warm.metrics.llvm_items, llvm.processed.len(), "{name}");
     assert_eq!(cold.metrics.llvm_items, cold.llvm_inputs.len(), "{name}");
     let scope_extra = a6
@@ -467,10 +503,16 @@ fn compare_outputs(
             "a6_refreshed": refresh,
             "a7": a7,
             "llvm": llvm,
+            "llvm_body_inputs": llvm_body_inputs,
+            "region_resources": region_resources,
             "removed": before.typed.keys().filter(|key| !cold_rows.typed.contains_key(*key))
                 .collect::<BTreeSet<_>>(),
         })
     );
+    if name == "shared-region/signature/7" {
+        assert!(warm.llvm_inputs.contains("entry::shared3"));
+        assert!(warm.llvm_inputs.contains("entry::shared7"));
+    }
     for (stage, row) in [("A6", a6), ("A7", a7), ("LLVM", llvm)] {
         assert!(row.missing.is_empty(), "{name}: {stage}: {:?}", row.missing);
     }
@@ -1075,6 +1117,82 @@ fn reviewed_edits(lanes: &Lanes) {
     );
 }
 
+fn shared_region_edits(lanes: &Lanes) {
+    const SHARED: usize = 400;
+    let (mut source, _) = super::native_fixture::workload(SHARED, false, true);
+    let value = |leaf: usize| 20 + (leaf % 73) as i32;
+    for leaf in (SHARED / 2 + 1)..=SHARED {
+        source = source.replace(
+            &format!("fn shared{leaf}() -> i32 {{ getpid() }}"),
+            &format!(
+                "fn shared{leaf}() -> i32 {{ let _call = getpid(); {} }}",
+                value(leaf)
+            ),
+        );
+    }
+    let revision = |tree: &str| {
+        let mut view = revision(tree);
+        view.artifacts
+            .insert("app".into(), Artifact::Bin("entry::entry0".into()));
+        view.artifacts
+            .insert("smoke".into(), Artifact::Test("entry::entry1".into()));
+        view
+    };
+    let result = |mut node: usize| {
+        while 2 * node <= SHARED {
+            node = (2 * node + 1).min(SHARED);
+        }
+        value(node)
+    };
+    // Exercise several depths on the result path of the tree, including
+    // functions that LLVM can inline and calls that cross a region boundary.
+    for node in [3, 7, 15, 63] {
+        let (left, right) = (2 * node, 2 * node + 1);
+        let row =
+            format!("fn shared{node}() -> i32 {{ let _left = shared{left}(); shared{right}() }}");
+        assert!(source.contains(&row));
+        let returning_literal = row.replace(
+            &format!("shared{right}() }}"),
+            &format!("let _right = shared{right}(); 12 }}"),
+        );
+        let body = returning_literal.replace("; 12 }", "; 14 }");
+        let signature = returning_literal
+            .replace("() ->", "(value: i32) ->")
+            .replace("; 12 }", "; value }");
+        let rewire = row.replace(
+            &format!("shared{right}() }}"),
+            &format!("shared{left}() }}"),
+        );
+        let literal_source = source.replace(&row, &returning_literal);
+        let edits = [
+            ("body", &literal_source, source.replace(&row, &body), 14),
+            (
+                "signature",
+                &literal_source,
+                source
+                    .replace(&row, &signature)
+                    .replace(&format!("shared{node}()"), &format!("shared{node}(15)")),
+                15,
+            ),
+            (
+                "call-edge",
+                &source,
+                source.replace(&row, &rewire),
+                result(left),
+            ),
+        ];
+        for (edit, before, next, expected) in edits {
+            compare_outputs(
+                lanes,
+                &format!("shared-region/{edit}/{node}"),
+                revision(before),
+                revision(&next),
+                &[("app", expected), ("smoke", expected)],
+            );
+        }
+    }
+}
+
 #[test]
 fn step29c_edit_impact_against_clean_build() {
     const TEST: &str = "typed::impact::step29c_edit_impact_against_clean_build";
@@ -1319,4 +1437,5 @@ fn step29c_edit_impact_against_clean_build() {
     reviewed_edits(&lanes);
     generated_edits(&lanes);
     specialized_edits(&lanes);
+    shared_region_edits(&lanes);
 }

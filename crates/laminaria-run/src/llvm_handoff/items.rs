@@ -229,7 +229,7 @@ impl ItemHandoff {
             &mut files,
         )?;
         let runtime = LinuxRuntime::resolve(&backend.llvm_bin, &mut files)?;
-        let (worker, worker_files) = worker::build(&backend, &library)?;
+        let (worker, worker_files) = worker::build(&backend, &library, &runtime)?;
         Ok(Self {
             backend,
             root: std::path::absolute(cas)?.join(SCHEMA),

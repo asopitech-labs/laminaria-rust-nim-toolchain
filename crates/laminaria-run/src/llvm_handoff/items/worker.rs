@@ -24,7 +24,11 @@ pub(super) fn llvm_library(bin: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-pub(super) fn build(backend: &LlvmIrBackend, lib: &Path) -> io::Result<(Scratch, GeneratedFiles)> {
+pub(super) fn build(
+    backend: &LlvmIrBackend,
+    lib: &Path,
+    runtime: &LinuxRuntime,
+) -> io::Result<(Scratch, GeneratedFiles)> {
     let scratch = Scratch::new(&backend.scratch)?;
     let object = scratch.0.join("worker.o");
     let mut child = Command::new(backend.llvm_bin.join("clang"))
@@ -47,20 +51,26 @@ pub(super) fn build(backend: &LlvmIrBackend, lib: &Path) -> io::Result<(Scratch,
         )));
     }
     let program = scratch.0.join(PROGRAM);
-    let rpath = format!(
-        "-Wl,-rpath,{}",
-        lib.parent().expect("absolute library").display()
-    );
-    let mut linker = std::ffi::OsString::from("--ld-path=");
-    linker.push(backend.llvm_bin.join("ld.lld"));
-    run_command(
-        Command::new(backend.llvm_bin.join("clang"))
-            .arg(linker)
-            .arg(&object)
-            .arg(lib)
-            .arg(rpath)
-            .arg("-o")
-            .arg(&program),
+    runtime.link_elf(
+        backend,
+        std::slice::from_ref(&object),
+        &[
+            lib.to_str()
+                .ok_or_else(|| invalid("LLVM library path"))?
+                .to_owned(),
+            "-rpath".into(),
+            lib.parent()
+                .expect("absolute library")
+                .display()
+                .to_string(),
+        ],
+        &mut ItemMetrics::default(),
+        ElfOutput {
+            path: &program,
+            soname: None,
+            definitions: None,
+            strip_static_symbols: false,
+        },
     )?;
     let mut files = GeneratedFiles::default();
     files.record(fs::metadata(&object)?);

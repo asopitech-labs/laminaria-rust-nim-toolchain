@@ -3,15 +3,15 @@ use super::*;
 use laminaria_ir::ra_frontend::typed::ArtifactRoots;
 
 const LIMIT: usize = 8;
+const SHARED_REGION_LIMIT: usize = 128;
 
 pub(super) struct SharedRegion<'a> {
     pub members: Vec<&'a str>,
     pub exports: BTreeSet<&'a str>,
 }
 
-/// Connected parts of the graph with an identical set of demanding
-/// artifacts. An object's inclusion therefore adds no unrelated region to
-/// an artifact. Private definitions are visible to optimization inside it.
+/// Pack the shared SCCs from the callee side. Keep each region within one
+/// artifact demand set so linking it adds no unrelated definitions.
 pub(super) fn shared_regions<'a, 'b>(
     graph: &'a RustItemGraph,
     demands: impl IntoIterator<Item = (&'b BTreeSet<&'a str>, &'a ArtifactRoots)>,
@@ -34,52 +34,36 @@ where
             callers.entry(callee.as_str()).or_default().push(caller);
         }
     }
-    let mut pending = users
+    let shared = users
         .iter()
         .filter(|(_, artifacts)| artifacts.len() > 1)
         .map(|(&name, _)| name)
         .collect::<BTreeSet<_>>();
-    let terminals = if bind_terminals {
-        let terminals = pending
+    let mut owner = BTreeMap::<&str, &str>::new();
+    let mut packed = BTreeMap::<&str, Vec<&str>>::new();
+    for mut members in components(graph, &shared).into_iter().rev() {
+        let anchor = members[0];
+        let callees = members
             .iter()
-            .copied()
-            .filter(|name| {
-                let item = &graph.items()[*name];
-                !roots.contains(name)
-                    && item.instance.is_none()
-                    && item.callees.is_empty()
-                    && item.statics.is_empty()
-                    && name.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.')
-                    })
-                    && callers.get(name).is_some_and(|callers| {
-                        callers.iter().any(|caller| users[caller] == users[name])
-                    })
-                    && !references_owned_function(&item.body.body)
-            })
+            .flat_map(|name| &graph.items()[*name].callees)
+            .filter_map(|callee| owner.get(callee.as_str()).copied())
+            .filter(|callee| users[callee] == users[anchor])
             .collect::<BTreeSet<_>>();
-        pending.retain(|name| !terminals.contains(name));
-        terminals
-    } else {
-        BTreeSet::new()
-    };
-    let mut regions = Vec::new();
-    while let Some(first) = pending.pop_first() {
-        let mut members = BTreeSet::from([first]);
-        let mut queue = vec![first];
-        while let Some(member) = queue.pop() {
-            let neighbors = graph.items()[member]
-                .callees
-                .iter()
-                .map(String::as_str)
-                .chain(callers.get(member).into_iter().flatten().copied());
-            for neighbor in neighbors {
-                if users[neighbor] == users[first] && pending.remove(neighbor) {
-                    members.insert(neighbor);
-                    queue.push(neighbor);
-                }
+        // Merge a complete set of adjacent regions when it fits. Splitting an
+        // SCC, or merging across artifact demand sets, changes the link view.
+        let size = members.len() + callees.iter().map(|name| packed[name].len()).sum::<usize>();
+        if size <= SHARED_REGION_LIMIT {
+            for callee in callees {
+                members.extend(packed.remove(callee).expect("callee region"));
             }
         }
+        members.sort_unstable();
+        owner.extend(members.iter().map(|&member| (member, anchor)));
+        packed.insert(anchor, members);
+    }
+    let mut regions = Vec::new();
+    let mut standalone = Vec::new();
+    for (anchor, members) in packed {
         let exports = members
             .iter()
             .copied()
@@ -89,16 +73,33 @@ where
                         .get(name)
                         .into_iter()
                         .flatten()
-                        .any(|caller| !members.contains(caller))
+                        .any(|caller| owner.get(caller) != Some(&anchor))
             })
             .collect::<BTreeSet<_>>();
         if exports.len() < members.len() {
-            regions.push(SharedRegion {
-                members: members.into_iter().collect(),
-                exports,
-            });
+            regions.push(SharedRegion { members, exports });
+        } else {
+            standalone.extend(members);
         }
     }
+    let terminals = if bind_terminals {
+        standalone
+            .into_iter()
+            .filter(|name| {
+                let item = &graph.items()[*name];
+                !roots.contains(name)
+                    && item.instance.is_none()
+                    && item.callees.is_empty()
+                    && item.statics.is_empty()
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.')
+                    })
+                    && !references_owned_function(&item.body.body)
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     (regions, terminals)
 }
 
@@ -114,11 +115,11 @@ fn references_owned_function(body: &laminaria_ir::types::Stmt) -> bool {
     referenced
 }
 
-pub(super) fn groups<'a>(graph: &'a RustItemGraph, nodes: &BTreeSet<&'a str>) -> Vec<Vec<&'a str>> {
+fn components<'a>(graph: &'a RustItemGraph, nodes: &BTreeSet<&'a str>) -> Vec<Vec<&'a str>> {
     let edges = |name: &str| graph.items()[name].callees.iter().map(String::as_str);
     let mut reverse = BTreeMap::<_, Vec<_>>::new();
     for &node in nodes {
-        for callee in edges(node) {
+        for callee in edges(node).filter(|callee| nodes.contains(callee)) {
             reverse.entry(callee).or_default().push(node);
         }
     }
@@ -133,7 +134,12 @@ pub(super) fn groups<'a>(graph: &'a RustItemGraph, nodes: &BTreeSet<&'a str>) ->
                 finished.push(node);
             } else if visited.insert(node) {
                 work.push((node, true));
-                work.extend(edges(node).rev().map(|callee| (callee, false)));
+                work.extend(
+                    edges(node)
+                        .rev()
+                        .filter(|callee| nodes.contains(callee))
+                        .map(|callee| (callee, false)),
+                );
             }
         }
     }
@@ -154,13 +160,17 @@ pub(super) fn groups<'a>(graph: &'a RustItemGraph, nodes: &BTreeSet<&'a str>) ->
         members.sort_unstable();
         components.push(members);
     }
+    components
+}
 
+pub(super) fn groups<'a>(graph: &'a RustItemGraph, nodes: &BTreeSet<&'a str>) -> Vec<Vec<&'a str>> {
+    let edges = |name: &str| graph.items()[name].callees.iter().map(String::as_str);
     // Kosaraju yields source-to-sink order. Each SCC can join a group
     // already reachable by a direct edge. Tie breaks use stable symbols,
     // independent of content digests, crate IDs and worker completion.
     let mut owner = BTreeMap::<&str, &str>::new();
     let mut groups = BTreeMap::<&str, Vec<&str>>::new();
-    for members in components.into_iter().rev() {
+    for members in components(graph, nodes).into_iter().rev() {
         let name = members[0];
         // Stable cut points bound how far a new call can shift the greedy
         // packing of an existing chain. Bodies and layouts never enter here.
