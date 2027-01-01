@@ -1,5 +1,7 @@
 # Step 2.9c 共有グラフの差分更新
 
+既定の ELF と CAS の容量、および共有領域への最適化単位の変更は [Step 2.9c シンボルを保持する共有コードの容量](step-29c-native-unit-size.md) に記録した。以下の比較値は各修正段階の測定記録。
+
 要求された成果物の到達部分を、セッションをまたいで同じ A6 宣言・A7 実体から構成する。alopexDB のように要求成果物が多いビルドでは、再解析、LLVM の重複実行、重複 object の保持を減らす。Linux x86-64 GNU の `ItemHandoff::build_typed` と `build_typed_at` が検証の入口になる。 [2.9b の経路](step-29b-typed-items.md) · [所有契約](../../01-foundations/compiler-ownership-contract.md)
 
 | Result | Consumes | Must preserve | Evidence | Enables |

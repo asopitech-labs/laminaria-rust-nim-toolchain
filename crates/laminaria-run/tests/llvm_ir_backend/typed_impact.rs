@@ -370,6 +370,13 @@ fn compare_outputs(
     );
     match name {
         "generic-body" => assert_eq!(prepared, BTreeSet::from(["entry::answer".into()])),
+        "public-add" => {
+            assert_eq!(prepared, BTreeSet::from(["entry::api".into()]));
+            assert!(analysis
+                .reused_bodies
+                .iter()
+                .any(|body| body == "entry::main"));
+        }
         "cfg" | "feature" => {
             assert!(analysis.restamped_files.is_empty(), "{name}: syntax stamps");
             assert_eq!(prepared, BTreeSet::from(["entry::selected".into()]));

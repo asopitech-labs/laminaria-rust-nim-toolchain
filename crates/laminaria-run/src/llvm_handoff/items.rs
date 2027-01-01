@@ -779,7 +779,12 @@ impl ItemHandoff {
                 (name, graph.static_value(name))
             })
             .collect::<Vec<_>>();
-        let module = graph.module_for(&functions)?;
+        let mut module = graph.module_for(&functions)?;
+        if let Some(exports) = &job.exports {
+            module
+                .exports
+                .retain(|name| exports.contains(name.as_str()));
+        }
         let fragment = if job.profile.is_some() {
             module.emit_typed_item_llvm_ir(&statics)?
         } else {
@@ -817,6 +822,7 @@ fn target_ir(fragment: &str) -> String {
 struct Job<'a> {
     members: Vec<&'a str>,
     profile: Option<TypedCodegenProfile>,
+    exports: Option<BTreeSet<&'a str>>,
     key: Fingerprint,
 }
 
@@ -839,6 +845,7 @@ impl<'a> Job<'a> {
         Self {
             members,
             profile,
+            exports: None,
             key: address(
                 if profile.is_some() {
                     b"typed-A10-v2"
@@ -848,6 +855,23 @@ impl<'a> Job<'a> {
                 &fields,
             ),
         }
+    }
+
+    fn shared_region(
+        region: cluster::SharedRegion<'a>,
+        snapshot: &Snapshot,
+        llvm: &Fingerprint,
+    ) -> io::Result<Self> {
+        let mut job = Self::new(
+            region.members,
+            snapshot,
+            llvm,
+            Some(TypedCodegenProfile::Optimized),
+        );
+        let boundary = serde_json::to_vec(&region.exports)?;
+        job.key = address(b"typed-A10-shared-region-v1", &[&job.key, &boundary]);
+        job.exports = Some(region.exports);
+        Ok(job)
     }
 }
 

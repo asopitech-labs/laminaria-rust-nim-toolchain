@@ -465,7 +465,13 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     }
     assert_artifact_store(&build);
     assert_eq!(build.metrics.llvm_items, graph.items().len());
-    assert_eq!(build.metrics.group_misses, graph.items().len() + 2);
+    let native_objects = build
+        .artifacts
+        .values()
+        .flat_map(|artifact| artifact.item_objects.values())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(build.metrics.group_misses, native_objects.len() + 2);
+    assert!(native_objects.len() < graph.items().len());
     assert_eq!(build.metrics.objects.count, 1);
     for name in app.items.intersection(&smoke.items) {
         assert_eq!(app.item_objects[name], smoke.item_objects[name], "{name}");
@@ -1753,7 +1759,11 @@ fn step29c_keeps_aot_codegen_profiles_distinct_in_one_cas() {
     assert!(!optimized.analysis.database_built);
     assert_eq!(optimized.analysis.reused_bodies.len(), 3);
     assert_eq!(optimized.metrics.llvm_items, 3);
-    assert_eq!(optimized.metrics.group_misses, 3);
+    assert_eq!(optimized.metrics.group_misses, 2);
+    assert_eq!(
+        optimized.artifacts["app"].item_objects["app::gate"],
+        optimized.artifacts["app"].item_objects["app::value"]
+    );
     assert_ne!(
         optimized.artifacts["app"].item_objects["app::value"].file_name(),
         baseline.artifacts["app"].item_objects["app::value"].file_name()
@@ -1834,9 +1844,22 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
                 [(format!("entry::entry{i}"), artifact.object.clone())].into()
             );
         }
-    } else {
+    } else if profile == TypedCodegenProfile::Baseline {
         assert_eq!(build.metrics.llvm_items, shared + 32);
         assert_eq!(build.metrics.group_misses, shared + 64);
+    } else {
+        assert_eq!(build.metrics.llvm_items, shared + 32);
+        assert_eq!(build.metrics.group_misses, 65);
+        assert_eq!(build.metrics.link_object_inputs, 96);
+        let shared_object = &build.artifacts["out0"].item_objects["entry::shared1"];
+        for artifact in build.artifacts.values() {
+            for i in 1..=shared {
+                assert_eq!(
+                    &artifact.item_objects[&format!("entry::shared{i}")],
+                    shared_object
+                );
+            }
+        }
     }
     for i in 0..32 {
         let artifact = &build.artifacts[&format!("out{i}")];
@@ -1870,7 +1893,12 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
         let start = std::time::Instant::now();
         let warm = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
         let elapsed = start.elapsed();
-        assert_eq!(warm.llvm_inputs, [format!("entry::shared{leaf}")].into());
+        let expected_inputs = if profile == TypedCodegenProfile::Optimized {
+            (1..=shared).map(|i| format!("entry::shared{i}")).collect()
+        } else {
+            [format!("entry::shared{leaf}")].into()
+        };
+        assert_eq!(warm.llvm_inputs, expected_inputs);
         for i in 0..32 {
             native_fixture::check_output(&warm.artifacts[&format!("out{i}")].path, true, i, true);
         }
@@ -1887,6 +1915,70 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
                 after_gc.metrics.cas_allocated
             );
         }
+    }
+}
+
+#[test]
+fn step29c_shared_region_uses_the_exact_artifact_membership() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+
+    const TEST: &str = "typed::step29c_shared_region_uses_the_exact_artifact_membership";
+    const CHILD: &str = "LAMINARIA_STEP29C_REGION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let source = r#"
+        unsafe extern "C" { safe fn putchar(c: i32) -> i32; }
+        fn left_leaf() -> i32 { putchar(65) }
+        fn left() -> i32 { left_leaf() }
+        fn right_leaf() -> i32 { putchar(67) }
+        fn right() -> i32 { right_leaf() }
+        fn both() -> i32 { let _left = left(); right() }
+        fn left_only() -> i32 { left() }
+        fn right_only() -> i32 { right() }
+    "#;
+    let view = |source| {
+        Snapshot::for_artifacts(
+            vec![typed_source("entry", source)],
+            ["both", "left_only", "right_only"]
+                .into_iter()
+                .map(|name| (name.into(), Artifact::Bin(format!("entry::{name}"))))
+                .collect(),
+        )
+    };
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let cold = handoff.build_typed(&view(source), TYPED_BUDGET).unwrap();
+    let both = &cold.artifacts["both"];
+    let left = &cold.artifacts["left_only"];
+    let right = &cold.artifacts["right_only"];
+    assert_eq!(
+        left.item_objects["entry::left"],
+        both.item_objects["entry::left_leaf"]
+    );
+    assert_eq!(
+        right.item_objects["entry::right"],
+        both.item_objects["entry::right_leaf"]
+    );
+    assert!(!left.item_objects.contains_key("entry::right"));
+    assert!(!right.item_objects.contains_key("entry::left"));
+    let edited = source.replace("putchar(65)", "putchar(66)");
+    let warm = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
+    assert_eq!(
+        warm.llvm_inputs,
+        ["entry::left".into(), "entry::left_leaf".into()].into()
+    );
+    assert_eq!(warm.artifacts["right_only"].path, right.path);
+    assert!(!warm.artifacts["right_only"].sealed);
+    for (name, stdout, exit) in [
+        ("both", &b"BC"[..], 67),
+        ("left_only", &b"B"[..], 66),
+        ("right_only", &b"C"[..], 67),
+    ] {
+        let output = Command::new(&warm.artifacts[name].path).output().unwrap();
+        assert_eq!(output.stdout, stdout);
+        assert_eq!(output.status.code(), Some(exit));
     }
 }
 

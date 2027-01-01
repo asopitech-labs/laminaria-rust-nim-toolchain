@@ -198,8 +198,14 @@ impl DeclarationStamp {
         for (name, current) in &self.functions {
             let before = &old.functions[name];
             if current.visibility != before.visibility {
-                delta.visibility.insert(short_name(name).to_owned());
                 delta.exports_changed = true;
+                // A private free function already participated in lexical
+                // lookup. Widening to pub preserves existing direct readers.
+                // Imports, re-exports and expansions still use the enclosing
+                // scope's conservative checks for a changed public surface.
+                if before.visibility.is_some() || current.visibility.as_deref() != Some("pub") {
+                    delta.visibility.insert(short_name(name).to_owned());
+                }
             }
             if current.signature != before.signature {
                 delta.signatures.insert(short_name(name).to_owned());

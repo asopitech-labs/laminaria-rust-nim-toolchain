@@ -372,29 +372,48 @@ impl ItemHandoff {
             }
             emissions.insert(name, emission);
         }
+        let mut shared_jobs = Vec::new();
+        // A fused root discovers native demand from the emitted relocations.
+        // Until those edges are known, keep that route's per-item precision.
+        if self.typed_codegen == TypedCodegenProfile::Optimized && native_demand.fused.is_empty() {
+            for region in cluster::shared_regions(
+                graph,
+                emissions
+                    .values()
+                    .map(|emission| (&emission.members, emission.roots)),
+            ) {
+                for member in &region.members {
+                    pending.remove(member);
+                }
+                shared_jobs.push(Job::shared_region(region, &next, &self.llvm)?);
+            }
+        }
         let mut native_edges = BTreeMap::new();
         let mut ready = BTreeSet::new();
-        while !pending.is_empty() {
-            let jobs = std::mem::take(&mut pending)
-                .into_iter()
-                .filter(|name| ready.insert(*name))
-                .map(|name| Job::new(vec![name], &next, &self.llvm, Some(self.typed_codegen)))
-                .collect::<Vec<_>>();
+        while !pending.is_empty() || !shared_jobs.is_empty() {
+            let mut jobs = std::mem::take(&mut shared_jobs);
+            jobs.extend(
+                std::mem::take(&mut pending)
+                    .into_iter()
+                    .filter(|name| ready.insert(*name))
+                    .map(|name| Job::new(vec![name], &next, &self.llvm, Some(self.typed_codegen))),
+            );
             for (job, object, emitted) in
                 self.compile(graph, &mut packs, &mut metrics, &next, jobs)?
             {
-                let name = job.members[0];
-                let row = next.symbols.get_mut(name).expect("planned item");
-                row.action = job.key;
-                row.object = object;
-                if emitted {
-                    newly_emitted.insert(name);
+                for &name in &job.members {
+                    let row = next.symbols.get_mut(name).expect("planned item");
+                    row.action = job.key;
+                    row.object = object;
+                    if emitted {
+                        newly_emitted.insert(name);
+                    }
                 }
                 let path = packs.materialize_object(&object, &mut metrics)?;
                 if !native_demand.fused.is_empty() {
                     let references = retained_references(graph, &path)?;
                     pending.extend(references.difference(&ready).copied());
-                    native_edges.insert(name, references);
+                    native_edges.insert(job.members[0], references);
                 }
             }
         }
@@ -446,7 +465,12 @@ impl ItemHandoff {
                         (name, Unit(row.action, row.object))
                     })
                     .collect::<BTreeMap<_, _>>();
-                let units = item_rows.values().cloned().collect::<Vec<_>>();
+                let mut addressed = BTreeSet::new();
+                let units = item_rows
+                    .values()
+                    .filter(|unit| addressed.insert(*unit))
+                    .cloned()
+                    .collect::<Vec<_>>();
                 let objects = std::iter::once(emission.object)
                     .chain(
                         units
