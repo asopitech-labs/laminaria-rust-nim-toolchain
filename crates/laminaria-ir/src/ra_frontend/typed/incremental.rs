@@ -11,7 +11,9 @@ use ra_ap_syntax::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::reads::Fingerprint;
+use super::declarations::{self, short_name, DeclarationDelta, DeclarationStamp};
+use super::literals::LiteralStamp;
+use super::reads::{DependencySet, Fingerprint};
 use super::{
     invalid, Analysis, Artifact, ArtifactRoots, Diagnostic, LibraryRoots, OwnedCrate, TARGET,
 };
@@ -19,7 +21,7 @@ use crate::monomorphization::{InstantiationKey, InstantiationRequest};
 use crate::rust_frontend::{item_graph::RustItemFact, RustItemGraph};
 use crate::types::{FnFact, Program, Provenance, SourcePosition, ValueType};
 
-const SCHEMA: &str = "typed-incremental-v2/ra-0.0.374";
+const SCHEMA: &str = "typed-incremental-v3/ra-0.0.374";
 
 pub(super) fn hash(bytes: impl AsRef<[u8]>) -> Fingerprint {
     Sha256::digest(bytes).into()
@@ -45,13 +47,27 @@ struct FileStamp {
     bodies: Vec<BodyStamp>,
     direct_names: Option<BTreeMap<String, DirectFunction>>,
     opaque_reads: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declarations: Option<DeclarationStamp>,
+}
+
+impl FileStamp {
+    fn body_at(&self, start: SourcePosition) -> Option<&BodyStamp> {
+        self.bodies.iter().find(|body| body.start == start)
+    }
+
+    fn matching_body(&self, old: &BodyStamp) -> Option<&BodyStamp> {
+        let key = old.key?;
+        let mut matches = self.bodies.iter().filter(|body| body.key == Some(key));
+        let body = matches.next()?;
+        matches.next().is_none().then_some(body)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DirectFunction {
     body: usize,
     header: Fingerprint,
-    mentions: BTreeSet<String>,
     #[serde(default)]
     public: bool,
 }
@@ -60,6 +76,12 @@ struct DirectFunction {
 struct BodyStamp {
     start: SourcePosition,
     bytes: Fingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    literals: Option<LiteralStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<Fingerprint>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    mentions: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,6 +119,7 @@ fn file_stamp(
         bodies: Vec::new(),
         direct_names: None,
         opaque_reads: true,
+        declarations: None,
     };
     if opaque {
         return Ok(stamp);
@@ -112,6 +135,9 @@ fn file_stamp(
         .syntax()
         .descendants()
         .any(|node| ast::MacroCall::can_cast(node.kind()));
+    if !stamp.opaque_reads {
+        stamp.declarations = DeclarationStamp::capture(content, &tree)?;
+    }
     let mut functions = Vec::new();
     for function in tree.syntax().descendants().filter_map(ast::Fn::cast) {
         let Some(body) = function.body() else {
@@ -154,9 +180,19 @@ fn file_stamp(
             .ok_or_else(|| invalid("overlapping source bodies"))?;
         surface.update(prefix.len().to_le_bytes());
         surface.update(prefix);
+        let mentions = function
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| token.kind() == ra_ap_syntax::SyntaxKind::IDENT)
+            .map(|token| token.text().trim_start_matches("r#").to_owned())
+            .collect::<BTreeSet<_>>();
         stamp.bodies.push(BodyStamp {
             start: position(content, start)?,
             bytes: hash(&content[from..to]),
+            literals: LiteralStamp::capture(content, &function, &body),
+            key: declarations::body_key(&function),
+            mentions: mentions.clone(),
         });
         if let Some((names, name)) = direct_names.as_mut().zip(function.name()) {
             let name = name.text().to_string();
@@ -166,19 +202,11 @@ fn file_stamp(
                     .children()
                     .all(|node| !ast::WhereClause::can_cast(node.kind()))
                 && function.abi().is_none();
-            let mentions = function
-                .syntax()
-                .descendants_with_tokens()
-                .filter_map(|element| element.into_token())
-                .filter(|token| token.kind() == ra_ap_syntax::SyntaxKind::IDENT)
-                .map(|token| token.text().trim_start_matches("r#").to_owned())
-                .collect();
             let old = names.insert(
                 name,
                 DirectFunction {
                     body: slot,
                     header: hash(&content[start..from]),
-                    mentions,
                     public: function.visibility().is_some_and(|visibility| {
                         matches!(visibility.kind(), ast::VisibilityKind::Pub)
                     }),
@@ -277,6 +305,7 @@ impl Inputs {
 
     fn changes(&self, older: &Self) -> Changes {
         let mut narrow = BTreeMap::new();
+        let mut item_changes = Vec::new();
         let mut changed: BTreeSet<String> = self
             .scopes
             .keys()
@@ -285,6 +314,12 @@ impl Inputs {
                 |name| match (self.scopes.get(*name), older.scopes.get(*name)) {
                     (Some(new), Some(old)) if !new.has_surface_change(old) => false,
                     (Some(new), Some(old)) => {
+                        if let Some(delta) = new.changed_declarations(old) {
+                            if !delta.is_empty() {
+                                item_changes.push((name.as_str(), delta));
+                            }
+                            return false;
+                        }
                         if let Some(names) = new.changed_direct_names(old) {
                             narrow.insert(name.as_str(), names);
                         }
@@ -310,25 +345,57 @@ impl Inputs {
                     .cloned()
                     .collect(),
                 narrow: BTreeMap::new(),
+                items: BTreeMap::new(),
             };
         }
         let mut reverse = BTreeMap::<_, Vec<_>>::new();
         for (name, scope) in self.scopes.iter().chain(&older.scopes) {
             for dep in &scope.dependencies {
-                reverse.entry(dep).or_default().push(name);
+                reverse.entry(dep.as_str()).or_default().push(name.as_str());
             }
         }
         let mut queue = VecDeque::from_iter(changed.iter().cloned());
         while let Some(name) = queue.pop_front() {
-            for &user in reverse.get(&name).into_iter().flatten() {
-                narrow.remove(user.as_str());
-                if changed.insert(user.clone()) {
-                    queue.push_back(user.clone());
+            for &user in reverse.get(name.as_str()).into_iter().flatten() {
+                narrow.remove(user);
+                if changed.insert(user.to_owned()) {
+                    queue.push_back(user.to_owned());
                 }
             }
         }
         for name in narrow.keys() {
             changed.remove(*name);
+        }
+        let mut items = BTreeMap::<String, DeclarationDelta>::new();
+        let mut opaque = VecDeque::new();
+        for (owner, delta) in item_changes {
+            let mut seen = BTreeSet::new();
+            let mut queue = VecDeque::from([owner]);
+            while let Some(name) = queue.pop_front() {
+                if seen.insert(name) {
+                    if !changed.contains(name) {
+                        let has_expansion = self
+                            .scopes
+                            .get(name)
+                            .into_iter()
+                            .chain(older.scopes.get(name))
+                            .any(|scope| scope.files.values().any(|file| file.opaque_reads));
+                        if has_expansion {
+                            opaque.push_back(name);
+                        } else {
+                            items.entry(name.to_owned()).or_default().extend(&delta);
+                        }
+                    }
+                    queue.extend(reverse.get(name).into_iter().flatten().copied());
+                }
+            }
+        }
+        while let Some(name) = opaque.pop_front() {
+            if changed.insert(name.to_owned()) {
+                items.remove(name);
+                narrow.remove(name);
+                opaque.extend(reverse.get(name).into_iter().flatten().copied());
+            }
         }
         Changes {
             scopes: changed,
@@ -336,6 +403,7 @@ impl Inputs {
                 .into_iter()
                 .map(|(name, rows)| (name.to_owned(), rows))
                 .collect(),
+            items,
         }
     }
 }
@@ -343,6 +411,7 @@ impl Inputs {
 struct Changes {
     scopes: BTreeSet<String>,
     narrow: BTreeMap<String, DirectChanges>,
+    items: BTreeMap<String, DeclarationDelta>,
 }
 
 struct DirectChanges {
@@ -378,6 +447,34 @@ impl Scope {
             names,
             exports_changed,
         })
+    }
+
+    fn changed_declarations(&self, old: &Self) -> Option<DeclarationDelta> {
+        if self.settings != old.settings || !self.files.keys().eq(old.files.keys()) {
+            return None;
+        }
+        let mut delta = DeclarationDelta::default();
+        for (path, file) in &self.files {
+            let before = &old.files[path];
+            if file.content != before.content {
+                delta.extend(
+                    &file
+                        .declarations
+                        .as_ref()?
+                        .diff(before.declarations.as_ref()?)?,
+                );
+            }
+        }
+        // A different file can contain an expansion that reads the changed source.
+        if self
+            .files
+            .values()
+            .chain(old.files.values())
+            .any(|file| file.opaque_reads)
+        {
+            return None;
+        }
+        Some(delta)
     }
 
     fn has_surface_change(&self, old: &Self) -> bool {
@@ -462,6 +559,50 @@ pub(super) struct ReusableItem {
 }
 
 impl CachedItem {
+    fn reads_changed_declaration(&self, old: &FileStamp, changes: &DeclarationDelta) -> bool {
+        let Some(body) = self
+            .evidence
+            .trace
+            .first()
+            .and_then(|span| old.body_at(span.span.start))
+        else {
+            return true;
+        };
+        body.key.is_none()
+            || (old.opaque_reads && !self.evidence.origin.direct)
+            || !changes.signatures.is_disjoint(&body.mentions)
+            || !changes.methods.is_disjoint(&body.mentions)
+            || self
+                .evidence
+                .callees
+                .iter()
+                .any(|callee| changes.signatures.contains(short_name(callee)))
+            || self.evidence.requests.iter().any(|request| {
+                changes
+                    .signatures
+                    .contains(short_name(&request.key.declaration_id))
+            })
+            || (!changes.receivers.is_empty()
+                && DependencySet::reads_inherent(&self.observations, &changes.receivers))
+    }
+
+    fn with_literals(&self, old: &BodyStamp, new: &BodyStamp) -> Option<Self> {
+        if !self.evidence.origin.direct || self.instance.is_some() {
+            return None;
+        }
+        let stamp = new.literals.as_ref()?;
+        let mut item = self.clone();
+        item.evidence.relocate(Some((old.start, new.start)));
+        let mut body = item.materialize(None).ok()?.body;
+        if !stamp.apply(old.literals.as_ref()?, &mut body) {
+            return None;
+        }
+        body.visit_provenance_mut(|span| *span = Provenance::default());
+        item.body = body;
+        item.observations = DependencySet::with_tokens(&item.observations, stamp.tokens)?;
+        Some(item)
+    }
+
     fn materialize(
         &self,
         shift: Option<(SourcePosition, SourcePosition)>,
@@ -615,9 +756,14 @@ impl Cache {
             if self.items.contains_key(&name) {
                 continue;
             }
-            let mut item = previous.items[&name].clone();
-            item.evidence
-                .relocate(replay.shifts.get(name.as_str()).copied());
+            let item = if let Some(item) = replay.updated.get(name.as_str()) {
+                item.clone()
+            } else {
+                let mut item = previous.items[&name].clone();
+                item.evidence
+                    .relocate(replay.shifts.get(name.as_str()).copied());
+                item
+            };
             for ty in &item.evidence.layouts {
                 if !self.layouts.types().any(|present| present == *ty) {
                     self.layouts
@@ -635,6 +781,7 @@ impl Cache {
         let changes = current.changes(&self.input);
         let mut dirty = BTreeSet::new();
         let mut shifts = BTreeMap::new();
+        let mut updated = BTreeMap::new();
         let mut callers = BTreeMap::<_, Vec<_>>::new();
         let identical_inputs = current == &self.input;
         for (name, item) in &self.items {
@@ -661,25 +808,36 @@ impl Cache {
                 if changes.scopes.contains(&item.evidence.origin.owner) {
                     return None;
                 }
-                if let Some(changed) = changes.narrow.get(&item.evidence.origin.owner) {
-                    let local = name
-                        .strip_prefix(&item.evidence.origin.owner)?
-                        .strip_prefix("::")?;
-                    let before = old.direct_names.as_ref()?.get(local)?;
-                    let after = new.direct_names.as_ref()?.get(local)?;
-                    if !before.mentions.is_disjoint(&changed.names) {
-                        return None;
-                    }
-                    let (old, new) = (&old.bodies[before.body], &new.bodies[after.body]);
-                    return (old.bytes == new.bytes).then_some(Some((old.start, new.start)));
+                if changes
+                    .items
+                    .get(&item.evidence.origin.owner)
+                    .is_some_and(|delta| item.reads_changed_declaration(old, delta))
+                {
+                    return None;
                 }
-                if old.content == new.content {
-                    return Some(None);
+                let (old, new) =
+                    if let Some(changed) = changes.narrow.get(&item.evidence.origin.owner) {
+                        let local = name
+                            .strip_prefix(&item.evidence.origin.owner)?
+                            .strip_prefix("::")?;
+                        let before = old.direct_names.as_ref()?.get(local)?;
+                        let after = new.direct_names.as_ref()?.get(local)?;
+                        if !old.bodies[before.body].mentions.is_disjoint(&changed.names) {
+                            return None;
+                        }
+                        (&old.bodies[before.body], &new.bodies[after.body])
+                    } else {
+                        if old.content == new.content {
+                            return Some(None);
+                        }
+                        let prior = old.body_at(item.evidence.trace.first()?.span.start)?;
+                        (prior, new.matching_body(prior)?)
+                    };
+                if old.bytes == new.bytes {
+                    return Some(Some((old.start, new.start)));
                 }
-                let start = item.evidence.trace.first()?.span.start;
-                let slot = old.bodies.iter().position(|body| body.start == start)?;
-                let (old, new) = (&old.bodies[slot], new.bodies.get(slot)?);
-                (old.bytes == new.bytes).then_some(Some((old.start, new.start)))
+                updated.insert(name.as_str(), item.with_literals(old, new)?);
+                Some(None)
             })();
             match observed {
                 Some(Some(shift)) => {
@@ -716,35 +874,45 @@ impl Cache {
                 }
             }
         }
-        // A certified narrow scope contains only direct functions. Those
-        // declarations cannot add or remove the recorded import diagnostics.
-        let name_inputs_unchanged = changes.scopes.is_empty();
-        let locations_unchanged = self.diagnostics.iter().all(|diagnostic| {
-            diagnostic.location.as_ref().is_some_and(|location| {
-                let file = location
-                    .source_file
-                    .strip_prefix(&diagnostic.owner)
-                    .ok()
-                    .and_then(Path::to_str);
-                let get = |inputs: &Inputs| -> Option<Fingerprint> {
-                    Some(
-                        inputs
-                            .scopes
-                            .get(&diagnostic.owner)?
-                            .files
-                            .get(file?)?
-                            .content,
-                    )
-                };
-                get(&self.input)
-                    .zip(get(current))
-                    .is_some_and(|(old, new)| old == new)
-            })
-        });
+        // Re-read only owners whose name inputs or diagnostic spans are stale.
+        let mut diagnostic_owners = changes.scopes.clone();
+        if !identical_inputs {
+            for diagnostic in &self.diagnostics {
+                let location_unchanged = diagnostic.location.as_ref().is_some_and(|location| {
+                    let file = location
+                        .source_file
+                        .strip_prefix(&diagnostic.owner)
+                        .ok()
+                        .and_then(Path::to_str);
+                    let get = |inputs: &Inputs| -> Option<Fingerprint> {
+                        Some(
+                            inputs
+                                .scopes
+                                .get(&diagnostic.owner)?
+                                .files
+                                .get(file?)?
+                                .content,
+                        )
+                    };
+                    get(&self.input)
+                        .zip(get(current))
+                        .is_some_and(|(old, new)| old == new)
+                });
+                if !location_unchanged {
+                    diagnostic_owners.insert(diagnostic.owner.clone());
+                }
+            }
+        }
         Replay {
             cache: self,
+            bindings: self
+                .requests
+                .iter()
+                .map(|(name, demand)| (demand, &self.roots[name]))
+                .collect(),
             dirty,
             shifts,
+            updated,
             stale_closures,
             changed_public_scopes: changes
                 .scopes
@@ -756,29 +924,40 @@ impl Cache {
                         .filter_map(|(owner, change)| change.exports_changed.then_some(owner)),
                 )
                 .collect(),
-            diagnostics: (name_inputs_unchanged && (locations_unchanged || identical_inputs))
-                .then_some(&self.diagnostics),
+            diagnostic_owners,
         }
     }
 }
 
 pub(super) struct Replay<'a> {
     cache: &'a Cache,
+    bindings: BTreeMap<&'a Artifact, &'a ArtifactRoots>,
     dirty: BTreeSet<&'a str>,
     shifts: BTreeMap<&'a str, (SourcePosition, SourcePosition)>,
+    updated: BTreeMap<&'a str, CachedItem>,
     stale_closures: BTreeSet<&'a str>,
-    diagnostics: Option<&'a [Diagnostic]>,
+    diagnostic_owners: BTreeSet<String>,
     changed_public_scopes: BTreeSet<String>,
 }
 
 impl Replay<'_> {
-    pub(super) fn diagnostics(&self) -> Option<&[Diagnostic]> {
-        self.diagnostics
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.cache
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| !self.diagnostic_owners.contains(&diagnostic.owner))
+    }
+
+    pub(super) fn query_name_table(&self, owner: &str) -> bool {
+        self.diagnostic_owners.contains(owner)
     }
 
     pub(super) fn item(&self, name: &str) -> io::Result<Option<ReusableItem>> {
         if self.dirty.contains(name) {
             return Ok(None);
+        }
+        if let Some(item) = self.updated.get(name) {
+            return item.materialize(None).map(Some);
         }
         self.cache
             .items
@@ -791,25 +970,58 @@ impl Replay<'_> {
         &self.cache.layouts
     }
 
-    fn request_reusable(&self, name: &str, request: &Artifact) -> bool {
-        self.cache.requests.get(name) == Some(request)
-            && !matches!(
+    pub(super) fn signature(&self, name: &str) -> Option<crate::types::FnSignature> {
+        if self.dirty.contains(name) {
+            return None;
+        }
+        self.updated
+            .get(name)
+            .or_else(|| self.cache.items.get(name))
+            .map(|item| item.body.signature())
+    }
+
+    pub(super) fn projected(&self, name: &str) -> bool {
+        self.updated.contains_key(name)
+    }
+
+    fn bindings(&self, name: &str, request: &Artifact) -> Option<&ArtifactRoots> {
+        if !super::artifacts::valid_name(name)
+            || matches!(
                 request,
                 Artifact::Cdylib(LibraryRoots::Crate(owner))
                     | Artifact::Staticlib(LibraryRoots::Crate(owner))
                     if self.changed_public_scopes.contains(owner)
             )
-            && self.cache.roots[name]
+        {
+            return None;
+        }
+        self.bindings.get(request).copied()
+    }
+
+    pub(super) fn ready_bindings(&self, name: &str, request: &Artifact) -> Option<&ArtifactRoots> {
+        self.bindings(name, request).filter(|roots| {
+            roots
+                .exports
+                .values()
+                .all(|root| !self.dirty.contains(root.as_str()))
+        })
+    }
+
+    fn request_reusable(&self, name: &str, request: &Artifact) -> bool {
+        self.bindings(name, request).is_some_and(|roots| {
+            roots
                 .exports
                 .values()
                 .all(|root| !self.stale_closures.contains(root.as_str()))
+        })
     }
 
     pub(super) fn restore(
         &self,
         requests: &BTreeMap<String, Artifact>,
     ) -> io::Result<Option<Analysis>> {
-        if self.diagnostics.is_none()
+        if !self.diagnostic_owners.is_empty()
+            || requests.is_empty()
             || requests
                 .iter()
                 .any(|(name, request)| !self.request_reusable(name, request))
@@ -817,8 +1029,8 @@ impl Replay<'_> {
             return Ok(None);
         }
         let roots = requests
-            .keys()
-            .map(|name| (name.clone(), self.cache.roots[name].clone()))
+            .iter()
+            .map(|(name, request)| (name.clone(), self.bindings[request].clone()))
             .collect::<BTreeMap<_, _>>();
         let mut program = Program::default();
         let mut origins = BTreeMap::new();

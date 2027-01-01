@@ -230,8 +230,7 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
         ]
         .into()
     };
-    crates.extend([
-        source("left", r#"
+    const LEFT: &str = r#"
             #![feature(can_vector)]
             extern crate alloc;
             use serde_core::Deserializer;
@@ -249,20 +248,45 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
                 }
             }
             fn unused() { unsupported_macro!(); }
-        "#, &[("core", sources::CORE), ("alloc", sources::ALLOC), ("std", sources::STD),
-            ("serde_core", sources::SERDE)]),
+        "#;
+    let left_dependencies = [
+        ("core", sources::CORE),
+        ("alloc", sources::ALLOC),
+        ("std", sources::STD),
+        ("serde_core", sources::SERDE),
+    ];
+    crates.extend([
+        source("left", LEFT, &left_dependencies),
         source("right", RIGHT, &right_dependencies),
-        source("entry", ENTRY,
-            &[("left", "left"), ("right", "right")]),
+        source("entry", ENTRY, &[("left", "left"), ("right", "right")]),
     ]);
 
     if let Some(mode) = bench {
-        let edited = mode == "edited";
-        if edited {
-            let entry = ENTRY.replace("{ 17 }", "{ 18 }");
-            *crates.last_mut().unwrap() =
-                source("entry", &entry, &[("left", "left"), ("right", "right")]);
-        }
+        let first = crates.len() - 3;
+        let expected = match mode.as_str() {
+            "cold" | "unchanged" => 17,
+            "edited" => {
+                let entry = ENTRY.replace("{ 17 }", "{ 18 }");
+                crates[first + 2] =
+                    source("entry", &entry, &[("left", "left"), ("right", "right")]);
+                18
+            }
+            "signature" => {
+                let right = RIGHT
+                    .replace("fn enabled()", "fn enabled(_value: i32)")
+                    .replace("identity(enabled())", "identity(enabled(0))");
+                crates[first + 1] = source("right", &right, &right_dependencies);
+                17
+            }
+            "impl" => {
+                let left = format!(
+                    "{LEFT}\nimpl Reader {{ pub fn is_read_vectored(&self) -> bool {{ true }} }}"
+                );
+                crates[first] = source("left", &left, &left_dependencies);
+                92
+            }
+            _ => panic!("unknown benchmark mode {mode}"),
+        };
         let view = Snapshot::for_artifacts(crates, artifact_requests());
         let started = std::time::Instant::now();
         let build = handoff.build_typed(&view, BUDGET).unwrap();
@@ -272,7 +296,7 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
                 .status()
                 .unwrap()
                 .code(),
-            Some(if edited { 18 } else { 17 })
+            Some(expected)
         );
         let status = fs::read_to_string("/proc/self/status").unwrap();
         let peak = status
@@ -280,10 +304,14 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
             .find(|line| line.starts_with("VmHWM:"))
             .unwrap();
         println!(
-            "step29c std mode={mode} elapsed={elapsed:?} names={:?} db={} prepared={} reused={} llvm_items={} {peak}",
+            "step29c std mode={mode} elapsed={elapsed:?} names={:?} db={} name_scopes={} resolved_roots={} reused_roots={} prepared={} projected={} reused={} llvm_items={} {peak}",
             build.analysis.name_tables,
             build.analysis.database_built,
+            build.analysis.name_scopes,
+            build.analysis.resolved_roots,
+            build.analysis.reused_roots,
             build.analysis.prepared_bodies.len(),
+            build.analysis.projected_bodies.len(),
             build.analysis.reused_bodies.len(),
             build.metrics.llvm_items,
         );
@@ -472,9 +500,11 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     let warm_app = &warm.artifacts["app"];
     let warm_smoke = &warm.artifacts["smoke"];
     let after = read_item_index(warm_app);
-    assert!(warm.analysis.database_built);
+    assert!(!warm.analysis.database_built);
     assert_eq!(warm.analysis.name_scopes, 0);
-    assert_eq!(warm.analysis.prepared_bodies, ["entry::main"]);
+    assert_eq!(warm.analysis.resolved_roots, 0);
+    assert_eq!(warm.analysis.reused_roots, 2);
+    assert!(warm.analysis.prepared_bodies.is_empty());
     assert_eq!(warm.analysis.projected_bodies, ["entry::main"]);
     assert_eq!(warm.analysis.reused_bodies.len(), graph.items().len() - 1);
     assert_eq!(warm.metrics.llvm_items, 1);
@@ -1398,6 +1428,167 @@ fn step29c_name_glob_and_impl_additions_invalidate_selection() {
             .code(),
         Some(23)
     );
+}
+
+#[test]
+fn step29c_item_name_deltas_reuse_unaffected_roots_and_diagnostics() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+    use laminaria_ir::ra_frontend::CrateInput;
+    use laminaria_ir::rust_frontend::RustConfiguration;
+
+    const TEST: &str = "typed::step29c_item_name_deltas_reuse_unaffected_roots_and_diagnostics";
+    const CHILD: &str = "LAMINARIA_TYPED_NAME_DELTAS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let caller = laminaria_ir::ra_frontend::typed::OwnedCrate::from_input(
+        CrateInput {
+            key: "caller",
+            name: "caller",
+            edition: "2021",
+            root: "lib.rs",
+            files: [(
+                "lib.rs",
+                "use provider::math::leaf as value;
+                fn dispatch() -> i32 { provider::invoke() }
+                fn signature() -> i32 { let _unused = value(); 9 }",
+            )]
+            .into(),
+            dependencies: [("provider", "provider")].into(),
+        },
+        RustConfiguration::for_target(laminaria_ir::ra_frontend::typed::TARGET),
+    );
+    let separate = typed_source("apart", "use crate::missing; fn spare() -> i32 { 6 }");
+    let view = |provider| {
+        Snapshot::for_artifacts(
+            vec![
+                typed_source("provider", provider),
+                caller.clone(),
+                separate.clone(),
+            ],
+            BTreeMap::from([
+                ("dispatch".into(), Artifact::Bin("caller::dispatch".into())),
+                (
+                    "signature".into(),
+                    Artifact::Test("caller::signature".into()),
+                ),
+                ("spare".into(), Artifact::Test("apart::spare".into())),
+            ]),
+        )
+    };
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    const BEFORE: &str = "struct Packet;
+        trait Reader { fn read(&self) -> i32 { 20 } }
+        impl Reader for Packet {}
+        pub fn invoke() -> i32 { let packet = Packet; packet.read() }
+        pub mod math { pub fn leaf() -> i32 { 8 } }";
+    let cold = handoff.build_typed(&view(BEFORE), TYPED_BUDGET).unwrap();
+    assert_eq!(cold.analysis.name_scopes, 3);
+    assert_eq!(cold.diagnostics.len(), 1);
+
+    let changed = BEFORE.replace("leaf() -> i32", "leaf() -> i64");
+    let signature = handoff.build_typed(&view(&changed), TYPED_BUDGET).unwrap();
+    assert_eq!(signature.analysis.name_scopes, 0);
+    assert_eq!(signature.analysis.resolved_roots, 1);
+    assert_eq!(signature.analysis.reused_roots, 2);
+    assert_eq!(
+        signature
+            .analysis
+            .prepared_bodies
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        ["caller::signature", "provider::math::leaf"].into()
+    );
+    assert_eq!(signature.metrics.llvm_items, 2);
+    assert_eq!(signature.diagnostics, cold.diagnostics);
+
+    let changed = format!("impl Packet {{ fn read(&self) -> i32 {{ 22 }} }}\n{changed}");
+    let implementation = handoff.build_typed(&view(&changed), TYPED_BUDGET).unwrap();
+    assert_eq!(implementation.analysis.name_scopes, 0);
+    assert_eq!(implementation.analysis.resolved_roots, 0);
+    assert_eq!(implementation.analysis.reused_roots, 3);
+    assert_eq!(
+        implementation
+            .analysis
+            .prepared_bodies
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        ["provider::invoke", "provider::Packet::read"].into()
+    );
+    assert_eq!(implementation.metrics.llvm_items, 2);
+    assert_eq!(implementation.diagnostics, cold.diagnostics);
+    assert_eq!(
+        implementation.artifacts["signature"].path,
+        signature.artifacts["signature"].path
+    );
+    assert_eq!(
+        Command::new(&implementation.artifacts["dispatch"].path)
+            .status()
+            .unwrap()
+            .code(),
+        Some(22)
+    );
+}
+
+#[test]
+fn step29c_scalar_replay_requires_the_previous_typed_slot() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+
+    const TEST: &str = "typed::step29c_scalar_replay_requires_the_previous_typed_slot";
+    const CHILD: &str = "LAMINARIA_TYPED_SCALAR_REPLAY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let view = |text| Snapshot::new("app", vec![typed_source("app", text)]);
+    let before = "fn main() -> i32 { if ready() { 2147483646 } else { 17 } }
+                  fn ready() -> bool { false }";
+    handoff.build_typed(&view(before), TYPED_BUDGET).unwrap();
+    let changed = before.replace("2147483646", "2147483647");
+    let edit = view(&changed);
+    let built = handoff.build_typed(&edit, TYPED_BUDGET).unwrap();
+    assert!(!built.analysis.database_built);
+    assert_eq!(built.analysis.projected_bodies, ["app::main"]);
+    assert_eq!(built.metrics.llvm_items, 1);
+    let reused = edit.publish(edit.analyze(TYPED_BUDGET).unwrap()).unwrap();
+    let cold = view(&changed);
+    let cold = cold.publish(cold.analyze(TYPED_BUDGET).unwrap()).unwrap();
+    assert_eq!(
+        reused.graph.items()["app::main"].body,
+        cold.graph.items()["app::main"].body
+    );
+    let observations = |analysis: &laminaria_ir::ra_frontend::typed::Analysis| {
+        analysis
+            .graph
+            .facts
+            .iter()
+            .find(|fact| fact.declaration == "app::main")
+            .unwrap()
+            .payload
+            .clone()
+    };
+    assert_eq!(observations(&reused), observations(&cold));
+
+    let renamed = Snapshot::for_artifacts(
+        vec![typed_source("app", &changed)],
+        [("renamed".into(), Artifact::Bin("app::main".into()))].into(),
+    );
+    let built = handoff.build_typed(&renamed, TYPED_BUDGET).unwrap();
+    assert!(!built.analysis.database_built);
+    assert_eq!(built.analysis.reused_roots, 1);
+    assert_eq!(built.metrics.llvm_items, 0);
+
+    let overflowing = changed.replace("2147483647", "2147483648");
+    let error = handoff
+        .build_typed(&view(&overflowing), TYPED_BUDGET)
+        .unwrap_err();
+    assert!(error.to_string().contains("out of range"));
 }
 
 #[test]

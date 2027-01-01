@@ -6,9 +6,10 @@ use ra_ap_hir::{Function, ModuleDef, Visibility};
 use ra_ap_hir_def::{nameres::crate_def_map, ModuleDefId, ModuleId};
 
 use super::super::database;
+use super::incremental::Replay;
 use super::invalid;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub enum Artifact {
     Bin(String),
     /// An explicit test driver with the same native entry ABI as a binary.
@@ -17,7 +18,7 @@ pub enum Artifact {
     Staticlib(LibraryRoots),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub enum LibraryRoots {
     /// Native export name -> owning Rust definition path.
     Exports(BTreeMap<String, String>),
@@ -47,11 +48,25 @@ pub struct ArtifactRoots {
     pub exports: BTreeMap<String, String>,
 }
 
-pub(super) type Demands = BTreeMap<String, (ArtifactKind, BTreeMap<String, Function>)>;
+pub(super) enum Root {
+    Cached(String),
+    Fresh(Function),
+}
+
+pub(super) type Demands = BTreeMap<String, (ArtifactKind, BTreeMap<String, Root>)>;
+
+pub(super) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-@".contains(&byte))
+}
 
 pub(super) fn resolve(
     closure: &database::Closure<'_>,
     requests: &BTreeMap<String, Artifact>,
+    replay: Option<&Replay<'_>>,
 ) -> io::Result<Demands> {
     if requests.is_empty() {
         return Err(invalid("no requested artifacts"));
@@ -59,13 +74,16 @@ pub(super) fn resolve(
     requests
         .iter()
         .map(|(name, request)| {
-            if name.is_empty()
-                || name.starts_with('.')
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-@".contains(&byte))
-            {
+            if !valid_name(name) {
                 return Err(invalid(format!("invalid artifact name {name}")));
+            }
+            if let Some(roots) = replay.and_then(|replay| replay.ready_bindings(name, request)) {
+                let bindings = roots
+                    .exports
+                    .iter()
+                    .map(|(export, symbol)| (export.clone(), Root::Cached(symbol.clone())))
+                    .collect();
+                return Ok((name.clone(), (roots.kind, bindings)));
             }
             let (kind, roots) = match request {
                 Artifact::Bin(entry) | Artifact::Test(entry) => {
@@ -88,7 +106,16 @@ pub(super) fn resolve(
             if roots.is_empty() {
                 return Err(invalid(format!("artifact {name} has no function roots")));
             }
-            Ok((name.clone(), (kind, roots)))
+            Ok((
+                name.clone(),
+                (
+                    kind,
+                    roots
+                        .into_iter()
+                        .map(|(export, function)| (export, Root::Fresh(function)))
+                        .collect(),
+                ),
+            ))
         })
         .collect()
 }

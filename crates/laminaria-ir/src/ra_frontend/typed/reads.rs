@@ -1,12 +1,23 @@
 use std::collections::BTreeMap;
 use std::{fmt, io};
 
+use ra_ap_syntax::SyntaxNode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::super::Namespace;
 
 pub type Fingerprint = [u8; 32];
+
+pub(super) fn source_tokens(node: &SyntaxNode) -> io::Result<Vec<u8>> {
+    let tokens = node
+        .descendants_with_tokens()
+        .filter_map(|node| node.into_token())
+        .filter(|token| !token.kind().is_trivia())
+        .map(|token| token.text().to_owned())
+        .collect::<Vec<_>>();
+    Ok(serde_json::to_vec(&tokens)?)
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum Dependency {
@@ -71,6 +82,34 @@ impl DependencySet {
 
     pub fn rows(&self) -> Vec<(&Dependency, &Option<Fingerprint>)> {
         self.0.iter().collect()
+    }
+
+    pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(self.action(), self.rows()))?)
+    }
+
+    pub(super) fn with_tokens(payload: &[u8], digest: Fingerprint) -> Option<Vec<u8>> {
+        type Rows = Vec<(Dependency, Option<Fingerprint>)>;
+        let (_, mut rows): (Fingerprint, Rows) = serde_json::from_slice(payload).ok()?;
+        let (_, tokens) = rows
+            .iter_mut()
+            .find(|(key, _)| matches!(key, Dependency::Tokens(_)))?;
+        *tokens = Some(digest);
+        Self(rows.into_iter().collect()).encode().ok()
+    }
+
+    pub(super) fn reads_inherent(
+        payload: &[u8],
+        receivers: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        type Rows = Vec<(Dependency, Option<Fingerprint>)>;
+        let Ok((_, rows)) = serde_json::from_slice::<(Fingerprint, Rows)>(payload) else {
+            return true;
+        };
+        rows.iter().any(|(key, _)| {
+            matches!(key, Dependency::Inherent { self_head }
+                if receivers.contains(super::declarations::short_name(self_head)))
+        })
     }
 }
 

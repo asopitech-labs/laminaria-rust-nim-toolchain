@@ -2,7 +2,9 @@
 //! Only owned values can cross the publication boundary.
 
 mod artifacts;
+mod declarations;
 mod incremental;
+mod literals;
 mod lowering;
 mod reads;
 pub mod sources;
@@ -186,6 +188,8 @@ pub struct Metrics {
     pub database_built: bool,
     pub name_tables: Duration,
     pub name_scopes: usize,
+    pub resolved_roots: usize,
+    pub reused_roots: usize,
     /// Declared bodies prepared from RA inference in this analysis.
     pub prepared_bodies: Vec<String>,
     /// Concrete bodies projected by the shared demand queue and A7 worklist.
@@ -269,10 +273,21 @@ impl Snapshot {
         if let Some(replay) = replay {
             if let Some(analysis) = replay.restore(&self.0.artifacts)? {
                 let analysis = Arc::new(analysis);
-                let metrics = Metrics {
-                    reused_bodies: analysis.graph.items().keys().cloned().collect(),
+                let mut metrics = Metrics {
+                    reused_roots: analysis
+                        .artifacts
+                        .values()
+                        .map(|root| root.exports.len())
+                        .sum(),
                     ..Metrics::default()
                 };
+                for symbol in analysis.graph.items().keys() {
+                    if replay.projected(symbol) {
+                        metrics.projected_bodies.push(symbol.clone());
+                    } else {
+                        metrics.reused_bodies.push(symbol.clone());
+                    }
+                }
                 *analyzed = Some(analysis.clone());
                 return Ok(Pending {
                     input: self.clone(),
@@ -298,14 +313,6 @@ impl Snapshot {
             database_built: true,
             ..Metrics::default()
         };
-        let diagnostics = replay.and_then(incremental::Replay::diagnostics);
-        if diagnostics.is_none() {
-            for &krate in closure.keys.keys() {
-                // Populate DefMaps without walking module body diagnostics.
-                let _ = ra_ap_hir_def::nameres::crate_def_map(db, krate);
-                metrics.name_scopes += 1;
-            }
-        }
         let source_by_key = self
             .0
             .crates
@@ -313,14 +320,13 @@ impl Snapshot {
             .map(|item| (item.key.as_str(), item))
             .collect();
         let sem = Semantics::new(db);
-        let demands = artifacts::resolve(&closure, &self.0.artifacts)?;
+        let demands = artifacts::resolve(&closure, &self.0.artifacts, replay)?;
         metrics.name_tables = started.elapsed();
         let analysis = Arc::new(lowering::lower(
             &sem,
             &closure,
             &source_by_key,
             demands,
-            diagnostics,
             replay,
             &mut metrics,
         )?);

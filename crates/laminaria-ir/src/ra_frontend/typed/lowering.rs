@@ -19,7 +19,7 @@ use super::super::{
     Namespace,
 };
 use super::{
-    artifacts::{self, Demands},
+    artifacts::{self, Demands, Root},
     incremental::{self, Origin, Replay},
     invalid, Analysis, ArtifactRoots, Dependency, DependencySet, Diagnostic, DiagnosticKind,
     Metrics, OwnedCrate, RejectedDemand, TARGET,
@@ -76,7 +76,6 @@ pub(super) fn lower<'a, 'db>(
     closure: &'db database::Closure<'db>,
     crates: &'a BTreeMap<&'db str, &'db OwnedCrate>,
     demands: Demands,
-    diagnostics: Option<&[Diagnostic]>,
     replay: Option<&'a Replay<'a>>,
     metrics: &'a mut Metrics,
 ) -> io::Result<Analysis> {
@@ -102,11 +101,22 @@ pub(super) fn lower<'a, 'db>(
         requests: Vec::new(),
     };
     let mut artifacts = BTreeMap::new();
+    let mut cached_roots = BTreeSet::new();
     // Seed all requested outputs before running either body queue. The same
     // canonical definition can be a root of several artifacts.
     for (artifact, (kind, roots)) in demands {
         let mut exports = BTreeMap::new();
-        for (native_name, function) in roots {
+        for (native_name, root) in roots {
+            let function = match root {
+                Root::Fresh(function) => function,
+                Root::Cached(symbol) => {
+                    cached_roots.insert(symbol.clone());
+                    this.metrics.reused_roots += 1;
+                    exports.insert(native_name, symbol);
+                    continue;
+                }
+            };
+            this.metrics.resolved_roots += 1;
             let symbol = this.path(ModuleDef::Function(function))?;
             let parameter_count = if let Some((owner, signature)) = this.definitions.get(&symbol) {
                 if *owner != function {
@@ -171,6 +181,13 @@ pub(super) fn lower<'a, 'db>(
         }
         artifacts.insert(artifact, ArtifactRoots { kind, exports });
     }
+    for symbol in cached_roots {
+        let signature = replay
+            .expect("cached root has replay")
+            .signature(&symbol)
+            .ok_or_else(|| invalid(format!("missing cached root {symbol}")))?;
+        this.replay_body(&symbol, &signature)?;
+    }
     loop {
         if let Some(demand) = this.pending.pop_front() {
             this.body(demand)?;
@@ -185,7 +202,9 @@ pub(super) fn lower<'a, 'db>(
             break;
         }
     }
-    let diagnostics = diagnostics.map_or_else(|| this.name_diagnostics(), <[Diagnostic]>::to_vec);
+    let started = std::time::Instant::now();
+    let diagnostics = this.name_diagnostics();
+    this.metrics.name_tables += started.elapsed();
     let graph =
         RustItemGraph::from_typed_bodies(this.program, this.instances, this.requests, this.facts)?;
     Ok(Analysis {
@@ -420,12 +439,21 @@ impl<'db> Lowerer<'_, 'db> {
         })
     }
 
-    fn name_diagnostics(&self) -> Vec<Diagnostic> {
+    fn name_diagnostics(&mut self) -> Vec<Diagnostic> {
         use ra_ap_hir_def::nameres::{crate_def_map, diagnostics::DefDiagnosticKind};
-        let mut diagnostics = Vec::new();
+        let mut diagnostics = self
+            .replay
+            .map_or_else(Vec::new, |replay| replay.diagnostics().cloned().collect());
         let mut scopes: Vec<_> = self.closure.keys.iter().collect();
         scopes.sort_by_key(|(_, owner)| **owner);
         for (&krate, &owner) in scopes {
+            if self
+                .replay
+                .is_some_and(|replay| !replay.query_name_table(owner))
+            {
+                continue;
+            }
+            self.metrics.name_scopes += 1;
             for diagnostic in crate_def_map(self.db, krate).diagnostics() {
                 let (kind, node) = match &diagnostic.kind {
                     DefDiagnosticKind::UnresolvedExternCrate { ast } => (
@@ -459,6 +487,7 @@ impl<'db> Lowerer<'_, 'db> {
                 });
             }
         }
+        diagnostics.sort_by(|a, b| a.owner.cmp(&b.owner));
         diagnostics
     }
 
@@ -515,7 +544,11 @@ impl<'db> Lowerer<'_, 'db> {
                 declaration: symbol.clone(),
                 payload: item.observations,
             });
-            self.metrics.reused_bodies.push(symbol);
+            if replay.projected(&symbol) {
+                self.metrics.projected_bodies.push(symbol);
+            } else {
+                self.metrics.reused_bodies.push(symbol);
+            }
             self.program.insert(item.body);
             pending.extend(item.callees);
         }
@@ -592,16 +625,9 @@ impl<'db> Lowerer<'_, 'db> {
             names.push(name);
         }
         let mut reads = DependencySet::default();
-        let tokens = syntax
-            .syntax()
-            .descendants_with_tokens()
-            .filter_map(|node| node.into_token())
-            .filter(|token| !token.kind().is_trivia())
-            .map(|token| token.text().to_owned())
-            .collect::<Vec<_>>();
         reads.record(
             Dependency::Tokens(declaration.clone()),
-            Some(&serde_json::to_vec(&tokens)?),
+            Some(&super::reads::source_tokens(syntax.syntax())?),
         );
         let krate = Crate::from(id.module(self.db).krate(self.db));
         let source = self.crates[self.closure.keys[&krate]];
@@ -728,7 +754,7 @@ impl<'db> Lowerer<'_, 'db> {
         self.facts.push(RustItemFact {
             kind: "typed-observations",
             declaration: demand.symbol,
-            payload: serde_json::to_vec(&(reads.action(), reads.rows()))?,
+            payload: reads.encode()?,
         });
         self.program.insert(fact);
         Ok(())

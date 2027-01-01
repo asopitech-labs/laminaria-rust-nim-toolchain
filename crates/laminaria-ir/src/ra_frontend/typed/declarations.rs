@@ -1,0 +1,294 @@
+//! Ownership proofs for source changes that leave the module bindings intact.
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::ops::Range;
+
+use ra_ap_syntax::{
+    ast::{self, HasAttrs, HasGenericParams, HasModuleItem, HasName, HasVisibility},
+    AstNode,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{incremental::hash, reads::Fingerprint};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DeclarationStamp {
+    context: Fingerprint,
+    functions: BTreeMap<String, FunctionHeader>,
+    inherent: Vec<InherentImpl>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FunctionHeader {
+    visibility: Option<String>,
+    signature: Fingerprint,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct InherentImpl {
+    body: Fingerprint,
+    receiver: String,
+    methods: BTreeSet<String>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct DeclarationDelta {
+    pub signatures: BTreeSet<String>,
+    pub methods: BTreeSet<String>,
+    pub receivers: BTreeSet<String>,
+}
+
+impl DeclarationDelta {
+    pub(super) fn is_empty(&self) -> bool {
+        self.signatures.is_empty() && self.methods.is_empty() && self.receivers.is_empty()
+    }
+
+    pub(super) fn extend(&mut self, other: &Self) {
+        self.signatures.extend(other.signatures.iter().cloned());
+        self.methods.extend(other.methods.iter().cloned());
+        self.receivers.extend(other.receivers.iter().cloned());
+    }
+}
+
+impl DeclarationStamp {
+    pub(super) fn capture(text: &str, file: &ast::SourceFile) -> io::Result<Option<Self>> {
+        let mut stamp = Self {
+            context: [0; 32],
+            functions: BTreeMap::new(),
+            inherent: Vec::new(),
+        };
+        let mut covered = Vec::new();
+        if !stamp.items(file.items().collect(), "", &mut covered) {
+            return Ok(None);
+        }
+        stamp.inherent.sort_unstable();
+        let mut methods = BTreeSet::new();
+        if !stamp.inherent.iter().all(|item| {
+            item.methods
+                .iter()
+                .all(|name| methods.insert((&item.receiver, name)))
+        }) {
+            return Ok(None);
+        }
+        covered.sort_unstable_by_key(|range| range.start);
+        // Use the parser's tokens to ignore only actual trivia. Re-lexing a
+        // concatenation could fuse adjacent tokens across a removed item.
+        let mut regions = covered.iter().peekable();
+        let mut tokens = Vec::new();
+        for token in file
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| !token.kind().is_trivia())
+        {
+            let start = usize::from(token.text_range().start());
+            while regions.peek().is_some_and(|range| range.end <= start) {
+                regions.next();
+            }
+            if !regions.peek().is_some_and(|range| range.contains(&start)) {
+                tokens.push(text[start..usize::from(token.text_range().end())].to_owned());
+            }
+        }
+        stamp.context = hash(serde_json::to_vec(&tokens)?);
+        Ok(Some(stamp))
+    }
+
+    fn items(
+        &mut self,
+        items: Vec<ast::Item>,
+        prefix: &str,
+        covered: &mut Vec<Range<usize>>,
+    ) -> bool {
+        let structs = items
+            .iter()
+            .filter_map(|item| match item {
+                ast::Item::Struct(record)
+                    if record.attrs().next().is_none() && record.generic_param_list().is_none() =>
+                {
+                    record.name().map(|name| name.text().to_string())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for item in items {
+            match item {
+                ast::Item::Fn(function) if plain_func(&function) => {
+                    let Some((name, body)) = function.name().zip(function.body()) else {
+                        continue;
+                    };
+                    if body
+                        .syntax()
+                        .descendants()
+                        .any(|node| ast::Item::can_cast(node.kind()))
+                        || function.ret_type().is_some_and(|ret| {
+                            ret.syntax()
+                                .descendants()
+                                .any(|node| ast::ImplTraitType::can_cast(node.kind()))
+                        })
+                    {
+                        continue;
+                    }
+                    let at = function.syntax().text_range().start();
+                    let header = function
+                        .syntax()
+                        .text()
+                        .slice(..body.syntax().text_range().start() - at);
+                    let key = format!("{prefix}{}", name.text());
+                    if self
+                        .functions
+                        .insert(
+                            key,
+                            FunctionHeader {
+                                visibility: function
+                                    .visibility()
+                                    .map(|vis| vis.syntax().text().to_string()),
+                                signature: hash(header.to_string()),
+                            },
+                        )
+                        .is_some()
+                    {
+                        return false;
+                    }
+                    covered.push(range(function.syntax()));
+                }
+                ast::Item::Impl(implementation) => {
+                    if let Some(owned) = owned_inherent(&implementation, &structs, prefix) {
+                        self.inherent.push(owned);
+                        covered.push(range(implementation.syntax()));
+                    } else if implementation.trait_().is_none() {
+                        return false;
+                    }
+                }
+                ast::Item::Module(module) if module.attrs().next().is_none() => {
+                    if let Some((name, list)) = module.name().zip(module.item_list()) {
+                        if !self.items(
+                            list.items().collect(),
+                            &format!("{prefix}{}::", name.text()),
+                            covered,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    pub(super) fn diff(&self, old: &Self) -> Option<DeclarationDelta> {
+        if self.context != old.context
+            || !self.functions.keys().eq(old.functions.keys())
+            || old
+                .inherent
+                .iter()
+                .any(|row| self.inherent.binary_search(row).is_err())
+        {
+            return None;
+        }
+        let mut delta = DeclarationDelta::default();
+        for (name, current) in &self.functions {
+            let before = &old.functions[name];
+            if current.visibility != before.visibility {
+                return None;
+            }
+            if current.signature != before.signature {
+                delta.signatures.insert(short_name(name).to_owned());
+            }
+        }
+        for row in self
+            .inherent
+            .iter()
+            .filter(|row| old.inherent.binary_search(row).is_err())
+        {
+            delta.methods.extend(row.methods.iter().cloned());
+            delta.receivers.insert(short_name(&row.receiver).to_owned());
+        }
+        Some(delta)
+    }
+}
+
+fn range(node: &ra_ap_syntax::SyntaxNode) -> Range<usize> {
+    let span = node.text_range();
+    usize::from(span.start())..usize::from(span.end())
+}
+
+pub(super) fn short_name(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+pub(super) fn body_key(function: &ast::Fn) -> Option<Fingerprint> {
+    let mut key = vec![function.name()?.text().to_string()];
+    for ancestor in function.syntax().ancestors().skip(1) {
+        if ast::BlockExpr::can_cast(ancestor.kind()) {
+            return None;
+        }
+        if let Some(module) = ast::Module::cast(ancestor.clone()) {
+            key.push(format!("mod {}", module.name()?.text()));
+        } else if let Some(trait_) = ast::Trait::cast(ancestor.clone()) {
+            key.push(format!("trait {}", trait_.name()?.text()));
+        } else if let Some(impl_) = ast::Impl::cast(ancestor) {
+            let header = impl_.syntax().text().slice(
+                ..impl_.assoc_item_list()?.syntax().text_range().start()
+                    - impl_.syntax().text_range().start(),
+            );
+            key.push(header.to_string());
+        }
+    }
+    Some(hash(serde_json::to_vec(&key).ok()?))
+}
+
+fn plain_func(function: &ast::Fn) -> bool {
+    function.attrs().next().is_none()
+        && function.generic_param_list().is_none()
+        && function.where_clause().is_none()
+        && function.abi().is_none()
+        && function.const_token().is_none()
+        && function.async_token().is_none()
+        && function.unsafe_token().is_none()
+        && function.gen_token().is_none()
+}
+
+fn owned_inherent(
+    implementation: &ast::Impl,
+    structs: &BTreeSet<String>,
+    prefix: &str,
+) -> Option<InherentImpl> {
+    if implementation.trait_().is_some()
+        || implementation.attrs().next().is_some()
+        || implementation.generic_param_list().is_some()
+        || implementation.where_clause().is_some()
+        || implementation.unsafe_token().is_some()
+        || implementation.const_token().is_some()
+    {
+        return None;
+    }
+    let target = implementation.self_ty()?.syntax().text().to_string();
+    if !structs.contains(&target) {
+        return None;
+    }
+    let mut methods = BTreeSet::new();
+    for item in implementation.assoc_item_list()?.assoc_items() {
+        let ast::AssocItem::Fn(function) = item else {
+            return None;
+        };
+        if !plain_func(&function)
+            || function.param_list()?.self_param().is_none()
+            || function
+                .body()?
+                .syntax()
+                .descendants()
+                .any(|node| ast::Item::can_cast(node.kind()))
+        {
+            return None;
+        }
+        if !methods.insert(function.name()?.text().to_string()) {
+            return None;
+        }
+    }
+    Some(InherentImpl {
+        body: hash(implementation.syntax().text().to_string()),
+        receiver: format!("{prefix}{target}"),
+        methods,
+    })
+}
