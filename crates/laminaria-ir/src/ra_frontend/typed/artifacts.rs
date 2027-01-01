@@ -8,7 +8,7 @@ use ra_ap_hir_def::{nameres::crate_def_map, ModuleDefId, ModuleId};
 use super::super::database;
 use super::invalid;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Artifact {
     Bin(String),
     /// An explicit test driver with the same native entry ABI as a binary.
@@ -17,7 +17,7 @@ pub enum Artifact {
     Staticlib(LibraryRoots),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LibraryRoots {
     /// Native export name -> owning Rust definition path.
     Exports(BTreeMap<String, String>),
@@ -26,7 +26,7 @@ pub enum LibraryRoots {
     Crate(String),
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ArtifactKind {
     Bin,
     Test,
@@ -40,6 +40,7 @@ impl ArtifactKind {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ArtifactRoots {
     pub kind: ArtifactKind,
     /// Native export name -> shared graph symbol.
@@ -100,7 +101,7 @@ fn root_crate(closure: &database::Closure<'_>, owner: &str) -> io::Result<ra_ap_
         .ok_or_else(|| invalid(format!("unknown artifact root crate {owner}")))
 }
 
-fn function(closure: &database::Closure<'_>, path: &str) -> io::Result<Function> {
+pub(super) fn function(closure: &database::Closure<'_>, path: &str) -> io::Result<Function> {
     let (owner, path) = path
         .split_once("::")
         .ok_or_else(|| invalid("artifact root requires crate::function"))?;

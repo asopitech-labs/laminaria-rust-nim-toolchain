@@ -1,8 +1,9 @@
 //! Project the typed source graph into separately requested native outputs.
 use super::*;
+use laminaria_ir::llvm_ir_target::LoweredModule;
 use laminaria_ir::ra_frontend::typed::{self, ArtifactKind, ArtifactRoots};
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Receipt {
     #[serde(with = "digest_text")]
     pub(super) emit_action: Fingerprint,
@@ -12,13 +13,50 @@ pub(super) struct Receipt {
     pub(super) seal_action: Fingerprint,
     #[serde(with = "digest_text")]
     pub(super) output: Fingerprint,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) units: Vec<Unit>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Unit(
+    #[serde(with = "digest_text")] pub(super) Fingerprint,
+    #[serde(with = "digest_text")] pub(super) Fingerprint,
+);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct DigestRow(#[serde(with = "digest_text")] pub(super) Fingerprint);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct ItemReceipt {
+    #[serde(with = "digest_text")]
+    pub(super) body: Fingerprint,
+    #[serde(with = "digest_text")]
+    pub(super) observations: Fingerprint,
+    #[serde(with = "digest_text")]
+    pub(super) evidence: Fingerprint,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct FrontendReceipt {
+    #[serde(with = "digest_text")]
+    pub(super) manifest: Fingerprint,
+    pub(super) items: BTreeMap<String, ItemReceipt>,
+    #[serde(with = "digest_text")]
+    source: Fingerprint,
+    retired: BTreeSet<DigestRow>,
+}
+
+/// A publication claim read before the owner captures source inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypedRevision(u64);
 
 #[derive(Debug)]
 pub struct ArtifactBuild {
     pub path: PathBuf,
     filename: String,
+    /// Object containing just the native ABI entry adapters.
     pub object: PathBuf,
+    pub item_objects: BTreeMap<String, PathBuf>,
     pub items: BTreeSet<String>,
     pub emitted: bool,
     pub sealed: bool,
@@ -39,6 +77,7 @@ impl ArtifactBuild {
 pub struct TypedItemBuild {
     pub analysis: typed::Metrics,
     pub artifacts: BTreeMap<String, ArtifactBuild>,
+    pub diagnostics: Vec<typed::Diagnostic>,
     pub metrics: ItemMetrics,
 }
 
@@ -53,10 +92,56 @@ impl ItemHandoff {
         budget: u64,
         libraries: &BTreeMap<String, Vec<PathBuf>>,
     ) -> io::Result<TypedItemBuild> {
+        self.build_typed_inner(source, budget, libraries, None)
+    }
+
+    pub fn typed_revision(&self) -> io::Result<TypedRevision> {
         let _claim = self.lock()?;
-        let mut pending = source.analyze(budget)?;
+        Ok(TypedRevision(self.snapshot()?.typed_generation))
+    }
+
+    pub fn build_typed_at(
+        &self,
+        revision: TypedRevision,
+        source: &typed::Snapshot,
+        budget: u64,
+        libraries: &BTreeMap<String, Vec<PathBuf>>,
+    ) -> io::Result<TypedItemBuild> {
+        self.build_typed_inner(source, budget, libraries, Some(revision))
+    }
+
+    fn build_typed_inner(
+        &self,
+        source: &typed::Snapshot,
+        budget: u64,
+        libraries: &BTreeMap<String, Vec<PathBuf>>,
+        revision: Option<TypedRevision>,
+    ) -> io::Result<TypedItemBuild> {
+        let _claim = self.lock()?;
+        let before = self.snapshot()?;
+        if revision.is_some_and(|revision| revision.0 != before.typed_generation) {
+            return Err(stale_source());
+        }
+        let scope = hex(&source.cache_scope()?);
+        let previous = before.typed.get(&scope);
+        let mut packs = Packs::open(&self.root)?;
+        let restored = previous
+            .map(|receipt| restore_cache(&packs, receipt))
+            .transpose()?
+            .flatten();
+        let (mut pending, cache) =
+            source.analyze_for_cache(budget, restored.as_ref(), |digest| {
+                if revision.is_none()
+                    && previous.is_some_and(|last| last.retired.contains(&DigestRow(digest)))
+                {
+                    return Err(stale_source());
+                }
+                Ok(())
+            })?;
         let analysis = std::mem::take(&mut pending.metrics);
-        let typed::Analysis { graph, artifacts } = &*source.publish(pending)?;
+        let typed_analysis = source.publish(pending)?;
+        let graph = &typed_analysis.graph;
+        let artifacts = &typed_analysis.artifacts;
         for (name, inputs) in libraries {
             let artifact = artifacts.get(name).ok_or_else(|| {
                 invalid(format!(
@@ -69,15 +154,67 @@ impl ItemHandoff {
                 )));
             }
         }
-        let before = self.snapshot()?;
         let mut next = Snapshot {
             llvm: self.llvm,
+            artifacts: before.artifacts.clone(),
+            typed: before.typed.clone(),
+            typed_generation: before.typed_generation,
             ..Snapshot::default()
         };
-        let mut packs = Packs::open(&self.root)?;
+        let source_digest = cache.input_digest()?;
+        let mut retired = previous
+            .map(|last| last.retired.clone())
+            .unwrap_or_default();
+        if previous.is_none_or(|last| last.source != source_digest) {
+            if let Some(last) = previous {
+                retired.insert(DigestRow(last.source));
+            }
+            retired.remove(&DigestRow(source_digest));
+            next.typed_generation = next
+                .typed_generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("typed revision counter overflow"))?;
+        }
+        let manifest = packs.fact("typed-source-manifest", &cache.encode_manifest()?);
+        let mut items = BTreeMap::new();
+        for item in cache.encode_items() {
+            let item = item?;
+            items.insert(
+                item.name.to_owned(),
+                ItemReceipt {
+                    body: packs.fact("body", &item.body),
+                    observations: packs.fact("typed-observations", &item.observations),
+                    evidence: packs.fact("typed-evidence", &item.evidence),
+                },
+            );
+        }
+        next.typed.insert(
+            scope,
+            FrontendReceipt {
+                manifest,
+                items,
+                source: source_digest,
+                retired,
+            },
+        );
         let mut metrics = ItemMetrics::default();
         let nodes = graph.items().keys().map(String::as_str).collect();
-        let (mut facts, _) = Self::describe_items(graph, &nodes, &mut packs, &mut next)?;
+        let (mut facts, statics) = Self::describe_items(graph, &nodes, &mut packs, &mut next)?;
+        let jobs = nodes
+            .into_iter()
+            .chain(statics.iter().map(String::as_str))
+            .map(|name| Job::new(vec![name], &next, &self.llvm, true))
+            .collect();
+        let mut newly_emitted = BTreeSet::new();
+        for (job, object, emitted) in self.compile(graph, &mut packs, &mut metrics, &next, jobs)? {
+            let name = job.members[0];
+            let row = next.symbols.get_mut(name).expect("planned item");
+            row.action = job.key;
+            row.object = object;
+            if emitted {
+                newly_emitted.insert(name);
+            }
+        }
         let launches = AtomicU64::new(0);
         let mut worker = None;
         let mut results = BTreeMap::new();
@@ -100,9 +237,24 @@ impl ItemHandoff {
                     register_fact(&mut facts, "native-link-inputs", name, digest)?;
                     Some(digest)
                 };
+                let item_rows = emission
+                    .members
+                    .iter()
+                    .copied()
+                    .map(str::to_owned)
+                    .chain(emission.statics.iter().map(|name| format!("static {name}")))
+                    .map(|name| {
+                        let row = &next.symbols[&name];
+                        (name, Unit(row.action, row.object))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let units = item_rows.values().cloned().collect::<Vec<_>>();
+                let objects = std::iter::once(emission.object)
+                    .chain(units.iter().map(|unit| unit.1))
+                    .collect::<Vec<_>>();
                 let (seal_action, output, sealed) = self.seal_artifact(
                     (roots.kind, &filename),
-                    emission.object,
+                    &objects,
                     &native,
                     native_key,
                     &mut packs,
@@ -115,6 +267,7 @@ impl ItemHandoff {
                         object: emission.object,
                         seal_action,
                         output,
+                        units,
                     },
                 );
                 results.insert(
@@ -123,8 +276,16 @@ impl ItemHandoff {
                         path: self.blob_path(&output),
                         filename,
                         object: self.blob_path(&emission.object),
+                        emitted: emission.emitted
+                            || emission
+                                .members
+                                .iter()
+                                .any(|name| newly_emitted.contains(name)),
                         items: emission.members.into_iter().map(str::to_owned).collect(),
-                        emitted: emission.emitted,
+                        item_objects: item_rows
+                            .into_iter()
+                            .map(|(name, unit)| (name, self.blob_path(&unit.1)))
+                            .collect(),
                         sealed,
                         executable: roots.kind.is_executable(),
                     },
@@ -140,12 +301,13 @@ impl ItemHandoff {
             .into_iter()
             .map(|((kind, name), blob)| FactRow(kind, name, blob))
             .collect();
-        metrics.worker_launches = launches.load(Ordering::Relaxed);
+        metrics.worker_launches += launches.load(Ordering::Relaxed);
         packs.flush_facts(&mut metrics)?;
         packs.flush_actions(&mut metrics)?;
         self.publish_snapshot(&before, &next, &mut metrics)?;
         Ok(TypedItemBuild {
             analysis,
+            diagnostics: typed_analysis.diagnostics.clone(),
             artifacts: results,
             metrics,
         })
@@ -154,7 +316,7 @@ impl ItemHandoff {
     fn seal_artifact(
         &self,
         (kind, filename): (ArtifactKind, &str),
-        object: Fingerprint,
+        objects: &[Fingerprint],
         native: &NativeLinkInputs,
         native_key: Option<Fingerprint>,
         packs: &mut Packs<'_>,
@@ -172,7 +334,8 @@ impl ItemHandoff {
             self.runtime.identity
         };
         let kind_key = serde_json::to_vec(&kind)?;
-        let mut fields = vec![tool.as_slice(), kind_key.as_slice(), object.as_slice()];
+        let mut fields = vec![tool.as_slice(), kind_key.as_slice()];
+        fields.extend(objects.iter().map(Fingerprint::as_slice));
         let soname = matches!(kind, ArtifactKind::Cdylib).then_some(filename);
         if let Some(soname) = soname {
             fields.extend(
@@ -183,13 +346,16 @@ impl ItemHandoff {
             fields.push(soname.as_bytes());
         }
         fields.extend(native_key.iter().map(Fingerprint::as_slice));
-        let action = address(b"typed-artifact-seal-v1", &fields);
+        let action = address(b"typed-artifact-seal-v2", &fields);
         let executable = kind.is_executable();
         if let Some(output) = packs.get(action, executable) {
             native.verify()?;
             return Ok((action, output, false));
         }
-        let object_path = self.blob_path(&object);
+        let object_paths = objects
+            .iter()
+            .map(|object| self.blob_path(object))
+            .collect::<Vec<_>>();
         let data = if archive {
             let scratch = Scratch::new(&self.backend.scratch)?;
             let archive_path = scratch.0.join("artifact.a");
@@ -197,18 +363,49 @@ impl ItemHandoff {
                 Command::new(self.backend.llvm_bin.join("llvm-ar"))
                     .arg("crsD")
                     .arg(&archive_path)
-                    .arg(object_path),
+                    .args(&object_paths),
             )?;
             metrics.transient.record(fs::metadata(&archive_path)?);
             fs::read(archive_path)?
         } else {
             self.runtime
-                .link_elf(&self.backend, &[object_path], &native.args, metrics, soname)?
+                .link_elf(&self.backend, &object_paths, &native.args, metrics, soname)?
         };
         native.verify()?;
         let output = packs.put(action, &data, executable, metrics)?;
         Ok((action, output, true))
     }
+}
+
+fn stale_source() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "typed source revision has been superseded",
+    )
+}
+
+fn restore_cache(packs: &Packs<'_>, receipt: &FrontendReceipt) -> io::Result<Option<typed::Cache>> {
+    let Some(manifest) = packs.payload(&receipt.manifest, "typed-source-manifest") else {
+        return Ok(None);
+    };
+    let Some(items) = receipt
+        .items
+        .iter()
+        .map(|(name, row)| {
+            Some(typed::ItemPayloads {
+                name,
+                body: packs.payload(&row.body, "body")?.into(),
+                observations: packs
+                    .payload(&row.observations, "typed-observations")?
+                    .into(),
+                evidence: packs.payload(&row.evidence, "typed-evidence")?.into(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    typed::Cache::decode(manifest, items)
 }
 
 struct Emission<'a> {
@@ -234,22 +431,20 @@ impl<'a> Emission<'a> {
             .collect::<BTreeSet<_>>();
         let exports = serde_json::to_vec(&(roots.kind.is_executable(), &roots.exports))?;
         let mut fields = vec![snapshot.llvm.as_slice(), exports.as_slice()];
-        fields.extend(
-            members
-                .iter()
-                .map(|name| snapshot.symbols[*name].a9.as_slice()),
-        );
-        fields.extend(
-            statics
-                .iter()
-                .map(|name| snapshot.symbols[&format!("static {name}")].a9.as_slice()),
-        );
+        let signatures = serde_json::to_vec(
+            &roots
+                .exports
+                .values()
+                .map(|name| (name, graph.signature(name)))
+                .collect::<Vec<_>>(),
+        )?;
+        fields.push(&signatures);
         Ok(Self {
             graph,
             roots,
             members,
             statics,
-            action: address(b"typed-artifact-emission-v1", &fields),
+            action: address(b"typed-artifact-adapter-v1", &fields),
             object: [0; 32],
             emitted: false,
         })
@@ -267,20 +462,18 @@ impl<'a> Emission<'a> {
             self.object = digest;
             return Ok(());
         }
-        let mut module = self
-            .graph
-            .module_for(&self.members.iter().copied().collect::<Vec<_>>())?;
-        module.exports.clear();
-        let statics = self
-            .statics
-            .iter()
-            .map(|&name| (name, self.graph.static_value(name)))
-            .collect::<Vec<_>>();
-        let ir = module.emit_artifact_llvm_ir(
-            &statics,
-            &self.roots.exports,
-            self.roots.kind.is_executable(),
-        )?;
+        let module = LoweredModule {
+            program: Default::default(),
+            imports: self
+                .roots
+                .exports
+                .values()
+                .map(|name| (name.clone(), self.graph.signature(name).clone()))
+                .collect(),
+            exports: Default::default(),
+        };
+        let ir =
+            module.emit_artifact_adapters(&self.roots.exports, self.roots.kind.is_executable())?;
         let data = handoff.emit_module(&ir, worker, launches)?;
         self.object = packs.put(self.action, &data, false, metrics)?;
         self.emitted = true;

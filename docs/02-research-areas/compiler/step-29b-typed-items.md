@@ -81,3 +81,5 @@ RA の prelude、マクロ展開や solver が参照したすべてのスコー�
 初回記録の `laminaria-step-29b-final-probe.log` と `laminaria-step-29b-final-probe-summary.md` は同じ候補集合に対する比較で、コミット `d6ebe8a` を記録している。プローブは従来の閉包入口の進捗を数える。共有経路の成立は上の処理回数、ELF 定義、アドレスで判定し、経路を修正した際にこのプローブは再実行していない。公開 `build` の切り替えは 2.9d′ の範囲。alopexDB 全体のビルドは実施していない。 [2.8c の候補表](step-28c-candidate-comparison.tsv)
 
 2.9c ではこの境界に build.rs の追加の型と生成作用をつなぐ。再解析の範囲を狭めるには、展開と探索の依存を完全に観測できる項目を示し、受領書照合を RA DB 構築より前に置く。std の依存閉包、関連型の置換、型・const 引数および vtable の受理を広げる場合は、同じ宣言キーと A9 の粒度で確認する。
+
+2027-01-01 の進行指示に基づく差分更新と成果物間共有の設計・実装は [Step 2.9c](step-29c-incremental-graph.md) に記録する。

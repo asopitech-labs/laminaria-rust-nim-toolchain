@@ -79,7 +79,7 @@ pub struct InstantiationKey {
 /// own entry condition in issue #71: "呼び出し側が要求する5要素キーの新規
 /// 組み合わせが出現した" is the event that triggers A7, distinct from the
 /// `InstantiationKey` that event's processing yields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InstantiationRequest {
     pub key: InstantiationKey,
     /// The `GenericDefinition` (or, once defined, its identifier) whose

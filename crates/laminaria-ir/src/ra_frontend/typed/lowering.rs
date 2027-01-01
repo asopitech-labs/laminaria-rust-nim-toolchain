@@ -7,6 +7,7 @@ use ra_ap_hir::{
     AsAssocItem, AssocItem, AssocItemContainer, Function, HasVisibility, Impl, Local, ModuleDef,
     PathResolution, Semantics, Type,
 };
+use ra_ap_hir_expand::{FileRange, InFile};
 use ra_ap_syntax::{
     ast::{self, HasArgList, HasAttrs, HasGenericParams, HasName},
     AstNode, Edition, SyntaxNode,
@@ -14,8 +15,10 @@ use ra_ap_syntax::{
 
 use super::super::{database, Namespace};
 use super::{
-    artifacts::Demands, invalid, Analysis, ArtifactRoots, Dependency, DependencySet, Metrics,
-    OwnedCrate, RejectedDemand, TARGET,
+    artifacts::{self, Demands},
+    incremental::{self, Origin, Replay},
+    invalid, Analysis, ArtifactRoots, Dependency, DependencySet, Diagnostic, DiagnosticKind,
+    Metrics, OwnedCrate, RejectedDemand, TARGET,
 };
 use crate::monomorphization::{
     AdmissionOutcome, InstantiationKey, InstantiationRequest, MonomorphizationWorklist,
@@ -23,7 +26,7 @@ use crate::monomorphization::{
 use crate::rust_frontend::{generics::instance_symbol, item_graph::RustItemFact, RustItemGraph};
 use crate::types::{
     CollectionOp, Expr, FnFact, FnId, FnSignature, ForeignFunction, IntWidth, LibraryOp, LocalId,
-    Program, Provenance, SourceLanguage, SourcePosition, SourceSpan, Stmt, ValueType,
+    Program, Provenance, SourceLanguage, SourceSpan, Stmt, ValueType,
 };
 
 struct Demand<'db> {
@@ -39,6 +42,7 @@ struct PreparedBody<'db> {
     bindings: HashMap<Local<'db>, Place>,
     reads: DependencySet,
     provenance: Provenance,
+    direct: bool,
     inference_valid: bool,
 }
 
@@ -49,6 +53,8 @@ struct Lowerer<'a, 'db> {
     crates: &'a BTreeMap<&'db str, &'db OwnedCrate>,
     program: Program,
     facts: Vec<RustItemFact>,
+    origins: BTreeMap<String, Origin>,
+    replay: Option<&'a Replay<'a>>,
     pending: VecDeque<Demand<'db>>,
     generic_pending: BTreeMap<InstantiationKey, Demand<'db>>,
     instances: BTreeMap<String, InstantiationKey>,
@@ -65,6 +71,8 @@ pub(super) fn lower<'a, 'db>(
     closure: &'db database::Closure<'db>,
     crates: &'a BTreeMap<&'db str, &'db OwnedCrate>,
     demands: Demands,
+    diagnostics: Option<&[Diagnostic]>,
+    replay: Option<&'a Replay<'a>>,
     metrics: &'a mut Metrics,
 ) -> io::Result<Analysis> {
     let db = &closure.db;
@@ -83,6 +91,8 @@ pub(super) fn lower<'a, 'db>(
         metrics,
         worklist: MonomorphizationWorklist::new(),
         facts: Vec::new(),
+        origins: BTreeMap::new(),
+        replay,
         requests: Vec::new(),
     };
     let mut artifacts = BTreeMap::new();
@@ -169,9 +179,15 @@ pub(super) fn lower<'a, 'db>(
             break;
         }
     }
+    let diagnostics = diagnostics.map_or_else(|| this.name_diagnostics(), <[Diagnostic]>::to_vec);
     let graph =
         RustItemGraph::from_typed_bodies(this.program, this.instances, this.requests, this.facts)?;
-    Ok(Analysis { graph, artifacts })
+    Ok(Analysis {
+        graph,
+        artifacts,
+        origins: this.origins,
+        diagnostics,
+    })
 }
 
 fn native_signature(signature: &FnSignature) -> bool {
@@ -377,6 +393,10 @@ impl<'db> Lowerer<'_, 'db> {
             .sem
             .original_range_opt(syntax)
             .ok_or_else(|| invalid("source span unavailable"))?;
+        self.file_provenance(range)
+    }
+
+    fn file_provenance(&self, range: FileRange) -> io::Result<Provenance> {
         let file = self
             .closure
             .files
@@ -384,29 +404,116 @@ impl<'db> Lowerer<'_, 'db> {
             .find(|file| file.id.file_id(self.db) == range.file_id.file_id(self.db))
             .ok_or_else(|| invalid("source span left the closure"))?;
         let content = &self.crates[file.crate_key].files[file.path];
-        let position = |offset| -> io::Result<SourcePosition> {
-            let prefix = content
-                .get(..usize::from(offset))
-                .ok_or_else(|| invalid("invalid source offset"))?;
-            Ok(SourcePosition {
-                line: prefix.bytes().filter(|&byte| byte == b'\n').count() as u32 + 1,
-                column: prefix
-                    .rsplit('\n')
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .count() as u32
-                    + 1,
-            })
-        };
         Ok(Provenance {
             source_file: std::path::Path::new(file.crate_key).join(file.path),
             span: SourceSpan {
-                start: position(range.range.start())?,
-                end: position(range.range.end())?,
+                start: incremental::position(content, usize::from(range.range.start()))?,
+                end: incremental::position(content, usize::from(range.range.end()))?,
             },
             language: SourceLanguage::Rust,
         })
+    }
+
+    fn name_diagnostics(&self) -> Vec<Diagnostic> {
+        use ra_ap_hir_def::nameres::{crate_def_map, diagnostics::DefDiagnosticKind};
+        let mut diagnostics = Vec::new();
+        let mut scopes: Vec<_> = self.closure.keys.iter().collect();
+        scopes.sort_by_key(|(_, owner)| **owner);
+        for (&krate, &owner) in scopes {
+            for diagnostic in crate_def_map(self.db, krate).diagnostics() {
+                let (kind, node) = match &diagnostic.kind {
+                    DefDiagnosticKind::UnresolvedExternCrate { ast } => (
+                        DiagnosticKind::UnresolvedExternCrate,
+                        InFile::new(ast.file_id, ast.to_ptr(self.db))
+                            .to_node(self.db)
+                            .syntax()
+                            .clone(),
+                    ),
+                    DefDiagnosticKind::UnresolvedImport { id, index } => (
+                        DiagnosticKind::UnresolvedImport,
+                        ra_ap_hir_def::src::use_tree_to_ast(self.db, *id, *index)
+                            .syntax()
+                            .clone(),
+                    ),
+                    _ => continue,
+                };
+                let file_id = match diagnostic.kind {
+                    DefDiagnosticKind::UnresolvedExternCrate { ast } => ast.file_id,
+                    DefDiagnosticKind::UnresolvedImport { id, .. } => id.file_id,
+                    _ => unreachable!("only name diagnostics"),
+                };
+                let location = InFile::new(file_id, &node)
+                    .original_file_range_opt(self.db)
+                    .and_then(|(range, _)| self.file_provenance(range).ok());
+                diagnostics.push(Diagnostic {
+                    owner: owner.into(),
+                    kind,
+                    text: node.text().to_string(),
+                    location,
+                });
+            }
+        }
+        diagnostics
+    }
+
+    fn replay_body(&mut self, name: &str, signature: &FnSignature) -> io::Result<bool> {
+        let Some(replay) = self.replay else {
+            return Ok(false);
+        };
+        let mut pending = vec![name.to_owned()];
+        while let Some(symbol) = pending.pop() {
+            if self.program.functions.contains_key(&symbol) {
+                continue;
+            }
+            let Some(item) = replay.item(&symbol)? else {
+                if symbol == name {
+                    return Ok(false);
+                }
+                if self.scheduled.insert(symbol.clone()) {
+                    let function = artifacts::function(self.closure, &symbol)?;
+                    let signature = self.signature(
+                        function
+                            .params_without_self(self.db)
+                            .into_iter()
+                            .map(|param| param.ty().clone()),
+                        function.ret_type(self.db),
+                    )?;
+                    self.definitions
+                        .insert(symbol.clone(), (function, signature.clone()));
+                    self.pending.push_back(Demand {
+                        function,
+                        symbol,
+                        signature,
+                        arguments: BTreeMap::new(),
+                    });
+                }
+                continue;
+            };
+            if symbol == name && item.body.signature() != *signature {
+                return Err(invalid(format!("replayed ABI disagrees for {symbol}")));
+            }
+            for ty in item.layouts {
+                self.program
+                    .layouts
+                    .include(&ty, replay.layouts())
+                    .map_err(invalid)?;
+            }
+            self.scheduled.insert(symbol.clone());
+            if let Some(instance) = item.instance {
+                self.instances.insert(symbol.clone(), instance);
+            }
+            self.requests.extend(item.requests);
+            self.origins.insert(symbol.clone(), item.origin);
+            self.facts.push(RustItemFact {
+                kind: "typed-observations",
+                declaration: symbol.clone(),
+                payload: item.observations,
+            });
+            self.metrics.reused_bodies.push(symbol);
+            self.program.insert(item.body);
+            pending.extend(item.callees);
+        }
+        Ok(true)
     }
 
     fn prepare_body(&mut self, id: Function, symbol: &str) -> io::Result<PreparedBody<'db>> {
@@ -433,11 +540,15 @@ impl<'db> Lowerer<'_, 'db> {
             }
             None => self.path(ModuleDef::Function(id))?,
         };
-        let syntax = self
+        let source = self
             .sem
             .source(id)
-            .ok_or_else(|| invalid(format!("body source unavailable: {symbol}")))?
-            .value;
+            .ok_or_else(|| invalid(format!("body source unavailable: {symbol}")))?;
+        let direct = !source.file_id.is_macro()
+            && id.as_assoc_item(self.db).is_none()
+            && symbol == declaration
+            && artifacts::function(self.closure, symbol).is_ok_and(|found| found == id);
+        let syntax = source.value;
         if id.is_unsafe(self.db)
             || id.is_async(self.db)
             || syntax.abi().is_some()
@@ -488,12 +599,6 @@ impl<'db> Lowerer<'_, 'db> {
         );
         let krate = Crate::from(id.module(self.db).krate(self.db));
         let source = self.crates[self.closure.keys[&krate]];
-        if let Some(digest) = source.source_digest {
-            reads.record(
-                Dependency::StandardSource(source.key.clone()),
-                Some(digest.as_bytes()),
-            );
-        }
         let cfg = source.settings()?.cfg;
         for predicate in syntax
             .syntax()
@@ -544,6 +649,7 @@ impl<'db> Lowerer<'_, 'db> {
             bindings,
             reads,
             provenance,
+            direct,
             inference_valid: !inference.has_errors
                 && !inference.has_type_mismatches()
                 && inference.diagnostics().is_empty(),
@@ -551,6 +657,11 @@ impl<'db> Lowerer<'_, 'db> {
     }
 
     fn body(&mut self, demand: Demand<'db>) -> io::Result<()> {
+        if self.program.functions.contains_key(&demand.symbol)
+            || self.replay_body(&demand.symbol, &demand.signature)?
+        {
+            return Ok(());
+        }
         if matches!(demand.signature.result, ValueType::Ref { .. }) {
             return Err(invalid(format!(
                 "unsupported return ABI on {}",
@@ -602,9 +713,11 @@ impl<'db> Lowerer<'_, 'db> {
             body,
             provenance: prepared.provenance.clone(),
         };
-        // RA does not expose all reads (e.g. expansions and trait obligations).
-        // These rows explain selection, but only the canonical body/ABI can
-        // feed A9. The action address alone cannot replay this A6 analysis.
+        let owner = self.closure.keys[&Crate::from(demand.function.module(self.db).krate(self.db))];
+        self.origins.insert(
+            demand.symbol.clone(),
+            incremental::origin(owner, &prepared.provenance.source_file, prepared.direct),
+        );
         self.metrics.projected_bodies.push(demand.symbol.clone());
         self.facts.push(RustItemFact {
             kind: "typed-observations",

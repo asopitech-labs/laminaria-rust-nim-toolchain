@@ -10,7 +10,6 @@ pub type Fingerprint = [u8; 32];
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum Dependency {
-    StandardSource(String),
     Tokens(String),
     Cfg {
         owner: String,

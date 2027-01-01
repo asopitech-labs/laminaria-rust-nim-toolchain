@@ -27,7 +27,7 @@ pub struct LoweredModule {
 
 impl LoweredModule {
     pub fn emit_llvm_ir(&self) -> io::Result<String> {
-        self.emit(false, &[], "linkonce_odr hidden")
+        self.emit(false, &[], "linkonce_odr hidden", false)
     }
 
     /// Emit an item whose immutable named statics have their own producers.
@@ -39,21 +39,29 @@ impl LoweredModule {
         &self,
         owned_statics: &[(&str, &ConstantValue)],
     ) -> io::Result<String> {
-        self.emit(true, owned_statics, "hidden")
+        self.emit(true, owned_statics, "hidden", false)
     }
 
-    /// A native artifact module has internal graph symbols and explicit ABI
-    /// roots. Entry adapters belong to this output, not to its shared graph.
-    pub fn emit_artifact_llvm_ir(
+    pub fn emit_typed_item_llvm_ir(
         &self,
-        statics: &[(&str, &ConstantValue)],
+        owned_statics: &[(&str, &ConstantValue)],
+    ) -> io::Result<String> {
+        self.emit(true, owned_statics, "hidden", true)
+    }
+
+    /// Emit the native ABI adapters for an artifact. The graph functions are
+    /// linked from the separately owned item objects.
+    pub fn emit_artifact_adapters(
+        &self,
         exports: &BTreeMap<String, String>,
         executable: bool,
     ) -> io::Result<String> {
-        if !self.exports.is_empty() || !self.imports.is_empty() {
-            return Err(invalid("an artifact needs a closed module of owned items"));
+        if !self.exports.is_empty() || !self.program.functions.is_empty() {
+            return Err(invalid(
+                "artifact adapters require imported graph functions",
+            ));
         }
-        let mut ir = self.emit(true, statics, "internal")?;
+        let mut ir = self.emit_item_llvm_ir()?;
         for (name, target) in exports {
             if name.is_empty()
                 || name.starts_with("laminaria.")
@@ -65,15 +73,11 @@ impl LoweredModule {
                 return Err(invalid(format!("invalid native export name {name}")));
             }
             let declaration = self
-                .program
-                .functions
+                .imports
                 .get(target)
                 .ok_or_else(|| invalid(format!("missing artifact root {target}")))?;
-            if !declaration
-                .params
-                .iter()
-                .all(|(_, ty)| *ty == ValueType::I32)
-                || !matches!(declaration.return_type, ValueType::I32 | ValueType::Unit)
+            if !declaration.params.iter().all(|ty| *ty == ValueType::I32)
+                || !matches!(declaration.result, ValueType::I32 | ValueType::Unit)
                 || (executable && (name != "main" || !declaration.params.is_empty()))
             {
                 return Err(invalid(format!("unsupported native export ABI for {name}")));
@@ -82,7 +86,7 @@ impl LoweredModule {
                 .map(|i| format!("i32 %arg{i}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let returns_unit = declaration.return_type == ValueType::Unit;
+            let returns_unit = declaration.result == ValueType::Unit;
             let result = if executable || !returns_unit {
                 "i32"
             } else {
@@ -115,6 +119,7 @@ impl LoweredModule {
         external_statics: bool,
         owned_statics: &[(&str, &ConstantValue)],
         static_linkage: &str,
+        hidden_exports: bool,
     ) -> io::Result<String> {
         validate_module(&self.program, &self.imports)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -194,7 +199,11 @@ impl LoweredModule {
                 .map(|(i, (_, ty))| format!("{} %arg{i}", llvm_type(ty)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let linkage = if exported { "" } else { "internal " };
+            let linkage = match (exported, hidden_exports) {
+                (true, true) => "hidden ",
+                (true, false) => "",
+                (false, _) => "internal ",
+            };
             writeln!(
                 output,
                 "\ndefine {linkage}{} {}({params}) nobuiltin {{\nentry:",

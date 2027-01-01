@@ -2,6 +2,7 @@
 //! Only owned values can cross the publication boundary.
 
 mod artifacts;
+mod incremental;
 mod lowering;
 mod reads;
 pub mod sources;
@@ -18,6 +19,7 @@ use super::{database, CrateInput};
 use crate::rust_frontend::{RustConfiguration, RustItemGraph};
 
 pub use artifacts::{Artifact, ArtifactKind, ArtifactRoots, LibraryRoots};
+pub use incremental::{Cache, ItemPayloads};
 pub use reads::{Dependency, DependencySet, RejectedDemand};
 
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -33,7 +35,6 @@ pub struct OwnedCrate {
     dependencies: BTreeMap<String, String>,
     configuration: RustConfiguration,
     sysroot: bool,
-    source_digest: Option<&'static str>,
 }
 
 impl OwnedCrate {
@@ -57,7 +58,6 @@ impl OwnedCrate {
                 ..configuration
             },
             sysroot: false,
-            source_digest: None,
         }
     }
 
@@ -157,6 +157,22 @@ struct Revision {
 pub struct Analysis {
     pub graph: RustItemGraph,
     pub artifacts: BTreeMap<String, ArtifactRoots>,
+    pub diagnostics: Vec<Diagnostic>,
+    origins: BTreeMap<String, incremental::Origin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Diagnostic {
+    pub owner: String,
+    pub kind: DiagnosticKind,
+    pub text: String,
+    pub location: Option<crate::types::Provenance>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DiagnosticKind {
+    UnresolvedExternCrate,
+    UnresolvedImport,
 }
 
 pub struct Pending {
@@ -167,12 +183,15 @@ pub struct Pending {
 
 #[derive(Debug, Default)]
 pub struct Metrics {
+    pub database_built: bool,
     pub name_tables: Duration,
     pub name_scopes: usize,
     /// Declared bodies prepared from RA inference in this analysis.
     pub prepared_bodies: Vec<String>,
     /// Concrete bodies projected by the shared demand queue and A7 worklist.
     pub projected_bodies: Vec<String>,
+    /// Concrete owned bodies replayed without requesting RA body inference.
+    pub reused_bodies: Vec<String>,
 }
 
 impl Snapshot {
@@ -187,7 +206,11 @@ impl Snapshot {
         )
     }
 
-    pub fn for_artifacts(crates: Vec<OwnedCrate>, artifacts: BTreeMap<String, Artifact>) -> Self {
+    pub fn for_artifacts(
+        mut crates: Vec<OwnedCrate>,
+        artifacts: BTreeMap<String, Artifact>,
+    ) -> Self {
+        crates.sort_by(|left, right| left.key.cmp(&right.key));
         Self(Arc::new(Revision {
             artifacts,
             crates: crates.into(),
@@ -195,9 +218,44 @@ impl Snapshot {
         }))
     }
 
+    pub fn cache_scope(&self) -> io::Result<[u8; 32]> {
+        let owners = self
+            .0
+            .crates
+            .iter()
+            .map(|krate| krate.key.as_str())
+            .collect::<BTreeSet<_>>();
+        Ok(incremental::hash(serde_json::to_vec(&(TARGET, owners))?))
+    }
+
+    pub fn analyze_for_cache(
+        &self,
+        budget_bytes: u64,
+        previous: Option<&Cache>,
+        check_revision: impl FnOnce([u8; 32]) -> io::Result<()>,
+    ) -> io::Result<(Pending, Cache)> {
+        let inputs = incremental::Inputs::capture(&self.0.crates, previous.map(Cache::inputs))?;
+        check_revision(inputs.digest()?)?;
+        let replay = previous.map(|cache| cache.replay(&inputs));
+        let pending = self.analyze_with(budget_bytes, replay.as_ref())?;
+        let mut cache = Cache::new(inputs, self.0.artifacts.clone(), &pending.analysis);
+        if let Some(previous) = previous {
+            cache.preserve_requests(previous)?;
+        }
+        Ok((pending, cache))
+    }
+
     /// Only demanded definitions and their transitive callees request body
     /// inference. DefMap creation and signature queries may read other items.
     pub fn analyze(&self, budget_bytes: u64) -> io::Result<Pending> {
+        self.analyze_with(budget_bytes, None)
+    }
+
+    fn analyze_with(
+        &self,
+        budget_bytes: u64,
+        replay: Option<&incremental::Replay<'_>>,
+    ) -> io::Result<Pending> {
         // A second caller requesting the same closure joins the result of the
         // first analysis, even before either caller publishes it.
         let mut analyzed = self.0.analyzed.lock().map_err(invalid)?;
@@ -207,6 +265,21 @@ impl Snapshot {
                 analysis: analysis.clone(),
                 metrics: Metrics::default(),
             });
+        }
+        if let Some(replay) = replay {
+            if let Some(analysis) = replay.restore(&self.0.artifacts)? {
+                let analysis = Arc::new(analysis);
+                let metrics = Metrics {
+                    reused_bodies: analysis.graph.items().keys().cloned().collect(),
+                    ..Metrics::default()
+                };
+                *analyzed = Some(analysis.clone());
+                return Ok(Pending {
+                    input: self.clone(),
+                    analysis,
+                    metrics,
+                });
+            }
         }
         require_memory_limit(budget_bytes)?;
         let inputs: Vec<_> = self.0.crates.iter().map(OwnedCrate::input).collect();
@@ -221,14 +294,18 @@ impl Snapshot {
             database::build_configured(&inputs, &BTreeMap::new(), &configs, Some(DATA_LAYOUT))
                 .map_err(invalid)?;
         let db = &closure.db;
-        let mut metrics = Metrics::default();
-        for &krate in closure.keys.keys() {
-            // Populate the name scopes in one database. Module diagnostics
-            // would walk bodies and trigger inference eagerly.
-            let _ = ra_ap_hir_def::nameres::crate_def_map(db, krate);
-            metrics.name_scopes += 1;
+        let mut metrics = Metrics {
+            database_built: true,
+            ..Metrics::default()
+        };
+        let diagnostics = replay.and_then(incremental::Replay::diagnostics);
+        if diagnostics.is_none() {
+            for &krate in closure.keys.keys() {
+                // Populate DefMaps without walking module body diagnostics.
+                let _ = ra_ap_hir_def::nameres::crate_def_map(db, krate);
+                metrics.name_scopes += 1;
+            }
         }
-        metrics.name_tables = started.elapsed();
         let source_by_key = self
             .0
             .crates
@@ -237,11 +314,14 @@ impl Snapshot {
             .collect();
         let sem = Semantics::new(db);
         let demands = artifacts::resolve(&closure, &self.0.artifacts)?;
+        metrics.name_tables = started.elapsed();
         let analysis = Arc::new(lowering::lower(
             &sem,
             &closure,
             &source_by_key,
             demands,
+            diagnostics,
+            replay,
             &mut metrics,
         )?);
         *analyzed = Some(analysis.clone());

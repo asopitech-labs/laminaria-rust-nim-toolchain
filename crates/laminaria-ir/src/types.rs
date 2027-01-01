@@ -26,7 +26,7 @@ use std::path::PathBuf;
 /// derived from -- carried explicitly so a later consumer (e.g. a
 /// diagnostic renderer, or issue #3's cross-language comparison work) never
 /// has to guess it back out of a file extension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SourceLanguage {
     Rust,
     Nim,
@@ -38,13 +38,15 @@ pub enum SourceLanguage {
 /// for Rust, the hand-written Nim lexer's own line/column counters) into
 /// this one shared type, so every diagnostic/IR node is comparable
 /// regardless of source language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct SourcePosition {
     pub line: u32,
     pub column: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceSpan {
     pub start: SourcePosition,
     pub end: SourcePosition,
@@ -55,7 +57,7 @@ pub struct SourceSpan {
 /// this IR carry source positions," which the hand-transcribed fixture
 /// this generalizes never had to answer because it was never derived from
 /// a real parse in the first place.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Provenance {
     pub source_file: PathBuf,
     pub span: SourceSpan,
@@ -1798,9 +1800,17 @@ macro_rules! visit_order {
 }
 
 macro_rules! expr_walk {
-    ($walk:ident, $walk_exprs:ident $(, $mutability:tt)?) => {
+    ($walk:ident, $walk_exprs:ident, $walk_both:ident, $walk_all:ident $(, $mutability:tt)?) => {
         /// Visits expressions in structural order.
         pub fn $walk(&$($mutability)? self, visit: &mut impl FnMut(&$($mutability)? Self)) {
+            self.$walk_both(visit, &mut |_| {});
+        }
+
+        fn $walk_both(
+            &$($mutability)? self,
+            visit: &mut impl FnMut(&$($mutability)? Self),
+            visit_stmt: &mut impl FnMut(&$($mutability)? Stmt),
+        ) {
             visit_order!(before ($($mutability)?), visit, self);
             match self {
                 Self::IntLit(..)
@@ -1819,7 +1829,7 @@ macro_rules! expr_walk {
                 | Self::Deref(value, _)
                 | Self::NotEqZero(value, _)
                 | Self::Neg(value, _)
-                | Self::BoolNot(value, _) => value.$walk(visit),
+                | Self::BoolNot(value, _) => value.$walk_both(visit, visit_stmt),
                 Self::Assign(a, b, _)
                 | Self::IntBinary(_, a, b, _)
                 | Self::WrappingAdd(a, b, _)
@@ -1828,8 +1838,8 @@ macro_rules! expr_walk {
                 | Self::Let {
                     value: a, body: b, ..
                 } => {
-                    a.$walk(visit);
-                    b.$walk(visit);
+                    a.$walk_both(visit, visit_stmt);
+                    b.$walk_both(visit, visit_stmt);
                 }
                 Self::Call(_, args, _)
                 | Self::Variant(_, _, args, _)
@@ -1837,31 +1847,31 @@ macro_rules! expr_walk {
                 | Self::Tuple(args, _)
                 | Self::PreludeVariant(_, _, args, _) => {
                     for arg in args {
-                        arg.$walk(visit);
+                        arg.$walk_both(visit, visit_stmt);
                     }
                 }
                 Self::Struct(_, fields, _) => {
                     for (_, value) in fields {
-                        value.$walk(visit);
+                        value.$walk_both(visit, visit_stmt);
                     }
                 }
                 Self::Match(value, arms, _) => {
-                    value.$walk(visit);
+                    value.$walk_both(visit, visit_stmt);
                     for arm in arms {
                         if let Some(guard) = &$($mutability)? arm.guard {
-                            guard.$walk(visit);
+                            guard.$walk_both(visit, visit_stmt);
                         }
-                        arm.body.$walk(visit);
+                        arm.body.$walk_both(visit, visit_stmt);
                     }
                 }
-                Self::Branch(body, _) => body.$walk_exprs(visit),
+                Self::Branch(body, _) => body.$walk_all(visit, visit_stmt),
                 Self::Loop {
                     condition, body, ..
                 } => {
                     if let Some(condition) = condition {
-                        condition.$walk(visit);
+                        condition.$walk_both(visit, visit_stmt);
                     }
-                    body.$walk_exprs(visit);
+                    body.$walk_all(visit, visit_stmt);
                 }
             }
             visit_order!(after ($($mutability)?), visit, self);
@@ -1870,17 +1880,25 @@ macro_rules! expr_walk {
 }
 
 macro_rules! stmt_walk {
-    ($walk:ident, $walk_exprs:ident $(, $mutability:tt)?) => {
+    ($walk:ident, $walk_exprs:ident, $walk_both:ident, $walk_all:ident $(, $mutability:tt)?) => {
         pub fn $walk_exprs(&$($mutability)? self, visit: &mut impl FnMut(&$($mutability)? Expr)) {
+            self.$walk_all(visit, &mut |_| {});
+        }
+
+        fn $walk_all(
+            &$($mutability)? self,
+            visit: &mut impl FnMut(&$($mutability)? Expr),
+            visit_stmt: &mut impl FnMut(&$($mutability)? Stmt),
+        ) {
             match self {
-                Self::Return(expr, _) | Self::Break(expr, _) => expr.$walk(visit),
+                Self::Return(expr, _) | Self::Break(expr, _) => expr.$walk_both(visit, visit_stmt),
                 Self::ReturnUnit(_) | Self::Fallthrough(_) | Self::Continue(_) => {}
                 Self::Let { value, body, .. }
                 | Self::Eval {
                     expr: value, body, ..
                 } => {
-                    value.$walk(visit);
-                    body.$walk_exprs(visit);
+                    value.$walk_both(visit, visit_stmt);
+                    body.$walk_all(visit, visit_stmt);
                 }
                 Self::If {
                     cond, then, els, ..
@@ -1888,25 +1906,38 @@ macro_rules! stmt_walk {
                 | Self::IfThen {
                     cond, then, els, ..
                 } => {
-                    cond.$walk(visit);
-                    then.$walk_exprs(visit);
-                    els.$walk_exprs(visit);
+                    cond.$walk_both(visit, visit_stmt);
+                    then.$walk_all(visit, visit_stmt);
+                    els.$walk_all(visit, visit_stmt);
                     if let Self::IfThen { next, .. } = self {
-                        next.$walk_exprs(visit);
+                        next.$walk_all(visit, visit_stmt);
                     }
                 }
             }
+            visit_stmt(self);
+        }
+    };
+}
+
+macro_rules! provenance_accessors {
+    ($value:ident, $($pattern:pat_param)|+) => {
+        pub fn provenance(&self) -> &Provenance {
+            match self { $($pattern)|+ => $value }
+        }
+
+        fn provenance_mut(&mut self) -> &mut Provenance {
+            match self { $($pattern)|+ => $value }
         }
     };
 }
 
 impl Expr {
-    expr_walk!(walk, walk_exprs);
-    expr_walk!(walk_mut, walk_exprs_mut, mut);
+    expr_walk!(walk, walk_exprs, walk_both, walk_all);
+    expr_walk!(walk_mut, walk_exprs_mut, walk_both_mut, walk_all_mut, mut);
 
-    pub fn provenance(&self) -> &Provenance {
-        match self {
-            Expr::IntLit(_, _, p)
+    provenance_accessors!(
+        p,
+        Expr::IntLit(_, _, p)
             | Expr::WideIntLit(_, _, p)
             | Expr::FloatLit(_, p)
             | Expr::CharLit(_, p)
@@ -1937,9 +1968,8 @@ impl Expr {
             | Expr::Collection(_, _, p)
             | Expr::Try(_, _, p)
             | Expr::Loop { provenance: p, .. }
-            | Expr::Let { provenance: p, .. } => p,
-        }
-    }
+            | Expr::Let { provenance: p, .. }
+    );
 }
 
 /// A function body is a `Stmt`. `Let` sequences a source-level `let NAME =
@@ -1992,8 +2022,8 @@ pub enum Stmt {
 }
 
 impl Stmt {
-    stmt_walk!(walk, walk_exprs);
-    stmt_walk!(walk_mut, walk_exprs_mut, mut);
+    stmt_walk!(walk, walk_exprs, walk_both, walk_all);
+    stmt_walk!(walk_mut, walk_exprs_mut, walk_both_mut, walk_all_mut, mut);
 
     pub fn has_memory_ops(&self) -> bool {
         let mut found = false;
@@ -2006,18 +2036,18 @@ impl Stmt {
         found
     }
 
-    pub fn provenance(&self) -> &Provenance {
-        match self {
-            Stmt::Let { provenance: p, .. } => p,
-            Stmt::If { provenance: p, .. } => p,
-            Stmt::IfThen { provenance: p, .. } | Stmt::Eval { provenance: p, .. } => p,
-            Stmt::Return(_, p)
+    provenance_accessors!(
+        p,
+        Stmt::Let { provenance: p, .. }
+            | Stmt::If { provenance: p, .. }
+            | Stmt::IfThen { provenance: p, .. }
+            | Stmt::Eval { provenance: p, .. }
+            | Stmt::Return(_, p)
             | Stmt::ReturnUnit(p)
             | Stmt::Fallthrough(p)
             | Stmt::Break(_, p)
-            | Stmt::Continue(p) => p,
-        }
-    }
+            | Stmt::Continue(p)
+    );
 }
 
 /// A function's parameter names and types, result type, body, and source
@@ -2033,6 +2063,16 @@ pub struct FnFact {
 }
 
 impl FnFact {
+    pub(crate) fn visit_provenance_mut(&mut self, mut visit: impl FnMut(&mut Provenance)) {
+        use std::cell::RefCell;
+        visit(&mut self.provenance);
+        let visit = RefCell::new(visit);
+        self.body.walk_all_mut(
+            &mut |expr| visit.borrow_mut()(expr.provenance_mut()),
+            &mut |stmt| visit.borrow_mut()(stmt.provenance_mut()),
+        );
+    }
+
     pub fn signature(&self) -> FnSignature {
         FnSignature {
             params: self.params.iter().map(|(_, ty)| ty.clone()).collect(),

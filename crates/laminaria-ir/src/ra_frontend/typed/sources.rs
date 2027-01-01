@@ -80,7 +80,6 @@ pub fn load(
             dependencies: deps.iter().map(|&(a, k)| (a.into(), k.into())).collect(),
             configuration,
             sysroot: true,
-            source_digest: Some(RUST_SOURCE_DIGEST),
         });
     }
     let mut files = BTreeMap::new();
@@ -96,7 +95,6 @@ pub fn load(
             .collect(),
         configuration: serde_configuration,
         sysroot: false,
-        source_digest: Some(SERDE_SOURCE_DIGEST),
     });
     Ok(crates)
 }

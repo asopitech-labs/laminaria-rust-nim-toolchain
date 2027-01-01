@@ -66,6 +66,21 @@ impl<'a> Packs<'a> {
         digest
     }
 
+    pub(super) fn payload(&self, digest: &Fingerprint, kind: &str) -> Option<&[u8]> {
+        let mut bytes = self.facts.get(digest)?.as_slice();
+        for expected in [SCHEMA.as_bytes(), IR_OUTPUT_VERSION, kind.as_bytes()] {
+            let (length, rest) = bytes.split_at_checked(8)?;
+            let length = usize::try_from(u64::from_le_bytes(length.try_into().ok()?)).ok()?;
+            let (field, rest) = rest.split_at_checked(length)?;
+            if field != expected {
+                return None;
+            }
+            bytes = rest;
+        }
+        let (length, rest) = bytes.split_at_checked(8)?;
+        (u64::from_le_bytes(length.try_into().ok()?) == rest.len() as u64).then_some(rest)
+    }
+
     pub(super) fn flush_facts(&mut self, metrics: &mut ItemMetrics) -> io::Result<()> {
         if !self.pending.is_empty() {
             write_facts(self.root, &self.pending, metrics)?;
@@ -149,9 +164,25 @@ impl<'a> Packs<'a> {
         for artifact in active.artifacts.into_values() {
             blobs.extend([artifact.object, artifact.output]);
             actions.extend([artifact.emit_action, artifact.seal_action]);
+            for unit in artifact.units {
+                actions.insert(unit.0);
+                blobs.insert(unit.1);
+            }
         }
         let mut retained = Facts::new();
-        for FactRow(_, _, digest) in active.facts {
+        let roots = active
+            .facts
+            .into_iter()
+            .map(|FactRow(_, _, digest)| digest)
+            .chain(active.typed.into_values().flat_map(|receipt| {
+                std::iter::once(receipt.manifest).chain(
+                    receipt
+                        .items
+                        .into_values()
+                        .flat_map(|row| [row.body, row.observations, row.evidence]),
+                )
+            }));
+        for digest in roots {
             let fact = self
                 .facts
                 .remove(&digest)

@@ -92,6 +92,7 @@ pub struct ItemMetrics {
     pub worker_launches: u64,
     pub group_misses: usize,
     pub group_splits: usize,
+    pub llvm_items: usize,
     pub fsyncs: u64,
 }
 
@@ -136,6 +137,14 @@ struct Snapshot {
     llvm: Fingerprint,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     artifacts: BTreeMap<String, artifact::Receipt>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    typed: BTreeMap<String, artifact::FrontendReceipt>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    typed_generation: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 mod digest_text {
@@ -278,6 +287,9 @@ impl ItemHandoff {
         let mut next = Snapshot {
             llvm: self.llvm,
             host_scripts,
+            artifacts: before.artifacts.clone(),
+            typed: before.typed.clone(),
+            typed_generation: before.typed_generation,
             ..Snapshot::default()
         };
         let mut metrics = ItemMetrics::default();
@@ -305,7 +317,7 @@ impl ItemHandoff {
         packs.flush_facts(&mut metrics)?;
         let jobs = groups
             .into_iter()
-            .map(|members| Job::new(members, &next, &self.llvm))
+            .map(|members| Job::new(members, &next, &self.llvm, false))
             .collect();
         let results = self.compile(graph, &mut packs, &mut metrics, &next, jobs)?;
         let mut groups: Vec<Vec<String>> = Vec::with_capacity(results.len());
@@ -586,6 +598,7 @@ impl ItemHandoff {
                 }
             }
             metrics.group_misses += missing.len();
+            metrics.llvm_items += missing.iter().map(|job| job.members.len()).sum::<usize>();
             self.compile_missing(graph, missing, &launches, |job, result| {
                 match result {
                     Ok(bytes) => {
@@ -600,9 +613,9 @@ impl ItemHandoff {
                         // Retry independently even within a recursive SCC.
                         // Each singleton imports the other members' stable ABI.
                         queue.extend(
-                            job.members
-                                .into_iter()
-                                .map(|member| Job::new(vec![member], snapshot, &self.llvm)),
+                            job.members.into_iter().map(|member| {
+                                Job::new(vec![member], snapshot, &self.llvm, job.typed)
+                            }),
                         );
                     }
                 }
@@ -635,9 +648,10 @@ impl ItemHandoff {
         if !parallel || count < 2 {
             let mut worker = None;
             for job in jobs {
+                let typed = job.typed;
                 let result = self.emit_job(graph, &job, &mut worker, launches);
                 accept(job, result)?;
-                if !parallel {
+                if !parallel && !typed {
                     worker = None;
                 }
             }
@@ -691,9 +705,12 @@ impl ItemHandoff {
                 (name, graph.static_value(name))
             })
             .collect::<Vec<_>>();
-        let fragment = graph
-            .module_for(&functions)?
-            .emit_item_group_llvm_ir(&statics)?;
+        let module = graph.module_for(&functions)?;
+        let fragment = if job.typed {
+            module.emit_typed_item_llvm_ir(&statics)?
+        } else {
+            module.emit_item_group_llvm_ir(&statics)?
+        };
         self.emit_module(&fragment, worker, launches)
     }
 
@@ -722,11 +739,12 @@ impl ItemHandoff {
 
 struct Job<'a> {
     members: Vec<&'a str>,
+    typed: bool,
     key: Fingerprint,
 }
 
 impl<'a> Job<'a> {
-    fn new(members: Vec<&'a str>, snapshot: &Snapshot, llvm: &Fingerprint) -> Self {
+    fn new(members: Vec<&'a str>, snapshot: &Snapshot, llvm: &Fingerprint, typed: bool) -> Self {
         let inputs = members
             .iter()
             .map(|symbol| snapshot.symbols[*symbol].a9)
@@ -735,7 +753,8 @@ impl<'a> Job<'a> {
         fields.extend(inputs.iter().map(Fingerprint::as_slice));
         Self {
             members,
-            key: address(b"A10", &fields),
+            typed,
+            key: address(if typed { b"typed-A10-v1" } else { b"A10" }, &fields),
         }
     }
 }

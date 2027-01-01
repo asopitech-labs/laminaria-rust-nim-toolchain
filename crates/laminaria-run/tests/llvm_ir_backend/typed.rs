@@ -57,12 +57,22 @@ fn assert_artifact_store(build: &TypedItemBuild) {
     assert_eq!(files(&root.join("facts")).len(), 1);
     assert_eq!(
         fs::metadata(root.join("actions.pack")).unwrap().len(),
-        128 * build.artifacts.len() as u64
+        64 * (2 * build.artifacts.len() as u64
+            + build
+                .artifacts
+                .values()
+                .flat_map(|artifact| artifact.item_objects.values())
+                .collect::<BTreeSet<_>>()
+                .len() as u64)
     );
     let blobs = build
         .artifacts
         .values()
-        .flat_map(|artifact| [artifact.object.clone(), artifact.path.clone()])
+        .flat_map(|artifact| {
+            [artifact.object.clone(), artifact.path.clone()]
+                .into_iter()
+                .chain(artifact.item_objects.values().cloned())
+        })
         .collect();
     assert_eq!(files(&root.join("blobs")), blobs);
 }
@@ -116,7 +126,8 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     }
 
     let fixture = Fixture::new();
-    let scratch = fixture.root.join("sources");
+    let scratch = std::env::var_os("LAMINARIA_STEP29C_STD_SRC")
+        .map_or_else(|| fixture.root.join("sources"), PathBuf::from);
     fs::create_dir(&scratch).unwrap();
     let archives = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sources/step29b");
     use laminaria_ir::rust_frontend::RustCrateSource;
@@ -152,7 +163,21 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
         package_version: "1.0.228".into(),
     };
     config.edition = "2021".into();
-    let handoff = item_tools(&fixture).with_execution(ItemExecution::Items);
+    let bench = std::env::var("LAMINARIA_STEP29C_STD_MODE").ok();
+    let handoff = if let Some(cas) = std::env::var_os("LAMINARIA_STEP29C_STD_CAS") {
+        use laminaria_run::llvm_handoff::{items::ItemHandoff, LlvmIrBackend};
+        ItemHandoff::new(
+            LlvmIrBackend {
+                llvm_bin: "/usr/lib/llvm-14/bin".into(),
+                scratch: fixture.root.join("scratch"),
+            },
+            Path::new(&cas),
+        )
+        .unwrap()
+    } else {
+        item_tools(&fixture)
+    }
+    .with_execution(ItemExecution::Items);
     let mut projection = [(
         RustCrateSource {
             name: sources::SERDE,
@@ -230,9 +255,58 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
             &[("left", "left"), ("right", "right")]),
     ]);
 
+    if let Some(mode) = bench {
+        let edited = mode == "edited";
+        if edited {
+            let entry = ENTRY.replace("{ 17 }", "{ 18 }");
+            *crates.last_mut().unwrap() =
+                source("entry", &entry, &[("left", "left"), ("right", "right")]);
+        }
+        let view = Snapshot::for_artifacts(crates, artifact_requests());
+        let started = std::time::Instant::now();
+        let build = handoff.build_typed(&view, BUDGET).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            Command::new(&build.artifacts["app"].path)
+                .status()
+                .unwrap()
+                .code(),
+            Some(if edited { 18 } else { 17 })
+        );
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let peak = status
+            .lines()
+            .find(|line| line.starts_with("VmHWM:"))
+            .unwrap();
+        println!(
+            "step29c std mode={mode} elapsed={elapsed:?} names={:?} db={} prepared={} reused={} llvm_items={} {peak}",
+            build.analysis.name_tables,
+            build.analysis.database_built,
+            build.analysis.prepared_bodies.len(),
+            build.analysis.reused_bodies.len(),
+            build.metrics.llvm_items,
+        );
+        return;
+    }
+
     let scopes = crates.len();
     let first = Snapshot::for_artifacts(crates.clone(), artifact_requests());
     let build = handoff.build_typed(&first, BUDGET).unwrap();
+    use laminaria_ir::ra_frontend::typed::DiagnosticKind;
+    for (kind, count) in [
+        (DiagnosticKind::UnresolvedExternCrate, 2),
+        (DiagnosticKind::UnresolvedImport, 72),
+    ] {
+        let diagnostics = build
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.owner == sources::STD && diagnostic.kind == kind)
+            .collect::<Vec<_>>();
+        assert_eq!(diagnostics.len(), count, "{diagnostics:?}");
+        assert!(diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.text.is_empty() && diagnostic.location.is_some()));
+    }
     let metrics = &build.analysis;
     let app = &build.artifacts["app"];
     let smoke = &build.artifacts["smoke"];
@@ -352,9 +426,12 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
         );
     }
     assert_artifact_store(&build);
-    assert_eq!(build.metrics.group_misses, 2);
-    assert_eq!(build.metrics.worker_launches, 1);
-    assert_eq!(build.metrics.objects.count, 2);
+    assert_eq!(build.metrics.llvm_items, graph.items().len());
+    assert_eq!(build.metrics.group_misses, graph.items().len() + 2);
+    assert_eq!(build.metrics.objects.count, graph.items().len() as u64 + 2);
+    for name in app.items.intersection(&smoke.items) {
+        assert_eq!(app.item_objects[name], smoke.item_objects[name], "{name}");
+    }
     assert_eq!(Command::new(&app.path).status().unwrap().code(), Some(17));
     assert_eq!(Command::new(&smoke.path).status().unwrap().code(), Some(0));
 
@@ -394,11 +471,12 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     let warm_app = &warm.artifacts["app"];
     let warm_smoke = &warm.artifacts["smoke"];
     let after = read_item_index(warm_app);
-    assert_eq!(warm.analysis.name_scopes, scopes);
-    assert_eq!(
-        warm.analysis.prepared_bodies.len(),
-        metrics.prepared_bodies.len()
-    );
+    assert!(warm.analysis.database_built);
+    assert_eq!(warm.analysis.name_scopes, 0);
+    assert_eq!(warm.analysis.prepared_bodies, ["entry::main"]);
+    assert_eq!(warm.analysis.projected_bodies, ["entry::main"]);
+    assert_eq!(warm.analysis.reused_bodies.len(), graph.items().len() - 1);
+    assert_eq!(warm.metrics.llvm_items, 1);
     assert_eq!(warm.metrics.group_misses, 1);
     assert_eq!(warm.metrics.objects.count, 1);
     assert!(warm_app.emitted && warm_app.sealed);
@@ -416,9 +494,13 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
         assert_eq!(old["abi_inputs"], new["abi_inputs"], "{name}");
         assert_eq!(old["a9"] != new["a9"], name == target, "{name}");
     }
-    assert_ne!(
+    assert_eq!(
         before["artifacts"]["app"]["emit_action"],
         after["artifacts"]["app"]["emit_action"]
+    );
+    assert_ne!(
+        before["artifacts"]["app"]["seal_action"],
+        after["artifacts"]["app"]["seal_action"]
     );
     assert_eq!(before["artifacts"]["smoke"], after["artifacts"]["smoke"]);
     let observations = |index: &serde_json::Value| -> BTreeMap<String, String> {
@@ -446,7 +528,8 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     }
     handoff.evict_stale().unwrap();
     assert!(!app.path.exists());
-    assert!(!app.object.exists());
+    assert!(!app.item_objects[target].exists());
+    assert_eq!(app.object, warm_app.object);
     assert_artifact_store(&warm);
     let rss = fs::read_to_string("/proc/self/status").unwrap();
     let peak = rss.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
@@ -659,14 +742,17 @@ fn step29b_native_artifact_kinds_and_prebuilt_links() {
     let members = run(Command::new("/usr/lib/llvm-14/bin/llvm-ar")
         .arg("t")
         .arg(&distribution.path));
-    assert_eq!(
-        String::from_utf8_lossy(&members).trim(),
-        distribution.object.file_name().unwrap().to_str().unwrap()
-    );
-    for artifact in [app, smoke] {
+    let names = String::from_utf8_lossy(&members);
+    let actual: BTreeSet<_> = names.lines().collect();
+    let expected = std::iter::once(&distribution.object)
+        .chain(distribution.item_objects.values())
+        .map(|path| path.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(actual, expected);
+    for (artifact, entry) in [(app, "driver::main"), (smoke, "driver::smoke")] {
         let undefined = run(Command::new("/usr/lib/llvm-14/bin/llvm-nm")
             .arg("--undefined-only")
-            .arg(&artifact.object));
+            .arg(&artifact.item_objects[entry]));
         assert!(String::from_utf8_lossy(&undefined)
             .lines()
             .any(|line| line.trim() == "U opaque"));
@@ -675,7 +761,9 @@ fn step29b_native_artifact_kinds_and_prebuilt_links() {
         let undefined = run(Command::new("/usr/lib/llvm-14/bin/llvm-nm")
             .arg("--undefined-only")
             .arg(&artifact.object));
-        assert!(undefined.is_empty());
+        assert!(String::from_utf8_lossy(&undefined)
+            .lines()
+            .all(|line| { line.trim().starts_with("U laminaria.api::") }));
     }
 
     let opaque = compile(19, false);
@@ -809,6 +897,8 @@ fn step29b_typed_counterexamples() {
     let equivalent = reexport.replace("{ 17 }", "{ (17) }");
     let warm = handoff.build_typed(&snapshot(&equivalent), BUDGET).unwrap();
     assert_eq!(warm.metrics.group_misses, 0);
+    assert_eq!(warm.analysis.prepared_bodies, ["entry::provider::read"]);
+    assert_eq!(warm.analysis.reused_bodies, ["entry::main"]);
     assert_eq!(
         cold.artifacts["entry"].object,
         warm.artifacts["entry"].object
@@ -947,4 +1037,346 @@ fn step29b_typed_counterexamples() {
         pending.0.publish(pending.1).err().unwrap().kind(),
         std::io::ErrorKind::Interrupted
     );
+}
+
+fn typed_source(key: &str, text: &str) -> laminaria_ir::ra_frontend::typed::OwnedCrate {
+    use laminaria_ir::ra_frontend::typed::{OwnedCrate, TARGET};
+    use laminaria_ir::ra_frontend::CrateInput;
+    use laminaria_ir::rust_frontend::RustConfiguration;
+
+    OwnedCrate::from_input(
+        CrateInput {
+            key,
+            name: key,
+            edition: "2021",
+            root: "lib.rs",
+            files: [("lib.rs", text)].into(),
+            dependencies: BTreeMap::new(),
+        },
+        RustConfiguration::for_target(TARGET),
+    )
+}
+
+const TYPED_BUDGET: u64 = 1_610_612_736;
+
+fn typed_child(test: &str) -> Command {
+    let mut child = Command::new("prlimit");
+    child
+        .args(["--as=1610612736", "--core=0", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture"])
+        .env("RAYON_NUM_THREADS", "2")
+        .env("PATH", "/usr/bin:/bin");
+    child
+}
+
+fn assert_child(child: &mut Command) {
+    let output = child.output().unwrap();
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn step29c_body_and_signature_propagation_survive_restart() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+    use laminaria_run::llvm_handoff::items::ItemHandoff;
+    use laminaria_run::llvm_handoff::LlvmIrBackend;
+
+    const TEST: &str = "typed::step29c_body_and_signature_propagation_survive_restart";
+    const CAS: &str = "LAMINARIA_STEP29C_TEST_CACHE";
+    const PHASE: &str = "LAMINARIA_STEP29C_TEST_PHASE";
+    let Some(store) = std::env::var_os(CAS) else {
+        let fixture = Fixture::new();
+        for phase in ["cold", "resume"] {
+            assert_child(typed_child(TEST).env(CAS, fixture.cas()).env(PHASE, phase));
+        }
+        return;
+    };
+    let original = "fn main() -> i32 { bridge() }
+        fn bridge() -> i32 { let _ignored = leaf(); 9 }
+        fn leaf() -> i32 { 17 }
+        fn spare() -> i32 { 8 }";
+    let view = |text: &str, both| {
+        let mut requests = [("app".into(), Artifact::Bin("app::main".into()))].into();
+        if both {
+            BTreeMap::insert(
+                &mut requests,
+                "spare".into(),
+                Artifact::Test("app::spare".into()),
+            );
+        }
+        Snapshot::for_artifacts(vec![typed_source("app", text)], requests)
+    };
+    let fixture = Fixture::new();
+    let cas = PathBuf::from(store);
+    let handoff = ItemHandoff::new(
+        LlvmIrBackend {
+            llvm_bin: "/usr/lib/llvm-14/bin".into(),
+            scratch: fixture.root.join("scratch"),
+        },
+        &cas,
+    )
+    .unwrap();
+    if std::env::var(PHASE).as_deref() == Ok("cold") {
+        let cold = handoff
+            .build_typed(&view(original, true), TYPED_BUDGET)
+            .unwrap();
+        assert!(cold.analysis.database_built);
+        assert_eq!(cold.analysis.prepared_bodies.len(), 4);
+        assert!(!cold.artifacts["spare"].item_objects.is_empty());
+        fs::write(
+            cas.join("spare-path"),
+            cold.artifacts["spare"].path.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        return;
+    }
+
+    let fresh = handoff
+        .build_typed(&view(original, false), TYPED_BUDGET)
+        .unwrap();
+    assert!(!fresh.analysis.database_built);
+    assert!(fresh.analysis.prepared_bodies.is_empty());
+    assert_eq!(fresh.analysis.reused_bodies.len(), 3);
+    assert_eq!(fresh.metrics.llvm_items, 0);
+    let restarted_both = handoff
+        .build_typed(&view(original, true), TYPED_BUDGET)
+        .unwrap();
+    assert!(restarted_both.analysis.prepared_bodies.is_empty());
+    assert_eq!(restarted_both.analysis.reused_bodies.len(), 4);
+    assert_eq!(restarted_both.metrics.llvm_items, 0);
+    let stale = handoff.typed_revision().unwrap();
+    let edited = original.replace("{ 17 }", "{\n18 }");
+    let edit_view = view(&edited, true);
+    let edit = handoff
+        .build_typed_at(stale, &edit_view, TYPED_BUDGET, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(edit.analysis.prepared_bodies, ["app::leaf"]);
+    assert_eq!(edit.analysis.projected_bodies, ["app::leaf"]);
+    assert_eq!(edit.analysis.reused_bodies.len(), 3);
+    assert_eq!(edit.metrics.llvm_items, 1);
+    let replayed = edit_view
+        .publish(edit_view.analyze(TYPED_BUDGET).unwrap())
+        .unwrap();
+    let cold_view = view(&edited, true);
+    let cold_edit = cold_view
+        .publish(cold_view.analyze(TYPED_BUDGET).unwrap())
+        .unwrap();
+    for (name, item) in cold_edit.graph.items() {
+        assert_eq!(item.body, replayed.graph.items()[name].body, "{name}");
+    }
+    assert_eq!(
+        handoff
+            .build_typed_at(
+                stale,
+                &view(original, false),
+                TYPED_BUDGET,
+                &BTreeMap::new()
+            )
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert_eq!(
+        handoff
+            .build_typed(&view(original, false), TYPED_BUDGET)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Interrupted
+    );
+
+    let equivalent = edited.replace("18 }", "(18) }");
+    let same = handoff
+        .build_typed(&view(&equivalent, false), TYPED_BUDGET)
+        .unwrap();
+    assert_eq!(same.analysis.prepared_bodies, ["app::leaf"]);
+    assert_eq!(same.metrics.llvm_items, 0);
+    assert!(!same.artifacts["app"].sealed);
+    let signature = equivalent.replace("leaf() -> i32", "leaf() -> i64");
+    let changed = handoff
+        .build_typed(&view(&signature, false), TYPED_BUDGET)
+        .unwrap();
+    assert_eq!(
+        changed
+            .analysis
+            .prepared_bodies
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        ["app::bridge", "app::leaf"].into()
+    );
+    assert_eq!(changed.analysis.reused_bodies, ["app::main"]);
+    assert_eq!(changed.metrics.llvm_items, 2);
+    assert_eq!(
+        Command::new(&changed.artifacts["app"].path)
+            .status()
+            .unwrap()
+            .code(),
+        Some(9)
+    );
+    handoff.evict_stale().unwrap();
+    let spare = PathBuf::from(fs::read_to_string(cas.join("spare-path")).unwrap());
+    assert_eq!(Command::new(spare).status().unwrap().code(), Some(8));
+    assert!(restarted_both.artifacts["spare"]
+        .item_objects
+        .values()
+        .all(|path| path.is_file()));
+}
+
+#[test]
+fn step29c_name_glob_and_impl_additions_invalidate_selection() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+
+    const TEST: &str = "typed::step29c_name_glob_and_impl_additions_invalidate_selection";
+    const CHILD: &str = "LAMINARIA_STEP29C_SELECTION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let standalone = typed_source("separate", "fn main() -> i32 { 21 }");
+    let view = |text| {
+        Snapshot::for_artifacts(
+            vec![typed_source("entry", text), standalone.clone()],
+            [
+                ("app".into(), Artifact::Bin("entry::main".into())),
+                ("other".into(), Artifact::Test("separate::main".into())),
+            ]
+            .into(),
+        )
+    };
+    let glob = "mod base { pub fn read() -> i32 { 17 } }
+        mod facade { pub use crate::base::*; }
+        fn main() -> i32 { facade::read() }";
+    let local = glob.replace(
+        "pub use crate::base::*;",
+        "pub use crate::base::*; pub fn read() -> i32 { 18 }",
+    );
+    let alternate = "mod alternate { pub fn read() -> i32 { 19 } }
+        mod facade { pub use crate::alternate::*; }
+        fn main() -> i32 { facade::read() }";
+    let dispatch = "struct Packet;
+        trait Reader { fn read(&self) -> i32 { 20 } }
+        impl Reader for Packet {}
+        fn main() -> i32 { let packet = Packet; packet.read() }";
+    let inherent = format!("{dispatch}\nimpl Packet {{ fn read(&self) -> i32 {{ 22 }} }}");
+    for (index, (source, code, selected)) in [
+        (glob, 17, "entry::base::read"),
+        (&local, 18, "entry::facade::read"),
+        (alternate, 19, "entry::alternate::read"),
+        (dispatch, 20, "entry::Reader::read"),
+        (&inherent, 22, "entry::Packet::read"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let built = handoff.build_typed(&view(source), TYPED_BUDGET).unwrap();
+        assert!(built
+            .analysis
+            .prepared_bodies
+            .iter()
+            .any(|body| body == "entry::main"));
+        assert!(
+            built
+                .analysis
+                .prepared_bodies
+                .iter()
+                .any(|body| body == selected),
+            "{:?}",
+            built.analysis
+        );
+        assert_eq!(
+            Command::new(&built.artifacts["app"].path)
+                .status()
+                .unwrap()
+                .code(),
+            Some(code)
+        );
+        if index != 0 {
+            assert_eq!(built.analysis.reused_bodies, ["separate::main"]);
+            assert!(!built.artifacts["other"].sealed);
+        }
+    }
+}
+
+#[test]
+fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+    use laminaria_run::llvm_handoff::items::ItemExecution;
+
+    const TEST: &str = "typed::step29c_projects_thirty_two_artifacts_from_single_llvm_producers";
+    const CHILD: &str = "LAMINARIA_STEP29C_LLVM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let shared = std::env::var("LAMINARIA_STEP29C_SHARED_BODIES")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(1);
+    let execution = if std::env::var_os("LAMINARIA_STEP29C_SERIAL").is_some() {
+        ItemExecution::Items
+    } else {
+        ItemExecution::ClusterWorkers
+    };
+    let mut source = String::new();
+    for i in 1..=shared {
+        use std::fmt::Write;
+        if 2 * i < shared {
+            writeln!(
+                source,
+                "fn shared{i}() -> i32 {{ let _left = shared{}(); shared{}() }}",
+                2 * i,
+                2 * i + 1
+            )
+            .unwrap();
+        } else if 2 * i <= shared {
+            writeln!(source, "fn shared{i}() -> i32 {{ shared{}() }}", 2 * i).unwrap();
+        } else {
+            writeln!(source, "fn shared{i}() -> i32 {{ 0 }}").unwrap();
+        }
+    }
+    let mut artifacts = BTreeMap::new();
+    for i in 0..32 {
+        use std::fmt::Write;
+        writeln!(
+            source,
+            "fn entry{i}() -> i32 {{ let _value = shared1(); {i} }}"
+        )
+        .unwrap();
+        artifacts.insert(format!("out{i}"), Artifact::Bin(format!("entry::entry{i}")));
+    }
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture).with_execution(execution);
+    let view = Snapshot::for_artifacts(vec![typed_source("entry", &source)], artifacts);
+    let start = std::time::Instant::now();
+    let build = handoff.build_typed(&view, TYPED_BUDGET).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(build.analysis.prepared_bodies.len(), shared + 32);
+    assert_eq!(build.metrics.llvm_items, shared + 32);
+    assert_eq!(build.metrics.group_misses, shared + 64);
+    for i in 1..=shared {
+        let symbol = format!("entry::shared{i}");
+        let paths = build
+            .artifacts
+            .values()
+            .map(|artifact| &artifact.item_objects[&symbol])
+            .collect::<BTreeSet<_>>();
+        assert_eq!(paths.len(), 1, "{symbol}");
+    }
+    for i in 0..32 {
+        let artifact = &build.artifacts[&format!("out{i}")];
+        assert_eq!(artifact.items.len(), shared + 1);
+        assert_eq!(
+            Command::new(&artifact.path).status().unwrap().code(),
+            Some(i)
+        );
+    }
+    println!("step29c artifacts=32 shared={shared} scheduling={execution:?} elapsed={elapsed:?} llvm_items={} worker_launches={} stored_objects_bytes={}",
+        build.metrics.llvm_items, build.metrics.worker_launches, build.metrics.objects.logical);
 }

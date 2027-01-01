@@ -81,6 +81,10 @@ impl RustItemGraph {
         Ok(graph)
     }
 
+    pub(crate) fn typed_layouts(&self) -> &TypeLayouts {
+        &self.layouts
+    }
+
     pub fn items(&self) -> &BTreeMap<String, RustItem> {
         &self.items
     }
