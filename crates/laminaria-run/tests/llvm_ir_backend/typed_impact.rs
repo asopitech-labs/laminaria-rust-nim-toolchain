@@ -372,6 +372,35 @@ fn compare_outputs(
             .collect::<Names>()
     };
     let prepared = analysis.prepared_bodies.iter().cloned().collect::<Names>();
+    if name == "visibility-library/macro" {
+        assert!(prepared.is_empty(), "{name}: the existing body is reusable");
+        assert!(!before_build.artifacts["api"].items.contains("entry::read"));
+        assert!(warm.artifacts["api"].items.contains("entry::read"));
+    }
+    if name.starts_with("matrix/visibility/") && name.ends_with("/cfg") {
+        assert!(
+            prepared.is_empty(),
+            "{name}: active AST changed only in visibility"
+        );
+        assert!(
+            analysis.verified_bodies.is_empty(),
+            "{name}: the effective declaration tree covers the readers"
+        );
+    }
+    if name.starts_with("matrix/visibility/") && name.ends_with("/macro") {
+        assert!(
+            prepared.is_empty(),
+            "{name}: expansion changed only in visibility"
+        );
+        assert_eq!(analysis.verified_bodies.len(), 2, "{name}: expanded bodies");
+        assert!(
+            analysis
+                .verified_bodies
+                .iter()
+                .all(|name| name.contains("::m::")),
+            "{name}: ordinary readers reuse the declaration tree"
+        );
+    }
     assert!(
         !prepared.contains("apart::main"),
         "{name}: independent root"
@@ -858,6 +887,47 @@ fn generated_edits(lanes: &Lanes) {
             }
         }
     }
+    let private = "mod m { fn read() -> i32 { 8 } pub fn relay() -> i32 { read() } }";
+    let widened_and_edited =
+        "mod m { pub fn read() -> i32 { 9 } pub fn relay() -> i32 { read() } }";
+    for mechanism in ["cfg", "macro"] {
+        let (before, after) = staged(
+            Place::Dependency,
+            private,
+            widened_and_edited,
+            "m::relay()",
+            mechanism,
+        );
+        compare(
+            lanes,
+            &format!("visibility-with-body-change/{mechanism}"),
+            before,
+            after,
+            9,
+        );
+    }
+    let public = private.replace("fn read", "pub fn read");
+    let (before, after) = staged(Place::Local, &public, private, "m::read()", "macro");
+    rejected(
+        lanes,
+        "visibility-narrowing/macro",
+        before,
+        after,
+        "unresolved name read",
+    );
+    let library = |export| {
+        visibility(&format!(
+            "macro_rules! exports {{ () => {{ {export} fn read() -> i32 {{ 8 }} }} }}
+             exports!(); fn main() -> i32 {{ read() }}"
+        ))
+    };
+    compare(
+        lanes,
+        "visibility-library/macro",
+        library(""),
+        library("pub"),
+        8,
+    );
     for place in [Place::Dependency, Place::Intermediate] {
         let revision = |key: &str, value| {
             let cfg = RustConfiguration::for_target(TARGET);

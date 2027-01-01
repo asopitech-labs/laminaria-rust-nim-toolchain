@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::canonical_identifier;
 use super::declarations::{self, short_name, DeclarationDelta, DeclarationStamp};
+use super::effective::{EffectiveFunction, EffectiveScopes};
 use super::literals::LiteralStamp;
 use super::reads::{source_tokens, DependencySet, Fingerprint};
 use super::{
@@ -53,8 +54,14 @@ struct FileStamp {
     opaque_reads: bool,
     #[serde(default)]
     has_imports: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    conditional: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declarations: Option<DeclarationStamp>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl FileStamp {
@@ -158,6 +165,7 @@ fn file_stamp(
         direct_names: None,
         opaque_reads: true,
         has_imports: false,
+        conditional: false,
         declarations: None,
     };
     if opaque {
@@ -178,6 +186,14 @@ fn file_stamp(
         .syntax()
         .descendants()
         .any(|node| ast::Use::can_cast(node.kind()));
+    stamp.conditional = tree
+        .syntax()
+        .descendants()
+        .filter_map(ast::Attr::cast)
+        .any(|attr| {
+            attr.simple_name()
+                .is_some_and(|name| name == "cfg" || name == "cfg_attr")
+        });
     if !stamp.opaque_reads {
         stamp.declarations = DeclarationStamp::capture(content, &tree)?;
     }
@@ -399,7 +415,45 @@ impl Inputs {
         Ok(hash(serde_json::to_vec(&(SCHEMA, self))?))
     }
 
-    fn changes(&self, older: &Self) -> Changes {
+    pub(super) fn effective_revision(&self, owner: &str) -> Option<Fingerprint> {
+        let scope = self.scopes.get(owner)?;
+        if scope.sysroot
+            || !scope
+                .files
+                .values()
+                .any(|file| file.conditional || file.opaque_reads)
+        {
+            return None;
+        }
+        let mut revision = Sha256::new();
+        scope.hash_revision(&mut revision);
+        revision.update(self.effective_dependencies(owner)?);
+        Some(revision.finalize().into())
+    }
+
+    pub(super) fn effective_dependencies(&self, owner: &str) -> Option<Fingerprint> {
+        let mut pending = self
+            .scopes
+            .get(owner)?
+            .dependencies
+            .iter()
+            .collect::<Vec<_>>();
+        let mut dependencies = BTreeSet::new();
+        while let Some(dependency) = pending.pop() {
+            if dependencies.insert(dependency) {
+                pending.extend(&self.scopes.get(dependency)?.dependencies);
+            }
+        }
+        let mut revision = Sha256::new();
+        for dependency in dependencies {
+            revision.update(dependency.len().to_le_bytes());
+            revision.update(dependency.as_bytes());
+            self.scopes.get(dependency)?.hash_revision(&mut revision);
+        }
+        Some(revision.finalize().into())
+    }
+
+    fn changes(&self, older: &Self, widened: &BTreeSet<String>) -> Changes {
         let mut narrow = BTreeMap::new();
         let mut item_changes = Vec::new();
         let mut changed: BTreeSet<String> = self
@@ -408,6 +462,14 @@ impl Inputs {
             .chain(older.scopes.keys())
             .filter(
                 |name| match (self.scopes.get(*name), older.scopes.get(*name)) {
+                    _ if widened.contains(*name) => {
+                        let delta = DeclarationDelta {
+                            exports_changed: true,
+                            ..DeclarationDelta::default()
+                        };
+                        item_changes.push((name.as_str(), delta));
+                        false
+                    }
                     (Some(new), Some(old)) if !new.has_surface_change(old) => false,
                     (Some(new), Some(old)) => {
                         if let Some(delta) = new.changed_declarations(old, name) {
@@ -482,7 +544,7 @@ impl Inputs {
                             });
                         // A visibility edit can change an alias or re-export
                         // under a different name in an importing scope.
-                        if needs_resolution {
+                        if needs_resolution && !widened.contains(name) {
                             opaque.push_back(name);
                         } else {
                             items.entry(name.to_owned()).or_default().extend(&delta);
@@ -522,6 +584,15 @@ struct DirectChanges {
 }
 
 impl Scope {
+    fn hash_revision(&self, revision: &mut Sha256) {
+        revision.update(self.settings);
+        revision.update(self.files.len().to_le_bytes());
+        for (path, file) in &self.files {
+            revision.update(path.len().to_le_bytes());
+            revision.update(path.as_bytes());
+            revision.update(file.content);
+        }
+    }
     fn changed_direct_names(&self, old: &Self) -> Option<DirectChanges> {
         if self.settings != old.settings
             || self.files.len() != 1
@@ -766,6 +837,51 @@ impl CachedItem {
         Some(item)
     }
 
+    fn effective_projection(
+        &self,
+        old: &EffectiveFunction,
+        new: &EffectiveFunction,
+    ) -> Option<Option<Self>> {
+        if self.instance.is_some()
+            || self.evidence.trace.first()? != &old.declaration
+            || old.declaration.source_file != new.declaration.source_file
+        {
+            return None;
+        }
+        let observations = DependencySet::with_tokens(&self.observations, new.tokens)?;
+        if self.evidence.origin.direct {
+            if old.anchor == new.anchor
+                && old.declaration == new.declaration
+                && observations == self.observations
+            {
+                return Some(None);
+            }
+            self.evidence.origin.file.as_ref()?;
+            let mut item = self.clone();
+            item.evidence.relocate(Some(SourceShift {
+                from: old.anchor,
+                to: new.anchor,
+                declaration_start: Some(new.declaration.span.start),
+            }));
+            item.observations = observations;
+            return Some(Some(item));
+        }
+        let expansion = new.expansion.as_ref()?;
+        if old.expansion.is_none()
+            || expansion.reads != observations
+            || expansion.trace.len() != self.evidence.trace.len()
+        {
+            return None;
+        }
+        if self.evidence.trace == expansion.trace && observations == self.observations {
+            return Some(None);
+        }
+        let mut item = self.clone();
+        item.evidence.trace.clone_from_slice(&expansion.trace);
+        item.observations = observations;
+        Some(Some(item))
+    }
+
     fn materialize(&self, shift: Option<SourceShift>) -> io::Result<ReusableItem> {
         let mut body = self.body.clone();
         let mut evidence = self.evidence.clone();
@@ -802,6 +918,8 @@ pub struct Cache {
     roots: BTreeMap<String, ArtifactRoots>,
     layouts: crate::types::TypeLayouts,
     diagnostics: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    effective: EffectiveScopes,
     #[serde(skip)]
     items: BTreeMap<String, CachedItem>,
 }
@@ -896,6 +1014,7 @@ impl Cache {
             roots: analysis.artifacts.clone(),
             layouts: analysis.graph.typed_layouts().clone(),
             diagnostics: analysis.diagnostics.clone(),
+            effective: analysis.effective.clone(),
             items,
         }
     }
@@ -938,10 +1057,18 @@ impl Cache {
     }
 
     pub(super) fn replay<'a>(&'a self, current: &Inputs) -> Replay<'a> {
-        let changes = current.changes(&self.input);
+        self.replay_with(current, &BTreeSet::new(), BTreeMap::new())
+    }
+
+    fn replay_with<'a>(
+        &'a self,
+        current: &Inputs,
+        widened: &BTreeSet<String>,
+        mut updated: BTreeMap<&'a str, CachedItem>,
+    ) -> Replay<'a> {
+        let changes = current.changes(&self.input, widened);
         let mut dirty = BTreeSet::new();
         let mut shifts = BTreeMap::new();
-        let mut updated = BTreeMap::new();
         let mut recheck = BTreeMap::new();
         let mut callers = BTreeMap::<_, Vec<_>>::new();
         let identical_inputs = current == &self.input;
@@ -964,6 +1091,9 @@ impl Cache {
                 .and_then(|scope| scope.files.get(item.evidence.origin.file.as_ref()?));
             let observed = (|| {
                 if identical_inputs {
+                    return Some(None);
+                }
+                if widened.contains(owner) && !changes.scopes.contains(owner) {
                     return Some(None);
                 }
                 let (old, new) = (old?, new?);
@@ -1072,6 +1202,7 @@ impl Cache {
         }
         // Re-read only owners whose name inputs or diagnostic spans are stale.
         let mut diagnostic_owners = changes.scopes.clone();
+        diagnostic_owners.extend(widened.iter().cloned());
         if !identical_inputs {
             for diagnostic in &self.diagnostics {
                 let location_unchanged = diagnostic.location.as_ref().is_some_and(|location| {
@@ -1148,7 +1279,59 @@ pub(super) struct Replay<'a> {
     changed_public_scopes: BTreeSet<String>,
 }
 
-impl Replay<'_> {
+impl<'a> Replay<'a> {
+    pub(super) fn effective_scopes(&self) -> &EffectiveScopes {
+        &self.cache.effective
+    }
+
+    pub(super) fn refine(
+        &mut self,
+        current: &Inputs,
+        effective: &EffectiveScopes,
+    ) -> Option<BTreeSet<String>> {
+        let cache = self.cache;
+        if current.scopes.len() != cache.input.scopes.len() {
+            return None;
+        }
+        let mut widened = BTreeSet::new();
+        for (owner, scope) in &current.scopes {
+            if cache.input.scopes.get(owner)? == scope {
+                continue;
+            }
+            let old = cache.effective.get(owner)?;
+            let new = effective.get(owner)?;
+            if new.revision != current.effective_revision(owner)?
+                || old.revision != cache.input.effective_revision(owner)?
+                || !new.widens(old)
+            {
+                return None;
+            }
+            widened.insert(owner.clone());
+        }
+        if widened.is_empty() {
+            return None;
+        }
+        let mut updated = BTreeMap::new();
+        let mut expanded = BTreeSet::new();
+        for (name, item) in &cache.items {
+            let owner = &item.evidence.origin.declaration.owner;
+            if !widened.contains(owner) {
+                continue;
+            }
+            let old = cache.effective[owner].functions.get(name)?;
+            let new = effective[owner].functions.get(name)?;
+            if let Some(item) = item.effective_projection(old, new)? {
+                updated.insert(name.as_str(), item);
+            }
+            if new.expansion.is_some() {
+                expanded.insert(name.clone());
+            }
+        }
+        *self = cache.replay_with(current, &widened, updated);
+        expanded.retain(|name| !self.dirty.contains(name.as_str()));
+        Some(expanded)
+    }
+
     pub(super) fn builtin_demand(
         &self,
         name: &str,
@@ -1323,6 +1506,7 @@ impl Replay<'_> {
             artifacts: roots,
             origins,
             diagnostics: self.cache.diagnostics.clone(),
+            effective: self.cache.effective.clone(),
         }))
     }
 }

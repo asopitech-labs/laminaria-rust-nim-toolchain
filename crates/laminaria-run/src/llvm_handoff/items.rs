@@ -970,6 +970,7 @@ impl LinuxRuntime {
     const INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
     const SHARED_FLAGS: &[&str] = &[
         "-shared",
+        "--threads=1",
         "--no-undefined",
         "--build-id",
         "-m",
@@ -977,6 +978,7 @@ impl LinuxRuntime {
     ];
     const FLAGS: &[&str] = &[
         "-pie",
+        "--threads=1",
         "--hash-style=both",
         "--build-id",
         "--eh-frame-hdr",

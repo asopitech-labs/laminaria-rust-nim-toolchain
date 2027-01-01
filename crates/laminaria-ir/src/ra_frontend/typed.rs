@@ -3,6 +3,7 @@
 
 mod artifacts;
 mod declarations;
+mod effective;
 mod incremental;
 mod literals;
 mod lowering;
@@ -170,6 +171,7 @@ pub struct Analysis {
     pub artifacts: BTreeMap<String, ArtifactRoots>,
     pub diagnostics: Vec<Diagnostic>,
     origins: BTreeMap<String, incremental::Origin>,
+    effective: effective::EffectiveScopes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -283,7 +285,7 @@ impl Snapshot {
         )?;
         check_revision(inputs.digest()?)?;
         let mut replay = previous.map(|cache| cache.replay(&inputs));
-        let mut pending = self.analyze_with(budget_bytes, replay.as_mut())?;
+        let mut pending = self.analyze_with(budget_bytes, replay.as_mut(), Some(&inputs))?;
         pending.metrics.cache_loaded = previous.is_some();
         pending.metrics.restamped_files = restamped_files;
         if let Some(replay) = &replay {
@@ -299,13 +301,14 @@ impl Snapshot {
     /// Only demanded definitions and their transitive callees request body
     /// inference. DefMap creation and signature queries may read other items.
     pub fn analyze(&self, budget_bytes: u64) -> io::Result<Pending> {
-        self.analyze_with(budget_bytes, None)
+        self.analyze_with(budget_bytes, None, None)
     }
 
     fn analyze_with(
         &self,
         budget_bytes: u64,
         mut replay: Option<&mut incremental::Replay<'_>>,
+        source_stamps: Option<&incremental::Inputs>,
     ) -> io::Result<Pending> {
         // A second caller requesting the same closure joins the result of the
         // first analysis, even before either caller publishes it.
@@ -367,22 +370,38 @@ impl Snapshot {
             .map(|item| (item.key.as_str(), item))
             .collect();
         let sem = Semantics::new(db);
+        let effective = source_stamps.map_or_else(BTreeMap::new, |inputs| {
+            effective::capture(
+                inputs,
+                &closure,
+                &sem,
+                &source_by_key,
+                replay.as_deref().map(incremental::Replay::effective_scopes),
+            )
+        });
         if let Some(replay) = replay.as_deref_mut() {
-            metrics.verified_bodies =
-                revalidate::closed_bodies(&closure, &sem, &source_by_key, replay);
-            replay.verified(&metrics.verified_bodies);
+            if let Some(verified) =
+                source_stamps.and_then(|inputs| replay.refine(inputs, &effective))
+            {
+                metrics.verified_bodies = verified;
+            }
+            let checked = revalidate::closed_bodies(&closure, &sem, &source_by_key, replay);
+            replay.verified(&checked);
+            metrics.verified_bodies.extend(checked);
         }
         let replay = replay.as_deref();
         let demands = artifacts::resolve(&closure, &self.0.artifacts, replay)?;
         metrics.name_tables = started.elapsed();
-        let analysis = Arc::new(lowering::lower(
+        let mut analysis = lowering::lower(
             &sem,
             &closure,
             &source_by_key,
             demands,
             replay,
             &mut metrics,
-        )?);
+        )?;
+        analysis.effective = effective;
+        let analysis = Arc::new(analysis);
         *analyzed = Some(analysis.clone());
         Ok(Pending {
             input: self.clone(),

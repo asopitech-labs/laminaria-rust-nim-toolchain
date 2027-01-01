@@ -1,8 +1,9 @@
 //! Verify a closed scalar body against the current module resolver.
 use std::{collections::BTreeSet, path::Path};
 
-use ast::{HasAttrs, HasGenericParams};
+use ast::{HasArgList, HasAttrs, HasGenericParams};
 use ra_ap_hir::{BuiltinType, Function, ModPath, ModuleDef, Semantics, Type};
+use ra_ap_hir_expand::HirFileId;
 use ra_ap_syntax::{ast, AstNode};
 
 use super::super::{canonical_identifier, database, resolution::DemandLookup, Namespace};
@@ -65,6 +66,35 @@ fn validate(
     {
         return None;
     }
+    let closed = closed_syntax(closure, sem, lookups, current, source.file_id, &syntax)?;
+    match (&closed.target, &old.body) {
+        (None, Stmt::Return(Expr::IntLit(..) | Expr::BoolLit(..), _)) => {}
+        (Some(selected), Stmt::Return(Expr::Call(target, args, _), _))
+            if selected == &target.0 && args.is_empty() => {}
+        _ => return None,
+    }
+    (closed.reads.encode().ok()? == item.observations).then_some(())
+}
+
+pub(super) struct ClosedSyntax {
+    pub body: ast::BlockExpr,
+    pub expression: ast::Expr,
+    pub reads: DependencySet,
+    target: Option<String>,
+}
+
+/// Project the syntax and actual resolver reads of a closed scalar body.
+/// Macro callers supply the expansion file so path lookup uses its hygiene.
+pub(super) fn closed_syntax(
+    closure: &database::Closure<'_>,
+    sem: &Semantics<'_, database::Database>,
+    lookups: &DemandLookup<'_>,
+    current: Function,
+    file: HirFileId,
+    syntax: &ast::Fn,
+) -> Option<ClosedSyntax> {
+    let db = &closure.db;
+    let result = scalar_result(db, current)?;
     let body = syntax.body()?;
     let list = body.stmt_list()?;
     if list.statements().next().is_some() {
@@ -76,20 +106,18 @@ fn validate(
     }
     let mut reads = DependencySet::default();
     reads.record(
-        Dependency::Tokens(name.into()),
+        Dependency::Tokens(canonical_path(closure, ModuleDef::Function(current)).ok()?),
         Some(&source_tokens(syntax.syntax()).ok()?),
     );
-    match (expression, &old.body) {
-        (ast::Expr::Literal(_), Stmt::Return(Expr::IntLit(..) | Expr::BoolLit(..), _)) => {}
-        (ast::Expr::CallExpr(call), Stmt::Return(Expr::Call(target, args, _), _))
-            if args.is_empty() =>
-        {
+    let target = match &expression {
+        ast::Expr::Literal(_) => None,
+        ast::Expr::CallExpr(call) if call.arg_list()?.args().next().is_none() => {
             let ast::Expr::PathExpr(callee) = call.expr()? else {
                 return None;
             };
             let path = callee.path()?;
             let module = current.module(db).into();
-            let spans = source.file_id.span_map(db);
+            let spans = file.span_map(db);
             let mod_path =
                 |path| ModPath::from_src(db, path, &mut |range| spans.span_for_range(range).ctx);
             let mut unowned_lookup = false;
@@ -132,8 +160,7 @@ fn validate(
             };
             let selected = canonical_path(closure, ModuleDef::Function(found)).ok()?;
             if unowned_lookup
-                || selected != target.0
-                || scalar_result(db, found)? != old.return_type
+                || scalar_result(db, found)? != result
                 || !simple_signature(&sem.source(found)?.value)
             {
                 return None;
@@ -167,16 +194,22 @@ fn validate(
             let krate = ra_ap_base_db::Crate::from(found.module(db).krate(db));
             reads.record(
                 Dependency::Selected(SelectedDeclaration {
-                    id: selected,
+                    id: selected.clone(),
                     owner: closure.keys[&krate].into(),
                     implementation_owner: None,
                 }),
                 Some(b"selected"),
             );
+            Some(selected)
         }
         _ => return None,
-    }
-    (reads.encode().ok()? == item.observations).then_some(())
+    };
+    Some(ClosedSyntax {
+        body,
+        expression,
+        reads,
+        target,
+    })
 }
 
 fn simple_signature(function: &ast::Fn) -> bool {
@@ -197,7 +230,7 @@ pub(super) fn builtin_argument(name: &str) -> Option<BuiltinType> {
     }
 }
 
-fn scalar_result(db: &database::Database, function: Function) -> Option<ValueType> {
+pub(super) fn scalar_result(db: &database::Database, function: Function) -> Option<ValueType> {
     if !function.has_body(db)
         || function.is_async(db)
         || function.is_unsafe(db)

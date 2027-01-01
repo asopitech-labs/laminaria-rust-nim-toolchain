@@ -328,7 +328,7 @@ fn body_key_digest(key: &[String]) -> Fingerprint {
     hash(serde_json::to_vec(key).expect("serializable body path"))
 }
 
-fn plain_func(function: &ast::Fn) -> bool {
+pub(super) fn plain_func(function: &ast::Fn) -> bool {
     function.attrs().next().is_none()
         && function.generic_param_list().is_none()
         && function.where_clause().is_none()

@@ -41,6 +41,44 @@ struct Demand<'db> {
     arguments: BTreeMap<String, Type<'db>>,
 }
 
+pub(super) fn source_provenance(
+    closure: &database::Closure<'_>,
+    sem: &Semantics<'_, database::Database>,
+    crates: &BTreeMap<&str, &OwnedCrate>,
+    syntax: &SyntaxNode,
+) -> io::Result<Provenance> {
+    let range = sem
+        .original_range_opt(syntax)
+        .or_else(|| {
+            sem.hir_file_for(syntax)
+                .is_macro()
+                .then(|| sem.original_range(syntax))
+        })
+        .ok_or_else(|| invalid("source span unavailable"))?;
+    file_provenance(closure, crates, range)
+}
+
+fn file_provenance(
+    closure: &database::Closure<'_>,
+    crates: &BTreeMap<&str, &OwnedCrate>,
+    range: FileRange,
+) -> io::Result<Provenance> {
+    let file = closure
+        .files
+        .iter()
+        .find(|file| file.id.file_id(&closure.db) == range.file_id.file_id(&closure.db))
+        .ok_or_else(|| invalid("source span left the closure"))?;
+    let content = &crates[file.crate_key].files[file.path];
+    Ok(Provenance {
+        source_file: std::path::Path::new(file.crate_key).join(file.path),
+        span: SourceSpan {
+            start: incremental::position(content, usize::from(range.range.start()))?,
+            end: incremental::position(content, usize::from(range.range.end()))?,
+        },
+        language: SourceLanguage::Rust,
+    })
+}
+
 struct PreparedBody<'db> {
     block: ast::BlockExpr,
     declaration: String,
@@ -218,6 +256,7 @@ pub(super) fn lower<'a, 'db>(
         artifacts,
         origins: this.origins,
         diagnostics,
+        effective: BTreeMap::new(),
     })
 }
 
@@ -488,35 +527,11 @@ impl<'db> Lowerer<'_, 'db> {
     }
 
     fn provenance(&self, syntax: &SyntaxNode) -> io::Result<Provenance> {
-        let range = self
-            .sem
-            .original_range_opt(syntax)
-            .or_else(|| {
-                self.sem
-                    .hir_file_for(syntax)
-                    .is_macro()
-                    .then(|| self.sem.original_range(syntax))
-            })
-            .ok_or_else(|| invalid("source span unavailable"))?;
-        self.file_provenance(range)
+        source_provenance(self.closure, self.sem, self.crates, syntax)
     }
 
     fn file_provenance(&self, range: FileRange) -> io::Result<Provenance> {
-        let file = self
-            .closure
-            .files
-            .iter()
-            .find(|file| file.id.file_id(self.db) == range.file_id.file_id(self.db))
-            .ok_or_else(|| invalid("source span left the closure"))?;
-        let content = &self.crates[file.crate_key].files[file.path];
-        Ok(Provenance {
-            source_file: std::path::Path::new(file.crate_key).join(file.path),
-            span: SourceSpan {
-                start: incremental::position(content, usize::from(range.range.start()))?,
-                end: incremental::position(content, usize::from(range.range.end()))?,
-            },
-            language: SourceLanguage::Rust,
-        })
+        file_provenance(self.closure, self.crates, range)
     }
 
     fn name_diagnostics(&mut self) -> Vec<Diagnostic> {
