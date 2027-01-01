@@ -78,6 +78,13 @@ items and A7 instantiations, with one producer per `InstantiationKey` across
 the closure. Convert external results and identities at the A6 boundary.
 rust-analyzer IDs and Salsa state are disposable analysis state. The
 canonical facts, dependency edges and A7 ownership survive their disposal.
+Analyze and instantiate the source closure once for the requested outputs.
+Crate boundaries identify language scopes. Each LLVM input contains the
+shared items reachable from one requested artifact's roots. An explicit
+library distribution request may select the public roots of a crate.
+The graph owns those items across all requests. A prebuilt native library
+supplies an identified input to the artifact's link action.
+
 Macro expansion and compile-time execution require explicit implementation
 contracts. Unsupported input produces a LAMINARIA diagnostic. Reused
 libraries remain part of the eventual self-build target.

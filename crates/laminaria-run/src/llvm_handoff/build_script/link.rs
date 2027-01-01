@@ -74,6 +74,31 @@ pub(in crate::llvm_handoff) struct Owner {
 }
 
 impl NativeLinkInputs {
+    pub(in crate::llvm_handoff) fn from_libraries(libraries: &[PathBuf]) -> io::Result<Self> {
+        use std::io::{Read, Seek};
+        let mut inputs = Self::default();
+        for library in libraries {
+            let path = library.canonicalize()?;
+            let mut file = fs::File::open(&path)?;
+            let mut header = [0; 20];
+            let size = file.read(&mut header)?;
+            if &header[..8] == b"!<arch>\n" {
+                // Keep LLD's integrated LTO out of the opaque native-input
+                // path. Only headers are read to classify archive members.
+                file.rewind()?;
+                validate_native_archive(&mut file, &path)?;
+            } else if !elf_header(&header[..size]) || header[16..18] != [3, 0] {
+                return Err(llvm_invalid(format!(
+                    "expected a native x86-64 shared library or archive: {}",
+                    path.display()
+                )));
+            }
+            file.rewind()?;
+            inputs.record_file(path, file, &[])?;
+        }
+        Ok(inputs)
+    }
+
     pub(in crate::llvm_handoff) fn resolve(owners: &[Owner]) -> io::Result<Self> {
         let mut active = Vec::with_capacity(owners.len());
         let mut search = Vec::new();
@@ -258,15 +283,18 @@ impl NativeLinkInputs {
         let mut file = fs::File::open(&path)?;
         let mut header = [0; 20];
         let size = file.read(&mut header)?;
-        let elf = size >= 20 && header.starts_with(b"\x7fELF\x02\x01") && header[18..20] == [62, 0];
-        if !elf && !header.starts_with(b"!<arch>\n") {
+        if !elf_header(&header[..size]) && !header.starts_with(b"!<arch>\n") {
             return Err(llvm_invalid(format!(
                 "native link input is not a Linux x86-64 ELF object or self-contained archive: {}",
                 path.display()
             )));
         }
+        self.record_file(path, file, &header[..size])
+    }
+
+    fn record_file(&mut self, path: PathBuf, mut file: fs::File, prefix: &[u8]) -> io::Result<()> {
         let mut digest = Sha256::new();
-        digest.update(&header[..size]);
+        digest.update(prefix);
         io::copy(&mut file, &mut digest)?;
         self.args.push(
             path.to_str()
@@ -276,6 +304,32 @@ impl NativeLinkInputs {
         self.files.push((path, digest.finalize().into()));
         Ok(())
     }
+}
+
+fn elf_header(header: &[u8]) -> bool {
+    header.len() >= 20 && header.starts_with(b"\x7fELF\x02\x01") && header[18..20] == [62, 0]
+}
+
+fn validate_native_archive(file: &mut fs::File, path: &Path) -> io::Result<()> {
+    use object::read::{archive::ArchiveFile, ReadCache, ReadRef};
+    let failed = || {
+        llvm_invalid(format!(
+            "expected native x86-64 relocatable archive members: {}",
+            path.display()
+        ))
+    };
+    let data = ReadCache::new(file);
+    let archive = ArchiveFile::parse(&data).map_err(|_| failed())?;
+    for member in archive.members() {
+        let (offset, size) = member.map_err(|_| failed())?.file_range();
+        let header = data
+            .read_bytes_at(offset, size.min(20))
+            .map_err(|_| failed())?;
+        if !elf_header(header) || header[16..18] != [1, 0] {
+            return Err(failed());
+        }
+    }
+    Ok(())
 }
 
 impl Owner {

@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 
-use laminaria_run::llvm_handoff::items::ItemBuild;
+use laminaria_run::llvm_handoff::items::{ArtifactBuild, TypedItemBuild};
 
 fn files(path: &Path) -> BTreeSet<PathBuf> {
     fs::read_dir(path)
@@ -15,75 +15,61 @@ fn files(path: &Path) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-fn item_cas(build: &ItemBuild) -> &Path {
-    build.executable.parent().unwrap().parent().unwrap()
+fn item_cas(build: &ArtifactBuild) -> &Path {
+    build.path.parent().unwrap().parent().unwrap()
 }
 
-fn read_item_index(build: &ItemBuild) -> serde_json::Value {
+fn read_item_index(build: &ArtifactBuild) -> serde_json::Value {
     serde_json::from_slice(&fs::read(item_cas(build).join("current.json")).unwrap()).unwrap()
 }
 
-fn assert_cluster_artifacts(build: &ItemBuild) {
-    let root = item_cas(build);
-    let entries = files(root);
+fn named_symbols(file: &Path, options: &[&str]) -> BTreeSet<String> {
+    let output = Command::new("/usr/lib/llvm-14/bin/llvm-nm")
+        .args(options)
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
+        .collect()
+}
+
+fn assert_artifact_store(build: &TypedItemBuild) {
+    let root = item_cas(build.artifacts.values().next().unwrap());
     let expected: BTreeSet<_> = ["lock", "facts", "blobs", "actions.pack", "current.json"]
         .into_iter()
         .map(|name| root.join(name))
         .collect();
-    // Host build effects have their own graph and store.
     assert_eq!(
-        entries
+        files(root)
             .into_iter()
             .filter(|path| !path.ends_with("host"))
             .collect::<BTreeSet<_>>(),
-        expected,
+        expected
     );
     assert_eq!(files(&root.join("facts")).len(), 1);
     assert_eq!(
         fs::metadata(root.join("actions.pack")).unwrap().len(),
-        64 * (build.groups.len() as u64 + 1)
+        128 * build.artifacts.len() as u64
     );
-
-    let objects: BTreeSet<_> = build.symbols.values().cloned().collect();
-    assert_eq!(build.groups.len(), objects.len());
-    let mut blobs = objects.clone();
-    blobs.insert(build.executable.clone());
+    let blobs = build
+        .artifacts
+        .values()
+        .flat_map(|artifact| [artifact.object.clone(), artifact.path.clone()])
+        .collect();
     assert_eq!(files(&root.join("blobs")), blobs);
-    for group in &build.groups {
-        let path = &build.symbols[&group[0]];
-        assert!(group.iter().all(|name| &build.symbols[name] == path));
-        let output = Command::new("/usr/lib/llvm-14/bin/llvm-nm")
-            .args(["--extern-only", "--defined-only"])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let symbols = String::from_utf8(output.stdout).unwrap();
-        let definitions = symbols
-            .lines()
-            .map(|line| line.splitn(3, ' ').nth(2).unwrap().to_owned())
-            .collect::<BTreeSet<_>>();
-        let planned = group
-            .iter()
-            .map(|name| {
-                if name == "main" {
-                    name.clone()
-                } else {
-                    format!("laminaria.{name}")
-                }
-            })
-            .collect::<BTreeSet<_>>();
-        assert_eq!(definitions, planned, "{}", path.display());
-    }
 }
 
 #[test]
-fn step29b_pinned_sources_share_a7_objects() {
-    use laminaria_ir::ra_frontend::typed::{sources, OwnedCrate, Snapshot, TARGET};
+fn step29b_pinned_sources_share_a7_across_artifacts() {
+    use laminaria_ir::ra_frontend::typed::{sources, Artifact, OwnedCrate, Snapshot, TARGET};
     use laminaria_ir::ra_frontend::CrateInput;
     use laminaria_ir::rust_frontend::RustConfiguration;
     use laminaria_run::llvm_handoff::items::ItemExecution;
@@ -98,7 +84,7 @@ fn step29b_pinned_sources_share_a7_objects() {
                 .args([format!("--as={limit}").as_str(), "--core=0", "--"])
                 .arg(&executable)
                 .args([
-                    "typed::step29b_pinned_sources_share_a7_objects",
+                    "typed::step29b_pinned_sources_share_a7_across_artifacts",
                     "--exact",
                     "--nocapture",
                 ])
@@ -208,6 +194,16 @@ fn step29b_pinned_sources_share_a7_objects() {
         ("std", sources::STD),
         ("left", "left"),
     ];
+    const ENTRY: &str = "
+        fn main() -> i32 { if left::read() { if right::read() { 17 } else { 91 } } else { 92 } }
+        fn smoke() -> i32 { if right::read() { 0 } else { 1 } }";
+    let artifact_requests = || {
+        [
+            ("app".into(), Artifact::Bin("entry::main".into())),
+            ("smoke".into(), Artifact::Test("entry::smoke".into())),
+        ]
+        .into()
+    };
     crates.extend([
         source("left", r#"
             #![feature(can_vector)]
@@ -230,20 +226,22 @@ fn step29b_pinned_sources_share_a7_objects() {
         "#, &[("core", sources::CORE), ("alloc", sources::ALLOC), ("std", sources::STD),
             ("serde_core", sources::SERDE)]),
         source("right", RIGHT, &right_dependencies),
-        source("entry", "fn main() -> i32 { if left::read() { if right::read() { 17 } else { 91 } } else { 92 } }",
+        source("entry", ENTRY,
             &[("left", "left"), ("right", "right")]),
     ]);
 
     let scopes = crates.len();
-    let first = Snapshot::new("entry", crates.clone());
+    let first = Snapshot::for_artifacts(crates.clone(), artifact_requests());
     let build = handoff.build_typed(&first, BUDGET).unwrap();
-    let metrics = build.analysis;
-    let cold = build.native;
+    let metrics = &build.analysis;
+    let app = &build.artifacts["app"];
+    let smoke = &build.artifacts["smoke"];
     let cached = first.analyze(BUDGET).unwrap();
     assert_eq!(cached.metrics.name_scopes, 0);
     assert!(cached.metrics.prepared_bodies.is_empty());
     assert!(cached.metrics.projected_bodies.is_empty());
-    let graph = first.publish(cached).unwrap();
+    let analysis = first.publish(cached).unwrap();
+    let graph = &analysis.graph;
     assert_eq!(metrics.name_scopes, scopes);
 
     let consumers: BTreeSet<&str> = ["left::read", "right::read"].into();
@@ -302,7 +300,16 @@ fn step29b_pinned_sources_share_a7_objects() {
                 .count(),
             1
         );
-        assert_eq!(cold.instances[key], cold.symbols[producer]);
+        assert_eq!(
+            graph
+                .items()
+                .values()
+                .filter(|item| item.instance.as_ref() == Some(key))
+                .count(),
+            1
+        );
+        assert!(app.items.contains(producer));
+        assert!(smoke.items.contains(producer));
         for consumer in &consumers {
             assert!(graph.items()[*consumer].callees.contains(producer));
         }
@@ -325,34 +332,42 @@ fn step29b_pinned_sources_share_a7_objects() {
         .iter()
         .any(|name| name.ends_with("::unused")));
 
-    assert_eq!(cold.metrics.group_splits, 0);
-    assert_eq!(cold.metrics.group_misses, cold.groups.len());
-    assert!(cold.metrics.worker_launches > 0);
-    assert!(cold.groups.len() < cold.symbols.len(), "{:?}", cold.groups);
-    assert!(
-        cold.groups.iter().any(|group| group
-            .iter()
-            .any(|name| name.starts_with("left::") || name.starts_with("right::"))
-            && group
-                .iter()
-                .any(|name| name.starts_with("core@") || name.contains("std@"))),
-        "{:?}",
-        cold.groups
-    );
-    assert_cluster_artifacts(&cold);
-    assert_eq!(cold.metrics.objects.count as usize, cold.groups.len());
-    assert_eq!(
-        Command::new(&cold.executable).status().unwrap().code(),
-        Some(17)
-    );
+    assert!(app.items.contains("left::read"));
+    assert!(app.items.contains("right::read"));
+    assert!(app.items.contains("entry::main"));
+    assert!(!app.items.contains("entry::smoke"));
+    assert!(smoke.items.contains("right::read"));
+    assert!(smoke.items.contains("entry::smoke"));
+    assert!(!smoke.items.contains("entry::main"));
+    assert!(!smoke
+        .items
+        .iter()
+        .any(|name| name.starts_with("left::") || name.starts_with("serde_core@")));
+    assert_ne!(app.object, smoke.object);
+    for artifact in [app, smoke] {
+        assert!(artifact.emitted && artifact.sealed);
+        assert_eq!(
+            named_symbols(&artifact.object, &["--extern-only", "--defined-only"]),
+            ["main".into()].into()
+        );
+    }
+    assert_artifact_store(&build);
+    assert_eq!(build.metrics.group_misses, 2);
+    assert_eq!(build.metrics.worker_launches, 1);
+    assert_eq!(build.metrics.objects.count, 2);
+    assert_eq!(Command::new(&app.path).status().unwrap().code(), Some(17));
+    assert_eq!(Command::new(&smoke.path).status().unwrap().code(), Some(0));
 
     let unchanged = handoff.build_typed(&first, BUDGET).unwrap();
     assert!(unchanged.analysis.prepared_bodies.is_empty());
-    assert_eq!(unchanged.native.metrics.group_misses, 0);
-    assert_eq!(unchanged.native.metrics.worker_launches, 0);
-    assert!(!unchanged.native.relinked);
+    assert_eq!(unchanged.metrics.group_misses, 0);
+    assert_eq!(unchanged.metrics.worker_launches, 0);
+    assert!(unchanged
+        .artifacts
+        .values()
+        .all(|artifact| !artifact.emitted && !artifact.sealed));
 
-    let before = read_item_index(&cold);
+    let before = read_item_index(app);
     let fact_rows = before["facts"].as_array().unwrap();
     assert!(fact_rows.iter().all(|row| matches!(
         row[0].as_str(),
@@ -369,67 +384,43 @@ fn step29b_pinned_sources_share_a7_objects() {
             graph.items().keys().map(String::as_str).collect::<Vec<_>>()
         );
     }
-    // Change one of two bodies in the same crate and rebuild RA in the
-    // opposite input order. A9 item identity and A10 group identity are
-    // checked independently, since other members of the group may re-emit.
-    let edited = RIGHT.replace(
-        "fn enabled() -> bool { true }",
-        "fn enabled() -> bool { false }",
-    );
-    crates[scopes - 2] = source("right", &edited, &right_dependencies);
+    // The edit changes only the app's root. Reordering the source inputs
+    // also checks that graph identities survive transient RA IDs changing.
+    let edited = ENTRY.replace("{ 17 }", "{ 18 }");
+    crates[scopes - 1] = source("entry", &edited, &[("left", "left"), ("right", "right")]);
     crates.reverse();
-    let rebuilt = Snapshot::new("entry", crates);
-    let edited_build = handoff.build_typed(&rebuilt, BUDGET).unwrap();
-    let warm_analysis = edited_build.analysis;
-    let warm = edited_build.native;
-    let after = read_item_index(&warm);
-    // RA's incomplete dependency capture makes an edited revision a new
-    // analysis. A9 and A10 independently reuse unaffected content addresses.
-    assert_eq!(warm_analysis.name_scopes, scopes);
+    let rebuilt = Snapshot::for_artifacts(crates, artifact_requests());
+    let warm = handoff.build_typed(&rebuilt, BUDGET).unwrap();
+    let warm_app = &warm.artifacts["app"];
+    let warm_smoke = &warm.artifacts["smoke"];
+    let after = read_item_index(warm_app);
+    assert_eq!(warm.analysis.name_scopes, scopes);
     assert_eq!(
-        warm_analysis.prepared_bodies.len(),
+        warm.analysis.prepared_bodies.len(),
         metrics.prepared_bodies.len()
     );
-    assert_eq!(cold.groups, warm.groups);
-    assert_eq!(warm.metrics.group_splits, 0);
     assert_eq!(warm.metrics.group_misses, 1);
     assert_eq!(warm.metrics.objects.count, 1);
-    assert!(warm.object_hits > 0);
-    assert!(warm.relinked);
+    assert!(warm_app.emitted && warm_app.sealed);
+    assert!(!warm_smoke.emitted && !warm_smoke.sealed);
+    assert_eq!(smoke.object, warm_smoke.object);
+    assert_eq!(smoke.path, warm_smoke.path);
     assert_eq!(
-        Command::new(&warm.executable).status().unwrap().code(),
-        Some(91)
+        Command::new(&warm_app.path).status().unwrap().code(),
+        Some(18)
     );
-    let target = "right::enabled";
-    let members: BTreeSet<_> = cold
-        .groups
-        .iter()
-        .find(|group| group.iter().any(|name| name == target))
-        .unwrap()
-        .iter()
-        .map(String::as_str)
-        .collect();
-    assert_eq!(
-        warm.rebuilt
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>(),
-        members
-    );
-    for name in cold.symbols.keys() {
+    let target = "entry::main";
+    for name in graph.items().keys() {
         let old = &before["symbols"][name];
         let new = &after["symbols"][name];
         assert_eq!(old["abi_inputs"], new["abi_inputs"], "{name}");
         assert_eq!(old["a9"] != new["a9"], name == target, "{name}");
-        assert_eq!(
-            old["action"] != new["action"],
-            members.contains(name.as_str()),
-            "{name}"
-        );
-        if !members.contains(name.as_str()) {
-            assert_eq!(cold.symbols[name], warm.symbols[name], "{name}");
-        }
     }
+    assert_ne!(
+        before["artifacts"]["app"]["emit_action"],
+        after["artifacts"]["app"]["emit_action"]
+    );
+    assert_eq!(before["artifacts"]["smoke"], after["artifacts"]["smoke"]);
     let observations = |index: &serde_json::Value| -> BTreeMap<String, String> {
         index["facts"]
             .as_array()
@@ -454,21 +445,277 @@ fn step29b_pinned_sources_share_a7_objects() {
         assert_eq!(address != new_reads[&name], name == target, "{name}");
     }
     handoff.evict_stale().unwrap();
-    assert!(!cold.executable.exists());
-    assert!(!cold.symbols[target].exists());
-    assert_cluster_artifacts(&warm);
+    assert!(!app.path.exists());
+    assert!(!app.object.exists());
+    assert_artifact_store(&warm);
     let rss = fs::read_to_string("/proc/self/status").unwrap();
     let peak = rss.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
     println!(
-        "step29b cold: {} scopes, {} prepared declarations, {} A9 bodies, {} LLVM clusters, {} objects, names {:?}, {peak}",
+        "step29b cold: {} scopes, {} prepared declarations, {} A9 bodies, {} LLVM inputs, {} objects, names {:?}, {peak}",
         metrics.name_scopes, metrics.prepared_bodies.len(), metrics.projected_bodies.len(),
-        cold.groups.len(), cold.metrics.objects.count, metrics.name_tables,
+        build.artifacts.len(), build.metrics.objects.count, metrics.name_tables,
     );
     println!(
-        "step29b edit: {} prepared declarations, {} LLVM misses, {} unchanged symbol receipts",
-        warm_analysis.prepared_bodies.len(),
-        warm.metrics.group_misses,
-        warm.object_hits
+        "step29b edit: {} prepared declarations, {} LLVM misses",
+        warm.analysis.prepared_bodies.len(),
+        warm.metrics.group_misses
+    );
+}
+
+#[test]
+fn step29b_native_artifact_kinds_and_prebuilt_links() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, LibraryRoots, OwnedCrate, Snapshot, TARGET};
+    use laminaria_ir::ra_frontend::CrateInput;
+    use laminaria_ir::rust_frontend::RustConfiguration;
+
+    const TEST: &str = "typed::step29b_native_artifact_kinds_and_prebuilt_links";
+    const CHILD: &str = "LAMINARIA_STEP29B_NATIVE_CHILD";
+    const BUDGET: u64 = 1_610_612_736;
+    if std::env::var_os(CHILD).is_none() {
+        let child = Command::new("prlimit")
+            .args(["--as=1610612736", "--core=0", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env("RAYON_NUM_THREADS", "2")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let run = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{command:?}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let archive = fixture.root.join("libopaque.a");
+    let shared = fixture.root.join("libopaque.so");
+    let compile = |value: i32, bitcode: bool| {
+        let c = fixture.root.join("opaque.c");
+        let obj = fixture.root.join("opaque.o");
+        fs::write(&c, format!("int opaque(void) {{ return {value}; }}")).unwrap();
+        let mut clang = Command::new("/usr/lib/llvm-14/bin/clang");
+        if bitcode {
+            clang.arg("-emit-llvm");
+        }
+        run(clang.args(["-fPIC", "-c"]).arg(&c).arg("-o").arg(&obj));
+        fs::remove_file(c).unwrap();
+        obj
+    };
+    let opaque = compile(14, false);
+    run(Command::new("/usr/lib/llvm-14/bin/ld.lld")
+        .args(["-shared", "-soname", "libopaque.so", "-o"])
+        .arg(&shared)
+        .arg(&opaque));
+    run(Command::new("/usr/lib/llvm-14/bin/llvm-ar")
+        .arg("crsD")
+        .arg(&archive)
+        .arg(&opaque));
+    fs::remove_file(opaque).unwrap();
+
+    let source = |key: &str, code: &str, dependencies: &[(&str, &str)]| {
+        OwnedCrate::from_input(
+            CrateInput {
+                key,
+                name: key,
+                edition: "2024",
+                root: "lib.rs",
+                files: [("lib.rs", code)].into(),
+                dependencies: dependencies.iter().copied().collect(),
+            },
+            RustConfiguration::for_target(TARGET),
+        )
+    };
+    let view = Snapshot::for_artifacts(
+        vec![
+            source(
+                "api",
+                "
+            mod hidden { pub fn value() -> i32 { 8 } }
+            use hidden::value as private_alias;
+            pub fn exported() -> i32 { private_alias() }
+            pub use hidden::value as renamed;
+            pub mod math { pub use crate::hidden::value as read; }
+            fn ignored() { unsupported_macro!(); }",
+                &[],
+            ),
+            source(
+                "driver",
+                "
+            unsafe extern \"C\" { safe fn opaque() -> i32; }
+            fn main() -> i32 { let api_value = api::exported(); opaque() }
+            fn smoke() -> i32 { opaque() }",
+                &[("api", "api")],
+            ),
+        ],
+        [
+            ("app".into(), Artifact::Bin("driver::main".into())),
+            ("smoke".into(), Artifact::Test("driver::smoke".into())),
+            (
+                "shared".into(),
+                Artifact::Cdylib(LibraryRoots::Exports(
+                    [("get_value".into(), "api::exported".into())].into(),
+                )),
+            ),
+            (
+                "distribution".into(),
+                Artifact::Staticlib(LibraryRoots::Crate("api".into())),
+            ),
+        ]
+        .into(),
+    );
+    let binaries = [
+        ("app".into(), vec![archive.clone()]),
+        ("smoke".into(), vec![shared]),
+    ]
+    .into();
+    let built = handoff
+        .build_typed_with_libraries(&view, BUDGET, &binaries)
+        .unwrap();
+    let artifacts = &built.artifacts;
+    for items in [
+        &built.analysis.prepared_bodies,
+        &built.analysis.projected_bodies,
+    ] {
+        assert_eq!(
+            items.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+            [
+                "api::exported",
+                "api::hidden::value",
+                "driver::main",
+                "driver::smoke"
+            ]
+            .into()
+        );
+        assert_eq!(items.len(), 4);
+    }
+    let app = &artifacts["app"];
+    let smoke = &artifacts["smoke"];
+    let cdylib = &artifacts["shared"];
+    let distribution = &artifacts["distribution"];
+    assert_eq!(app.items.len(), 3);
+    assert_eq!(smoke.items, ["driver::smoke".into()].into());
+    assert_eq!(
+        cdylib.items,
+        ["api::exported".into(), "api::hidden::value".into()].into()
+    );
+    assert_eq!(distribution.items, cdylib.items);
+    assert_eq!(Command::new(&app.path).status().unwrap().code(), Some(14));
+    assert_eq!(
+        Command::new(&smoke.path)
+            .env("LD_LIBRARY_PATH", &fixture.root)
+            .status()
+            .unwrap()
+            .code(),
+        Some(14)
+    );
+    assert_eq!(
+        named_symbols(&cdylib.path, &["-D", "--defined-only"]),
+        ["get_value".into()].into()
+    );
+    assert_eq!(
+        named_symbols(&distribution.object, &["--extern-only", "--defined-only"]),
+        ["exported".into(), "renamed".into(), "math.read".into()].into()
+    );
+    let exports = fixture.root.join("exports");
+    let shared_file = cdylib.materialize(&exports).unwrap();
+    let archive_file = distribution.materialize(&exports).unwrap();
+    assert_eq!(shared_file, exports.join("libshared.so"));
+    assert_eq!(archive_file, exports.join("libdistribution.a"));
+    let consumer = fixture.root.join("native_consumer");
+    let c = fixture.root.join("native_consumer.c");
+    fs::write(&c, "int get_value(void); int exported(void); int main(void) { return get_value() + exported(); }").unwrap();
+    run(Command::new("/usr/lib/llvm-14/bin/clang")
+        .arg(&c)
+        .arg(&shared_file)
+        .arg(&archive_file)
+        .arg("-o")
+        .arg(&consumer));
+    let dynamic = run(Command::new("/usr/lib/llvm-14/bin/llvm-readelf")
+        .arg("-d")
+        .arg(&consumer));
+    assert!(String::from_utf8_lossy(&dynamic).contains("[libshared.so]"));
+    assert_eq!(
+        Command::new(&consumer)
+            .env("LD_LIBRARY_PATH", &exports)
+            .status()
+            .unwrap()
+            .code(),
+        Some(16)
+    );
+    let members = run(Command::new("/usr/lib/llvm-14/bin/llvm-ar")
+        .arg("t")
+        .arg(&distribution.path));
+    assert_eq!(
+        String::from_utf8_lossy(&members).trim(),
+        distribution.object.file_name().unwrap().to_str().unwrap()
+    );
+    for artifact in [app, smoke] {
+        let undefined = run(Command::new("/usr/lib/llvm-14/bin/llvm-nm")
+            .arg("--undefined-only")
+            .arg(&artifact.object));
+        assert!(String::from_utf8_lossy(&undefined)
+            .lines()
+            .any(|line| line.trim() == "U opaque"));
+    }
+    for artifact in [cdylib, distribution] {
+        let undefined = run(Command::new("/usr/lib/llvm-14/bin/llvm-nm")
+            .arg("--undefined-only")
+            .arg(&artifact.object));
+        assert!(undefined.is_empty());
+    }
+
+    let opaque = compile(19, false);
+    run(Command::new("/usr/lib/llvm-14/bin/llvm-ar")
+        .arg("crsD")
+        .arg(&archive)
+        .arg(&opaque));
+    fs::remove_file(opaque).unwrap();
+    let warm = handoff
+        .build_typed_with_libraries(&view, BUDGET, &binaries)
+        .unwrap();
+    assert!(warm.analysis.prepared_bodies.is_empty());
+    assert_eq!(warm.metrics.worker_launches, 0);
+    assert_eq!(warm.metrics.group_misses, 0);
+    for (name, artifact) in &warm.artifacts {
+        assert!(!artifact.emitted);
+        assert_eq!(artifact.sealed, name == "app");
+        assert_eq!(artifact.object, artifacts[name].object);
+    }
+    assert_eq!(
+        Command::new(&warm.artifacts["app"].path)
+            .status()
+            .unwrap()
+            .code(),
+        Some(19)
+    );
+    let opaque = compile(19, true);
+    run(Command::new("/usr/lib/llvm-14/bin/llvm-ar")
+        .arg("crsD")
+        .arg(&archive)
+        .arg(&opaque));
+    fs::remove_file(opaque).unwrap();
+    let error = handoff
+        .build_typed_with_libraries(&view, BUDGET, &binaries)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("native x86-64 relocatable archive members"),
+        "{error}"
     );
 }
 
@@ -541,7 +788,7 @@ fn step29b_typed_counterexamples() {
     );
     let reexport = "mod provider { pub fn read() -> i32 { 17 } }
         mod facade { pub use crate::provider::read; } fn main() -> i32 { facade::read() }";
-    assert!(resolve(&snapshot(reexport)).items()["main"]
+    assert!(resolve(&snapshot(reexport)).graph.items()["entry::main"]
         .callees
         .contains("entry::provider::read"));
     let shared = snapshot(reexport);
@@ -558,15 +805,15 @@ fn step29b_typed_counterexamples() {
 
     let fixture = Fixture::new();
     let handoff = item_tools(&fixture);
-    let cold = handoff.build_typed(&shared, BUDGET).unwrap().native;
+    let cold = handoff.build_typed(&shared, BUDGET).unwrap();
     let equivalent = reexport.replace("{ 17 }", "{ (17) }");
-    let warm = handoff
-        .build_typed(&snapshot(&equivalent), BUDGET)
-        .unwrap()
-        .native;
+    let warm = handoff.build_typed(&snapshot(&equivalent), BUDGET).unwrap();
     assert_eq!(warm.metrics.group_misses, 0);
-    assert_eq!(cold.symbols, warm.symbols);
-    assert!(!warm.relinked);
+    assert_eq!(
+        cold.artifacts["entry"].object,
+        warm.artifacts["entry"].object
+    );
+    assert!(!warm.artifacts["entry"].sealed);
 
     let trait_use = "struct Packet;
         trait Read { fn read(&self) -> i32 { 17 } }
@@ -592,7 +839,8 @@ fn step29b_typed_counterexamples() {
         }
         && value.is_none()));
     let static_default = format!("{trait_use}\nimpl Read for Packet {{}}");
-    let graph = resolve(&snapshot(&static_default));
+    let analysis = resolve(&snapshot(&static_default));
+    let graph = &analysis.graph;
     assert!(graph
         .requests
         .iter()
@@ -615,9 +863,10 @@ fn step29b_typed_counterexamples() {
     let both_forms = "struct Packet;
         impl Packet { fn read(self) -> i32 { 17 } }
         fn main() -> i32 { let unused = Packet.read(); Packet::read(Packet) }";
-    let graph = resolve(&snapshot(both_forms));
+    let analysis = resolve(&snapshot(both_forms));
+    let graph = &analysis.graph;
     assert_eq!(
-        graph.items()["main"].callees,
+        graph.items()["entry::main"].callees,
         ["entry::Packet::read".into()].into()
     );
     assert_eq!(graph.items().len(), 2);
@@ -659,7 +908,8 @@ fn step29b_typed_counterexamples() {
             generated_config,
         )],
     );
-    let graph = resolve(&generated);
+    let analysis = resolve(&generated);
+    let graph = &analysis.graph;
     let observation = graph
         .facts
         .iter()

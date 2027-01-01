@@ -4,7 +4,7 @@ use super::{
     IR_OUTPUT_VERSION,
 };
 use laminaria_ir::invalidation::DirtyReason;
-use laminaria_ir::ra_frontend::typed::{self, DATA_LAYOUT, TARGET};
+use laminaria_ir::ra_frontend::typed::{DATA_LAYOUT, TARGET};
 use laminaria_ir::rust_frontend::{
     lower_rust_graph_configured, RustConfiguration, RustGraphUnit, RustItemGraph,
 };
@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod artifact;
 mod cluster;
 mod pack;
 mod worker;
@@ -27,6 +28,10 @@ mod worker;
 use super::{build_script::link, NativeLinkInputs};
 use pack::{sync_directory, Packs};
 use worker::Worker;
+
+pub use artifact::{ArtifactBuild, TypedItemBuild};
+
+type FactIndex = BTreeMap<(String, String), Fingerprint>;
 
 const SCHEMA: &str = "item-handoff-v3";
 
@@ -102,12 +107,6 @@ pub struct ItemBuild {
     pub groups: Vec<Vec<String>>,
 }
 
-#[derive(Debug)]
-pub struct TypedItemBuild {
-    pub analysis: typed::Metrics,
-    pub native: ItemBuild,
-}
-
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Symbol {
     #[serde(with = "digest_text")]
@@ -135,6 +134,8 @@ struct Snapshot {
     executable: Fingerprint,
     #[serde(with = "digest_text")]
     llvm: Fingerprint,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    artifacts: BTreeMap<String, artifact::Receipt>,
 }
 
 mod digest_text {
@@ -260,24 +261,6 @@ impl ItemHandoff {
         self.build_snapshot(graph, None, &[])
     }
 
-    /// Analyze one closure and schedule the shared graph's clusters.
-    /// Execution modes for handoff experiments do not apply to this route.
-    pub fn build_typed(
-        &self,
-        source: &typed::Snapshot,
-        budget_bytes: u64,
-    ) -> io::Result<TypedItemBuild> {
-        // Serialize the active build from source analysis through receipt
-        // publication, as in build_workspace and evict_stale.
-        let _claim = self.lock()?;
-        let mut pending = source.analyze(budget_bytes)?;
-        let analysis = std::mem::take(&mut pending.metrics);
-        let graph = source.publish(pending)?;
-        let handoff = self.clone().with_execution(ItemExecution::ClusterWorkers);
-        let native = handoff.build_snapshot(&graph, None, &[])?;
-        Ok(TypedItemBuild { analysis, native })
-    }
-
     fn build_snapshot(
         &self,
         graph: &RustItemGraph,
@@ -298,101 +281,9 @@ impl ItemHandoff {
             ..Snapshot::default()
         };
         let mut metrics = ItemMetrics::default();
-        let mut facts = BTreeMap::new();
         let mut packs = Packs::open(&self.root)?;
-        for fact in &graph.facts {
-            let blob = packs.fact(fact.kind, &fact.payload);
-            register_fact(&mut facts, fact.kind, &fact.declaration, blob)?;
-        }
-        let mut layouts = BTreeMap::new();
-        for ty in graph.layout_types() {
-            let id = ty.named().expect("named layout");
-            let blob = packs.fact("layout", &graph.layout_payload(&ty)?);
-            register_fact(&mut facts, "layout", id, blob)?;
-            layouts.insert(id.to_owned(), blob);
-        }
-        let mut signatures = BTreeMap::new();
-        for symbol in graph.items().keys() {
-            let blob = packs.fact("abi", &serde_json::to_vec(graph.signature(symbol))?);
-            register_fact(&mut facts, "abi", symbol, blob)?;
-            signatures.insert(symbol.as_str(), blob);
-        }
-
-        let mut statics = BTreeSet::new();
-        for &symbol in &nodes {
-            let item = &graph.items()[symbol];
-            statics.extend(item.statics.iter().map(String::as_str));
-            let body = packs.fact("body", &serde_json::to_vec(&(&item.body, &item.instance))?);
-            register_fact(&mut facts, "body", symbol, body)?;
-            let mut abi = Sha256::new();
-            hash_field(&mut abi, &signatures[symbol]);
-            for callee in &item.callees {
-                hash_field(&mut abi, callee.as_bytes());
-                hash_field(&mut abi, &signatures[callee.as_str()]);
-            }
-            for ty in &item.layouts {
-                let id = ty.named().expect("named layout");
-                hash_field(&mut abi, id.as_bytes());
-                hash_field(&mut abi, &layouts[id]);
-            }
-            let abi_inputs: Fingerprint = abi.finalize().into();
-            let template = item.instance.as_ref().and_then(|key| {
-                facts
-                    .get(&("generic-body".into(), key.declaration_id.clone()))
-                    .copied()
-            });
-            let template_bytes = template
-                .as_ref()
-                .map_or(&[][..], |digest| digest.as_slice());
-            let a9 = address(
-                b"A9",
-                &[
-                    IR_OUTPUT_VERSION,
-                    symbol.as_bytes(),
-                    &body,
-                    &abi_inputs,
-                    template_bytes,
-                ],
-            );
-            next.symbols.insert(
-                symbol.into(),
-                Symbol {
-                    abi_inputs,
-                    a9,
-                    action: [0; 32],
-                    object: [0; 32],
-                },
-            );
-        }
-        let mut static_symbols = Vec::new();
-        for name in statics {
-            let value = graph.static_value(name);
-            let body = packs.fact("static-value", &serde_json::to_vec(&(name, value))?);
-            register_fact(&mut facts, "static-value", name, body)?;
-            let abi_inputs = address(
-                b"static-abi",
-                &[&serde_json::to_vec(&graph.static_type(name))?],
-            );
-            let a9 = address(b"static-A9", &[IR_OUTPUT_VERSION, &body, &abi_inputs]);
-            let symbol = format!("static {name}");
-            if next
-                .symbols
-                .insert(
-                    symbol.clone(),
-                    Symbol {
-                        abi_inputs,
-                        a9,
-                        action: [0; 32],
-                        object: [0; 32],
-                    },
-                )
-                .is_some()
-            {
-                return Err(invalid(format!("multiple producers of {symbol}")));
-            }
-            static_symbols.push(symbol);
-        }
-
+        let (mut facts, static_symbols) =
+            Self::describe_items(graph, &nodes, &mut packs, &mut next)?;
         let mut groups = match self.execution {
             ItemExecution::Whole => vec![nodes
                 .iter()
@@ -503,13 +394,7 @@ impl ItemHandoff {
         }
         packs.flush_actions(&mut metrics)?;
         next.executable = executable;
-        if next != before {
-            let path = self.root.join("current.json");
-            atomic_write(&self.root, &path, &serde_json::to_vec(&next)?, false)?;
-            metrics.fsyncs += 1;
-            metrics.index.record(fs::metadata(&path)?);
-            sync_directory(&self.root, &mut metrics)?;
-        }
+        self.publish_snapshot(&before, &next, &mut metrics)?;
         Ok(ItemBuild {
             executable: self.blob_path(&executable),
             object_hits: next.symbols.len() - rebuilt.len(),
@@ -524,6 +409,109 @@ impl ItemHandoff {
                 .map(|(name, row)| (name, self.blob_path(&row.object)))
                 .collect(),
         })
+    }
+
+    fn describe_items(
+        graph: &RustItemGraph,
+        nodes: &BTreeSet<&str>,
+        packs: &mut Packs<'_>,
+        next: &mut Snapshot,
+    ) -> io::Result<(FactIndex, Vec<String>)> {
+        let mut facts = BTreeMap::new();
+        for fact in &graph.facts {
+            let blob = packs.fact(fact.kind, &fact.payload);
+            register_fact(&mut facts, fact.kind, &fact.declaration, blob)?;
+        }
+        let mut layouts = BTreeMap::new();
+        for ty in graph.layout_types() {
+            let id = ty.named().expect("named layout");
+            let blob = packs.fact("layout", &graph.layout_payload(&ty)?);
+            register_fact(&mut facts, "layout", id, blob)?;
+            layouts.insert(id.to_owned(), blob);
+        }
+        let mut signatures = BTreeMap::new();
+        for symbol in graph.items().keys() {
+            let blob = packs.fact("abi", &serde_json::to_vec(graph.signature(symbol))?);
+            register_fact(&mut facts, "abi", symbol, blob)?;
+            signatures.insert(symbol.as_str(), blob);
+        }
+
+        let mut statics = BTreeSet::new();
+        for &symbol in nodes {
+            let item = &graph.items()[symbol];
+            statics.extend(item.statics.iter().map(String::as_str));
+            let body = packs.fact("body", &serde_json::to_vec(&(&item.body, &item.instance))?);
+            register_fact(&mut facts, "body", symbol, body)?;
+            let mut abi = Sha256::new();
+            hash_field(&mut abi, &signatures[symbol]);
+            for callee in &item.callees {
+                hash_field(&mut abi, callee.as_bytes());
+                hash_field(&mut abi, &signatures[callee.as_str()]);
+            }
+            for ty in &item.layouts {
+                let id = ty.named().expect("named layout");
+                hash_field(&mut abi, id.as_bytes());
+                hash_field(&mut abi, &layouts[id]);
+            }
+            let abi_inputs: Fingerprint = abi.finalize().into();
+            let template = item.instance.as_ref().and_then(|key| {
+                facts
+                    .get(&("generic-body".into(), key.declaration_id.clone()))
+                    .copied()
+            });
+            let template_bytes = template
+                .as_ref()
+                .map_or(&[][..], |digest| digest.as_slice());
+            let a9 = address(
+                b"A9",
+                &[
+                    IR_OUTPUT_VERSION,
+                    symbol.as_bytes(),
+                    &body,
+                    &abi_inputs,
+                    template_bytes,
+                ],
+            );
+            next.symbols.insert(
+                symbol.into(),
+                Symbol {
+                    abi_inputs,
+                    a9,
+                    action: [0; 32],
+                    object: [0; 32],
+                },
+            );
+        }
+        let mut static_symbols = Vec::new();
+        for name in statics {
+            let value = graph.static_value(name);
+            let body = packs.fact("static-value", &serde_json::to_vec(&(name, value))?);
+            register_fact(&mut facts, "static-value", name, body)?;
+            let abi_inputs = address(
+                b"static-abi",
+                &[&serde_json::to_vec(&graph.static_type(name))?],
+            );
+            let a9 = address(b"static-A9", &[IR_OUTPUT_VERSION, &body, &abi_inputs]);
+            let symbol = format!("static {name}");
+            if next
+                .symbols
+                .insert(
+                    symbol.clone(),
+                    Symbol {
+                        abi_inputs,
+                        a9,
+                        action: [0; 32],
+                        object: [0; 32],
+                    },
+                )
+                .is_some()
+            {
+                return Err(invalid(format!("multiple producers of {symbol}")));
+            }
+            static_symbols.push(symbol);
+        }
+
+        Ok((facts, static_symbols))
     }
 
     /// Remove only entries outside the published snapshot, holding the same
@@ -555,6 +543,22 @@ impl ItemHandoff {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Snapshot::default()),
             Err(error) => Err(error),
         }
+    }
+
+    fn publish_snapshot(
+        &self,
+        before: &Snapshot,
+        next: &Snapshot,
+        metrics: &mut ItemMetrics,
+    ) -> io::Result<()> {
+        if next != before {
+            let path = self.root.join("current.json");
+            atomic_write(&self.root, &path, &serde_json::to_vec(next)?, false)?;
+            metrics.fsyncs += 1;
+            metrics.index.record(fs::metadata(&path)?);
+            sync_directory(&self.root, metrics)?;
+        }
+        Ok(())
     }
 
     fn blob_path(&self, digest: &Fingerprint) -> PathBuf {
@@ -690,6 +694,15 @@ impl ItemHandoff {
         let fragment = graph
             .module_for(&functions)?
             .emit_item_group_llvm_ir(&statics)?;
+        self.emit_module(&fragment, worker, launches)
+    }
+
+    fn emit_module(
+        &self,
+        fragment: &str,
+        worker: &mut Option<Worker>,
+        launches: &AtomicU64,
+    ) -> io::Result<Vec<u8>> {
         let (source, body) = fragment.split_once('\n').expect("LLVM source header");
         let ir = format!(
             "{source}\ntarget datalayout = \"{DATA_LAYOUT}\"\ntarget triple = \"{TARGET}\"\n{body}"
@@ -732,7 +745,7 @@ fn blob_path(root: &Path, digest: &Fingerprint) -> PathBuf {
 }
 
 fn register_fact(
-    facts: &mut BTreeMap<(String, String), Fingerprint>,
+    facts: &mut FactIndex,
     kind: &str,
     name: &str,
     blob: Fingerprint,
@@ -768,6 +781,13 @@ pub(super) fn link_native(
 
 impl LinuxRuntime {
     const INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
+    const SHARED_FLAGS: &[&str] = &[
+        "-shared",
+        "--no-undefined",
+        "--build-id",
+        "-m",
+        "elf_x86_64",
+    ];
     const FLAGS: &[&str] = &[
         "-pie",
         "--hash-style=both",
@@ -843,6 +863,17 @@ impl LinuxRuntime {
         native: &[String],
         metrics: &mut ItemMetrics,
     ) -> io::Result<Vec<u8>> {
+        self.link_elf(backend, objects, native, metrics, None)
+    }
+
+    fn link_elf(
+        &self,
+        backend: &LlvmIrBackend,
+        objects: &[PathBuf],
+        native: &[String],
+        metrics: &mut ItemMetrics,
+        soname: Option<&str>,
+    ) -> io::Result<Vec<u8>> {
         let scratch = Scratch::new(&backend.scratch)?;
         let output = scratch.0.join("linked");
         let response = scratch.0.join("objects.rsp");
@@ -865,11 +896,15 @@ impl LinuxRuntime {
         let mut command = Command::new(backend.llvm_bin.join("ld.lld"));
         let mut response_arg = std::ffi::OsString::from("@");
         response_arg.push(response);
-        command
-            .args(Self::FLAGS)
-            .args(&self.before)
-            .arg(response_arg)
-            .args(native);
+        if let Some(soname) = soname {
+            command
+                .args(Self::SHARED_FLAGS)
+                .args(["-soname", soname])
+                .args(&self.before[1..]);
+        } else {
+            command.args(Self::FLAGS).args(&self.before);
+        }
+        command.arg(response_arg).args(native);
         command
             .arg("--as-needed")
             .args(&self.after[..2])
@@ -881,7 +916,7 @@ impl LinuxRuntime {
             .arg("--no-as-needed");
         command.args(&self.after[6..]).arg("-o").arg(&output);
         run_command(&mut command)?;
-        metrics.lld = start.elapsed();
+        metrics.lld += start.elapsed();
         metrics.transient.record(fs::metadata(&output)?);
         fs::read(output)
     }

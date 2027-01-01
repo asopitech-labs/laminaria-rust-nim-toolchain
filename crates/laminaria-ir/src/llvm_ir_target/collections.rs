@@ -108,7 +108,7 @@ impl Runtime {
         }
     }
 
-    pub(super) fn declarations(self, out: &mut String, own_statics: bool) -> io::Result<()> {
+    pub(super) fn declarations(self, out: &mut String, static_linkage: &str) -> io::Result<()> {
         if let Some(name) = &self.foreign_conflict {
             return Err(invalid(format!(
                 "conflicting extern C declarations for '{name}'"
@@ -158,14 +158,9 @@ impl Runtime {
         }
         for (name, value) in &self.statics {
             let initializer = self.constant_initializer(value);
-            let linkage = if own_statics {
-                "hidden"
-            } else {
-                "linkonce_odr hidden"
-            };
             writeln!(
                 out,
-                "{} = {linkage} constant {} {initializer}",
+                "{} = {static_linkage} constant {} {initializer}",
                 static_symbol(name),
                 llvm_type(&value.ty())
             )

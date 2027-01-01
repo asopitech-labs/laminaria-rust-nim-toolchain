@@ -27,7 +27,7 @@ pub struct LoweredModule {
 
 impl LoweredModule {
     pub fn emit_llvm_ir(&self) -> io::Result<String> {
-        self.emit(false, &[])
+        self.emit(false, &[], "linkonce_odr hidden")
     }
 
     /// Emit an item whose immutable named statics have their own producers.
@@ -39,13 +39,82 @@ impl LoweredModule {
         &self,
         owned_statics: &[(&str, &ConstantValue)],
     ) -> io::Result<String> {
-        self.emit(true, owned_statics)
+        self.emit(true, owned_statics, "hidden")
+    }
+
+    /// A native artifact module has internal graph symbols and explicit ABI
+    /// roots. Entry adapters belong to this output, not to its shared graph.
+    pub fn emit_artifact_llvm_ir(
+        &self,
+        statics: &[(&str, &ConstantValue)],
+        exports: &BTreeMap<String, String>,
+        executable: bool,
+    ) -> io::Result<String> {
+        if !self.exports.is_empty() || !self.imports.is_empty() {
+            return Err(invalid("an artifact needs a closed module of owned items"));
+        }
+        let mut ir = self.emit(true, statics, "internal")?;
+        for (name, target) in exports {
+            if name.is_empty()
+                || name.starts_with("laminaria.")
+                || name.starts_with("llvm.")
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+            {
+                return Err(invalid(format!("invalid native export name {name}")));
+            }
+            let declaration = self
+                .program
+                .functions
+                .get(target)
+                .ok_or_else(|| invalid(format!("missing artifact root {target}")))?;
+            if !declaration
+                .params
+                .iter()
+                .all(|(_, ty)| *ty == ValueType::I32)
+                || !matches!(declaration.return_type, ValueType::I32 | ValueType::Unit)
+                || (executable && (name != "main" || !declaration.params.is_empty()))
+            {
+                return Err(invalid(format!("unsupported native export ABI for {name}")));
+            }
+            let params = (0..declaration.params.len())
+                .map(|i| format!("i32 %arg{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let returns_unit = declaration.return_type == ValueType::Unit;
+            let result = if executable || !returns_unit {
+                "i32"
+            } else {
+                "void"
+            };
+            let native = quoted_name("@\"", name);
+            let target = symbol(target, false);
+            writeln!(ir, "\ndefine {result} {native}({params}) {{").unwrap();
+            if returns_unit {
+                writeln!(ir, "  call void {target}({params})").unwrap();
+                ir.push_str(if executable {
+                    "  ret i32 0\n"
+                } else {
+                    "  ret void\n"
+                });
+            } else {
+                writeln!(
+                    ir,
+                    "  %result = call i32 {target}({params})\n  ret i32 %result"
+                )
+                .unwrap();
+            }
+            ir.push_str("}\n");
+        }
+        Ok(ir)
     }
 
     fn emit(
         &self,
         external_statics: bool,
         owned_statics: &[(&str, &ConstantValue)],
+        static_linkage: &str,
     ) -> io::Result<String> {
         validate_module(&self.program, &self.imports)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -211,7 +280,7 @@ impl LoweredModule {
         if needs_trap {
             output.push_str("\ndeclare void @llvm.trap()\n");
         }
-        runtime.declarations(&mut output, external_statics)?;
+        runtime.declarations(&mut output, static_linkage)?;
         Ok(output)
     }
 }
@@ -220,7 +289,7 @@ pub fn emit_static_llvm_ir(name: &str, value: &ConstantValue) -> io::Result<Stri
     let mut output = String::from("source_filename = \"laminaria\"\n");
     let mut runtime = Runtime::default();
     runtime.record_static(name, value);
-    runtime.declarations(&mut output, true)?;
+    runtime.declarations(&mut output, "hidden")?;
     Ok(output)
 }
 

@@ -1,6 +1,7 @@
 //! Demand-driven A6 projection from one immutable, caller-resolved Rust view.
 //! Only owned values can cross the publication boundary.
 
+mod artifacts;
 mod lowering;
 mod reads;
 pub mod sources;
@@ -16,6 +17,7 @@ use ra_ap_hir::{Semantics, Symbol};
 use super::{database, CrateInput};
 use crate::rust_frontend::{RustConfiguration, RustItemGraph};
 
+pub use artifacts::{Artifact, ArtifactKind, ArtifactRoots, LibraryRoots};
 pub use reads::{Dependency, DependencySet, RejectedDemand};
 
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -141,20 +143,25 @@ impl OwnedCrate {
     }
 }
 
-/// One artifact demand over an immutable, already resolved dependency closure.
+/// Artifact demands over an immutable, already resolved dependency closure.
 /// Crate entries supply language scopes within this view.
 #[derive(Clone)]
 pub struct Snapshot(Arc<Revision>);
 
 struct Revision {
-    entry_crate: String,
+    artifacts: BTreeMap<String, Artifact>,
     crates: Box<[OwnedCrate]>,
-    analyzed: Mutex<Option<Arc<RustItemGraph>>>,
+    analyzed: Mutex<Option<Arc<Analysis>>>,
+}
+
+pub struct Analysis {
+    pub graph: RustItemGraph,
+    pub artifacts: BTreeMap<String, ArtifactRoots>,
 }
 
 pub struct Pending {
     input: Snapshot,
-    graph: Arc<RustItemGraph>,
+    analysis: Arc<Analysis>,
     pub metrics: Metrics,
 }
 
@@ -170,8 +177,19 @@ pub struct Metrics {
 
 impl Snapshot {
     pub fn new(entry_crate: &str, crates: Vec<OwnedCrate>) -> Self {
+        Self::for_artifacts(
+            crates,
+            [(
+                entry_crate.into(),
+                Artifact::Bin(format!("{entry_crate}::main")),
+            )]
+            .into(),
+        )
+    }
+
+    pub fn for_artifacts(crates: Vec<OwnedCrate>, artifacts: BTreeMap<String, Artifact>) -> Self {
         Self(Arc::new(Revision {
-            entry_crate: entry_crate.into(),
+            artifacts,
             crates: crates.into(),
             analyzed: Mutex::new(None),
         }))
@@ -183,10 +201,10 @@ impl Snapshot {
         // A second caller requesting the same closure joins the result of the
         // first analysis, even before either caller publishes it.
         let mut analyzed = self.0.analyzed.lock().map_err(invalid)?;
-        if let Some(graph) = analyzed.as_ref() {
+        if let Some(analysis) = analyzed.as_ref() {
             return Ok(Pending {
                 input: self.clone(),
-                graph: graph.clone(),
+                analysis: analysis.clone(),
                 metrics: Metrics::default(),
             });
         }
@@ -218,31 +236,32 @@ impl Snapshot {
             .map(|item| (item.key.as_str(), item))
             .collect();
         let sem = Semantics::new(db);
-        let graph = Arc::new(lowering::lower(
+        let demands = artifacts::resolve(&closure, &self.0.artifacts)?;
+        let analysis = Arc::new(lowering::lower(
             &sem,
             &closure,
             &source_by_key,
-            &self.0.entry_crate,
+            demands,
             &mut metrics,
         )?);
-        *analyzed = Some(graph.clone());
+        *analyzed = Some(analysis.clone());
         Ok(Pending {
             input: self.clone(),
-            graph,
+            analysis,
             metrics,
         })
     }
 
     /// Called with the current snapshot under the owner's publication claim.
     /// Untracked RA queries make any intervening snapshot edit a retry.
-    pub fn publish(&self, pending: Pending) -> io::Result<Arc<RustItemGraph>> {
+    pub fn publish(&self, pending: Pending) -> io::Result<Arc<Analysis>> {
         if !Arc::ptr_eq(&self.0, &pending.input.0) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "typed analysis snapshot changed",
             ));
         }
-        Ok(pending.graph)
+        Ok(pending.analysis)
     }
 }
 

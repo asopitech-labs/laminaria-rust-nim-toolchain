@@ -8,19 +8,22 @@ use ra_ap_hir::{
     PathResolution, Semantics, Type,
 };
 use ra_ap_syntax::{
-    ast::{self, HasArgList, HasGenericParams, HasName},
+    ast::{self, HasArgList, HasAttrs, HasGenericParams, HasName},
     AstNode, Edition, SyntaxNode,
 };
 
 use super::super::{database, Namespace};
-use super::{invalid, Dependency, DependencySet, Metrics, OwnedCrate, RejectedDemand, TARGET};
+use super::{
+    artifacts::Demands, invalid, Analysis, ArtifactRoots, Dependency, DependencySet, Metrics,
+    OwnedCrate, RejectedDemand, TARGET,
+};
 use crate::monomorphization::{
     AdmissionOutcome, InstantiationKey, InstantiationRequest, MonomorphizationWorklist,
 };
 use crate::rust_frontend::{generics::instance_symbol, item_graph::RustItemFact, RustItemGraph};
 use crate::types::{
-    Expr, FnFact, FnId, FnSignature, IntWidth, LocalId, Program, Provenance, SourceLanguage,
-    SourcePosition, SourceSpan, Stmt, ValueType,
+    CollectionOp, Expr, FnFact, FnId, FnSignature, ForeignFunction, IntWidth, LibraryOp, LocalId,
+    Program, Provenance, SourceLanguage, SourcePosition, SourceSpan, Stmt, ValueType,
 };
 
 struct Demand<'db> {
@@ -61,24 +64,10 @@ pub(super) fn lower<'a, 'db>(
     sem: &'a Semantics<'db, database::Database>,
     closure: &'db database::Closure<'db>,
     crates: &'a BTreeMap<&'db str, &'db OwnedCrate>,
-    entry_crate: &str,
+    demands: Demands,
     metrics: &'a mut Metrics,
-) -> io::Result<RustItemGraph> {
+) -> io::Result<Analysis> {
     let db = &closure.db;
-    let krate = closure
-        .keys
-        .iter()
-        .find_map(|(id, key)| (*key == entry_crate).then_some(*id))
-        .ok_or_else(|| invalid(format!("unknown entry crate {entry_crate}")))?;
-    let main = ra_ap_hir::Crate::from(krate)
-        .root_module(db)
-        .declarations(db)
-        .into_iter()
-        .find_map(|item| match item {
-            ModuleDef::Function(function) if function.name(db).as_str() == "main" => Some(function),
-            _ => None,
-        })
-        .ok_or_else(|| invalid("entry crate has no main"))?;
     let mut this = Lowerer {
         sem,
         db,
@@ -96,23 +85,76 @@ pub(super) fn lower<'a, 'db>(
         facts: Vec::new(),
         requests: Vec::new(),
     };
-    let signature = this.signature(
-        main.params_without_self(db)
-            .into_iter()
-            .map(|param| param.ty().clone()),
-        main.ret_type(db),
-    )?;
-    if !signature.params.is_empty() || !matches!(signature.result, ValueType::Unit | ValueType::I32)
-    {
-        return Err(invalid("entry ABI must be fn() or fn() -> i32"));
+    let mut artifacts = BTreeMap::new();
+    // Seed all requested outputs before running either body queue. The same
+    // canonical definition can be a root of several artifacts.
+    for (artifact, (kind, roots)) in demands {
+        let mut exports = BTreeMap::new();
+        for (native_name, function) in roots {
+            let symbol = this.path(ModuleDef::Function(function))?;
+            let parameter_count = if let Some((owner, signature)) = this.definitions.get(&symbol) {
+                if *owner != function {
+                    return Err(invalid(format!("multiple typed producers of {symbol}")));
+                }
+                signature.params.len()
+            } else {
+                let signature = this.signature(
+                    function
+                        .params_without_self(db)
+                        .into_iter()
+                        .map(|param| param.ty().clone()),
+                    function.ret_type(db),
+                )?;
+                if !native_signature(&signature) {
+                    return Err(invalid(format!(
+                        "unsupported native artifact ABI for {symbol}"
+                    )));
+                }
+                let syntax = sem
+                    .source(function)
+                    .ok_or_else(|| invalid("artifact root has no source"))?
+                    .value;
+                if syntax.generic_param_list().is_some() {
+                    return Err(invalid(format!(
+                        "artifact root requires a non-generic function: {symbol}"
+                    )));
+                }
+                if syntax.attrs().any(|attr| {
+                    attr.meta().is_some_and(|meta| {
+                        meta.path()
+                            .and_then(|path| path.segment())
+                            .and_then(|segment| segment.name_ref())
+                            .is_some_and(|name| {
+                                matches!(
+                                    name.text(),
+                                    "unsafe" | "no_mangle" | "export_name" | "link_section"
+                                )
+                            })
+                    })
+                }) {
+                    return Err(invalid(format!(
+                        "artifact root has unsupported native linkage attributes: {symbol}"
+                    )));
+                }
+                let parameter_count = signature.params.len();
+                this.scheduled.insert(symbol.clone());
+                this.definitions
+                    .insert(symbol.clone(), (function, signature.clone()));
+                this.pending.push_back(Demand {
+                    function,
+                    symbol: symbol.clone(),
+                    signature,
+                    arguments: BTreeMap::new(),
+                });
+                parameter_count
+            };
+            if kind.is_executable() && parameter_count != 0 {
+                return Err(invalid("executable entry must have no parameters"));
+            }
+            exports.insert(native_name, symbol);
+        }
+        artifacts.insert(artifact, ArtifactRoots { kind, exports });
     }
-    this.scheduled.insert("main".into());
-    this.pending.push_back(Demand {
-        function: main,
-        symbol: "main".into(),
-        signature,
-        arguments: BTreeMap::new(),
-    });
     loop {
         if let Some(demand) = this.pending.pop_front() {
             this.body(demand)?;
@@ -127,7 +169,17 @@ pub(super) fn lower<'a, 'db>(
             break;
         }
     }
-    RustItemGraph::from_typed_bodies(this.program, this.instances, this.requests, this.facts)
+    let graph =
+        RustItemGraph::from_typed_bodies(this.program, this.instances, this.requests, this.facts)?;
+    Ok(Analysis { graph, artifacts })
+}
+
+fn native_signature(signature: &FnSignature) -> bool {
+    signature
+        .params
+        .iter()
+        .all(|param| *param == ValueType::I32)
+        && matches!(signature.result, ValueType::I32 | ValueType::Unit)
 }
 
 impl<'db> Lowerer<'_, 'db> {
@@ -810,6 +862,38 @@ impl<'db> Lowerer<'_, 'db> {
                     .args()
                 {
                     lowered.push(self.expression(work, &argument, bindings, reads)?);
+                }
+                if let Some(source) = self.sem.source(function) {
+                    let syntax = source.value;
+                    if let Some(block) =
+                        syntax.syntax().ancestors().find_map(ast::ExternBlock::cast)
+                    {
+                        let c_abi = block
+                            .abi()
+                            .and_then(|abi| abi.string_token())
+                            .is_some_and(|token| token.text() == "\"C\"");
+                        if !c_abi
+                            || function.is_unsafe(self.db)
+                            || !native_signature(&signature)
+                            || syntax.attrs().next().is_some()
+                            || block.attrs().next().is_some()
+                            || syntax.param_list().is_some_and(|params| {
+                                params
+                                    .params()
+                                    .any(|param| param.dotdotdot_token().is_some())
+                            })
+                        {
+                            return Err(invalid("expected a safe scalar extern C declaration"));
+                        }
+                        return Ok(Expr::Collection(
+                            CollectionOp::Library(LibraryOp::ForeignCall(ForeignFunction {
+                                symbol: function.name(self.db).as_str().into(),
+                                signature,
+                            })),
+                            lowered,
+                            p,
+                        ));
+                    }
                 }
                 let type_ids = substitution
                     .as_ref()

@@ -141,8 +141,14 @@ impl<'a> Packs<'a> {
         let mut blobs = BTreeSet::from([active.executable]);
         let mut actions = BTreeSet::from([active.link]);
         for symbol in active.symbols.into_values() {
-            blobs.insert(symbol.object);
-            actions.insert(symbol.action);
+            if symbol.object != [0; 32] {
+                blobs.insert(symbol.object);
+                actions.insert(symbol.action);
+            }
+        }
+        for artifact in active.artifacts.into_values() {
+            blobs.extend([artifact.object, artifact.output]);
+            actions.extend([artifact.emit_action, artifact.seal_action]);
         }
         let mut retained = Facts::new();
         for FactRow(_, _, digest) in active.facts {

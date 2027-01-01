@@ -98,17 +98,26 @@ impl RustItemGraph {
     }
 
     pub fn reachable(&self) -> BTreeSet<&str> {
+        self.reachable_from(self.items.contains_key("main").then_some("main"))
+            .expect("published item graph has all its callees")
+    }
+
+    pub fn reachable_from<'a>(
+        &'a self,
+        roots: impl IntoIterator<Item = &'a str>,
+    ) -> io::Result<BTreeSet<&'a str>> {
         let mut available = BTreeSet::new();
-        if !self.items.contains_key("main") {
-            return available;
-        }
-        let mut pending = vec!["main"];
+        let mut pending: Vec<_> = roots.into_iter().collect();
         while let Some(name) = pending.pop() {
             if available.insert(name) {
-                pending.extend(self.items[name].callees.iter().map(String::as_str));
+                let item = self
+                    .items
+                    .get(name)
+                    .ok_or_else(|| invalid(format!("unknown item {name}")))?;
+                pending.extend(item.callees.iter().map(String::as_str));
             }
         }
-        available
+        Ok(available)
     }
 
     pub fn layout_payload(&self, ty: &ValueType) -> io::Result<Vec<u8>> {
