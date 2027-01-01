@@ -54,9 +54,13 @@ impl<'g> NativeDemand<'g> {
         // A fused definition is private to the corresponding native main.
         // Exclude a root requested by any other artifact (even an archive).
         let mut users = BTreeMap::<&str, usize>::new();
+        let mut library_exports = BTreeSet::new();
         for view in artifacts.values() {
             for member in graph.reachable_from(view.exports.values().map(String::as_str))? {
                 *users.entry(member).or_default() += 1;
+            }
+            if !view.kind.is_executable() {
+                library_exports.extend(view.exports.values().map(String::as_str));
             }
         }
         roots.retain(|_, root| users[root] == 1);
@@ -64,7 +68,7 @@ impl<'g> NativeDemand<'g> {
             .values()
             .flat_map(|root| &graph.item(root).callees)
             .map(String::as_str)
-            .filter(|callee| users[callee] > 1)
+            .filter(|callee| users[callee] > 1 && !library_exports.contains(callee))
             .collect();
         if sought.is_empty() {
             return Ok(result);
@@ -120,7 +124,19 @@ impl<'g> NativeDemand<'g> {
                 .item(root)
                 .callees
                 .iter()
-                .filter_map(|callee| Some((callee.as_str(), *proofs.get(callee)?)))
+                .filter_map(|callee| {
+                    let proof = *proofs.get(callee)?;
+                    let proof = if !graph.reads_result_of(root, callee) {
+                        // The result is dead. The proof already establishes
+                        // that execution returns and has no observable effect.
+                        ScalarReturn::Constant(0)
+                    } else if matches!(proof, ScalarReturn::Constant(_)) {
+                        return None;
+                    } else {
+                        proof
+                    };
+                    Some((callee.as_str(), proof))
+                })
                 .collect::<BTreeMap<_, _>>();
             if applicable.is_empty() {
                 continue;

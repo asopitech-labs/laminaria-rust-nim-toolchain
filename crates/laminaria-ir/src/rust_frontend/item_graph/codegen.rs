@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Deref;
 
+mod calls;
 mod producers;
 
 pub struct CodegenItems<'a> {
@@ -72,9 +73,9 @@ impl<'graph> CodegenItems<'graph> {
         if body == original.body {
             return Ok(());
         }
-        // A private signature can lose only a scalar result. This changes
-        // no named layout used by a caller, so use the typed signature table
-        // to collect layouts while retaining the projected import ABI.
+        // Private ABI projections remove only scalar parameters or results.
+        // Collect named layouts from the typed signature table and use the
+        // projected signatures for imports.
         let (imports, layouts) = project_inputs(
             std::iter::once(&body),
             |callee| callee == name,

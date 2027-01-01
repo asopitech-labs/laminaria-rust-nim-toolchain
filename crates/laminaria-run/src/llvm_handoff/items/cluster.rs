@@ -5,6 +5,7 @@ use laminaria_ir::types::ValueType;
 
 const LIMIT: usize = 8;
 const SHARED_REGION_LIMIT: usize = 128;
+const COMPACT_REGION_LIMIT: usize = 4;
 // Each separate definition pays for a symbol and an unwind row in every
 // executable. Leave room for the entry, CRT and shared effect regions.
 const VALUE_PRODUCER_LIMIT: usize = 12;
@@ -67,7 +68,7 @@ where
     let mut terminals = terminal_candidates
         .iter()
         .copied()
-        .filter(|name| forwards_external_result(&graph.item(name).body.body))
+        .filter(|name| graph.forwards_external_result(name))
         .collect::<BTreeSet<_>>();
     for terminal in &terminals {
         shared.remove(terminal);
@@ -96,7 +97,11 @@ where
     for mut members in components(graph, &shared).into_iter().rev() {
         let anchor = members[0];
         let compact = compact(anchor);
-        let region_limit = if compact { LIMIT } else { SHARED_REGION_LIMIT };
+        let region_limit = if compact {
+            COMPACT_REGION_LIMIT
+        } else {
+            SHARED_REGION_LIMIT
+        };
         let callees = members
             .iter()
             .flat_map(|name| &graph.item(name).callees)
@@ -156,29 +161,6 @@ where
         }
     }
     (regions, terminals)
-}
-
-fn forwards_external_result(body: &laminaria_ir::types::Stmt) -> bool {
-    use laminaria_ir::types::{CollectionOp, Expr, LibraryOp, Stmt};
-
-    let Stmt::Return(
-        Expr::Collection(CollectionOp::Library(LibraryOp::ForeignCall(_)), args, _),
-        _,
-    ) = body
-    else {
-        return false;
-    };
-    args.iter().all(|arg| {
-        matches!(
-            arg,
-            Expr::Param(..)
-                | Expr::IntLit(..)
-                | Expr::WideIntLit(..)
-                | Expr::BoolLit(..)
-                | Expr::FloatLit(..)
-                | Expr::CharLit(..)
-        )
-    })
 }
 
 fn references_owned_function(body: &laminaria_ir::types::Stmt) -> bool {

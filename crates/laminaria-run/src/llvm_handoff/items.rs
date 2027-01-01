@@ -512,7 +512,7 @@ impl ItemHandoff {
             let body = if graph.selected_body_is_projected(symbol) {
                 // A9 reads this projection as an action input. The typed
                 // receipt already retains the body needed to recompute it.
-                address(b"native-body-projection", &[&payload])
+                Packs::fact_address("body", &payload)
             } else {
                 let body = packs.fact("body", &payload);
                 register_fact(&mut facts, "body", symbol, body)?;

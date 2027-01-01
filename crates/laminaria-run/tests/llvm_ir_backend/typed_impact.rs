@@ -369,6 +369,9 @@ fn compare_outputs(
             if name == "signature-effectful-discard" && artifact == "app" {
                 assert_eq!(output.stdout, b"B", "{name}: {mode} {artifact}");
             }
+            if name == "native-arguments/effect" && artifact == "app" {
+                assert_eq!(output.stdout, b"XA", "{name}: {mode} {artifact}");
+            }
             if name.starts_with("shared-region/effect/") && matches!(artifact, "app" | "smoke") {
                 let mut expected = vec![if artifact == "app" { b'A' } else { b'B' }];
                 expected.extend(std::iter::repeat_n(b'Z', 400 - 400 / 2));
@@ -1244,6 +1247,40 @@ fn leaves_at_node(node: usize, count: usize) -> usize {
     }
 }
 
+fn native_argument_edits(lanes: &Lanes) {
+    let source = "unsafe extern \"C\" { safe fn putchar(c: i32) -> i32; }
+        fn shared(value: i32) -> i32 { putchar(value) }
+        fn main() -> i32 { shared(65) }
+        fn second() -> i32 { shared(65) }";
+    let view = |text: &str| {
+        let mut view = revision(text);
+        view.artifacts
+            .insert("second".into(), Artifact::Test("entry::second".into()));
+        view
+    };
+    compare_outputs(
+        lanes,
+        "native-arguments/conflicting-readers",
+        view(source),
+        view(&source.replace(
+            "second() -> i32 { shared(65)",
+            "second() -> i32 { shared(66)",
+        )),
+        &[("app", 65), ("second", 66)],
+    );
+    let unused = source.replace("{ putchar(value) }", "{ putchar(65) }");
+    compare_outputs(
+        lanes,
+        "native-arguments/effect",
+        view(&unused),
+        view(&unused.replace(
+            "main() -> i32 { shared(65)",
+            "main() -> i32 { shared(putchar(88))",
+        )),
+        &[("app", 65), ("second", 65)],
+    );
+}
+
 fn shared_region_edits(lanes: &Lanes) {
     use super::native_fixture::{constant_leaves, last_leaf, region_edit, workload};
 
@@ -1564,5 +1601,6 @@ fn step29c_edit_impact_against_clean_build() {
     reviewed_edits(&lanes);
     generated_edits(&lanes);
     specialized_edits(&lanes);
+    native_argument_edits(&lanes);
     shared_region_edits(&lanes);
 }

@@ -204,16 +204,21 @@ impl<'a> Packs<'a> {
             .0
     }
 
+    pub(super) fn fact_address(kind: &str, payload: &[u8]) -> Fingerprint {
+        address(IR_OUTPUT_VERSION, &[kind.as_bytes(), payload])
+    }
+
     pub(super) fn fact(&mut self, kind: &str, payload: &[u8]) -> Fingerprint {
+        let digest = Self::fact_address(kind, payload);
+        if self.facts.contains_key(&digest) || self.pending.contains_key(&digest) {
+            return digest;
+        }
         let mut data = Vec::new();
         framed(&mut data, SCHEMA.as_bytes());
         framed(&mut data, IR_OUTPUT_VERSION);
         framed(&mut data, kind.as_bytes());
         framed(&mut data, payload);
-        let digest = Sha256::digest(&data).into();
-        if !self.facts.contains_key(&digest) {
-            self.pending.entry(digest).or_insert(data);
-        }
+        self.pending.insert(digest, data);
         digest
     }
 

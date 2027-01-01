@@ -78,6 +78,8 @@ impl<'graph> CodegenItems<'graph> {
                     _ => {}
                 });
         }
+        self.project_arguments(&counts, &candidates)?;
+        self.normalize_forwarders(&counts, &candidates)?;
         let may_discard = candidates
             .iter()
             .copied()
@@ -130,12 +132,20 @@ impl<'graph> CodegenItems<'graph> {
     }
 
     pub fn reads_owned_result(&self, name: &str) -> bool {
+        self.reads_result(name, |_| true)
+    }
+
+    pub fn reads_result_of(&self, name: &str, callee: &str) -> bool {
+        self.reads_result(name, |target| target == callee)
+    }
+
+    fn reads_result(&self, name: &str, includes: impl Fn(&str) -> bool) -> bool {
         let body = &self.item(name).body.body;
         let discarded = discarded_values(body);
         let mut reads = false;
         body.walk_exprs(&mut |expr| {
-            reads |=
-                matches!(expr, Expr::Call(..)) && !discarded.contains(&std::ptr::from_ref(expr));
+            reads |= matches!(expr, Expr::Call(callee, ..) if includes(&callee.0))
+                && !discarded.contains(&std::ptr::from_ref(expr));
         });
         reads
     }
