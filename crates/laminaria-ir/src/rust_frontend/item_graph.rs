@@ -10,6 +10,9 @@ use crate::types::{
     TypeLayouts, ValueType,
 };
 
+mod codegen;
+pub use codegen::CodegenItems;
+
 pub struct RustItemGraph {
     items: BTreeMap<String, RustItem>,
     signatures: BTreeMap<String, FnSignature>,
@@ -110,18 +113,7 @@ impl RustItemGraph {
         &'a self,
         roots: impl IntoIterator<Item = &'a str>,
     ) -> io::Result<BTreeSet<&'a str>> {
-        let mut available = BTreeSet::new();
-        let mut pending: Vec<_> = roots.into_iter().collect();
-        while let Some(name) = pending.pop() {
-            if available.insert(name) {
-                let item = self
-                    .items
-                    .get(name)
-                    .ok_or_else(|| invalid(format!("unknown item {name}")))?;
-                pending.extend(item.callees.iter().map(String::as_str));
-            }
-        }
-        Ok(available)
+        reachable_items(roots, |name| self.items.get(name))
     }
 
     pub fn layout_payload(&self, ty: &ValueType) -> io::Result<Vec<u8>> {
@@ -141,6 +133,14 @@ impl RustItemGraph {
     /// A10 may fuse functions across scope boundaries without changing the
     /// A9 projections or the externally visible linkage of any member.
     pub fn module_for(&self, symbols: &[&str]) -> io::Result<LoweredModule> {
+        self.module_from_items(symbols, |name| self.items.get(name))
+    }
+
+    fn module_from_items<'a>(
+        &'a self,
+        symbols: &[&str],
+        item: impl Fn(&str) -> Option<&'a RustItem>,
+    ) -> io::Result<LoweredModule> {
         let exports = symbols
             .iter()
             .map(|symbol| (*symbol).into())
@@ -148,10 +148,7 @@ impl RustItemGraph {
         let mut program = Program::default();
         let mut imports = BTreeMap::new();
         for symbol in symbols {
-            let item = self
-                .items
-                .get(*symbol)
-                .ok_or_else(|| invalid(format!("unknown item {symbol}")))?;
+            let item = item(symbol).ok_or_else(|| invalid(format!("unknown item {symbol}")))?;
             for ty in &item.layouts {
                 program
                     .layouts
@@ -169,6 +166,21 @@ impl RustItemGraph {
             imports,
         })
     }
+}
+
+fn reachable_items<'a>(
+    roots: impl IntoIterator<Item = &'a str>,
+    item: impl Fn(&str) -> Option<&'a RustItem>,
+) -> io::Result<BTreeSet<&'a str>> {
+    let mut available = BTreeSet::new();
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    while let Some(name) = pending.pop() {
+        if available.insert(name) {
+            let item = item(name).ok_or_else(|| invalid(format!("unknown item {name}")))?;
+            pending.extend(item.callees.iter().map(String::as_str));
+        }
+    }
+    Ok(available)
 }
 
 impl LoweredRustGraph {

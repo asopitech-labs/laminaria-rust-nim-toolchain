@@ -156,6 +156,7 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
     // published graph from the same snapshot and compare its values.
     let analysis = view.publish(view.analyze(TYPED_BUDGET).unwrap()).unwrap();
     let graph = &analysis.graph;
+    let codegen = graph.codegen_items(true).unwrap();
     let mut declared = BTreeMap::new();
     let mut typed = Rows::new();
     let mut native_inputs = Rows::new();
@@ -192,7 +193,21 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
             instances.insert(symbol.clone(), ir.clone());
         }
         reads.retain(|(key, _)| !matches!(key, Dependency::Tokens(_)));
-        native_inputs.insert(symbol.clone(), ir.clone());
+        let native = codegen.item(symbol);
+        let native_abis = native
+            .callees
+            .iter()
+            .map(|name| (name, graph.signature(name)))
+            .collect::<Vec<_>>();
+        let native_layouts = native
+            .layouts
+            .iter()
+            .map(|ty| graph.layout_payload(ty).unwrap())
+            .collect::<Vec<_>>();
+        native_inputs.insert(
+            symbol.clone(),
+            encode(&(&native.body, native_abis, native_layouts)),
+        );
         typed.insert(symbol.clone(), encode(&(ir, reads)));
         let mut spans = vec![
             item.body.provenance.clone(),
@@ -283,6 +298,7 @@ fn check_rows(name: &str, warm: &ResultRows, cold: &ResultRows) {
         ("observations", &warm.observations, &cold.observations),
         ("provenance", &warm.provenance, &cold.provenance),
         ("A7", &warm.instances, &cold.instances),
+        ("LLVM input", &warm.native_inputs, &cold.native_inputs),
         ("object", &warm.objects, &cold.objects),
         ("artifact", &warm.artifacts, &cold.artifacts),
     ] {
@@ -346,14 +362,17 @@ fn compare_outputs(
             .copied()
             .chain([("sibling", 31), ("apart", 37)])
         {
+            let output = Command::new(&build.artifacts[artifact].path)
+                .output()
+                .unwrap();
             assert_eq!(
-                Command::new(&build.artifacts[artifact].path)
-                    .status()
-                    .unwrap()
-                    .code(),
+                output.status.code(),
                 Some(value),
                 "{name}: {mode} {artifact}"
             );
+            if name == "signature-effectful-discard" && artifact == "app" {
+                assert_eq!(output.stdout, b"B", "{name}: {mode} {artifact}");
+            }
         }
     }
     let analysis = &warm.analysis;
@@ -476,24 +495,14 @@ fn compare_outputs(
         .filter(|(_, object)| available_objects.contains(object))
         .map(|(name, _)| name.clone())
         .collect();
-    let llvm = impact(changed_objects, warm.llvm_inputs.clone(), &rebound);
-    // A shared object can change for every member when only one member's
-    // logical input changed. Count the extra bodies separately from replay
-    // correctness, which is checked using the freshly generated objects.
+    let objects = impact(changed_objects, warm.llvm_inputs.clone(), &rebound);
+    let native_changes = changes(&before.native_inputs, &cold_rows.native_inputs);
+    let mut llvm = impact(native_changes.clone(), warm.llvm_inputs.clone(), &rebound);
+    // An input that the cold result does not need has no required codegen.
+    llvm.missing
+        .retain(|name| cold_rows.objects.contains_key(name));
+    let summary_extra = &warm.llvm_summary_inputs - &native_changes;
     let region_edit = name.starts_with("shared-region/");
-    let llvm_body_inputs = region_edit.then(|| {
-        let selected = impact(
-            changes(&before.native_inputs, &cold_rows.native_inputs),
-            warm.llvm_inputs.clone(),
-            &rebound,
-        );
-        assert!(
-            selected.missing.is_empty(),
-            "{name}: missing LLVM bodies: {:?}",
-            selected.missing
-        );
-        selected
-    });
     let region_resources = region_edit.then(|| {
         use std::os::unix::fs::MetadataExt;
         serde_json::json!({
@@ -506,6 +515,16 @@ fn compare_outputs(
     });
     assert_eq!(warm.metrics.llvm_items, llvm.processed.len(), "{name}");
     assert_eq!(cold.metrics.llvm_items, cold.llvm_inputs.len(), "{name}");
+    assert_eq!(
+        warm.metrics.llvm_summary_items,
+        warm.llvm_summary_inputs.len(),
+        "{name}"
+    );
+    assert_eq!(
+        cold.metrics.llvm_summary_items,
+        cold.llvm_summary_inputs.len(),
+        "{name}"
+    );
     let scope_extra = a6
         .extra
         .iter()
@@ -532,7 +551,8 @@ fn compare_outputs(
             "a6_refreshed": refresh,
             "a7": a7,
             "llvm": llvm,
-            "llvm_body_inputs": llvm_body_inputs,
+            "llvm_summary": { "processed": warm.llvm_summary_inputs, "extra": summary_extra },
+            "object_check": { "matches_cold": true, "missing": objects.missing },
             "region_resources": region_resources,
             "removed": before.typed.keys().filter(|key| !cold_rows.typed.contains_key(*key))
                 .collect::<BTreeSet<_>>(),
@@ -549,7 +569,20 @@ fn compare_outputs(
     if let Some(resources) = region_resources {
         assert_eq!(resources["largest_executable"], 8192, "{name}");
     }
-    for (stage, row) in [("A6", a6), ("A7", a7), ("LLVM", llvm)] {
+    if matches!(
+        name,
+        "type-annotation-width" | "signature-reader" | "signature-unused-chain"
+    ) || name.starts_with("review/raw-result-")
+    {
+        assert!(
+            warm.llvm_inputs.is_empty(),
+            "{name}: no surviving native signature dependency"
+        );
+    }
+    if name == "review/signature-impl-selection/local/direct" {
+        assert!(!warm.llvm_inputs.contains("entry::make"));
+    }
+    for (stage, row) in [("A6", a6), ("A7", a7), ("LLVM", llvm), ("object", objects)] {
         assert!(row.missing.is_empty(), "{name}: {stage}: {:?}", row.missing);
     }
     lanes.clear();
@@ -1394,6 +1427,18 @@ fn step29c_edit_impact_against_clean_build() {
             "signature-reader",
             revision("fn leaf() -> i32 { 2 } fn main() -> i32 { let _unused = leaf(); 3 }"),
             revision("fn leaf() -> i64 { 2 } fn main() -> i32 { let _unused = leaf(); 3 }"),
+            3,
+        ),
+        (
+            "signature-unused-chain",
+            revision("fn leaf(value: i32) -> i32 { value } fn main() -> i32 { let value = 2; let _unused = leaf(value); 3 }"),
+            revision("fn leaf(_value: i32) -> i64 { 2 } fn main() -> i32 { let value = 2; let _unused = leaf(value); 3 }"),
+            3,
+        ),
+        (
+            "signature-effectful-discard",
+            revision("unsafe extern \"C\" { safe fn putchar(c: i32) -> i32; } fn leaf() -> i32 { putchar(65) } fn main() -> i32 { let _unused = leaf(); 3 }"),
+            revision("unsafe extern \"C\" { safe fn putchar(c: i32) -> i32; } fn leaf() -> i64 { let _mark = putchar(66); 2 } fn main() -> i32 { let _unused = leaf(); 3 }"),
             3,
         ),
         (

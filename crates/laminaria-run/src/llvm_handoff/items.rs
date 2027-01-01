@@ -6,7 +6,7 @@ use super::{
 use laminaria_ir::invalidation::DirtyReason;
 use laminaria_ir::ra_frontend::typed::{DATA_LAYOUT, TARGET};
 use laminaria_ir::rust_frontend::{
-    lower_rust_graph_configured, RustConfiguration, RustGraphUnit, RustItemGraph,
+    lower_rust_graph_configured, CodegenItems, RustConfiguration, RustGraphUnit, RustItemGraph,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -334,6 +334,8 @@ impl ItemHandoff {
         if !graph.items().contains_key("main") {
             return Err(invalid("native item graph has no main"));
         }
+        let codegen = graph.codegen_items(false)?;
+        let graph = &codegen;
         let nodes = graph.reachable();
         let before = self.snapshot()?;
         let mut next = Snapshot {
@@ -478,7 +480,7 @@ impl ItemHandoff {
     }
 
     fn describe_items(
-        graph: &RustItemGraph,
+        graph: &CodegenItems<'_>,
         nodes: &BTreeSet<&str>,
         packs: &mut Packs<'_>,
         next: &mut Snapshot,
@@ -504,7 +506,7 @@ impl ItemHandoff {
 
         let mut statics = BTreeSet::new();
         for &symbol in nodes {
-            let item = &graph.items()[symbol];
+            let item = graph.item(symbol);
             statics.extend(item.statics.iter().map(String::as_str));
             let body = packs.fact("body", &serde_json::to_vec(&(&item.body, &item.instance))?);
             register_fact(&mut facts, "body", symbol, body)?;
@@ -663,7 +665,7 @@ impl ItemHandoff {
 
     fn compile<'a>(
         &self,
-        graph: &RustItemGraph,
+        graph: &CodegenItems<'_>,
         packs: &mut Packs<'_>,
         metrics: &mut ItemMetrics,
         snapshot: &Snapshot,
@@ -720,7 +722,7 @@ impl ItemHandoff {
 
     fn compile_missing<'a>(
         &self,
-        graph: &RustItemGraph,
+        graph: &CodegenItems<'_>,
         jobs: Vec<Job<'a>>,
         launches: &AtomicU64,
         mut accept: impl FnMut(Job<'a>, io::Result<Vec<u8>>) -> io::Result<()>,
@@ -781,7 +783,7 @@ impl ItemHandoff {
 
     fn emit_job(
         &self,
-        graph: &RustItemGraph,
+        graph: &CodegenItems<'_>,
         job: &Job<'_>,
         worker: &mut Option<Worker>,
         launches: &AtomicU64,

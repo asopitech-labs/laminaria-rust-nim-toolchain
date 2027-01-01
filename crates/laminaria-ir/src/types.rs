@@ -1885,7 +1885,7 @@ macro_rules! stmt_walk {
             self.$walk_all(visit, &mut |_| {});
         }
 
-        fn $walk_all(
+        pub(crate) fn $walk_all(
             &$($mutability)? self,
             visit: &mut impl FnMut(&$($mutability)? Expr),
             visit_stmt: &mut impl FnMut(&$($mutability)? Stmt),

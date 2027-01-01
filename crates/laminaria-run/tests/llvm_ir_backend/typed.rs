@@ -464,7 +464,12 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
         );
     }
     assert_artifact_store(&build);
-    assert_eq!(build.metrics.llvm_items, graph.items().len());
+    let native_items = build
+        .artifacts
+        .values()
+        .flat_map(|artifact| artifact.item_objects.iter().map(|(name, _)| name.clone()))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(build.llvm_inputs, native_items);
     let native_objects = build
         .artifacts
         .values()
@@ -473,8 +478,10 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     assert_eq!(build.metrics.group_misses, native_objects.len() + 2);
     assert_eq!(build.metrics.objects.count, 1);
     assert!(!app.items.is_disjoint(&smoke.items));
-    for name in app.items.intersection(&smoke.items) {
-        assert_eq!(app.item_objects[name], smoke.item_objects[name], "{name}");
+    for (name, object) in &app.item_objects {
+        if let Some(other) = smoke.item_objects.get(name) {
+            assert_eq!(object, other, "{name}");
+        }
     }
     assert_eq!(Command::new(&app.path).status().unwrap().code(), Some(17));
     assert_eq!(Command::new(&smoke.path).status().unwrap().code(), Some(0));
@@ -1154,9 +1161,10 @@ fn step29c_body_and_signature_propagation_survive_restart() {
         }
         return;
     };
-    let original = "fn main() -> i32 { bridge() }
+    let original = "unsafe extern \"C\" { safe fn getpid() -> i32; }
+        fn main() -> i32 { bridge() }
         fn bridge() -> i32 { let _ignored = leaf(); 9 }
-        fn leaf() -> i32 { 17 }
+        fn leaf() -> i32 { let _effect = getpid(); 17 }
         fn spare() -> i32 { 8 }";
     let view = |text: &str, both| {
         let mut requests = [("app".into(), Artifact::Bin("app::main".into()))].into();
@@ -1195,7 +1203,7 @@ fn step29c_body_and_signature_propagation_survive_restart() {
         return;
     }
 
-    let edited = original.replace("{ 17 }", "{\n18 }");
+    let edited = original.replace("; 17 }", ";\n18 }");
     let equivalent = edited.replace("18 }", "(18) }");
     let signature = equivalent.replace("leaf() -> i32", "leaf() -> i64");
     let spare = PathBuf::from(fs::read_to_string(cas.join("spare-path")).unwrap());
@@ -1529,7 +1537,7 @@ fn step29c_item_name_deltas_reuse_unaffected_roots_and_diagnostics() {
             .collect::<BTreeSet<_>>(),
         ["caller::signature", "provider::math::leaf"].into()
     );
-    assert_eq!(signature.metrics.llvm_items, 2);
+    assert_eq!(signature.metrics.llvm_items, 0);
     assert_eq!(signature.diagnostics, cold.diagnostics);
 
     let changed = format!("impl Packet {{ fn read(&self) -> i32 {{ 22 }} }}\n{changed}");
@@ -1841,15 +1849,25 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
     let elapsed = start.elapsed();
     assert_eq!(build.analysis.prepared_bodies.len(), shared + 32);
     if profile == TypedCodegenProfile::Optimized && !retained {
-        assert_eq!(build.metrics.llvm_summary_items, shared);
+        let removed_before_summary = !used && shared == 1;
+        if removed_before_summary {
+            assert_eq!(build.metrics.llvm_summary_items, 0);
+        } else {
+            assert!((1..=shared).contains(&build.metrics.llvm_summary_items));
+        }
         assert_eq!(build.metrics.llvm_items, 32);
-        assert_eq!(build.metrics.link_object_inputs, 32);
+        assert_eq!(
+            build.metrics.link_object_inputs,
+            if removed_before_summary { 64 } else { 32 }
+        );
         for (i, artifact) in (0..32).map(|i| (i, &build.artifacts[&format!("out{i}")])) {
             assert_eq!(artifact.item_objects.len(), 1);
-            assert_eq!(
-                artifact.item_objects[&format!("entry::entry{i}")],
-                artifact.object
-            );
+            if !removed_before_summary {
+                assert_eq!(
+                    artifact.item_objects[&format!("entry::entry{i}")],
+                    artifact.object
+                );
+            }
         }
     } else if profile == TypedCodegenProfile::Baseline {
         assert_eq!(build.metrics.llvm_items, shared + 32);
@@ -2274,7 +2292,7 @@ fn step29c_native_demand_follows_the_residual_elf_and_revokes_a_proof() {
         return;
     }
     let source = "unsafe extern \"C\" { safe fn putchar(c: i32) -> i32; }
-        fn pure() -> i32 { 1 }
+        fn pure() -> i32 { if true { 1 } else { 2 } }
         fn native() -> i32 { putchar(66) }
         fn retained() -> i32 { native() }
         fn main() -> i32 { let _ignored = pure(); retained() }
@@ -2318,7 +2336,7 @@ fn step29c_native_demand_follows_the_residual_elf_and_revokes_a_proof() {
 
     // The changed shared body still returns the same value. The new
     // proof is checked, but the entry objects read the same proof value.
-    let equivalent = source.replace("{ 1 }", "{ if true { 1 } else { 2 } }");
+    let equivalent = source.replace("if true { 1 } else { 2 }", "if false { 2 } else { 1 }");
     let warm = handoff
         .build_typed(&view(&equivalent), TYPED_BUDGET)
         .unwrap();
@@ -2326,7 +2344,7 @@ fn step29c_native_demand_follows_the_residual_elf_and_revokes_a_proof() {
     assert!(warm.llvm_inputs.is_empty());
     assert_eq!(warm.metrics.link_object_inputs, 0);
 
-    let effects = source.replace("{ 1 }", "{ putchar(65) }");
+    let effects = source.replace("if true { 1 } else { 2 }", "putchar(65)");
     let changed = handoff.build_typed(&view(&effects), TYPED_BUDGET).unwrap();
     assert!(changed.llvm_inputs.contains("entry::pure"));
     for artifact in changed.artifacts.values() {

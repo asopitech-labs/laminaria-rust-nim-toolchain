@@ -50,7 +50,7 @@ pub use generics::{
     RustCrateInspection, RustCrateSource, RustGraphModule, RustGraphUnit,
 };
 use generics::{GenericGraph, Owner};
-pub use item_graph::{RustItem, RustItemFact, RustItemGraph};
+pub use item_graph::{CodegenItems, RustItem, RustItemFact, RustItemGraph};
 use modules::{ExternalNames, ModuleScopes, Namespace, SourceTree};
 pub use preprocess::RustConfiguration;
 

@@ -9,6 +9,7 @@ use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
 pub(super) struct NativeDemand<'g> {
     pub(super) fused: BTreeMap<String, NativeRoot<'g>>,
     pub(super) proof_fact: Option<FactRow>,
+    pub(super) summary_inputs: BTreeSet<&'g str>,
 }
 
 pub(super) struct NativeRoot<'g> {
@@ -22,7 +23,7 @@ pub(super) struct NativeRoot<'g> {
 impl<'g> NativeDemand<'g> {
     pub(super) fn prepare(
         handoff: &ItemHandoff,
-        graph: &'g RustItemGraph,
+        graph: &'g CodegenItems<'_>,
         artifacts: &'g BTreeMap<String, ArtifactRoots>,
         (previous, snapshot): (&Snapshot, &Snapshot),
         packs: &mut Packs<'_>,
@@ -61,7 +62,7 @@ impl<'g> NativeDemand<'g> {
         roots.retain(|_, root| users[root] == 1);
         let mut sought: BTreeSet<_> = roots
             .values()
-            .flat_map(|root| &graph.items()[*root].callees)
+            .flat_map(|root| &graph.item(root).callees)
             .map(String::as_str)
             .filter(|callee| users[callee] > 1)
             .collect();
@@ -81,7 +82,7 @@ impl<'g> NativeDemand<'g> {
             let signature = graph.signature(name);
             signature.result != ValueType::I32
                 || signature.params.iter().any(|ty| *ty != ValueType::I32)
-                || !graph.items()[*name].layouts.is_empty()
+                || !graph.item(name).layouts.is_empty()
         }) {
             return Ok(result);
         }
@@ -107,6 +108,7 @@ impl<'g> NativeDemand<'g> {
                 let ir = target_ir(&module.emit_typed_item_llvm_ir(&[])?);
                 let bytes = Worker::start_summary(&handoff.worker, &launches)?.summarize(&ir)?;
                 metrics.llvm_summary_items += members.len();
+                result.summary_inputs.extend(members);
                 decode_proofs(&bytes, &sought)?
             }
         };
@@ -114,7 +116,8 @@ impl<'g> NativeDemand<'g> {
         result.proof_fact = Some(FactRow("native-return-proofs".into(), key, digest));
         let mut worker = None;
         for (artifact, root) in roots {
-            let applicable = graph.items()[root]
+            let applicable = graph
+                .item(root)
                 .callees
                 .iter()
                 .filter_map(|callee| Some((callee.as_str(), *proofs.get(callee)?)))
@@ -163,13 +166,13 @@ impl<'g> NativeDemand<'g> {
 }
 
 fn callers_of_foreign_functions<'g>(
-    graph: &'g RustItemGraph,
+    graph: &'g CodegenItems<'_>,
     members: &BTreeSet<&'g str>,
 ) -> BTreeSet<&'g str> {
     let mut callers = BTreeMap::<_, Vec<_>>::new();
     let mut pending = Vec::new();
     for &name in members {
-        let item = &graph.items()[name];
+        let item = graph.item(name);
         for callee in &item.callees {
             callers.entry(callee.as_str()).or_default().push(name);
         }

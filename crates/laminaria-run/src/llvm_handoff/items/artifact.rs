@@ -232,6 +232,7 @@ pub struct TypedItemBuild {
     pub metrics: ItemMetrics,
     /// Graph items sent to LLVM for this build, excluding artifact adapters.
     pub llvm_inputs: BTreeSet<String>,
+    pub llvm_summary_inputs: BTreeSet<String>,
 }
 
 impl ItemHandoff {
@@ -309,7 +310,10 @@ impl ItemHandoff {
         };
         let analysis = std::mem::take(&mut pending.metrics);
         let typed_analysis = source.publish(pending)?;
-        let graph = &typed_analysis.graph;
+        let typed_graph = &typed_analysis.graph;
+        let codegen =
+            typed_graph.codegen_items(self.typed_codegen == TypedCodegenProfile::Optimized)?;
+        let graph = &codegen;
         let object_workspace = packs.pack_objects(&self.backend.scratch)?;
         let artifacts = &typed_analysis.artifacts;
         for (name, inputs) in libraries {
@@ -443,7 +447,7 @@ impl ItemHandoff {
             );
             let mut bodies = BTreeMap::<_, Vec<_>>::new();
             for name in terminals {
-                let body = &graph.items()[name].body;
+                let body = &graph.item(name).body;
                 let ir = serde_json::to_vec(&(&body.params, &body.return_type, &body.body))?;
                 let key = address(
                     b"typed-A10-terminal-v2",
@@ -623,7 +627,12 @@ impl ItemHandoff {
                             object: packs.object_location(&emission.object),
                             emitted: emission.emitted
                                 || members.iter().any(|name| newly_emitted.contains(name)),
-                            items: emission.members.into_iter().map(str::to_owned).collect(),
+                            items: emission
+                                .typed_members
+                                .unwrap_or(emission.members)
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
                             item_objects: ArtifactObjects(item_objects),
                             sealed,
                             executable: emission.roots.kind.is_executable(),
@@ -655,6 +664,11 @@ impl ItemHandoff {
             artifacts: results,
             metrics,
             llvm_inputs: llvm_inputs.into_iter().map(str::to_owned).collect(),
+            llvm_summary_inputs: native_demand
+                .summary_inputs
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         })
     }
 
@@ -781,6 +795,7 @@ struct Emission<'a> {
     graph: &'a RustItemGraph,
     roots: &'a ArtifactRoots,
     members: BTreeSet<&'a str>,
+    typed_members: Option<BTreeSet<&'a str>>,
     statics: BTreeSet<&'a str>,
     action: Fingerprint,
     object: Fingerprint,
@@ -789,14 +804,20 @@ struct Emission<'a> {
 
 impl<'a> Emission<'a> {
     fn new(
-        graph: &'a RustItemGraph,
+        graph: &'a CodegenItems<'_>,
         roots: &'a ArtifactRoots,
         snapshot: &Snapshot,
     ) -> io::Result<Self> {
         let members = graph.reachable_from(roots.exports.values().map(String::as_str))?;
+        let typed_members = graph
+            .has_projections()
+            .then(|| {
+                RustItemGraph::reachable_from(graph, roots.exports.values().map(String::as_str))
+            })
+            .transpose()?;
         let statics = members
             .iter()
-            .flat_map(|member| graph.items()[*member].statics.iter().map(String::as_str))
+            .flat_map(|member| graph.item(member).statics.iter().map(String::as_str))
             .collect::<BTreeSet<_>>();
         let exports = serde_json::to_vec(&(roots.kind.is_executable(), &roots.exports))?;
         let mut fields = vec![snapshot.llvm.as_slice(), exports.as_slice()];
@@ -812,6 +833,7 @@ impl<'a> Emission<'a> {
             graph,
             roots,
             members,
+            typed_members,
             statics,
             action: address(b"typed-artifact-adapter-v1", &fields),
             object: [0; 32],
