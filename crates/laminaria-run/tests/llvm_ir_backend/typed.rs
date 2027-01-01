@@ -1816,19 +1816,25 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
         .map(|value| value.parse::<usize>().unwrap())
         .unwrap_or(1);
     let execution = if std::env::var_os("LAMINARIA_STEP29C_SERIAL").is_some() {
-        ItemExecution::Items
+        Some(ItemExecution::Items)
+    } else if std::env::var_os("LAMINARIA_STEP29C_PARALLEL").is_some() {
+        Some(ItemExecution::ClusterWorkers)
     } else {
-        ItemExecution::ClusterWorkers
+        None
     };
     let used = std::env::var_os("LAMINARIA_STEP29C_USE_RESULT").is_some();
     let retained = std::env::var_os("LAMINARIA_STEP29C_RETAIN_SHARED").is_some();
+    let measure = std::env::var_os("LAMINARIA_STEP29C_NATIVE_MEASURE");
     let (source, artifacts) = native_fixture::workload(shared, used, retained);
     let fixture = Fixture::new();
     let profile = measurement_codegen();
     let handoff = item_tools(&fixture)
-        .with_execution(execution)
         .with_typed_codegen(profile)
         .with_stripped_typed_executables(std::env::var_os("LAMINARIA_STEP29C_STRIP").is_some());
+    let handoff = match execution {
+        Some(execution) => handoff.with_execution(execution),
+        None => handoff,
+    };
     let view = |text| Snapshot::for_artifacts(vec![typed_source("entry", text)], artifacts.clone());
     let start = std::time::Instant::now();
     let build = handoff.build_typed(&view(&source), TYPED_BUDGET).unwrap();
@@ -1866,7 +1872,7 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
         assert_eq!(artifact.items.len(), shared + 1);
         native_fixture::check_output(&artifact.path, used || retained, i, false);
     }
-    if std::env::var_os("LAMINARIA_STEP29C_NATIVE_MEASURE").is_none() {
+    if measure.is_none() {
         let warm = handoff.build_typed(&view(&source), TYPED_BUDGET).unwrap();
         assert_eq!(warm.metrics.llvm_summary_items, 0);
         assert_eq!(warm.metrics.llvm_items, 0);
@@ -1906,7 +1912,7 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
             "step29c edited elapsed={elapsed:?} llvm_items={} cas_allocated={}",
             warm.metrics.llvm_items, warm.metrics.cas_allocated
         );
-        if std::env::var_os("LAMINARIA_STEP29C_NATIVE_MEASURE").is_some() {
+        if measure.is_some_and(|mode| mode != "build-only") {
             handoff.evict_stale().unwrap();
             let after_gc = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
             assert!(after_gc.llvm_inputs.is_empty());
@@ -2020,6 +2026,7 @@ fn step29c_packs_live_objects_and_collects_edit_history() {
         .unwrap();
     let cas = item_cas(&original.artifacts["out0"]).to_owned();
     assert_eq!(original.metrics.objects.count, 1);
+    assert!(original.metrics.worker_launches <= 3);
     assert_eq!(original.llvm_inputs.len(), shared + 3);
     let shared_object = &original.artifacts["out0"].item_objects["entry::shared1"];
     assert!(shared_object.is_file());

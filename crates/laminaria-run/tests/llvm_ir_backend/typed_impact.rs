@@ -371,11 +371,23 @@ fn compare_outputs(
     match name {
         "generic-body" => assert_eq!(prepared, BTreeSet::from(["entry::answer".into()])),
         "public-add" => {
-            assert_eq!(prepared, BTreeSet::from(["entry::api".into()]));
+            assert!(prepared.is_empty(), "{name}: visibility changed only");
+            assert_eq!(analysis.projected_bodies.as_slice(), ["entry::api"]);
             assert!(analysis
                 .reused_bodies
                 .iter()
                 .any(|body| body == "entry::main"));
+        }
+        "matrix/visibility/local/direct" => {
+            assert!(prepared.is_empty(), "{name}: visibility changed only");
+            assert!(analysis
+                .projected_bodies
+                .iter()
+                .any(|body| body == "entry::m::read"));
+            assert!(analysis
+                .reused_bodies
+                .iter()
+                .any(|body| body == "entry::m::relay"));
         }
         "cfg" | "feature" => {
             assert!(analysis.restamped_files.is_empty(), "{name}: syntax stamps");
@@ -723,7 +735,7 @@ fn generated_edits(lanes: &Lanes) {
         (
             "visibility",
             "mod m { fn read() -> i32 { 8 } pub fn relay() -> i32 { read() } }",
-            "mod m { pub fn read() -> i32 { 8 } pub fn relay() -> i32 { read() } }",
+            "mod m { pub\n fn read() -> i32 { 8 } pub fn relay() -> i32 { read() } }",
             "m::relay()",
             8,
         ),

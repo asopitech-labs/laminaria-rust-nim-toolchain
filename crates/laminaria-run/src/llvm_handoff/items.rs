@@ -46,7 +46,7 @@ pub struct ItemHandoff {
     runtime: LinuxRuntime,
     worker: Arc<Scratch>,
     worker_files: GeneratedFiles,
-    execution: ItemExecution,
+    execution: Option<ItemExecution>,
     typed_codegen: TypedCodegenProfile,
     strip_typed_executables: bool,
 }
@@ -237,7 +237,7 @@ impl ItemHandoff {
             runtime,
             worker: Arc::new(worker),
             worker_files,
-            execution: ItemExecution::default(),
+            execution: None,
             typed_codegen: TypedCodegenProfile::default(),
             strip_typed_executables: false,
         })
@@ -249,7 +249,7 @@ impl ItemHandoff {
     }
 
     pub fn with_execution(mut self, execution: ItemExecution) -> Self {
-        self.execution = execution;
+        self.execution = Some(execution);
         self
     }
 
@@ -340,7 +340,8 @@ impl ItemHandoff {
         let mut packs = Packs::open(&self.root)?;
         let (mut facts, static_symbols) =
             Self::describe_items(graph, &nodes, &mut packs, &mut next)?;
-        let mut groups = match self.execution {
+        let execution = self.execution.unwrap_or_default();
+        let mut groups = match execution {
             ItemExecution::Whole => vec![nodes
                 .iter()
                 .copied()
@@ -355,7 +356,7 @@ impl ItemHandoff {
         };
         // Keep static definitions independent so replacing an initializer
         // invalidates only its producer in all incremental configurations.
-        if self.execution != ItemExecution::Whole {
+        if execution != ItemExecution::Whole {
             groups.extend(static_symbols.iter().map(|name| vec![name.as_str()]));
         }
         packs.flush_facts(&mut metrics)?;
@@ -715,7 +716,16 @@ impl ItemHandoff {
         launches: &AtomicU64,
         mut accept: impl FnMut(Job<'a>, io::Result<Vec<u8>>) -> io::Result<()>,
     ) -> io::Result<()> {
-        let parallel = self.execution.parallel();
+        // Typed regions already share their optimized object. Reuse one
+        // worker per stage by default instead of loading LLVM for each CPU.
+        let execution = self.execution.unwrap_or_else(|| {
+            if jobs.first().is_some_and(|job| job.profile.is_some()) {
+                ItemExecution::Items
+            } else {
+                ItemExecution::default()
+            }
+        });
+        let parallel = execution.parallel();
         let count = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(jobs.len());

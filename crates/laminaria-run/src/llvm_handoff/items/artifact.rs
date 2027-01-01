@@ -242,11 +242,11 @@ impl ItemHandoff {
         let mut metrics = ItemMetrics::default();
         pack::remove_stages(&self.root)?;
         let mut packs = Packs::open(&self.root)?;
-        let restored = previous
-            .map(|receipt| restore_cache(&packs, receipt))
-            .transpose()?
-            .flatten();
-        let (mut pending, cache) =
+        let (mut pending, cache) = {
+            let restored = previous
+                .map(|receipt| restore_cache(&packs, receipt))
+                .transpose()?
+                .flatten();
             source.analyze_for_cache(budget, restored.as_ref(), |digest| {
                 if revision.is_none()
                     && previous.is_some_and(|last| last.retired.contains(&DigestRow(digest)))
@@ -254,7 +254,8 @@ impl ItemHandoff {
                     return Err(stale_source());
                 }
                 Ok(())
-            })?;
+            })?
+        };
         let analysis = std::mem::take(&mut pending.metrics);
         let typed_analysis = source.publish(pending)?;
         let graph = &typed_analysis.graph;
@@ -327,6 +328,7 @@ impl ItemHandoff {
                 },
             );
         }
+        drop(cache);
         next.typed.insert(
             scope.clone(),
             FrontendReceipt {

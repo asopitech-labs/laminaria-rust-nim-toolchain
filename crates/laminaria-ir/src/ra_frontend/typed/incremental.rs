@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::super::canonical_identifier;
 use super::declarations::{self, short_name, DeclarationDelta, DeclarationStamp};
 use super::literals::LiteralStamp;
-use super::reads::{DependencySet, Fingerprint};
+use super::reads::{source_tokens, DependencySet, Fingerprint};
 use super::{
     invalid, Analysis, Artifact, ArtifactRoots, Diagnostic, LibraryRoots, OwnedCrate,
     RestampedFile, SelectedDeclaration, TARGET,
@@ -83,12 +83,40 @@ struct BodyStamp {
     bytes: Fingerprint,
     #[serde(default)]
     header: Fingerprint,
+    #[serde(skip)]
+    public_prefix: Option<PublicPrefix>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     literals: Option<LiteralStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<Fingerprint>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     mentions: BTreeSet<String>,
+}
+
+/// An edit observation, needed only while matching a newly parsed file
+/// against its previous private declaration.
+#[derive(Clone, PartialEq, Eq)]
+struct PublicPrefix {
+    function: SourcePosition,
+    header: Fingerprint,
+    tokens: Fingerprint,
+}
+
+#[derive(Clone, Copy)]
+struct SourceShift {
+    from: SourcePosition,
+    to: SourcePosition,
+    declaration_start: Option<SourcePosition>,
+}
+
+impl BodyStamp {
+    fn shift_to(&self, next: &Self) -> SourceShift {
+        SourceShift {
+            from: self.start,
+            to: next.start,
+            declaration_start: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +149,7 @@ fn file_stamp(
     digest: Fingerprint,
     edition: Edition,
     opaque: bool,
+    previous: Option<&FileStamp>,
 ) -> io::Result<FileStamp> {
     let mut stamp = FileStamp {
         content: digest,
@@ -185,6 +214,11 @@ fn file_stamp(
         && tree.items().count() == functions.len()
         && tree.items().all(|item| matches!(item, ast::Item::Fn(_)));
     let mut direct_names = direct_module.then(BTreeMap::new);
+    let prior_headers = previous
+        .into_iter()
+        .flat_map(|file| &file.bodies)
+        .map(|body| body.header)
+        .collect::<BTreeSet<_>>();
     for (slot, (function, body)) in functions.into_iter().enumerate() {
         let start = usize::from(function.syntax().text_range().start());
         let from = usize::from(body.syntax().text_range().start());
@@ -201,10 +235,31 @@ fn file_stamp(
             .filter(|token| token.kind() == ra_ap_syntax::SyntaxKind::IDENT)
             .map(|token| canonical_identifier(token.text()).to_owned())
             .collect::<BTreeSet<_>>();
+        let public_start = if prior_headers.is_empty() {
+            None
+        } else {
+            declarations::public_function_start(&function)
+        };
+        let public_prefix = if let Some(start) = public_start {
+            let start = usize::from(start);
+            let header = hash(&content[start..from]);
+            if prior_headers.contains(&header) {
+                Some(PublicPrefix {
+                    function: position(content, start)?,
+                    header,
+                    tokens: hash(source_tokens(function.syntax())?),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         stamp.bodies.push(BodyStamp {
             start: position(content, start)?,
             bytes: hash(&content[from..to]),
             header: hash(&content[start..from]),
+            public_prefix,
             literals: LiteralStamp::capture(content, &function, &body),
             key: declarations::body_key(&function),
             mentions: mentions.clone(),
@@ -295,15 +350,14 @@ impl Inputs {
             let mut files = BTreeMap::new();
             for (path, text) in &source.files {
                 let content = hash(text);
-                let file = old
-                    .and_then(|scope| scope.files.get(path))
-                    .filter(|file| file.content == content);
+                let prior = old.and_then(|scope| scope.files.get(path));
+                let file = prior.filter(|file| file.content == content);
                 files.insert(
                     path.clone(),
                     match file {
                         Some(stamp) => stamp.clone(),
                         None => {
-                            let stamp = file_stamp(text, content, edition, source.sysroot)?;
+                            let stamp = file_stamp(text, content, edition, source.sysroot, prior)?;
                             restamped.push(RestampedFile {
                                 owner: source.key.clone(),
                                 path: path.clone(),
@@ -554,10 +608,14 @@ struct ItemEvidence {
 }
 
 impl ItemEvidence {
-    fn relocate(&mut self, shift: Option<(SourcePosition, SourcePosition)>) {
-        let Some((old, new)) = shift.filter(|(old, new)| old != new) else {
+    fn relocate(&mut self, shift: Option<SourceShift>) {
+        let Some(shift) = shift else {
             return;
         };
+        let (old, new) = (shift.from, shift.to);
+        if old == new && shift.declaration_start.is_none() {
+            return;
+        }
         let Some(file) = &self.origin.file else {
             return;
         };
@@ -570,9 +628,12 @@ impl ItemEvidence {
                 pos.line = pos.line - old.line + new.line;
             }
         };
-        for span in &mut self.trace {
+        for (index, span) in self.trace.iter_mut().enumerate() {
             if span.source_file == source_file {
-                relocate(&mut span.span.start);
+                match (index, shift.declaration_start) {
+                    (0, Some(start)) => span.span.start = start,
+                    _ => relocate(&mut span.span.start),
+                }
                 relocate(&mut span.span.end);
             }
         }
@@ -632,7 +693,7 @@ impl CachedItem {
         }
         let stamp = new.literals.as_ref()?;
         let mut item = self.clone();
-        item.evidence.relocate(Some((old.start, new.start)));
+        item.evidence.relocate(Some(old.shift_to(new)));
         let mut body = item.materialize(None).ok()?.body;
         if !stamp.apply(old.literals.as_ref()?, &mut body) {
             return None;
@@ -643,10 +704,28 @@ impl CachedItem {
         Some(item)
     }
 
-    fn materialize(
-        &self,
-        shift: Option<(SourcePosition, SourcePosition)>,
-    ) -> io::Result<ReusableItem> {
+    fn with_public_visibility(&self, old: &BodyStamp, new: &BodyStamp) -> Option<Self> {
+        let public = new.public_prefix.as_ref()?;
+        if !self.evidence.origin.direct
+            || self.instance.is_some()
+            || old.header != public.header
+            || old.bytes != new.bytes
+        {
+            return None;
+        }
+        let mut item = self.clone();
+        item.observations = DependencySet::with_tokens(&self.observations, public.tokens)?;
+        // Body spans keep their positions relative to `fn`. The whole
+        // declaration now starts at `pub`, which may be on another line.
+        item.evidence.relocate(Some(SourceShift {
+            from: old.start,
+            to: public.function,
+            declaration_start: Some(new.start),
+        }));
+        Some(item)
+    }
+
+    fn materialize(&self, shift: Option<SourceShift>) -> io::Result<ReusableItem> {
         let mut body = self.body.clone();
         let mut evidence = self.evidence.clone();
         evidence.relocate(shift);
@@ -856,7 +935,7 @@ impl Cache {
                                 .and_then(|before| {
                                     let after = new.matching_body(before)?;
                                     (before.header == after.header && before.bytes == after.bytes)
-                                        .then_some(Some((before.start, after.start)))
+                                        .then_some(Some(before.shift_to(after)))
                                 })
                         };
                         if let Some(shift) = exact {
@@ -889,10 +968,11 @@ impl Cache {
                     (prior, new.matching_body(prior)?)
                 };
                 if old.header != new.header {
-                    return None;
+                    updated.insert(name.as_str(), item.with_public_visibility(old, new)?);
+                    return Some(None);
                 }
                 if old.bytes == new.bytes {
-                    return Some(Some((old.start, new.start)));
+                    return Some(Some(old.shift_to(new)));
                 }
                 updated.insert(name.as_str(), item.with_literals(old, new)?);
                 Some(None)
@@ -1017,9 +1097,9 @@ pub(super) struct Replay<'a> {
     cache: &'a Cache,
     bindings: BTreeMap<&'a Artifact, &'a ArtifactRoots>,
     dirty: BTreeSet<&'a str>,
-    shifts: BTreeMap<&'a str, (SourcePosition, SourcePosition)>,
+    shifts: BTreeMap<&'a str, SourceShift>,
     updated: BTreeMap<&'a str, CachedItem>,
-    recheck: BTreeMap<&'a str, Option<(SourcePosition, SourcePosition)>>,
+    recheck: BTreeMap<&'a str, Option<SourceShift>>,
     reenter: BTreeSet<&'a str>,
     stale_closures: BTreeSet<&'a str>,
     pub(super) invalidated_scopes: BTreeSet<String>,

@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use ra_ap_syntax::{
     ast::{self, HasAttrs, HasGenericParams, HasModuleItem, HasName, HasVisibility},
-    AstNode,
+    AstNode, TextSize,
 };
 use serde::{Deserialize, Serialize};
 
@@ -273,6 +273,20 @@ fn plain_func(function: &ast::Fn) -> bool {
         && function.async_token().is_none()
         && function.unsafe_token().is_none()
         && function.gen_token().is_none()
+}
+
+/// Only the unrestricted `pub` of an ordinary free function can be moved
+/// independently of its body. Restricted paths still need name resolution.
+pub(super) fn public_function_start(function: &ast::Fn) -> Option<TextSize> {
+    if !plain_func(function)
+        || !function.syntax().parent().is_some_and(|parent| {
+            ast::SourceFile::can_cast(parent.kind()) || ast::ItemList::can_cast(parent.kind())
+        })
+        || !matches!(function.visibility()?.kind(), ast::VisibilityKind::Pub)
+    {
+        return None;
+    }
+    Some(function.fn_token()?.text_range().start())
 }
 
 fn owned_inherent(
