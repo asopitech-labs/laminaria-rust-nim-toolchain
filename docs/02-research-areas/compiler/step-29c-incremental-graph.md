@@ -239,3 +239,7 @@ Core i7-1260P（12論理 CPU）上の Linux x86-64 コンテナ、`laminaria-boo
 生値は `/home/roomtv/works/logs/laminaria-step-29c-native-comparison.log`、計装結果は同じ場所の `laminaria-step-29c-native-trace.log` と `laminaria-step-29c-native-*.trace.gz` にある。再現に使った実行手順は `laminaria-step-29c-native-comparison.sh`、旧版の試験アダプターは `laminaria-step-29c-native-reference-harness.patch`。旧版の試験にも現在の比較入力ファイルをコピーした。両版の release 実行ファイルは別々の出力として確保した。
 
 `scripts/local-ci.sh` は bootstrap コンテナで完走し、fmt と Clippy に加え、Rust 751件（失敗0、既定の無視7件）、Nim 43件が成功した。型付き経路は12件。TLC の再実行は相異1,344状態、未探索0だった。 [TLC の実行記録](../../../formal/evidence/FM-compiler-typed-native-demand_20270101.md)
+
+### 編集後の A6 本体準備を絞る
+
+公開面の再列挙、名前候補を読んだ本体の検証、構文表の再作成を個別に判定する。Rust の解決器が必要な変更では、既存の DB を使って、引数なしのスカラー関数の候補と呼び出し ABI を照合し、以前の本体の有効性を確認する。直接のジェネリック宣言の本体だけが変わった場合は、所有する A7 実体に保存した組み込み型の置換を復元して処理を再開する。cfg や依存の版が替わっても、変更が独立した項目の記録は次の版へ引き継ぐ。 [設計、保守的な境界、冷間ビルドとの比較](step-29c-impact-evaluation.md#項目単位の再検証)

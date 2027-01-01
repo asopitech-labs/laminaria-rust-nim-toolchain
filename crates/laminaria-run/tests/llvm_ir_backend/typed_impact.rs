@@ -59,7 +59,35 @@ fn revision(entry: &str) -> Revision {
     workspace(&entry, cfg, None)
 }
 
-fn workspace(entry: &str, cfg: RustConfiguration, dependency: Option<(&str, &str)>) -> Revision {
+fn sysroot_revision(value: u32) -> Revision {
+    let cfg = RustConfiguration::for_target(TARGET);
+    let mut view = workspace(
+        "mod neighbor; fn sibling() -> i32 { neighbor::unaffected() }
+         fn main() -> i32 { core::read() }",
+        cfg.clone(),
+        Some(("core", "core_fixture", "")),
+    );
+    let text = format!("pub fn read() -> i32 {{ {value} }}");
+    let source = OwnedCrate::from_sysroot_input(
+        CrateInput {
+            key: "core_fixture",
+            name: "core",
+            edition: "2021",
+            root: "lib.rs",
+            files: [("lib.rs", text.as_str())].into(),
+            dependencies: BTreeMap::new(),
+        },
+        cfg,
+    );
+    view.crates[1] = source;
+    view
+}
+
+fn workspace(
+    entry: &str,
+    cfg: RustConfiguration,
+    dependency: Option<(&str, &str, &str)>,
+) -> Revision {
     let mut crates = vec![OwnedCrate::from_input(
         CrateInput {
             key: "entry",
@@ -71,11 +99,12 @@ fn workspace(entry: &str, cfg: RustConfiguration, dependency: Option<(&str, &str
                 ("neighbor.rs", "pub fn unaffected() -> i32 { 31 }"),
             ]
             .into(),
-            dependencies: dependency.map_or_else(BTreeMap::new, |(key, _)| [("dep", key)].into()),
+            dependencies: dependency
+                .map_or_else(BTreeMap::new, |(alias, key, _)| [(alias, key)].into()),
         },
         cfg,
     )];
-    if let Some((key, source)) = dependency {
+    if let Some((_, key, source)) = dependency {
         crates.push(typed_source(key, source));
     }
     crates.push(typed_source("apart", "fn main() -> i32 { 37 }"));
@@ -310,6 +339,30 @@ fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i
             .collect::<Names>()
     };
     let prepared = analysis.prepared_bodies.iter().cloned().collect::<Names>();
+    assert!(
+        !prepared.contains("apart::main"),
+        "{name}: independent root"
+    );
+    match name {
+        "generic-body" => assert_eq!(prepared, BTreeSet::from(["entry::answer".into()])),
+        "cfg" | "feature" => {
+            assert!(analysis.restamped_files.is_empty(), "{name}: syntax stamps");
+            assert_eq!(prepared, BTreeSet::from(["entry::selected".into()]));
+        }
+        "dependency-version" => {
+            assert!(analysis.cache_loaded, "{name}: shared graph continuity");
+            assert_eq!(
+                prepared,
+                BTreeSet::from(["dep_v2::read".into(), "entry::main".into()])
+            );
+        }
+        "sysroot-edit" => {
+            assert_eq!(prepared, BTreeSet::from(["core_fixture::read".into()]));
+            assert!(analysis.verified_bodies.contains("entry::main"));
+        }
+        "arbitrary-struct-independent" => assert!(prepared.is_empty(), "{name}"),
+        _ => {}
+    }
     let refresh = &declared(analysis.projected_bodies.iter().cloned().collect()) - &prepared;
     let a6 = impact(
         declared(changes(&before.typed, &cold_rows.typed)),
@@ -343,6 +396,7 @@ fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i
             "cache_loaded": analysis.cache_loaded,
             "database_built": analysis.database_built,
             "name_scopes": analysis.name_scopes,
+            "verified_bodies": analysis.verified_bodies,
             "changed_roots": changes(&before.roots, &cold_rows.roots),
             "scope_invalidations": analysis.invalidated_scopes,
             "scope_extra_a6": scope_extra,
@@ -583,14 +637,27 @@ fn step29c_edit_impact_against_clean_build() {
             workspace(
                 dependency,
                 base_config.clone(),
-                Some(("dep_v1", "pub fn read() -> i32 { 21 }")),
+                Some(("dep", "dep_v1", "pub fn read() -> i32 { 21 }")),
             ),
             workspace(
                 dependency,
                 base_config,
-                Some(("dep_v2", "pub fn read() -> i32 { 22 }")),
+                Some(("dep", "dep_v2", "pub fn read() -> i32 { 22 }")),
             ),
             22,
+        ),
+        ("sysroot-edit", sysroot_revision(23), sysroot_revision(24), 24),
+        (
+            "macro-generated-definition",
+            revision("macro_rules! make { ($name:ident, $n:expr) => { fn $name() -> i32 { $n } } }\nmake!(f, 25);\nfn main() -> i32 { f() }"),
+            revision("macro_rules! make { ($name:ident, $n:expr) => { fn $name() -> i32 { let value = $n; value } } }\nmake!(f, 26);\nfn main() -> i32 { f() }"),
+            26,
+        ),
+        (
+            "arbitrary-struct-independent",
+            revision("struct Record<T> { values: [T; 4], flag: bool } fn leaf() -> i32 { 29 } fn main() -> i32 { leaf() }"),
+            revision("struct Record<T> { values: [T; 5], flag: bool, count: i64 } fn leaf() -> i32 { 29 } fn main() -> i32 { leaf() }"),
+            29,
         ),
     ] {
         compare(&lanes, name, before, after, exit);
@@ -604,9 +671,16 @@ fn step29c_edit_impact_against_clean_build() {
     );
     rejected(
         &lanes,
+        "arbitrary-struct-demanded",
+        visibility("pub struct Record<T> { pub values: [T; 4] } fn main() -> i32 { 29 }"),
+        visibility("pub struct Record<T> { pub values: [T; 5] } pub fn read(record: Record<i32>) -> i32 { record.values[0] } fn main() -> i32 { 29 }"),
+        "type is outside the admitted scalar and zero-sized ABI",
+    );
+    compare(
+        &lanes,
         "macro-generated-body",
         revision("macro_rules! make { () => { fn generated() -> i32 { 5 } } }\nmake!();\nfn main() -> i32 { 5 }"),
         revision("macro_rules! make { () => { fn generated() -> i32 { 5 } } }\nmake!();\nfn main() -> i32 { generated() }"),
-        "source span unavailable",
+        5,
     );
 }

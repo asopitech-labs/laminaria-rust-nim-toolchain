@@ -10,7 +10,7 @@ use ra_ap_hir::{
 use ra_ap_hir_expand::{FileRange, InFile};
 use ra_ap_syntax::{
     ast::{self, HasArgList, HasAttrs, HasGenericParams, HasName},
-    AstNode, Edition, SyntaxNode,
+    AstNode, SyntaxNode,
 };
 
 use super::super::{
@@ -29,8 +29,8 @@ use crate::monomorphization::{
 };
 use crate::rust_frontend::{generics::instance_symbol, item_graph::RustItemFact, RustItemGraph};
 use crate::types::{
-    CollectionOp, Expr, FnFact, FnId, FnSignature, ForeignFunction, IntWidth, LibraryOp, LocalId,
-    Program, Provenance, SourceLanguage, SourceSpan, Stmt, ValueType,
+    CollectionOp, Expr, FnFact, FnId, FnSignature, ForeignFunction, LibraryOp, LocalId, Program,
+    Provenance, SourceLanguage, SourceSpan, Stmt, ValueType,
 };
 
 struct Demand<'db> {
@@ -47,6 +47,7 @@ struct PreparedBody<'db> {
     reads: DependencySet,
     provenance: Provenance,
     direct: bool,
+    named_template: bool,
     inference_valid: bool,
 }
 
@@ -225,26 +226,7 @@ fn native_signature(signature: &FnSignature) -> bool {
 
 impl<'db> Lowerer<'_, 'db> {
     fn path(&self, def: ModuleDef) -> io::Result<String> {
-        if let ModuleDef::Module(module) = def {
-            let owner = self.closure.keys[&Crate::from(module.krate(self.db))];
-            let path = module.path_segments(self.db);
-            return Ok(std::iter::once(owner.to_owned())
-                .chain(path.map(|name| name.as_str().to_owned()))
-                .collect::<Vec<_>>()
-                .join("::"));
-        }
-        let module = def
-            .module(self.db)
-            .ok_or_else(|| invalid("definition has no owning module"))?;
-        let key = self.closure.keys[&Crate::from(module.krate(self.db))];
-        let path = def
-            .canonical_path(self.db, Edition::Edition2024)
-            .ok_or_else(|| invalid("definition has no canonical path"))?;
-        if path.is_empty() {
-            Ok(key.into())
-        } else {
-            Ok(format!("{key}::{path}"))
-        }
+        artifacts::canonical_path(self.closure, def)
     }
 
     fn identity(&self, ty: &Type<'db>) -> io::Result<String> {
@@ -303,17 +285,15 @@ impl<'db> Lowerer<'_, 'db> {
     }
 
     fn value_type(&mut self, ty: &Type<'db>) -> io::Result<ValueType> {
+        if let Some(abi) = super::revalidate::scalar_type(ty) {
+            return Ok(abi);
+        }
         if let Some(builtin) = ty.as_builtin() {
             let name = builtin.name();
-            return match name.as_str() {
-                "bool" => Ok(ValueType::Bool),
-                name => IntWidth::from_name(name)
-                    .map(ValueType::from)
-                    .ok_or_else(|| invalid(format!("unsupported builtin ABI {name}"))),
-            };
-        }
-        if ty.is_unit() {
-            return Ok(ValueType::Unit);
+            return Err(invalid(format!(
+                "unsupported builtin ABI {}",
+                name.as_str()
+            )));
         }
         if ty.as_dyn_trait().is_some() {
             return Err(invalid("dyn dispatch requires an owned vtable"));
@@ -417,6 +397,12 @@ impl<'db> Lowerer<'_, 'db> {
         let range = self
             .sem
             .original_range_opt(syntax)
+            .or_else(|| {
+                self.sem
+                    .hir_file_for(syntax)
+                    .is_macro()
+                    .then(|| self.sem.original_range(syntax))
+            })
             .ok_or_else(|| invalid("source span unavailable"))?;
         self.file_provenance(range)
     }
@@ -505,21 +491,38 @@ impl<'db> Lowerer<'_, 'db> {
                     return Ok(false);
                 }
                 if self.scheduled.insert(symbol.clone()) {
-                    let function = artifacts::function(self.closure, &symbol)?;
-                    let signature = self.signature(
-                        function
-                            .params_without_self(self.db)
-                            .into_iter()
-                            .map(|param| param.ty().clone()),
-                        function.ret_type(self.db),
-                    )?;
+                    let (function, signature, arguments) =
+                        if let Some((key, signature, recorded)) = replay.builtin_demand(&symbol) {
+                            let function = artifacts::function(self.closure, &key.declaration_id)?;
+                            let arguments = recorded
+                                .iter()
+                                .map(|(parameter, name)| {
+                                    let ty = super::revalidate::builtin_argument(name).ok_or_else(
+                                        || invalid("unknown owned builtin type argument"),
+                                    )?;
+                                    Ok((parameter.clone(), ty.ty(self.db)))
+                                })
+                                .collect::<io::Result<_>>()?;
+                            self.instances.insert(symbol.clone(), key);
+                            (function, signature, arguments)
+                        } else {
+                            let function = artifacts::function(self.closure, &symbol)?;
+                            let signature = self.signature(
+                                function
+                                    .params_without_self(self.db)
+                                    .into_iter()
+                                    .map(|param| param.ty().clone()),
+                                function.ret_type(self.db),
+                            )?;
+                            (function, signature, BTreeMap::new())
+                        };
                     self.definitions
                         .insert(symbol.clone(), (function, signature.clone()));
                     self.pending.push_back(Demand {
                         function,
                         symbol,
                         signature,
-                        arguments: BTreeMap::new(),
+                        arguments,
                     });
                 }
                 continue;
@@ -583,10 +586,10 @@ impl<'db> Lowerer<'_, 'db> {
             .sem
             .source(id)
             .ok_or_else(|| invalid(format!("body source unavailable: {symbol}")))?;
-        let direct = !source.file_id.is_macro()
+        let named = !source.file_id.is_macro()
             && id.as_assoc_item(self.db).is_none()
-            && symbol == declaration
-            && artifacts::function(self.closure, symbol).is_ok_and(|found| found == id);
+            && artifacts::function(self.closure, &declaration).is_ok_and(|found| found == id);
+        let direct = named && symbol == declaration;
         let syntax = source.value;
         if id.is_unsafe(self.db)
             || id.is_async(self.db)
@@ -674,6 +677,7 @@ impl<'db> Lowerer<'_, 'db> {
         let block = syntax
             .body()
             .ok_or_else(|| invalid(format!("missing body: {symbol}")))?;
+        let named_template = named && symbol != declaration;
         self.metrics.prepared_bodies.push(declaration);
         Ok(PreparedBody {
             block,
@@ -682,6 +686,7 @@ impl<'db> Lowerer<'_, 'db> {
             reads,
             provenance,
             direct,
+            named_template,
             inference_valid: !inference.has_errors
                 && !inference.has_type_mismatches()
                 && inference.diagnostics().is_empty(),
@@ -746,9 +751,27 @@ impl<'db> Lowerer<'_, 'db> {
             provenance: prepared.provenance.clone(),
         };
         let owner = self.closure.keys[&Crate::from(demand.function.module(self.db).krate(self.db))];
+        let builtin_arguments = if prepared.named_template && !demand.arguments.is_empty() {
+            demand
+                .arguments
+                .iter()
+                .map(|(parameter, ty)| {
+                    let name = ty.as_builtin()?.name().as_str().to_owned();
+                    super::revalidate::builtin_argument(&name)?;
+                    Some((parameter.clone(), name))
+                })
+                .collect()
+        } else {
+            None
+        };
         self.origins.insert(
             demand.symbol.clone(),
-            incremental::origin(owner, &prepared.provenance.source_file, prepared.direct),
+            incremental::origin(
+                owner,
+                &prepared.provenance.source_file,
+                prepared.direct,
+                builtin_arguments,
+            ),
         );
         if self.instances.contains_key(&demand.symbol) {
             self.metrics

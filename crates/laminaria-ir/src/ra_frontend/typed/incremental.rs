@@ -22,7 +22,7 @@ use crate::monomorphization::{InstantiationKey, InstantiationRequest};
 use crate::rust_frontend::{item_graph::RustItemFact, RustItemGraph};
 use crate::types::{FnFact, Program, Provenance, SourcePosition, ValueType};
 
-const SCHEMA: &str = "typed-incremental-v3/ra-0.0.374";
+const SCHEMA: &str = "typed-incremental-v4/ra-0.0.374";
 
 pub(super) fn hash(bytes: impl AsRef<[u8]>) -> Fingerprint {
     Sha256::digest(bytes).into()
@@ -36,6 +36,8 @@ pub(super) struct Inputs {
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct Scope {
     settings: Fingerprint,
+    #[serde(default)]
+    syntax_settings: Fingerprint,
     dependencies: BTreeSet<String>,
     files: BTreeMap<String, FileStamp>,
     sysroot: bool,
@@ -48,6 +50,8 @@ struct FileStamp {
     bodies: Vec<BodyStamp>,
     direct_names: Option<BTreeMap<String, DirectFunction>>,
     opaque_reads: bool,
+    #[serde(default)]
+    has_imports: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declarations: Option<DeclarationStamp>,
 }
@@ -77,6 +81,8 @@ struct DirectFunction {
 struct BodyStamp {
     start: SourcePosition,
     bytes: Fingerprint,
+    #[serde(default)]
+    declaration_bytes: Fingerprint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     literals: Option<LiteralStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,6 +96,8 @@ pub(super) struct Origin {
     pub owner: String,
     pub file: Option<String>,
     pub direct: bool,
+    #[serde(default)]
+    pub builtin_arguments: Option<BTreeMap<String, String>>,
 }
 
 pub(super) fn position(content: &str, offset: usize) -> io::Result<SourcePosition> {
@@ -120,6 +128,7 @@ fn file_stamp(
         bodies: Vec::new(),
         direct_names: None,
         opaque_reads: true,
+        has_imports: false,
         declarations: None,
     };
     if opaque {
@@ -136,6 +145,10 @@ fn file_stamp(
         .syntax()
         .descendants()
         .any(|node| ast::MacroCall::can_cast(node.kind()));
+    stamp.has_imports = tree
+        .syntax()
+        .descendants()
+        .any(|node| ast::Use::can_cast(node.kind()));
     if !stamp.opaque_reads {
         stamp.declarations = DeclarationStamp::capture(content, &tree)?;
     }
@@ -191,6 +204,7 @@ fn file_stamp(
         stamp.bodies.push(BodyStamp {
             start: position(content, start)?,
             bytes: hash(&content[from..to]),
+            declaration_bytes: hash(&content[start..to]),
             literals: LiteralStamp::capture(content, &function, &body),
             key: declarations::body_key(&function),
             mentions: mentions.clone(),
@@ -272,9 +286,13 @@ impl Inputs {
                 source.sysroot,
                 generated,
             ))?);
+            let syntax_settings = hash(serde_json::to_vec(&(
+                &source.configuration.edition,
+                source.sysroot,
+            ))?);
             let old = previous
                 .and_then(|prior| prior.scopes.get(&source.key))
-                .filter(|scope| scope.settings == settings);
+                .filter(|scope| scope.syntax_settings == syntax_settings);
             let mut files = BTreeMap::new();
             for (path, text) in &source.files {
                 let content = hash(text);
@@ -299,6 +317,7 @@ impl Inputs {
             }
             let scope = Scope {
                 settings,
+                syntax_settings,
                 dependencies: source.dependencies.values().cloned().collect(),
                 files,
                 sysroot: source.sysroot,
@@ -387,13 +406,19 @@ impl Inputs {
             while let Some(name) = queue.pop_front() {
                 if seen.insert(name) {
                     if !changed.contains(name) {
-                        let has_expansion = self
+                        let needs_resolution = self
                             .scopes
                             .get(name)
                             .into_iter()
                             .chain(older.scopes.get(name))
-                            .any(|scope| scope.files.values().any(|file| file.opaque_reads));
-                        if has_expansion {
+                            .any(|scope| {
+                                scope.files.values().any(|file| {
+                                    file.opaque_reads || (delta.exports_changed && file.has_imports)
+                                })
+                            });
+                        // A visibility edit can change an alias or re-export
+                        // under a different name in an importing scope.
+                        if needs_resolution {
                             opaque.push_back(name);
                         } else {
                             items.entry(name.to_owned()).or_default().extend(&delta);
@@ -795,6 +820,7 @@ impl Cache {
         let mut dirty = BTreeSet::new();
         let mut shifts = BTreeMap::new();
         let mut updated = BTreeMap::new();
+        let mut recheck = BTreeMap::new();
         let mut callers = BTreeMap::<_, Vec<_>>::new();
         let identical_inputs = current == &self.input;
         for (name, item) in &self.items {
@@ -819,6 +845,21 @@ impl Cache {
                 }
                 let (old, new) = (old?, new?);
                 if changes.scopes.contains(&item.evidence.origin.owner) {
+                    if item.evidence.origin.direct {
+                        let exact = if old.content == new.content {
+                            Some(None)
+                        } else {
+                            old.body_at(item.evidence.trace.first()?.span.start)
+                                .and_then(|before| {
+                                    let after = new.matching_body(before)?;
+                                    (before.declaration_bytes == after.declaration_bytes)
+                                        .then_some(Some((before.start, after.start)))
+                                })
+                        };
+                        if let Some(shift) = exact {
+                            recheck.insert(name.as_str(), shift);
+                        }
+                    }
                     return None;
                 }
                 if changes
@@ -864,10 +905,25 @@ impl Cache {
         }
         // Re-enter generic/associated bodies through their existing demand
         // edges when an owned key cannot recover a local HIR substitution.
+        let reenter =
+            if changes.scopes.is_empty() && changes.narrow.is_empty() && changes.items.is_empty() {
+                dirty
+                    .iter()
+                    .copied()
+                    .filter(|name| {
+                        let item = &self.items[*name];
+                        item.evidence.origin.builtin_arguments.is_some() && item.instance.is_some()
+                    })
+                    .collect::<BTreeSet<_>>()
+            } else {
+                BTreeSet::new()
+            };
         let mut queue = VecDeque::from_iter(dirty.iter().copied());
         while let Some(name) = queue.pop_front() {
             let item = &self.items[name];
-            if !item.evidence.origin.direct || changes.scopes.contains(&item.evidence.origin.owner)
+            if (!item.evidence.origin.direct
+                || changes.scopes.contains(&item.evidence.origin.owner))
+                && !reenter.contains(name)
             {
                 for &caller in callers.get(name).into_iter().flatten() {
                     if dirty.insert(caller) {
@@ -926,11 +982,19 @@ impl Cache {
             dirty,
             shifts,
             updated,
+            recheck,
+            reenter,
             stale_closures,
             invalidated_scopes: changes.scopes.clone(),
             changed_public_scopes: changes
                 .scopes
                 .into_iter()
+                .chain(
+                    changes
+                        .items
+                        .into_iter()
+                        .filter_map(|(owner, change)| change.exports_changed.then_some(owner)),
+                )
                 .chain(
                     changes
                         .narrow
@@ -949,6 +1013,8 @@ pub(super) struct Replay<'a> {
     dirty: BTreeSet<&'a str>,
     shifts: BTreeMap<&'a str, (SourcePosition, SourcePosition)>,
     updated: BTreeMap<&'a str, CachedItem>,
+    recheck: BTreeMap<&'a str, Option<(SourcePosition, SourcePosition)>>,
+    reenter: BTreeSet<&'a str>,
     stale_closures: BTreeSet<&'a str>,
     pub(super) invalidated_scopes: BTreeSet<String>,
     diagnostic_owners: BTreeSet<String>,
@@ -956,6 +1022,47 @@ pub(super) struct Replay<'a> {
 }
 
 impl Replay<'_> {
+    pub(super) fn builtin_demand(
+        &self,
+        name: &str,
+    ) -> Option<(
+        InstantiationKey,
+        crate::types::FnSignature,
+        &BTreeMap<String, String>,
+    )> {
+        if !self.reenter.contains(name) {
+            return None;
+        }
+        let item = &self.cache.items[name];
+        Some((
+            item.instance.clone()?,
+            item.body.signature(),
+            item.evidence.origin.builtin_arguments.as_ref()?,
+        ))
+    }
+
+    pub(super) fn rechecks(&self) -> impl Iterator<Item = (&str, ReusableItem)> {
+        self.recheck
+            .keys()
+            .map(|&name| (name, self.cache.items[name].materialize(self.recheck[name])))
+            .filter_map(|(name, item)| Some((name, item.ok()?)))
+    }
+
+    pub(super) fn verified(&mut self, names: &BTreeSet<String>) {
+        for name in names {
+            let Some(&shift) = self.recheck.get(name.as_str()) else {
+                continue;
+            };
+            if let Some(name) = self.dirty.take(name.as_str()) {
+                if let Some(shift) = shift {
+                    self.shifts.insert(name, shift);
+                }
+            }
+        }
+        // Keep the original closure fence for preserving unrequested roots.
+        // They have not been checked against this session's demand.
+    }
+
     pub(super) fn diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
         self.cache
             .diagnostics
@@ -1093,7 +1200,12 @@ impl Replay<'_> {
     }
 }
 
-pub(super) fn origin(owner: &str, path: &Path, direct: bool) -> Origin {
+pub(super) fn origin(
+    owner: &str,
+    path: &Path,
+    direct: bool,
+    builtin_arguments: Option<BTreeMap<String, String>>,
+) -> Origin {
     Origin {
         owner: owner.into(),
         file: path
@@ -1102,5 +1214,6 @@ pub(super) fn origin(owner: &str, path: &Path, direct: bool) -> Origin {
             .and_then(Path::to_str)
             .map(str::to_owned),
         direct,
+        builtin_arguments,
     }
 }

@@ -36,17 +36,22 @@ pub(super) struct DeclarationDelta {
     pub signatures: BTreeSet<String>,
     pub methods: BTreeSet<String>,
     pub receivers: BTreeSet<String>,
+    pub exports_changed: bool,
 }
 
 impl DeclarationDelta {
     pub(super) fn is_empty(&self) -> bool {
-        self.signatures.is_empty() && self.methods.is_empty() && self.receivers.is_empty()
+        self.signatures.is_empty()
+            && self.methods.is_empty()
+            && self.receivers.is_empty()
+            && !self.exports_changed
     }
 
     pub(super) fn extend(&mut self, other: &Self) {
         self.signatures.extend(other.signatures.iter().cloned());
         self.methods.extend(other.methods.iter().cloned());
         self.receivers.extend(other.receivers.iter().cloned());
+        self.exports_changed |= other.exports_changed;
     }
 }
 
@@ -177,21 +182,13 @@ impl DeclarationStamp {
     }
 
     pub(super) fn diff(&self, old: &Self) -> Option<DeclarationDelta> {
-        if self.context != old.context
-            || !self.functions.keys().eq(old.functions.keys())
-            || old
-                .inherent
-                .iter()
-                .any(|row| self.inherent.binary_search(row).is_err())
-        {
+        if self.context != old.context || !self.functions.keys().eq(old.functions.keys()) {
             return None;
         }
         let mut delta = DeclarationDelta::default();
         for (name, current) in &self.functions {
             let before = &old.functions[name];
-            if current.visibility != before.visibility {
-                return None;
-            }
+            delta.exports_changed |= current.visibility != before.visibility;
             if current.signature != before.signature {
                 delta.signatures.insert(short_name(name).to_owned());
             }
@@ -200,6 +197,11 @@ impl DeclarationStamp {
             .inherent
             .iter()
             .filter(|row| old.inherent.binary_search(row).is_err())
+            .chain(
+                old.inherent
+                    .iter()
+                    .filter(|row| self.inherent.binary_search(row).is_err()),
+            )
         {
             delta.methods.extend(row.methods.iter().cloned());
             delta.receivers.insert(short_name(&row.receiver).to_owned());

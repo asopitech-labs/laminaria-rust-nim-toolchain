@@ -948,8 +948,19 @@ impl<'a> DemandLookup<'a> {
         namespace: Namespace,
         observe: &mut dyn FnMut(LookupRead),
     ) -> Result<(), LookupError> {
-        self.path_with_stack(module, path, namespace, true, &mut HashSet::new(), observe)
+        self.observed_definition(module, path, namespace, observe)
             .map(|_| ())
+    }
+
+    pub(super) fn observed_definition(
+        &self,
+        module: ModuleId,
+        path: &ModPath,
+        namespace: Namespace,
+        observe: &mut dyn FnMut(LookupRead),
+    ) -> Result<Option<ModuleDefId>, LookupError> {
+        self.path_with_stack(module, path, namespace, true, &mut HashSet::new(), observe)
+            .map(|binding| binding.map(|binding| binding.def))
     }
 
     fn scope(&self, module: ModuleId) -> Rc<ScopeImports> {

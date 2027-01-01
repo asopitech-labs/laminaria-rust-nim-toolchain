@@ -128,6 +128,36 @@ fn root_crate(closure: &database::Closure<'_>, owner: &str) -> io::Result<ra_ap_
         .ok_or_else(|| invalid(format!("unknown artifact root crate {owner}")))
 }
 
+pub(super) fn canonical_path(
+    closure: &database::Closure<'_>,
+    def: ModuleDef,
+) -> io::Result<String> {
+    let db = &closure.db;
+    if let ModuleDef::Module(module) = def {
+        let owner = closure.keys[&ra_ap_base_db::Crate::from(module.krate(db))];
+        return Ok(std::iter::once(owner.to_owned())
+            .chain(
+                module
+                    .path_segments(db)
+                    .map(|name| name.as_str().to_owned()),
+            )
+            .collect::<Vec<_>>()
+            .join("::"));
+    }
+    let module = def
+        .module(db)
+        .ok_or_else(|| invalid("definition has no owning module"))?;
+    let owner = closure.keys[&ra_ap_base_db::Crate::from(module.krate(db))];
+    let path = def
+        .canonical_path(db, ra_ap_syntax::Edition::Edition2024)
+        .ok_or_else(|| invalid("definition has no canonical path"))?;
+    Ok(if path.is_empty() {
+        owner.into()
+    } else {
+        format!("{owner}::{path}")
+    })
+}
+
 pub(super) fn function(closure: &database::Closure<'_>, path: &str) -> io::Result<Function> {
     let (owner, path) = path
         .split_once("::")

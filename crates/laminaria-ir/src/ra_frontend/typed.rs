@@ -7,6 +7,7 @@ mod incremental;
 mod literals;
 mod lowering;
 mod reads;
+mod revalidate;
 pub mod sources;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,6 +61,14 @@ impl OwnedCrate {
                 ..configuration
             },
             sysroot: false,
+        }
+    }
+
+    /// Supply source for a crate in the selected Rust sysroot.
+    pub fn from_sysroot_input(input: CrateInput<'_>, configuration: RustConfiguration) -> Self {
+        Self {
+            sysroot: true,
+            ..Self::from_input(input, configuration)
         }
     }
 
@@ -189,6 +198,8 @@ pub struct Metrics {
     pub restamped_files: Vec<RestampedFile>,
     /// Entire owners invalidated before item reads are compared.
     pub invalidated_scopes: BTreeSet<String>,
+    /// Bodies proved reusable with the current HIR without requesting inference.
+    pub verified_bodies: BTreeSet<String>,
     pub database_built: bool,
     pub name_tables: Duration,
     pub name_scopes: usize,
@@ -237,13 +248,25 @@ impl Snapshot {
     }
 
     pub fn cache_scope(&self) -> io::Result<[u8; 32]> {
+        let dependencies = self
+            .0
+            .crates
+            .iter()
+            .flat_map(|krate| krate.dependencies.values().map(String::as_str))
+            .collect::<BTreeSet<_>>();
         let owners = self
             .0
             .crates
             .iter()
             .map(|krate| krate.key.as_str())
             .collect::<BTreeSet<_>>();
-        Ok(incremental::hash(serde_json::to_vec(&(TARGET, owners))?))
+        let roots = &owners - &dependencies;
+        let roots = if roots.is_empty() { &owners } else { &roots };
+        Ok(incremental::hash(serde_json::to_vec(&(
+            "typed-owner-roots-v1",
+            TARGET,
+            roots,
+        ))?))
     }
 
     pub fn analyze_for_cache(
@@ -259,8 +282,8 @@ impl Snapshot {
             &mut restamped_files,
         )?;
         check_revision(inputs.digest()?)?;
-        let replay = previous.map(|cache| cache.replay(&inputs));
-        let mut pending = self.analyze_with(budget_bytes, replay.as_ref())?;
+        let mut replay = previous.map(|cache| cache.replay(&inputs));
+        let mut pending = self.analyze_with(budget_bytes, replay.as_mut())?;
         pending.metrics.cache_loaded = previous.is_some();
         pending.metrics.restamped_files = restamped_files;
         if let Some(replay) = &replay {
@@ -282,7 +305,7 @@ impl Snapshot {
     fn analyze_with(
         &self,
         budget_bytes: u64,
-        replay: Option<&incremental::Replay<'_>>,
+        mut replay: Option<&mut incremental::Replay<'_>>,
     ) -> io::Result<Pending> {
         // A second caller requesting the same closure joins the result of the
         // first analysis, even before either caller publishes it.
@@ -294,7 +317,7 @@ impl Snapshot {
                 metrics: Metrics::default(),
             });
         }
-        if let Some(replay) = replay {
+        if let Some(replay) = replay.as_deref() {
             if let Some(analysis) = replay.restore(&self.0.artifacts)? {
                 let analysis = Arc::new(analysis);
                 let mut metrics = Metrics {
@@ -344,6 +367,12 @@ impl Snapshot {
             .map(|item| (item.key.as_str(), item))
             .collect();
         let sem = Semantics::new(db);
+        if let Some(replay) = replay.as_deref_mut() {
+            metrics.verified_bodies =
+                revalidate::closed_bodies(&closure, &sem, &source_by_key, replay);
+            replay.verified(&metrics.verified_bodies);
+        }
+        let replay = replay.as_deref();
         let demands = artifacts::resolve(&closure, &self.0.artifacts, replay)?;
         metrics.name_tables = started.elapsed();
         let analysis = Arc::new(lowering::lower(
