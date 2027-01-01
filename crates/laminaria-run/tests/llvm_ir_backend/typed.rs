@@ -447,10 +447,10 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
     assert!(smoke.items.contains("right::read"));
     assert!(smoke.items.contains("entry::smoke"));
     assert!(!smoke.items.contains("entry::main"));
-    assert!(!smoke
-        .items
-        .iter()
-        .any(|name| name.starts_with("left::") || name.starts_with("serde_core@")));
+    assert!(!smoke.items.iter().any(|name| {
+        let file = &graph.items()[name].body.provenance.source_file;
+        file.starts_with("left") || file.starts_with(sources::SERDE)
+    }));
     assert_ne!(app.object, smoke.object);
     for artifact in [app, smoke] {
         assert!(artifact.emitted && artifact.sealed);
@@ -970,7 +970,8 @@ fn step29b_typed_counterexamples() {
     assert!(graph
         .requests
         .iter()
-        .any(|request| request.key.declaration_id == "impl<entry::Read for entry::Packet>::read"));
+        .any(|request| request.key.declaration_id
+            == "entry::impl<entry::Read for entry::Packet>::default::read"));
     assert!(
         rejected(&snapshot(&format!("{trait_use}\nimpl<T> Read for T {{}}")))
             .to_string()
@@ -993,7 +994,7 @@ fn step29b_typed_counterexamples() {
     let graph = &analysis.graph;
     assert_eq!(
         graph.items()["entry::main"].callees,
-        ["entry::Packet::read".into()].into()
+        ["entry::impl<entry::Packet>::read".into()].into()
     );
     assert_eq!(graph.items().len(), 2);
 
@@ -1349,7 +1350,7 @@ fn step29c_name_glob_and_impl_additions_invalidate_selection() {
         (&local, 18, "entry::facade::read"),
         (alternate, 19, "entry::alternate::read"),
         (dispatch, 20, "entry::Reader::read"),
-        (&inherent, 22, "entry::Packet::read"),
+        (&inherent, 22, "entry::impl<entry::Packet>::read"),
     ]
     .into_iter()
     .enumerate()
@@ -1522,7 +1523,7 @@ fn step29c_item_name_deltas_reuse_unaffected_roots_and_diagnostics() {
             .iter()
             .map(String::as_str)
             .collect::<BTreeSet<_>>(),
-        ["provider::invoke", "provider::Packet::read"].into()
+        ["provider::invoke", "provider::impl<provider::Packet>::read"].into()
     );
     assert_eq!(implementation.metrics.llvm_items, 2);
     assert_eq!(implementation.diagnostics, cold.diagnostics);
@@ -1795,22 +1796,22 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
         ItemExecution::ClusterWorkers
     };
     let used = std::env::var_os("LAMINARIA_STEP29C_USE_RESULT").is_some();
-    let (source, artifacts) = native_fixture::workload(shared, used);
+    let retained = std::env::var_os("LAMINARIA_STEP29C_RETAIN_SHARED").is_some();
+    let (source, artifacts) = native_fixture::workload(shared, used, retained);
     let fixture = Fixture::new();
     let profile = measurement_codegen();
     let handoff = item_tools(&fixture)
         .with_execution(execution)
         .with_typed_codegen(profile);
-    let view = || Snapshot::for_artifacts(vec![typed_source("entry", &source)], artifacts.clone());
+    let view = |text| Snapshot::for_artifacts(vec![typed_source("entry", text)], artifacts.clone());
     let start = std::time::Instant::now();
-    let build = handoff.build_typed(&view(), TYPED_BUDGET).unwrap();
+    let build = handoff.build_typed(&view(&source), TYPED_BUDGET).unwrap();
     let elapsed = start.elapsed();
     assert_eq!(build.analysis.prepared_bodies.len(), shared + 32);
-    if profile == TypedCodegenProfile::Optimized {
+    if profile == TypedCodegenProfile::Optimized && !retained {
         assert_eq!(build.metrics.llvm_summary_items, shared);
         assert_eq!(build.metrics.llvm_items, 32);
         assert_eq!(build.metrics.link_object_inputs, 32);
-        assert_eq!(build.metrics.objects.count, 32);
         for (i, artifact) in (0..32).map(|i| (i, &build.artifacts[&format!("out{i}")])) {
             assert_eq!(
                 artifact.item_objects,
@@ -1824,16 +1825,94 @@ fn step29c_projects_thirty_two_artifacts_from_single_llvm_producers() {
     for i in 0..32 {
         let artifact = &build.artifacts[&format!("out{i}")];
         assert_eq!(artifact.items.len(), shared + 1);
-        native_fixture::check_output(&artifact.path, used, i);
+        native_fixture::check_output(&artifact.path, used || retained, i, false);
     }
     if std::env::var_os("LAMINARIA_STEP29C_NATIVE_MEASURE").is_none() {
-        let warm = handoff.build_typed(&view(), TYPED_BUDGET).unwrap();
+        let warm = handoff.build_typed(&view(&source), TYPED_BUDGET).unwrap();
         assert_eq!(warm.metrics.llvm_summary_items, 0);
         assert_eq!(warm.metrics.llvm_items, 0);
         assert_eq!(warm.metrics.link_object_inputs, 0);
     }
-    println!("step29c artifacts=32 shared={shared} used={used} scheduling={execution:?} elapsed={elapsed:?} llvm_items={} llvm_summary_items={} worker_launches={} stored_objects_bytes={} stored_objects_allocated={} link_object_inputs={}",
-        build.metrics.llvm_items, build.metrics.llvm_summary_items, build.metrics.worker_launches, build.metrics.objects.logical, build.metrics.objects.allocated, build.metrics.link_object_inputs);
+    println!("step29c artifacts=32 shared={shared} used={used} retained={retained} scheduling={execution:?} elapsed={elapsed:?} llvm_items={} llvm_summary_items={} worker_launches={} stored_objects_bytes={} stored_objects_allocated={} cas_allocated={} link_object_inputs={} fsyncs={}",
+        build.metrics.llvm_items, build.metrics.llvm_summary_items, build.metrics.worker_launches, build.metrics.objects.logical, build.metrics.objects.allocated, build.metrics.cas_allocated, build.metrics.link_object_inputs, build.metrics.fsyncs);
+    println!(
+        "step29c CAS parts facts={} index={} executables={} transient={}",
+        build.metrics.facts.allocated,
+        build.metrics.index.allocated,
+        build.metrics.executable.allocated,
+        build.metrics.transient.allocated,
+    );
+    if retained {
+        let (leaf, edited) = native_fixture::edit_leaf(&source, shared);
+        let start = std::time::Instant::now();
+        let warm = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(warm.llvm_inputs, [format!("entry::shared{leaf}")].into());
+        for i in 0..32 {
+            native_fixture::check_output(&warm.artifacts[&format!("out{i}")].path, true, i, true);
+        }
+        println!(
+            "step29c edited elapsed={elapsed:?} llvm_items={} cas_allocated={}",
+            warm.metrics.llvm_items, warm.metrics.cas_allocated
+        );
+    }
+}
+
+#[test]
+fn step29c_packs_live_objects_and_collects_edit_history() {
+    use laminaria_ir::ra_frontend::typed::{Artifact, Snapshot};
+
+    const TEST: &str = "typed::step29c_packs_live_objects_and_collects_edit_history";
+    const CHILD: &str = "LAMINARIA_STEP29C_PACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let shared = 64;
+    let (source, mut artifacts) = native_fixture::workload(shared, false, true);
+    artifacts.retain(|name, _| matches!(name.as_str(), "out0" | "out1"));
+    artifacts.insert("spare".into(), Artifact::Bin("entry::spare".into()));
+    let view = |value| {
+        let source = format!("{source}\nfn spare() -> i32 {{ {value} }}");
+        Snapshot::for_artifacts(vec![typed_source("entry", &source)], artifacts.clone())
+    };
+    let fixture = Fixture::new();
+    let original = item_tools(&fixture)
+        .build_typed(&view(10), TYPED_BUDGET)
+        .unwrap();
+    let cas = item_cas(&original.artifacts["out0"]).to_owned();
+    assert_eq!(original.metrics.objects.count, 1);
+    assert_eq!(original.llvm_inputs.len(), shared + 3);
+    let shared_object = &original.artifacts["out0"].item_objects["entry::shared1"];
+    assert!(shared_object.is_file());
+    assert!(named_symbols(&original.artifacts["out0"].path, &["--defined-only"]).is_empty());
+    assert_eq!(
+        shared_object,
+        &original.artifacts["out1"].item_objects["entry::shared1"]
+    );
+    let staged = cas.join(".stage-test");
+    fs::write(&staged, b"incomplete").unwrap();
+    drop(original);
+    let handoff = item_tools(&fixture);
+    for value in 11..=26 {
+        let edited = handoff.build_typed(&view(value), TYPED_BUDGET).unwrap();
+        assert_eq!(edited.llvm_inputs, ["entry::spare".to_owned()].into());
+        assert_eq!(
+            Command::new(&edited.artifacts["spare"].path)
+                .status()
+                .unwrap()
+                .code(),
+            Some(value)
+        );
+        assert!(files(&cas.join("facts")).len() <= 8);
+        assert!(!staged.exists());
+    }
+    handoff.evict_stale().unwrap();
+    let replay = handoff.build_typed(&view(26), TYPED_BUDGET).unwrap();
+    assert!(replay.llvm_inputs.is_empty());
+    assert_eq!(files(&cas.join("facts")).len(), 1);
+    native_fixture::check_output(&replay.artifacts["out0"].path, true, 0, false);
+    native_fixture::check_output(&replay.artifacts["out1"].path, true, 1, false);
 }
 
 #[test]

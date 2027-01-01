@@ -755,7 +755,7 @@ fn step27c_measure_build_cost() {
                 let active = item.snapshot().unwrap();
                 Packs::open(&item.root)
                     .unwrap()
-                    .evict(active, &mut metrics)
+                    .evict(&active, &mut metrics)
                     .unwrap();
             }
             let elapsed = start.elapsed();

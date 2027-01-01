@@ -11,18 +11,19 @@ use ra_ap_syntax::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::super::canonical_identifier;
 use super::declarations::{self, short_name, DeclarationDelta, DeclarationStamp};
 use super::literals::LiteralStamp;
 use super::reads::{DependencySet, Fingerprint};
 use super::{
     invalid, Analysis, Artifact, ArtifactRoots, Diagnostic, LibraryRoots, OwnedCrate,
-    RestampedFile, TARGET,
+    RestampedFile, SelectedDeclaration, TARGET,
 };
 use crate::monomorphization::{InstantiationKey, InstantiationRequest};
 use crate::rust_frontend::{item_graph::RustItemFact, RustItemGraph};
 use crate::types::{FnFact, Program, Provenance, SourcePosition, ValueType};
 
-const SCHEMA: &str = "typed-incremental-v4/ra-0.0.374";
+const SCHEMA: &str = "typed-incremental-v5/ra-0.0.374";
 
 pub(super) fn hash(bytes: impl AsRef<[u8]>) -> Fingerprint {
     Sha256::digest(bytes).into()
@@ -72,7 +73,6 @@ impl FileStamp {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DirectFunction {
     body: usize,
-    header: Fingerprint,
     #[serde(default)]
     public: bool,
 }
@@ -82,7 +82,7 @@ struct BodyStamp {
     start: SourcePosition,
     bytes: Fingerprint,
     #[serde(default)]
-    declaration_bytes: Fingerprint,
+    header: Fingerprint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     literals: Option<LiteralStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,7 +93,7 @@ struct BodyStamp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Origin {
-    pub owner: String,
+    pub declaration: SelectedDeclaration,
     pub file: Option<String>,
     pub direct: bool,
     #[serde(default)]
@@ -199,18 +199,18 @@ fn file_stamp(
             .descendants_with_tokens()
             .filter_map(|element| element.into_token())
             .filter(|token| token.kind() == ra_ap_syntax::SyntaxKind::IDENT)
-            .map(|token| token.text().trim_start_matches("r#").to_owned())
+            .map(|token| canonical_identifier(token.text()).to_owned())
             .collect::<BTreeSet<_>>();
         stamp.bodies.push(BodyStamp {
             start: position(content, start)?,
             bytes: hash(&content[from..to]),
-            declaration_bytes: hash(&content[start..to]),
+            header: hash(&content[start..from]),
             literals: LiteralStamp::capture(content, &function, &body),
             key: declarations::body_key(&function),
             mentions: mentions.clone(),
         });
         if let Some((names, name)) = direct_names.as_mut().zip(function.name()) {
-            let name = name.text().to_string();
+            let name = canonical_identifier(name.text()).to_owned();
             let signature_is_direct = function.generic_param_list().is_none()
                 && function
                     .syntax()
@@ -221,7 +221,6 @@ fn file_stamp(
                 name,
                 DirectFunction {
                     body: slot,
-                    header: hash(&content[start..from]),
                     public: function.visibility().is_some_and(|visibility| {
                         matches!(visibility.kind(), ast::VisibilityKind::Pub)
                     }),
@@ -469,13 +468,16 @@ impl Scope {
         }
         let (path, file) = self.files.first_key_value()?;
         let new = file.direct_names.as_ref()?;
-        let old = old.files.get(path)?.direct_names.as_ref()?;
+        let prior_file = old.files.get(path)?;
+        let old = prior_file.direct_names.as_ref()?;
         let mut names = BTreeSet::new();
         let mut exports_changed = false;
         for name in new.keys().chain(old.keys()) {
             let before = old.get(name);
             let after = new.get(name);
-            if before.map(|item| item.header) != after.map(|item| item.header) {
+            let previous_header = before.map(|item| prior_file.bodies[item.body].header);
+            let current_header = after.map(|item| file.bodies[item.body].header);
+            if previous_header != current_header {
                 names.insert(name.clone());
                 exports_changed |=
                     before.is_some_and(|item| item.public) != after.is_some_and(|item| item.public);
@@ -559,7 +561,7 @@ impl ItemEvidence {
         let Some(file) = &self.origin.file else {
             return;
         };
-        let source_file = Path::new(&self.origin.owner).join(file);
+        let source_file = Path::new(&self.origin.declaration.owner).join(file);
         let relocate = |pos: &mut SourcePosition| {
             if *pos >= old {
                 if pos.line == old.line {
@@ -830,21 +832,22 @@ impl Cache {
                     .or_default()
                     .push(name.as_str());
             }
+            let owner = &item.evidence.origin.declaration.owner;
             let old = self
                 .input
                 .scopes
-                .get(&item.evidence.origin.owner)
+                .get(owner)
                 .and_then(|scope| scope.files.get(item.evidence.origin.file.as_ref()?));
             let new = current
                 .scopes
-                .get(&item.evidence.origin.owner)
+                .get(owner)
                 .and_then(|scope| scope.files.get(item.evidence.origin.file.as_ref()?));
             let observed = (|| {
                 if identical_inputs {
                     return Some(None);
                 }
                 let (old, new) = (old?, new?);
-                if changes.scopes.contains(&item.evidence.origin.owner) {
+                if changes.scopes.contains(owner) {
                     if item.evidence.origin.direct {
                         let exact = if old.content == new.content {
                             Some(None)
@@ -852,7 +855,7 @@ impl Cache {
                             old.body_at(item.evidence.trace.first()?.span.start)
                                 .and_then(|before| {
                                     let after = new.matching_body(before)?;
-                                    (before.declaration_bytes == after.declaration_bytes)
+                                    (before.header == after.header && before.bytes == after.bytes)
                                         .then_some(Some((before.start, after.start)))
                                 })
                         };
@@ -862,31 +865,32 @@ impl Cache {
                     }
                     return None;
                 }
-                if changes
-                    .items
-                    .get(&item.evidence.origin.owner)
-                    .is_some_and(|delta| item.reads_changed_declaration(old, delta))
+                if DependencySet::reads_selection_from(&item.observations, &changes.scopes)
+                    || changes
+                        .items
+                        .get(owner)
+                        .is_some_and(|delta| item.reads_changed_declaration(old, delta))
                 {
                     return None;
                 }
-                let (old, new) =
-                    if let Some(changed) = changes.narrow.get(&item.evidence.origin.owner) {
-                        let local = name
-                            .strip_prefix(&item.evidence.origin.owner)?
-                            .strip_prefix("::")?;
-                        let before = old.direct_names.as_ref()?.get(local)?;
-                        let after = new.direct_names.as_ref()?.get(local)?;
-                        if !old.bodies[before.body].mentions.is_disjoint(&changed.names) {
-                            return None;
-                        }
-                        (&old.bodies[before.body], &new.bodies[after.body])
-                    } else {
-                        if old.content == new.content {
-                            return Some(None);
-                        }
-                        let prior = old.body_at(item.evidence.trace.first()?.span.start)?;
-                        (prior, new.matching_body(prior)?)
-                    };
+                let (old, new) = if let Some(changed) = changes.narrow.get(owner) {
+                    let local = name.strip_prefix(owner)?.strip_prefix("::")?;
+                    let before = old.direct_names.as_ref()?.get(local)?;
+                    let after = new.direct_names.as_ref()?.get(local)?;
+                    if !old.bodies[before.body].mentions.is_disjoint(&changed.names) {
+                        return None;
+                    }
+                    (&old.bodies[before.body], &new.bodies[after.body])
+                } else {
+                    if old.content == new.content {
+                        return Some(None);
+                    }
+                    let prior = old.body_at(item.evidence.trace.first()?.span.start)?;
+                    (prior, new.matching_body(prior)?)
+                };
+                if old.header != new.header {
+                    return None;
+                }
                 if old.bytes == new.bytes {
                     return Some(Some((old.start, new.start)));
                 }
@@ -922,7 +926,9 @@ impl Cache {
         while let Some(name) = queue.pop_front() {
             let item = &self.items[name];
             if (!item.evidence.origin.direct
-                || changes.scopes.contains(&item.evidence.origin.owner))
+                || changes
+                    .scopes
+                    .contains(&item.evidence.origin.declaration.owner))
                 && !reenter.contains(name)
             {
                 for &caller in callers.get(name).into_iter().flatten() {
@@ -1201,19 +1207,19 @@ impl Replay<'_> {
 }
 
 pub(super) fn origin(
-    owner: &str,
+    declaration: SelectedDeclaration,
     path: &Path,
     direct: bool,
     builtin_arguments: Option<BTreeMap<String, String>>,
 ) -> Origin {
     Origin {
-        owner: owner.into(),
         file: path
-            .strip_prefix(owner)
+            .strip_prefix(&declaration.owner)
             .ok()
             .and_then(Path::to_str)
             .map(str::to_owned),
         direct,
         builtin_arguments,
+        declaration,
     }
 }

@@ -174,8 +174,6 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
                 _ => None,
             })
             .expect("the typed body records its source declaration");
-        // A trait default body is prepared as Trait::method, even when A7
-        // names its instance after the selected impl and receiver.
         declared.insert(symbol.clone(), declaration);
         let abis = item
             .callees
@@ -298,6 +296,9 @@ fn check_rows(name: &str, warm: &ResultRows, cold: &ResultRows) {
 }
 
 fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i32) {
+    if std::env::var("LAMINARIA_TYPED_IMPACT_CASE").is_ok_and(|prefix| !name.starts_with(&prefix)) {
+        return;
+    }
     let before = before.view();
     let before_build = lanes
         .warm
@@ -321,21 +322,31 @@ fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i
         "{name}"
     );
     check_rows(name, &warm_rows, &cold_rows);
-    for (artifact, value) in [("app", exit), ("sibling", 31), ("apart", 37)] {
-        assert_eq!(
-            Command::new(&warm.artifacts[artifact].path)
-                .status()
-                .unwrap()
-                .code(),
-            Some(value),
-            "{name}: {artifact}"
-        );
+    for (mode, build) in [("incremental", &warm), ("cold", &cold)] {
+        for (artifact, value) in [("app", exit), ("sibling", 31), ("apart", 37)] {
+            assert_eq!(
+                Command::new(&build.artifacts[artifact].path)
+                    .status()
+                    .unwrap()
+                    .code(),
+                Some(value),
+                "{name}: {mode} {artifact}"
+            );
+        }
     }
     let analysis = &warm.analysis;
+    assert!(analysis.cache_loaded, "{name}: shared graph continuity");
     let declared = |items: Names| {
         items
             .iter()
-            .map(|symbol| cold_rows.declared[symbol].clone())
+            .map(|symbol| {
+                cold_rows
+                    .declared
+                    .get(symbol)
+                    .or_else(|| before.declared.get(symbol))
+                    .unwrap_or(symbol)
+                    .clone()
+            })
             .collect::<Names>()
     };
     let prepared = analysis.prepared_bodies.iter().cloned().collect::<Names>();
@@ -369,6 +380,8 @@ fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i
         prepared,
         &refresh,
     );
+    let checked = &a6.processed | &declared(analysis.verified_bodies.iter().cloned().collect());
+    let a6_with_verification = impact(a6.changed.clone(), checked, &refresh);
     let a7 = impact(
         changes(&before.instances, &cold_rows.instances),
         analysis.monomorphized_bodies.iter().cloned().collect(),
@@ -403,6 +416,7 @@ fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i
             "restamped_files": analysis.restamped_files
                 .iter().map(|file| (&file.owner, &file.path, file.opaque)).collect::<Vec<_>>(),
             "a6": a6,
+            "a6_with_verification": a6_with_verification,
             "a6_refreshed": refresh,
             "a7": a7,
             "llvm": llvm,
@@ -417,6 +431,9 @@ fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i
 }
 
 fn rejected(lanes: &Lanes, name: &str, before: Revision, after: Revision, message: &str) {
+    if std::env::var("LAMINARIA_TYPED_IMPACT_CASE").is_ok_and(|prefix| !name.starts_with(&prefix)) {
+        return;
+    }
     let handoff = &lanes.warm;
     handoff.build_typed(&before.view(), TYPED_BUDGET).unwrap();
     let generation = handoff.typed_revision().unwrap();
@@ -447,6 +464,475 @@ fn rejected(lanes: &Lanes, name: &str, before: Revision, after: Revision, messag
         serde_json::json!({"case": name, "rejected": cold.to_string()})
     );
     lanes.clear();
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Local,
+    Dependency,
+    Intermediate,
+}
+
+impl Place {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Dependency => "dependency",
+            Self::Intermediate => "intermediate",
+        }
+    }
+
+    fn revision(self, declarations: &str, query: &str, cfg: RustConfiguration) -> Revision {
+        self.configured(declarations, query, cfg, None)
+    }
+
+    fn configured(
+        self,
+        declarations: &str,
+        query: &str,
+        cfg: RustConfiguration,
+        version: Option<(&str, &str)>,
+    ) -> Revision {
+        let entry = "mod neighbor; fn sibling() -> i32 { neighbor::unaffected() }";
+        if matches!(self, Self::Local) {
+            return workspace(
+                &format!("{entry}\n{declarations}\nfn main() -> i32 {{ {query} }}"),
+                cfg,
+                None,
+            );
+        }
+        let key = match self {
+            Self::Dependency => "dep",
+            Self::Intermediate => "middle",
+            Self::Local => unreachable!(),
+        };
+        let source = format!("{declarations}\npub fn invoke() -> i32 {{ {query} }}");
+        let mut dependencies = match self {
+            Self::Intermediate => [("base", "base")].into(),
+            _ => BTreeMap::new(),
+        };
+        let (source, invoke) = if matches!(self, Self::Intermediate) {
+            (
+                source + "\npub fn through() -> i32 { base::zero() }",
+                "let _through = provider::through(); provider::invoke()",
+            )
+        } else {
+            (source, "provider::invoke()")
+        };
+        let mut view = workspace(
+            &format!("{entry}\nfn main() -> i32 {{ {invoke} }}"),
+            RustConfiguration::for_target(TARGET),
+            Some(("provider", key, &source)),
+        );
+        if matches!(self, Self::Intermediate) {
+            view.crates
+                .push(typed_source("base", "pub fn zero() -> i32 { 0 }"));
+        }
+        if let Some((version_key, text)) = version {
+            dependencies.insert("version", version_key);
+            view.crates.push(typed_source(version_key, text));
+        }
+        view.crates[1] = OwnedCrate::from_input(
+            CrateInput {
+                key,
+                name: key,
+                edition: "2021",
+                root: "lib.rs",
+                files: [("lib.rs", source.as_str())].into(),
+                dependencies,
+            },
+            cfg,
+        );
+        view
+    }
+}
+
+fn staged(
+    place: Place,
+    before: &str,
+    after: &str,
+    query: &str,
+    mechanism: &str,
+) -> (Revision, Revision) {
+    let base = RustConfiguration::for_target(TARGET);
+    match mechanism {
+        "direct" => (
+            place.revision(before, query, base.clone()),
+            place.revision(after, query, base),
+        ),
+        "cfg" => {
+            let text = format!(
+                "#[cfg(not(feature = \"edit\"))]
+                 mod selected {{ {before} pub fn run() -> i32 {{ {query} }} }}
+                 #[cfg(feature = \"edit\")]
+                 mod selected {{ {after} pub fn run() -> i32 {{ {query} }} }}"
+            );
+            let mut edited = base.clone();
+            edited.features.insert("edit".into());
+            (
+                place.revision(&text, "selected::run()", base),
+                place.revision(&text, "selected::run()", edited),
+            )
+        }
+        "macro" => {
+            let text = |body| {
+                format!(
+                    "macro_rules! declaration {{ () => {{ {body} }} }}
+                 declaration!();"
+                )
+            };
+            (
+                place.revision(&text(before), query, base.clone()),
+                place.revision(&text(after), query, base),
+            )
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn generated_edits(lanes: &Lanes) {
+    let variants = [
+        (
+            "body",
+            "fn leaf() -> i32 { 2 }",
+            "fn leaf() -> i32 { 3 }",
+            "leaf()",
+            3,
+        ),
+        (
+            "signature",
+            "fn r#try(a: i32, _b: i32) -> i32 { a }",
+            "fn r#try(_b: i32, a: i32) -> i32 { a }",
+            "r#try(6, 7)",
+            7,
+        ),
+        (
+            "visibility",
+            "mod m { fn read() -> i32 { 8 } pub fn relay() -> i32 { read() } }",
+            "mod m { pub fn read() -> i32 { 8 } pub fn relay() -> i32 { read() } }",
+            "m::relay()",
+            8,
+        ),
+        (
+            "impl",
+            "struct Tag; trait Read { fn read(&self) -> i32 { 10 } } impl Read for Tag {}",
+            "struct Tag; trait Read { fn read(&self) -> i32 { 10 } } impl Read for Tag {}
+             impl Tag { fn read(&self) -> i32 { 11 } }",
+            "let tag = Tag; tag.read()",
+            11,
+        ),
+        (
+            "trait-default",
+            "struct Tag; trait Read { fn read(&self) -> i32 { 10 } } impl Read for Tag {}",
+            "struct Tag; trait Read { fn read(&self) -> i32 { 12 } } impl Read for Tag {}",
+            "let tag = Tag; tag.read()",
+            12,
+        ),
+        (
+            "trait-override",
+            "struct Tag; trait Read { fn read(&self) -> i32 { 10 } } impl Read for Tag {}",
+            "struct Tag; trait Read { fn read(&self) -> i32 { 10 } }
+             impl Read for Tag { fn read(&self) -> i32 { 11 } }",
+            "let tag = Tag; tag.read()",
+            11,
+        ),
+        (
+            "use",
+            "mod a { pub fn read() -> i32 { 14 } } mod b { pub fn read() -> i32 { 15 } }
+                 use a::read as choose;",
+            "mod a { pub fn read() -> i32 { 14 } } mod b { pub fn read() -> i32 { 15 } }
+             use b::read as choose;",
+            "choose()",
+            15,
+        ),
+        (
+            "glob",
+            "mod a { pub fn read() -> i32 { 14 } } mod b { pub fn read() -> i32 { 15 } } use a::*;",
+            "mod a { pub fn read() -> i32 { 14 } } mod b { pub fn read() -> i32 { 15 } } use b::*;",
+            "read()",
+            15,
+        ),
+        (
+            "macro",
+            "macro_rules! pick { () => { fn read() -> i32 { 16 } } } pick!();",
+            "macro_rules! pick { () => { fn read() -> i32 { 17 } } } pick!();",
+            "read()",
+            17,
+        ),
+        (
+            "cfg-feature",
+            "#[cfg(not(feature = \"other\"))] fn read() -> i32 { 19 }",
+            "#[cfg(not(feature = \"other\"))] fn read() -> i32 { 20 }",
+            "read()",
+            20,
+        ),
+    ];
+    for (kind, old, new, query, exit) in variants {
+        for place in [Place::Local, Place::Dependency, Place::Intermediate] {
+            for mechanism in ["direct", "cfg", "macro"] {
+                let name = format!("matrix/{kind}/{}/{mechanism}", place.name());
+                let (before, after) = staged(place, old, new, query, mechanism);
+                compare(lanes, &name, before, after, exit);
+            }
+        }
+    }
+    for place in [Place::Dependency, Place::Intermediate] {
+        let revision = |key: &str, value| {
+            let cfg = RustConfiguration::for_target(TARGET);
+            place.configured(
+                "",
+                "version::value()",
+                cfg,
+                Some((key, &format!("pub fn value() -> i32 {{ {value} }}"))),
+            )
+        };
+        compare(
+            lanes,
+            &format!("matrix/dependency-version/{}/direct", place.name()),
+            revision("v1", 21),
+            revision("v2", 22),
+            22,
+        );
+    }
+}
+
+fn reviewed_edits(lanes: &Lanes) {
+    let base = RustConfiguration::for_target(TARGET);
+    let implementation = |body: &str| {
+        format!(
+            "use traits::Read; struct Tag; {body}
+         pub fn run() -> i32 {{ let tag = Tag; tag.read() }}"
+        )
+    };
+    let trait_source = typed_source("traits", "pub trait Read { fn read(&self) -> i32 { 10 } }");
+    let direct = |body: &str, cfg, intermediate: bool| {
+        let entry = "mod neighbor; fn sibling() -> i32 { neighbor::unaffected() }";
+        let source = implementation(body);
+        if intermediate {
+            let mut view = workspace(
+                &format!("{entry}\nfn main() -> i32 {{ middle::run() }}"),
+                base.clone(),
+                Some(("middle", "middle", &source)),
+            );
+            view.crates[1] = OwnedCrate::from_input(
+                CrateInput {
+                    key: "middle",
+                    name: "middle",
+                    edition: "2021",
+                    root: "lib.rs",
+                    files: [("lib.rs", source.as_str())].into(),
+                    dependencies: [("traits", "traits")].into(),
+                },
+                cfg,
+            );
+            view.crates.push(trait_source.clone());
+            view
+        } else {
+            workspace(
+                &format!("{entry}\n{source}\nfn main() -> i32 {{ run() }}"),
+                cfg,
+                Some((
+                    "traits",
+                    "traits",
+                    "pub trait Read { fn read(&self) -> i32 { 10 } }",
+                )),
+            )
+        }
+    };
+    let default = "impl Read for Tag {}";
+    let overridden = "impl Read for Tag { fn read(&self) -> i32 { 11 } }";
+    let conditional = "#[cfg(not(active))] impl Read for Tag {}
+        #[cfg(active)] impl Read for Tag { fn read(&self) -> i32 { 11 } }";
+    let mut active = base.clone();
+    active.custom_cfg.push("active".into());
+    for (name, before, after, result) in [
+        (
+            "review/trait-override/local/direct",
+            direct(default, base.clone(), false),
+            direct(overridden, base.clone(), false),
+            11,
+        ),
+        (
+            "review/trait-override/local/cfg",
+            direct(conditional, base.clone(), false),
+            direct(conditional, active.clone(), false),
+            11,
+        ),
+        (
+            "review/trait-override/intermediate/direct",
+            direct(default, base.clone(), true),
+            direct(overridden, base.clone(), true),
+            11,
+        ),
+        (
+            "review/trait-override-removal/local/direct",
+            direct(overridden, base.clone(), false),
+            direct(default, base.clone(), false),
+            10,
+        ),
+    ] {
+        compare(lanes, name, before, after, result);
+    }
+    for place in [Place::Local, Place::Dependency] {
+        let id = place.name();
+        compare(
+            lanes,
+            &format!("review/raw-parameters/{id}/direct"),
+            place.revision(
+                "fn r#try(a: i32, b: i32) -> i32 { a }",
+                "r#try(6, 7)",
+                base.clone(),
+            ),
+            place.revision(
+                "fn r#try(b: i32, a: i32) -> i32 { a }",
+                "r#try(6, 7)",
+                base.clone(),
+            ),
+            7,
+        );
+        for (name, prefix, query) in [
+            ("qualified", "", "let _unused = r#inner::r#try(); 9"),
+            (
+                "renamed",
+                "use r#inner::r#try as choice;",
+                "let _unused = choice(); 9",
+            ),
+        ] {
+            let source = |ty| format!("mod r#inner {{ pub fn r#try() -> {ty} {{ 6 }} }} {prefix}");
+            compare(
+                lanes,
+                &format!("review/raw-result-{name}/{id}/direct"),
+                place.revision(&source("i32"), query, base.clone()),
+                place.revision(&source("i64"), query, base.clone()),
+                9,
+            );
+        }
+    }
+    let same = "trait Read { fn read(&self) -> i32 { 10 } } struct Tag; impl Read for Tag {}";
+    compare(
+        lanes,
+        "review/trait-override-same-crate/local/direct",
+        revision(&format!(
+            "{same} fn main() -> i32 {{ let tag = Tag; tag.read() }}"
+        )),
+        revision(&format!(
+            "{} fn main() -> i32 {{ let tag = Tag; tag.read() }}",
+            same.replace(default, overridden)
+        )),
+        11,
+    );
+    compare(
+        lanes,
+        "review/ordinary-parameters/local/direct",
+        revision("fn pick(a: i32, b: i32) -> i32 { a } fn main() -> i32 { pick(6, 7) }"),
+        revision("fn pick(b: i32, a: i32) -> i32 { a } fn main() -> i32 { pick(6, 7) }"),
+        7,
+    );
+
+    let imported = |extra: &str| {
+        format!(
+            "mod neighbor; fn sibling() -> i32 {{ neighbor::unaffected() }}
+         use upstream::*; {extra} fn main() -> i32 {{ pick() }}"
+        )
+    };
+    let glob = |extra: &str, source: &str, cfg| {
+        workspace(&imported(extra), cfg, Some(("upstream", "dep", source)))
+    };
+    let upstream = "pub fn pick() -> i32 { 14 }";
+    let renamed = "mod original { pub fn read() -> i32 { 14 } } pub use original::read as pick;";
+    let hidden = "fn pick() -> i32 { 18 }";
+    let empty = || glob("", upstream, base.clone());
+    compare(
+        lanes,
+        "review/glob-rename-shadow/local/direct",
+        glob("", renamed, base.clone()),
+        glob("fn pick() -> i32 { 15 }", renamed, base.clone()),
+        15,
+    );
+    compare(
+        lanes,
+        "review/glob-unrelated/dependency/direct",
+        empty(),
+        glob(
+            "",
+            &format!("{upstream} pub fn spare() -> i32 {{ 2 }}"),
+            base.clone(),
+        ),
+        14,
+    );
+    compare(
+        lanes,
+        "review/glob-shadow/local/direct",
+        empty(),
+        glob(hidden, upstream, base.clone()),
+        18,
+    );
+    let gated = "#[cfg(active)] fn pick() -> i32 { 18 }";
+    compare(
+        lanes,
+        "review/glob-shadow/local/cfg",
+        glob(gated, upstream, base.clone()),
+        glob(gated, upstream, active.clone()),
+        18,
+    );
+    let conflict = |visibility: &str| {
+        format!("{upstream} mod other {{ {visibility} fn pick() -> i32 {{ 15 }} }}")
+    };
+    let imports = "use upstream::other::*;";
+    for (name, source) in [
+        (
+            "glob-ambiguous-add",
+            format!("{upstream} pub mod other {{}}"),
+        ),
+        ("glob-ambiguous-public", conflict("")),
+    ] {
+        let source = source.replace(" mod other", " pub mod other");
+        let after = conflict("pub").replace(" mod other", " pub mod other");
+        rejected(
+            lanes,
+            &format!("review/{name}/dependency/direct"),
+            glob(imports, &source, base.clone()),
+            glob(imports, &after, base.clone()),
+            "ambiguous glob import",
+        );
+    }
+    let method = "struct Tag; trait Read { fn r#try(&self) -> i32 { 10 } }
+        impl Read for Tag {} fn main() -> i32 { let tag = Tag; tag.r#try() }";
+    compare(
+        lanes,
+        "review/raw-inherent/local/direct",
+        revision(method),
+        revision(&format!(
+            "{method}\nimpl Tag {{ fn r#try(&self) -> i32 {{ 21 }} }}"
+        )),
+        21,
+    );
+    let inherent = format!(
+        "{method}\n#[cfg(active)] impl Tag {{ fn r#try(&self) -> i32 {{ 11 }} }}
+        mod neighbor; fn sibling() -> i32 {{ neighbor::unaffected() }}"
+    );
+    compare(
+        lanes,
+        "review/inherent/local/cfg",
+        workspace(&inherent, base.clone(), None),
+        workspace(&inherent, active, None),
+        11,
+    );
+    let dispatch = |tag| {
+        format!(
+            "struct First; struct Second; trait Read {{ fn read(&self) -> i32; }}
+         impl Read for First {{ fn read(&self) -> i32 {{ 12 }} }}
+         impl Read for Second {{ fn read(&self) -> i32 {{ 13 }} }}
+         fn make() -> {tag} {{ {tag} }} fn main() -> i32 {{ let tag = make(); tag.read() }}"
+        )
+    };
+    compare(
+        lanes,
+        "review/signature-impl-selection/local/direct",
+        revision(&dispatch("First")),
+        revision(&dispatch("Second")),
+        13,
+    );
 }
 
 #[test]
@@ -683,4 +1169,6 @@ fn step29c_edit_impact_against_clean_build() {
         revision("macro_rules! make { () => { fn generated() -> i32 { 5 } } }\nmake!();\nfn main() -> i32 { generated() }"),
         5,
     );
+    reviewed_edits(&lanes);
+    generated_edits(&lanes);
 }

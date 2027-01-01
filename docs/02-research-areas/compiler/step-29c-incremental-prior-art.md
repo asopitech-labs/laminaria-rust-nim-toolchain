@@ -1,5 +1,13 @@
 # Step 2.9c 第0段 増分計算と依存追跡の先行研究
 
+## 独立レビュー後の永続化の判断
+
+同じ32成果物に400項目が残る場合、独立レビューでは `aff1c7d` の4.930秒に対し `fd855ee` は9.356秒だった。tmpfs では2.707秒と1.849秒に逆転した。共有グラフの A10 到達項目数を減らす前に、464個の小さな object の個別同期と、fact・索引を含む物理割当を減らす。
+
+固定版 rustc の `partitioning.rs` は、宣言元モジュールと変動性で CGU を分け、小さい CGU を限度まで併合してから可視性を絞る。LLVM モジュールを大きくすると IR の境界を越えた最適化機会が増える代わりに、一項目の編集でも同居する項目を再生成する。クレートとモジュールを単位にする分割は今回の共有グラフに適用せず、項目の LLVM 出力を生成した後にまとめて永続化する。 [rustc の設計と分割実装](https://github.com/rust-lang/rust/blob/55c4dfed7/compiler/rustc_monomorphize/src/partitioning.rs)
+
+Git の pack と `index-pack` から、個別の内容 ID を残したまま物理ファイルと同期を集約し、完成した pack の後に参照を公開する部分を採る。Git のオブジェクト型、delta チェーン、外部索引は要らない。既存の LAMINARIA の fact pack のフレームと行ごとの内容検証を object にも使い、圧縮には Rust の miniz_oxide を利用する。物理割当の効果は object だけでなく、反復する成果物索引と fact を含めて測る。LLVM の入力と A12 リンク順は変えない。LLD の通常 archive は遅延探索でリンクの意味が変わり、全項目を読む場合はファイルの開き方だけが変わるため、まず個別同期と割当の削減を評価する。 [Git pack format](https://git-scm.com/docs/gitformat-pack) · [index-pack](https://github.com/git/git/blob/v2.47.1/builtin/index-pack.c) · [LLD の archive 入力](https://github.com/llvm/llvm-project/blob/llvmorg-14.0.6/lld/ELF/Driver.cpp)
+
 調査日 2027-01-01 JST。A6/A7 の永続グラフに必要な、変更を検出する単位、名前が追加される前から保存すべき読み取り、再実行を止める同値性を調べた。判断対象は、どの実装を LAMINARIA に組み込み、どの計算を既存ライブラリに任せ、どこに所有形式への変換を置くかである。クレート全体の再ビルド数や IDE の応答時間を項目の再解析回数の代用には使わない。
 
 追加調査の主対象は、関数を需要に応じて生成し、前提の変化や品質の切り替えを扱う JIT の実装である。LLVM ORC のライブラリ境界を最初に検討し、AOT への適用条件を [第5節](#5-jit-の需要無効化段階的コンパイル) にまとめた。

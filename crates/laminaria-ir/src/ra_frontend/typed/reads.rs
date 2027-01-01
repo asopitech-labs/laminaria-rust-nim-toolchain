@@ -9,6 +9,14 @@ use super::super::Namespace;
 
 pub type Fingerprint = [u8; 32];
 
+/// Stable identity of a selected definition and the context that selected it.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct SelectedDeclaration {
+    pub(super) id: String,
+    pub(super) owner: String,
+    pub(super) implementation_owner: Option<String>,
+}
+
 pub(super) fn source_tokens(node: &SyntaxNode) -> io::Result<Vec<u8>> {
     let tokens = node
         .descendants_with_tokens()
@@ -22,6 +30,7 @@ pub(super) fn source_tokens(node: &SyntaxNode) -> io::Result<Vec<u8>> {
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum Dependency {
     Tokens(String),
+    Selected(SelectedDeclaration),
     Cfg {
         owner: String,
         name: String,
@@ -109,6 +118,23 @@ impl DependencySet {
         rows.iter().any(|(key, _)| {
             matches!(key, Dependency::Inherent { self_head }
                 if receivers.contains(super::declarations::short_name(self_head)))
+        })
+    }
+
+    pub(super) fn reads_selection_from(
+        payload: &[u8],
+        changed: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        if changed.is_empty() {
+            return false;
+        }
+        type Rows = Vec<(Dependency, Option<Fingerprint>)>;
+        let Ok((_, rows)) = serde_json::from_slice::<(Fingerprint, Rows)>(payload) else {
+            return true;
+        };
+        rows.iter().any(|(key, _)| {
+            matches!(key, Dependency::Selected(declaration)
+                if declaration.implementation_owner.as_ref().is_some_and(|owner| changed.contains(owner)))
         })
     }
 }

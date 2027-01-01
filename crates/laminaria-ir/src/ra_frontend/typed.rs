@@ -23,7 +23,7 @@ use crate::rust_frontend::{RustConfiguration, RustItemGraph};
 
 pub use artifacts::{Artifact, ArtifactKind, ArtifactRoots, LibraryRoots};
 pub use incremental::{Cache, ItemPayloads};
-pub use reads::{Dependency, DependencySet, RejectedDemand};
+pub use reads::{Dependency, DependencySet, RejectedDemand, SelectedDeclaration};
 
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
 pub const DATA_LAYOUT: &str =

@@ -4,6 +4,10 @@
 mod database;
 pub(crate) mod derives;
 mod resolution;
+
+fn canonical_identifier(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
 pub mod typed;
 
 pub(crate) use resolution::{DeriveItem, DeriveOutput, DeriveOutputs, Resolution};

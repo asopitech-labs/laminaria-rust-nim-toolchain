@@ -1620,6 +1620,7 @@ fn checked_llvm_imports(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug)]
 struct Scratch(PathBuf);
 
 #[cfg(target_os = "linux")]

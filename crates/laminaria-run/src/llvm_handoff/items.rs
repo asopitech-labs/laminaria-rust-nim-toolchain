@@ -106,6 +106,8 @@ pub struct ItemMetrics {
     pub objects: GeneratedFiles,
     pub index: GeneratedFiles,
     pub executable: GeneratedFiles,
+    /// Blocks allocated by the complete item CAS after publication.
+    pub cas_allocated: u64,
     pub materialization: Duration,
     pub lld: Duration,
     pub worker_launches: u64,
@@ -158,7 +160,11 @@ struct Snapshot {
     executable: Fingerprint,
     #[serde(with = "digest_text")]
     llvm: Fingerprint,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "artifact::receipts"
+    )]
     artifacts: BTreeMap<String, artifact::Receipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     typed: BTreeMap<String, artifact::FrontendReceipt>,
@@ -561,7 +567,8 @@ impl ItemHandoff {
         let _claim = self.lock()?;
         let active = self.snapshot()?;
         let host = active.host_scripts.clone();
-        Packs::open(&self.root)?.evict(active, &mut ItemMetrics::default())?;
+        pack::remove_stages(&self.root)?;
+        Packs::open(&self.root)?.evict(&active, &mut ItemMetrics::default())?;
         self.host_handoff()
             .evict_workspace_build_scripts(host.as_deref())
     }
@@ -580,7 +587,8 @@ impl ItemHandoff {
 
     fn snapshot(&self) -> io::Result<Snapshot> {
         match fs::read(self.root.join("current.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string())),
+            Ok(bytes) => serde_json::from_slice(&pack::unpack(&bytes)?)
+                .map_err(|error| invalid(error.to_string())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Snapshot::default()),
             Err(error) => Err(error),
         }
@@ -594,7 +602,13 @@ impl ItemHandoff {
     ) -> io::Result<()> {
         if next != before {
             let path = self.root.join("current.json");
-            atomic_write(&self.root, &path, &serde_json::to_vec(next)?, false)?;
+            let json = serde_json::to_vec(next)?;
+            let bytes = if json.len() >= 128 * 1024 {
+                pack::compact(&json)
+            } else {
+                std::borrow::Cow::Borrowed(json.as_slice())
+            };
+            atomic_write(&self.root, &path, &bytes, false)?;
             metrics.fsyncs += 1;
             metrics.index.record(fs::metadata(&path)?);
             sync_directory(&self.root, metrics)?;
@@ -631,7 +645,7 @@ impl ItemHandoff {
             self.compile_missing(graph, missing, &launches, |job, result| {
                 match result {
                     Ok(bytes) => {
-                        let object = packs.put(job.key, &bytes, false, metrics)?;
+                        let object = packs.put_object(job.key, &bytes, metrics)?;
                         completed.push((job, object, true));
                     }
                     Err(error) if job.members.len() == 1 => {
@@ -648,9 +662,11 @@ impl ItemHandoff {
                 }
                 Ok(())
             })?;
-            // Preserve successful actions on failure; only A12 can advance
-            // the active snapshot. A retry can reuse the surviving outputs.
-            packs.flush_actions(metrics)?;
+            if !packs.batches_objects() || !errors.is_empty() {
+                // Preserve successful actions on failure. Packed builds
+                // otherwise commit the whole batch at A12.
+                packs.flush_actions(metrics)?;
+            }
         }
         metrics.worker_launches += launches.load(Ordering::Relaxed);
         if errors.is_empty() {
@@ -844,6 +860,7 @@ pub(super) fn link_native(
 }
 
 impl LinuxRuntime {
+    const STRIP_STATIC_SYMBOLS: &str = "--strip-all";
     const INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
     const SHARED_FLAGS: &[&str] = &[
         "-shared",
@@ -927,7 +944,7 @@ impl LinuxRuntime {
         native: &[String],
         metrics: &mut ItemMetrics,
     ) -> io::Result<Vec<u8>> {
-        self.link_elf(backend, objects, native, metrics, None)
+        self.link_elf(backend, objects, native, metrics, None, false)
     }
 
     fn link_elf(
@@ -937,6 +954,7 @@ impl LinuxRuntime {
         native: &[String],
         metrics: &mut ItemMetrics,
         soname: Option<&str>,
+        strip_static_symbols: bool,
     ) -> io::Result<Vec<u8>> {
         let scratch = Scratch::new(&backend.scratch)?;
         let output = scratch.0.join("linked");
@@ -967,6 +985,9 @@ impl LinuxRuntime {
                 .args(&self.before[1..]);
         } else {
             command.args(Self::FLAGS).args(&self.before);
+        }
+        if strip_static_symbols {
+            command.arg(Self::STRIP_STATIC_SYMBOLS);
         }
         command.arg(response_arg).args(native);
         command

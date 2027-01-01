@@ -133,7 +133,7 @@ impl<'g> NativeDemand<'g> {
                 )?;
                 metrics.llvm_items += 1;
                 metrics.group_misses += 1;
-                (packs.put(action, &bytes, false, metrics)?, true)
+                (packs.put_object(action, &bytes, metrics)?, true)
             };
             result.fused.insert(
                 artifact.into(),
@@ -142,7 +142,10 @@ impl<'g> NativeDemand<'g> {
                     action,
                     object,
                     emitted,
-                    references: retained_references(graph, &handoff.blob_path(&object))?,
+                    references: retained_references(
+                        graph,
+                        &packs.materialize_object(&object, metrics)?,
+                    )?,
                 },
             );
         }

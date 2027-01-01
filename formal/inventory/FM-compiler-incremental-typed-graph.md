@@ -5,7 +5,10 @@ Status: active
 The model checks selection and early cutoff in the persistent A6/A7 graph.
 A leaf publishes its interface separately from its body result. Lookup nodes
 observe a direct name, the source of a glob, and the presence of an impl.
-TLC enumerates all combinations of edits from the initial graph.
+Dispatch distinguishes the concrete impl and the selected declaration, including
+the trait crate's default body and the impl crate's override. The leaf models
+header edits under both ordinary and raw identifier spelling. TLC enumerates
+the bounded combinations of edits from the initial graph.
 
 - [Model](../tla/compiler/IncrementalTypedGraph.tla)
 - [Configuration](../scenarios/IncrementalTypedGraph.cfg)

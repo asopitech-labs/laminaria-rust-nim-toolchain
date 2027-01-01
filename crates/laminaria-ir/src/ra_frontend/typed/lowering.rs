@@ -14,7 +14,7 @@ use ra_ap_syntax::{
 };
 
 use super::super::{
-    database,
+    canonical_identifier, database,
     resolution::{DemandLookup, LookupError},
     Namespace,
 };
@@ -22,7 +22,7 @@ use super::{
     artifacts::{self, Demands, Root},
     incremental::{self, Origin, Replay},
     invalid, Analysis, ArtifactRoots, Dependency, DependencySet, Diagnostic, DiagnosticKind,
-    Metrics, OwnedCrate, RejectedDemand, TARGET,
+    Metrics, OwnedCrate, RejectedDemand, SelectedDeclaration, TARGET,
 };
 use crate::monomorphization::{
     AdmissionOutcome, InstantiationKey, InstantiationRequest, MonomorphizationWorklist,
@@ -35,6 +35,7 @@ use crate::types::{
 
 struct Demand<'db> {
     function: Function,
+    declaration: SelectedDeclaration,
     symbol: String,
     signature: FnSignature,
     arguments: BTreeMap<String, Type<'db>>,
@@ -42,9 +43,11 @@ struct Demand<'db> {
 
 struct PreparedBody<'db> {
     block: ast::BlockExpr,
+    declaration: String,
     parameters: Vec<String>,
     bindings: HashMap<Local<'db>, Place>,
     reads: DependencySet,
+    tokens: Vec<u8>,
     provenance: Provenance,
     direct: bool,
     named_template: bool,
@@ -118,7 +121,8 @@ pub(super) fn lower<'a, 'db>(
                 }
             };
             this.metrics.resolved_roots += 1;
-            let symbol = this.path(ModuleDef::Function(function))?;
+            let declaration = this.declaration(function, None)?;
+            let symbol = declaration.id.clone();
             let parameter_count = if let Some((owner, signature)) = this.definitions.get(&symbol) {
                 if *owner != function {
                     return Err(invalid(format!("multiple typed producers of {symbol}")));
@@ -169,6 +173,7 @@ pub(super) fn lower<'a, 'db>(
                     .insert(symbol.clone(), (function, signature.clone()));
                 this.pending.push_back(Demand {
                     function,
+                    declaration,
                     symbol: symbol.clone(),
                     signature,
                     arguments: BTreeMap::new(),
@@ -187,7 +192,7 @@ pub(super) fn lower<'a, 'db>(
             .expect("cached root has replay")
             .signature(&symbol)
             .ok_or_else(|| invalid(format!("missing cached root {symbol}")))?;
-        this.replay_body(&symbol, &signature)?;
+        this.replay_body(&symbol, &signature, None)?;
     }
     loop {
         if let Some(demand) = this.pending.pop_front() {
@@ -227,6 +232,54 @@ fn native_signature(signature: &FnSignature) -> bool {
 impl<'db> Lowerer<'_, 'db> {
     fn path(&self, def: ModuleDef) -> io::Result<String> {
         artifacts::canonical_path(self.closure, def)
+    }
+
+    fn declaration(
+        &self,
+        function: Function,
+        selected_impl: Option<Impl>,
+    ) -> io::Result<SelectedDeclaration> {
+        let crate_key = |module: ra_ap_hir::Module| {
+            self.closure.keys[&Crate::from(module.krate(self.db))].to_owned()
+        };
+        let owner = crate_key(function.module(self.db));
+        let container = function
+            .as_assoc_item(self.db)
+            .map(|item| item.container(self.db));
+        let implementation = match container {
+            Some(AssocItemContainer::Impl(implementation)) => Some(implementation),
+            Some(AssocItemContainer::Trait(_)) => {
+                Some(selected_impl.ok_or_else(|| invalid("default method has no selected impl"))?)
+            }
+            None => None,
+        };
+        let implementation_owner = implementation.map(|item| crate_key(item.module(self.db)));
+        let id = if let Some(implementation) = implementation {
+            let module = self.path(ModuleDef::Module(implementation.module(self.db)))?;
+            let receiver = self.head(&implementation.self_ty(self.db))?;
+            let name = function.name(self.db);
+            let name = canonical_identifier(name.as_str());
+            match container {
+                Some(AssocItemContainer::Trait(trait_)) => {
+                    let trait_id = self.path(ModuleDef::Trait(trait_))?;
+                    format!("{module}::impl<{trait_id} for {receiver}>::default::{name}")
+                }
+                _ => match implementation.trait_(self.db) {
+                    Some(trait_) => {
+                        let trait_id = self.path(ModuleDef::Trait(trait_))?;
+                        format!("{module}::impl<{trait_id} for {receiver}>::override::{name}")
+                    }
+                    None => format!("{module}::impl<{receiver}>::{name}"),
+                },
+            }
+        } else {
+            self.path(ModuleDef::Function(function))?
+        };
+        Ok(SelectedDeclaration {
+            id,
+            owner,
+            implementation_owner,
+        })
     }
 
     fn identity(&self, ty: &Type<'db>) -> io::Result<String> {
@@ -340,27 +393,25 @@ impl<'db> Lowerer<'_, 'db> {
         &mut self,
         work: &Demand<'db>,
         function: Function,
-        owner: Option<String>,
+        declaration: SelectedDeclaration,
         arguments: BTreeMap<String, Type<'db>>,
         type_ids: Vec<String>,
         signature: FnSignature,
     ) -> io::Result<String> {
-        let declaration = match owner {
-            Some(owner) => format!("{owner}::{}", function.name(self.db).as_str()),
-            None => self.path(ModuleDef::Function(function))?,
-        };
         let krate = Crate::from(function.module(self.db).krate(self.db));
         let features = &self.crates[self.closure.keys[&krate]]
             .configuration
             .features;
         let instance = (!type_ids.is_empty()).then(|| InstantiationKey {
-            declaration_id: declaration.clone(),
+            declaration_id: declaration.id.clone(),
             type_arguments: type_ids,
             const_generic_values: Vec::new(),
             abi_target: TARGET.into(),
             enabled_features: features.iter().cloned().collect(),
         });
-        let symbol = instance.as_ref().map_or(declaration, instance_symbol);
+        let symbol = instance
+            .as_ref()
+            .map_or_else(|| declaration.id.clone(), instance_symbol);
         if self
             .definitions
             .get(&symbol)
@@ -373,6 +424,7 @@ impl<'db> Lowerer<'_, 'db> {
             .or_insert_with(|| (function, signature.clone()));
         let demand = Demand {
             function,
+            declaration,
             symbol: symbol.clone(),
             signature,
             arguments,
@@ -477,7 +529,12 @@ impl<'db> Lowerer<'_, 'db> {
         diagnostics
     }
 
-    fn replay_body(&mut self, name: &str, signature: &FnSignature) -> io::Result<bool> {
+    fn replay_body(
+        &mut self,
+        name: &str,
+        signature: &FnSignature,
+        selected: Option<&SelectedDeclaration>,
+    ) -> io::Result<bool> {
         let Some(replay) = self.replay else {
             return Ok(false);
         };
@@ -520,6 +577,7 @@ impl<'db> Lowerer<'_, 'db> {
                         .insert(symbol.clone(), (function, signature.clone()));
                     self.pending.push_back(Demand {
                         function,
+                        declaration: self.declaration(function, None)?,
                         symbol,
                         signature,
                         arguments,
@@ -527,8 +585,13 @@ impl<'db> Lowerer<'_, 'db> {
                 }
                 continue;
             };
-            if symbol == name && item.body.signature() != *signature {
-                return Err(invalid(format!("replayed ABI disagrees for {symbol}")));
+            if symbol == name {
+                if selected.is_some_and(|selected| selected != &item.origin.declaration) {
+                    return Ok(false);
+                }
+                if item.body.signature() != *signature {
+                    return Err(invalid(format!("replayed ABI disagrees for {symbol}")));
+                }
             }
             for ty in item.layouts {
                 self.program
@@ -558,29 +621,21 @@ impl<'db> Lowerer<'_, 'db> {
         Ok(true)
     }
 
-    fn prepare_body(&mut self, id: Function, symbol: &str) -> io::Result<PreparedBody<'db>> {
+    fn prepare_body(&mut self, demand: &Demand<'db>) -> io::Result<PreparedBody<'db>> {
+        let id = demand.function;
+        let symbol = &demand.symbol;
+        // Different concrete impls may use the same source default. Keep the
+        // prepared A6 declaration shared; the demand owns the concrete A7 key.
         let declaration = match id
             .as_assoc_item(self.db)
             .map(|item| item.container(self.db))
         {
-            Some(AssocItemContainer::Trait(trait_)) => {
-                format!(
-                    "{}::{}",
-                    self.path(ModuleDef::Trait(trait_))?,
-                    id.name(self.db).as_str()
-                )
-            }
-            Some(AssocItemContainer::Impl(implementation)) => {
-                let head = self.head(&implementation.self_ty(self.db))?;
-                let owner = match implementation.trait_(self.db) {
-                    Some(trait_) => {
-                        format!("impl<{} for {head}>", self.path(ModuleDef::Trait(trait_))?)
-                    }
-                    None => head,
-                };
-                format!("{owner}::{}", id.name(self.db).as_str())
-            }
-            None => self.path(ModuleDef::Function(id))?,
+            Some(AssocItemContainer::Trait(trait_)) => format!(
+                "{}::{}",
+                self.path(ModuleDef::Trait(trait_))?,
+                canonical_identifier(id.name(self.db).as_str()),
+            ),
+            _ => demand.declaration.id.clone(),
         };
         let source = self
             .sem
@@ -588,8 +643,9 @@ impl<'db> Lowerer<'_, 'db> {
             .ok_or_else(|| invalid(format!("body source unavailable: {symbol}")))?;
         let named = !source.file_id.is_macro()
             && id.as_assoc_item(self.db).is_none()
-            && artifacts::function(self.closure, &declaration).is_ok_and(|found| found == id);
-        let direct = named && symbol == declaration;
+            && artifacts::function(self.closure, &demand.declaration.id)
+                .is_ok_and(|found| found == id);
+        let direct = named && symbol == &demand.declaration.id;
         let syntax = source.value;
         if id.is_unsafe(self.db)
             || id.is_async(self.db)
@@ -628,10 +684,7 @@ impl<'db> Lowerer<'_, 'db> {
             names.push(name);
         }
         let mut reads = DependencySet::default();
-        reads.record(
-            Dependency::Tokens(declaration.clone()),
-            Some(&super::reads::source_tokens(syntax.syntax())?),
-        );
+        let tokens = super::reads::source_tokens(syntax.syntax())?;
         let krate = Crate::from(id.module(self.db).krate(self.db));
         let source = self.crates[self.closure.keys[&krate]];
         let cfg = source.settings()?.cfg;
@@ -677,13 +730,15 @@ impl<'db> Lowerer<'_, 'db> {
         let block = syntax
             .body()
             .ok_or_else(|| invalid(format!("missing body: {symbol}")))?;
-        let named_template = named && symbol != declaration;
-        self.metrics.prepared_bodies.push(declaration);
+        let named_template = named && !direct;
+        self.metrics.prepared_bodies.push(declaration.clone());
         Ok(PreparedBody {
             block,
+            declaration,
             parameters: names,
             bindings,
             reads,
+            tokens,
             provenance,
             direct,
             named_template,
@@ -695,7 +750,7 @@ impl<'db> Lowerer<'_, 'db> {
 
     fn body(&mut self, demand: Demand<'db>) -> io::Result<()> {
         if self.program.functions.contains_key(&demand.symbol)
-            || self.replay_body(&demand.symbol, &demand.signature)?
+            || self.replay_body(&demand.symbol, &demand.signature, Some(&demand.declaration))?
         {
             return Ok(());
         }
@@ -710,7 +765,7 @@ impl<'db> Lowerer<'_, 'db> {
         } else {
             // RA query IDs and the source map stay in this one closure's DB.
             // Concrete A7 demands only instantiate this prepared declaration.
-            let body = Rc::new(self.prepare_body(demand.function, &demand.symbol)?);
+            let body = Rc::new(self.prepare_body(&demand)?);
             self.prepared.insert(demand.function, body.clone());
             body
         };
@@ -719,6 +774,10 @@ impl<'db> Lowerer<'_, 'db> {
         }
         let mut bindings = prepared.bindings.clone();
         let mut reads = prepared.reads.clone();
+        reads.record(
+            Dependency::Tokens(prepared.declaration.clone()),
+            Some(&prepared.tokens),
+        );
         let body = match self.block(&demand, &prepared.block, &mut bindings, &mut reads) {
             Ok(body) => body,
             Err(cause) => {
@@ -750,7 +809,6 @@ impl<'db> Lowerer<'_, 'db> {
             body,
             provenance: prepared.provenance.clone(),
         };
-        let owner = self.closure.keys[&Crate::from(demand.function.module(self.db).krate(self.db))];
         let builtin_arguments = if prepared.named_template && !demand.arguments.is_empty() {
             demand
                 .arguments
@@ -767,7 +825,7 @@ impl<'db> Lowerer<'_, 'db> {
         self.origins.insert(
             demand.symbol.clone(),
             incremental::origin(
-                owner,
+                demand.declaration,
                 &prepared.provenance.source_file,
                 prepared.direct,
                 builtin_arguments,
@@ -890,12 +948,13 @@ impl<'db> Lowerer<'_, 'db> {
                 .ok_or_else(|| invalid("method lacks receiver"))?;
             let ty = self.expr_type(work, &receiver)?;
             let callable = self.sem.resolve_method_call_as_callable(call);
-            let (function, owner, type_ids) = self.dispatch(
+            let (function, declaration, type_ids) = self.dispatch(
                 call,
                 &ty,
                 callable.as_ref().and_then(|c| c.as_function()),
                 reads,
             )?;
+            reads.record(Dependency::Selected(declaration.clone()), Some(b"selected"));
             let callable = callable.ok_or_else(|| invalid("unresolved method signature"))?;
             let receiver_param = callable
                 .receiver_param(self.db)
@@ -937,7 +996,7 @@ impl<'db> Lowerer<'_, 'db> {
             let symbol = self.symbol(
                 work,
                 function,
-                Some(owner),
+                declaration,
                 BTreeMap::new(),
                 type_ids,
                 signature,
@@ -1081,22 +1140,24 @@ impl<'db> Lowerer<'_, 'db> {
                     .into_iter()
                     .map(|(name, ty)| (name.as_str().into(), ty))
                     .collect();
-                let owner = match function
+                match function
                     .as_assoc_item(self.db)
                     .map(|item| item.container(self.db))
                 {
                     Some(AssocItemContainer::Impl(impl_)) if impl_.trait_(self.db).is_none() => {
                         self.check_inherent_impl(impl_)?;
-                        Some(self.head(&impl_.self_ty(self.db))?)
                     }
                     Some(_) => {
                         return Err(invalid(
                             "trait associated calls require a selected implementation",
                         ))
                     }
-                    None => None,
-                };
-                let symbol = self.symbol(work, function, owner, arguments, type_ids, signature)?;
+                    None => {}
+                }
+                let declaration = self.declaration(function, None)?;
+                reads.record(Dependency::Selected(declaration.clone()), Some(b"selected"));
+                let symbol =
+                    self.symbol(work, function, declaration, arguments, type_ids, signature)?;
                 Ok(Expr::Call(FnId(symbol), lowered, p))
             }
             _ => Err(invalid(format!(
@@ -1219,7 +1280,7 @@ impl<'db> Lowerer<'_, 'db> {
         let key = Dependency::Name {
             module: self.path(ModuleDef::Module(module))?,
             namespace: Namespace::Value,
-            name: name.text().to_string(),
+            name: canonical_identifier(name.text()).to_owned(),
         };
         let result = self.sem.resolve_path_with_subst(path);
         if matches!(result, Some((PathResolution::Local(_), _))) {
@@ -1284,7 +1345,7 @@ impl<'db> Lowerer<'_, 'db> {
         receiver: &Type<'db>,
         candidate: Option<Function>,
         reads: &mut DependencySet,
-    ) -> io::Result<(Function, String, Vec<String>)> {
+    ) -> io::Result<(Function, SelectedDeclaration, Vec<String>)> {
         let mut self_ty = receiver.clone();
         while let Some(inner) = self_ty.as_reference_inner() {
             self_ty = inner;
@@ -1311,6 +1372,7 @@ impl<'db> Lowerer<'_, 'db> {
         let function = candidate
             .or_else(|| {
                 let method_name = call.name_ref()?.text().to_string();
+                let method_name = canonical_identifier(&method_name);
                 let scope = self.sem.scope(call.syntax())?;
                 let mut candidates = Vec::new();
                 scope.process_all_names(&mut |_, def| {
@@ -1354,13 +1416,12 @@ impl<'db> Lowerer<'_, 'db> {
             AssocItemContainer::Impl(impl_) => {
                 let Some(trait_) = impl_.trait_(self.db) else {
                     self.check_inherent_impl(impl_)?;
-                    let owner = self.head(&impl_.self_ty(self.db))?;
                     if self.identity(&self_ty)? != receiver_head {
                         return Err(invalid(
                             "generic inherent methods require argument substitution",
                         ));
                     }
-                    return Ok((function, owner, Vec::new()));
+                    return Ok((function, self.declaration(function, None)?, Vec::new()));
                 };
                 trait_
             }
@@ -1443,8 +1504,11 @@ impl<'db> Lowerer<'_, 'db> {
         {
             return Err(invalid("method selection does not prove a default body"));
         }
-        let owner = format!("impl<{trait_id} for {receiver_head}>");
-        Ok((selected, owner, vec![self.identity(&self_ty)?]))
+        Ok((
+            selected,
+            self.declaration(selected, Some(*implementation))?,
+            vec![self.identity(&self_ty)?],
+        ))
     }
 
     fn check_inherent_impl(&self, implementation: Impl) -> io::Result<()> {

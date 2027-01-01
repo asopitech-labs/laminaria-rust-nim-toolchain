@@ -1100,7 +1100,7 @@ fn mod_path(spelling: &str) -> ModPath {
         kind,
         segments
             .filter(|name| !name.is_empty())
-            .map(|name| Name::new_root(name.strip_prefix("r#").unwrap_or(name))),
+            .map(|name| Name::new_root(super::canonical_identifier(name))),
     )
 }
 

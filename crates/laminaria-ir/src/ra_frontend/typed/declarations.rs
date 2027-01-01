@@ -9,6 +9,7 @@ use ra_ap_syntax::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::super::canonical_identifier;
 use super::{incremental::hash, reads::Fingerprint};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +111,9 @@ impl DeclarationStamp {
                 ast::Item::Struct(record)
                     if record.attrs().next().is_none() && record.generic_param_list().is_none() =>
                 {
-                    record.name().map(|name| name.text().to_string())
+                    record
+                        .name()
+                        .map(|name| canonical_identifier(name.text()).to_owned())
                 }
                 _ => None,
             })
@@ -138,7 +141,7 @@ impl DeclarationStamp {
                         .syntax()
                         .text()
                         .slice(..body.syntax().text_range().start() - at);
-                    let key = format!("{prefix}{}", name.text());
+                    let key = format!("{prefix}{}", canonical_identifier(name.text()));
                     if self
                         .functions
                         .insert(
@@ -168,7 +171,7 @@ impl DeclarationStamp {
                     if let Some((name, list)) = module.name().zip(module.item_list()) {
                         if !self.items(
                             list.items().collect(),
-                            &format!("{prefix}{}::", name.text()),
+                            &format!("{prefix}{}::", canonical_identifier(name.text())),
                             covered,
                         ) {
                             return false;
@@ -216,19 +219,25 @@ fn range(node: &ra_ap_syntax::SyntaxNode) -> Range<usize> {
 }
 
 pub(super) fn short_name(path: &str) -> &str {
-    path.rsplit("::").next().unwrap_or(path)
+    canonical_identifier(path.rsplit("::").next().unwrap_or(path))
 }
 
 pub(super) fn body_key(function: &ast::Fn) -> Option<Fingerprint> {
-    let mut key = vec![function.name()?.text().to_string()];
+    let mut key = vec![canonical_identifier(function.name()?.text()).to_owned()];
     for ancestor in function.syntax().ancestors().skip(1) {
         if ast::BlockExpr::can_cast(ancestor.kind()) {
             return None;
         }
         if let Some(module) = ast::Module::cast(ancestor.clone()) {
-            key.push(format!("mod {}", module.name()?.text()));
+            key.push(format!(
+                "mod {}",
+                canonical_identifier(module.name()?.text())
+            ));
         } else if let Some(trait_) = ast::Trait::cast(ancestor.clone()) {
-            key.push(format!("trait {}", trait_.name()?.text()));
+            key.push(format!(
+                "trait {}",
+                canonical_identifier(trait_.name()?.text())
+            ));
         } else if let Some(impl_) = ast::Impl::cast(ancestor) {
             let header = impl_.syntax().text().slice(
                 ..impl_.assoc_item_list()?.syntax().text_range().start()
@@ -266,7 +275,8 @@ fn owned_inherent(
         return None;
     }
     let target = implementation.self_ty()?.syntax().text().to_string();
-    if !structs.contains(&target) {
+    let target = canonical_identifier(&target);
+    if !structs.contains(target) {
         return None;
     }
     let mut methods = BTreeSet::new();
@@ -284,7 +294,7 @@ fn owned_inherent(
         {
             return None;
         }
-        if !methods.insert(function.name()?.text().to_string()) {
+        if !methods.insert(canonical_identifier(function.name()?.text()).to_owned()) {
             return None;
         }
     }

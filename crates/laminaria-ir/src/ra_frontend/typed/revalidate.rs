@@ -5,12 +5,12 @@ use ast::{HasAttrs, HasGenericParams};
 use ra_ap_hir::{BuiltinType, Function, ModPath, ModuleDef, Semantics, Type};
 use ra_ap_syntax::{ast, AstNode};
 
-use super::super::{database, resolution::DemandLookup, Namespace};
+use super::super::{canonical_identifier, database, resolution::DemandLookup, Namespace};
 use super::{
     artifacts::{canonical_path, function},
     incremental::{position, Replay, ReusableItem},
     reads::source_tokens,
-    Dependency, DependencySet, OwnedCrate,
+    Dependency, DependencySet, OwnedCrate, SelectedDeclaration,
 };
 use crate::types::{Expr, IntWidth, Stmt, ValueType};
 
@@ -160,9 +160,18 @@ fn validate(
                 Dependency::Name {
                     module: canonical_path(closure, ModuleDef::Module(scope)).ok()?,
                     namespace: Namespace::Value,
-                    name: path.segment()?.name_ref()?.text().into(),
+                    name: canonical_identifier(path.segment()?.name_ref()?.text()).into(),
                 },
                 Some(selected.as_bytes()),
+            );
+            let krate = ra_ap_base_db::Crate::from(found.module(db).krate(db));
+            reads.record(
+                Dependency::Selected(SelectedDeclaration {
+                    id: selected,
+                    owner: closure.keys[&krate].into(),
+                    implementation_owner: None,
+                }),
+                Some(b"selected"),
             );
         }
         _ => return None,

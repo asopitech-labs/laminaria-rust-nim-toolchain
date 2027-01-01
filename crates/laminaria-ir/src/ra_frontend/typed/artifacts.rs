@@ -139,7 +139,7 @@ pub(super) fn canonical_path(
             .chain(
                 module
                     .path_segments(db)
-                    .map(|name| name.as_str().to_owned()),
+                    .map(|name| super::super::canonical_identifier(name.as_str()).to_owned()),
             )
             .collect::<Vec<_>>()
             .join("::"));
@@ -154,6 +154,11 @@ pub(super) fn canonical_path(
     Ok(if path.is_empty() {
         owner.into()
     } else {
+        let path = path
+            .split("::")
+            .map(super::super::canonical_identifier)
+            .collect::<Vec<_>>()
+            .join("::");
         format!("{owner}::{path}")
     })
 }
@@ -169,7 +174,7 @@ pub(super) fn function(closure: &database::Closure<'_>, path: &str) -> io::Resul
         let definition = module.declarations(db).into_iter().find(|definition| {
             definition
                 .name(db)
-                .is_some_and(|name| name.as_str() == segment)
+                .is_some_and(|name| name.as_str() == super::super::canonical_identifier(segment))
         });
         match definition {
             Some(ModuleDef::Module(child)) if segments.peek().is_some() => module = child,
