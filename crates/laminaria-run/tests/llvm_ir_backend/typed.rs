@@ -1963,6 +1963,20 @@ fn step29c_shared_region_uses_the_exact_artifact_membership() {
     );
     assert!(!left.item_objects.contains_key("entry::right"));
     assert!(!right.item_objects.contains_key("entry::left"));
+    for (artifact, boundary, leaf) in [(left, "left", "left_leaf"), (right, "right", "right_leaf")]
+    {
+        let object = &artifact.item_objects[&format!("entry::{boundary}")];
+        let boundary_symbol = format!("laminaria.entry::{boundary}");
+        let leaf_symbol = format!("laminaria.entry::{leaf}");
+        assert_eq!(
+            named_symbols(object, &["--defined-only", "--extern-only"]),
+            [boundary_symbol.clone()].into()
+        );
+        assert!(!named_symbols(object, &["--defined-only"]).contains(&leaf_symbol));
+        let executable_symbols = named_symbols(&artifact.path, &["--defined-only"]);
+        assert!(executable_symbols.contains(&boundary_symbol));
+        assert!(executable_symbols.contains("main"));
+    }
     let edited = source.replace("putchar(65)", "putchar(66)");
     let warm = handoff.build_typed(&view(&edited), TYPED_BUDGET).unwrap();
     assert_eq!(
