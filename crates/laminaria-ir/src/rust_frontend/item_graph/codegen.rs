@@ -8,11 +8,15 @@ use std::ops::Deref;
 mod calls;
 mod producers;
 
+pub(crate) use producers::visit_used_call_results;
+
 pub struct CodegenItems<'a> {
     typed: &'a RustItemGraph,
     projected: BTreeMap<&'a str, RustItem>,
     signatures: BTreeMap<&'a str, FnSignature>,
     shared_producers: BTreeSet<&'a str>,
+    body_aliases: BTreeMap<&'a str, &'a str>,
+    forwarded_bodies: BTreeMap<&'a str, &'a str>,
     discarded_returns: BTreeSet<&'a str>,
     producer_peers: BTreeSet<&'a str>,
 }
@@ -70,6 +74,18 @@ impl<'graph> CodegenItems<'graph> {
         self.shared_producers.contains(name)
     }
 
+    pub fn body_aliases(&self) -> impl Iterator<Item = (&'graph str, &'graph str)> + '_ {
+        self.body_aliases
+            .iter()
+            .map(|(&name, &producer)| (name, producer))
+    }
+
+    pub fn forwarded_bodies(&self) -> impl Iterator<Item = (&'graph str, &'graph str)> + '_ {
+        self.forwarded_bodies
+            .iter()
+            .map(|(&name, &provider)| (name, provider))
+    }
+
     /// A verified change to an existing returned integer cannot move this
     /// definition across object boundaries when its result is retained and
     /// no producer with the same body dependencies can join its class.
@@ -88,6 +104,16 @@ impl<'graph> CodegenItems<'graph> {
                 returns_literal |= matches!(stmt, Stmt::Return(Expr::IntLit(..), _));
             });
         returns_literal
+    }
+
+    pub fn stable_terminal_arguments(&self, name: &str) -> bool {
+        !self.discarded_returns.contains(name)
+            && !self.producer_peers.contains(name)
+            && self.forwards_external_result(name)
+            && !self
+                .forwarded_bodies
+                .values()
+                .any(|provider| *provider == name)
     }
 
     fn store_projection(&mut self, name: &'graph str, body: FnFact) -> io::Result<()> {
@@ -126,6 +152,8 @@ impl RustItemGraph {
             projected: BTreeMap::new(),
             signatures: BTreeMap::new(),
             shared_producers: BTreeSet::new(),
+            body_aliases: BTreeMap::new(),
+            forwarded_bodies: BTreeMap::new(),
             discarded_returns: BTreeSet::new(),
             producer_peers: BTreeSet::new(),
         };

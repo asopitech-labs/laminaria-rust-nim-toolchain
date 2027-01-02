@@ -141,12 +141,9 @@ impl<'graph> CodegenItems<'graph> {
     }
 
     fn reads_result(&self, name: &str, includes: impl Fn(&str) -> bool) -> bool {
-        let body = &self.item(name).body.body;
-        let discarded = discarded_values(body);
         let mut reads = false;
-        body.walk_exprs(&mut |expr| {
-            reads |= matches!(expr, Expr::Call(callee, ..) if includes(&callee.0))
-                && !discarded.contains(&std::ptr::from_ref(expr));
+        visit_used_call_results(&self.item(name).body.body, |callee| {
+            reads |= includes(callee)
         });
         reads
     }
@@ -336,7 +333,8 @@ impl<'graph> CodegenItems<'graph> {
             }
         }
         self.producer_peers = peers;
-        self.shared_producers = representatives.into_values().collect();
+        self.shared_producers = representatives.values().copied().collect();
+        self.body_aliases = representatives;
         Ok(())
     }
 
@@ -367,6 +365,18 @@ impl<'graph> CodegenItems<'graph> {
 
 fn producer_input(function: &FnFact) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(function.signature(), &function.body))?)
+}
+
+/// Visit the calls whose result is observed somewhere in this body.
+pub(crate) fn visit_used_call_results(body: &Stmt, mut visit: impl FnMut(&str)) {
+    let discarded = discarded_values(body);
+    body.walk_exprs(&mut |expr| {
+        if let Expr::Call(callee, ..) = expr {
+            if !discarded.contains(&std::ptr::from_ref(expr)) {
+                visit(&callee.0);
+            }
+        }
+    });
 }
 
 fn discarded_values(body: &Stmt) -> BTreeSet<*const Expr> {

@@ -66,6 +66,10 @@ impl<'a> LinkBindings<'a> {
         Ok(())
     }
 
+    pub(super) fn is_terminal(&self, name: &str) -> bool {
+        self.implementations.contains_key(name)
+    }
+
     pub(super) fn key<'b>(&'b self, object: &'b Fingerprint) -> &'b Fingerprint {
         self.inputs
             .get(object)

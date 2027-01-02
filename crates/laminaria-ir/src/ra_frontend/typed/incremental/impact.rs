@@ -35,6 +35,8 @@ pub struct ImpactExplanation {
     shared_producers: BTreeSet<String>,
     prior_calls_with_unresolved_native_demand: BTreeMap<String, BTreeSet<String>>,
     object_partition_fallback: BTreeSet<String>,
+    object_alias_rebinding: BTreeSet<String>,
+    object_result_dependencies: BTreeSet<String>,
     artifact_roots: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -281,20 +283,27 @@ fn predict(
                 })
             })
         });
+    let same_requests = requests
+        .iter()
+        .all(|(name, request)| previous.active_request(name) == Some(request))
+        && previous
+            .requests
+            .keys()
+            .all(|name| previous.active_request(name).is_none() || requests.contains_key(name));
     let stable_partition = literals_only
+        && same_requests
         && roots.iter().all(|name| {
             previous
                 .object_partition
                 .stable_literal_returns
                 .contains(*name)
-        })
-        && requests
+        });
+    let terminal_updates = (body_only
+        && same_requests
+        && roots
             .iter()
-            .all(|(name, request)| previous.active_request(name) == Some(request))
-        && previous
-            .requests
-            .keys()
-            .all(|name| previous.active_request(name).is_none() || requests.contains_key(name));
+            .all(|name| proposed_graph.items[*name].terminal_argument_edit))
+    .then(|| roots.iter().map(|&name| name.to_owned()).collect());
     let mut producers = BTreeSet::new();
     if !roots.is_empty() && !stable_partition {
         // A9's shared executable projection reads all consumers of a
@@ -526,6 +535,12 @@ fn predict(
         .cloned()
         .collect();
     report.items.extend(retired_candidates);
+    if let Some(terminals) = terminal_updates {
+        // The caller keeps its reference to the logical terminal name.
+        // A12 binds that unchanged reference to the new implementation.
+        report.objects = terminals;
+        return report;
+    }
     report.objects = report.items.clone();
     for caller in report.unresolved_names.keys() {
         let edited = report
@@ -544,15 +559,25 @@ fn predict(
                 .insert(caller.clone(), prior_calls.clone());
         }
     }
-    for name in producers_for_objects {
-        report.objects.insert(name.to_owned());
-        report.objects.extend(
-            reverse
-                .get(name)
-                .into_iter()
-                .flatten()
-                .map(|reader| (*reader).to_owned()),
+    if let Some(native) = &previous.object_partition.native {
+        place_object_impact(
+            previous,
+            proposed_graph,
+            &mut report,
+            native,
+            &producers_for_objects,
         );
+    } else {
+        for name in producers_for_objects {
+            report.objects.insert(name.to_owned());
+            report.objects.extend(
+                reverse
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(|reader| (*reader).to_owned()),
+            );
+        }
     }
     let prior_mates = previous
         .object_partition
@@ -565,7 +590,7 @@ fn predict(
     report.objects.extend(prior_mates);
     // Changing a call can repartition shared regions within its demand set.
     let mut partition_fallback = BTreeSet::new();
-    if !report.call_edges.is_empty() {
+    if previous.object_partition.native.is_none() && !report.call_edges.is_empty() {
         for artifact in report.artifacts.keys() {
             if let Some(old) = previous.roots.get(artifact) {
                 let members = previous.reachable_from(old.exports.values().map(String::as_str));
@@ -596,6 +621,128 @@ fn predict(
         .collect();
     report.objects.extend(partition_fallback);
     report
+}
+
+fn place_object_impact(
+    previous: &Cache,
+    proposed: &namespace::Projection,
+    report: &mut ImpactReport,
+    native: &super::NativePlacement,
+    producers: &BTreeSet<&str>,
+) {
+    let was_materialized = |name: &str| {
+        native
+            .materialized
+            .as_ref()
+            .is_none_or(|items| items.contains(name))
+    };
+    let demanded =
+        (!report.call_edges.is_empty()).then(|| potentially_reachable(previous, proposed));
+    if let Some(demanded) = demanded
+        .as_ref()
+        .filter(|_| proposed.unresolved_artifacts.is_empty())
+    {
+        // A removed logical item with no old object has no work product to
+        // retire. Keep candidates for definitions that might still be used.
+        report
+            .objects
+            .retain(|name| was_materialized(name) || demanded.contains(name.as_str()));
+    }
+    let mut inputs = report.items.clone();
+    for &provider in producers {
+        inputs.insert(provider.to_owned());
+        if was_materialized(provider) {
+            report.objects.insert(provider.to_owned());
+        }
+    }
+    for copy in &native.copies {
+        if !copy.inputs.is_disjoint(&inputs) {
+            report.objects.extend(copy.readers.iter().cloned());
+        }
+    }
+    if let Some(demanded) = demanded {
+        let aliases: BTreeMap<_, _> = native
+            .aliases
+            .iter()
+            .flat_map(|(provider, names)| names.iter().map(move |name| (name.as_str(), provider)))
+            .collect();
+        let mut pending = Vec::new();
+        for (caller, delta) in &report.call_edges {
+            pending.extend(delta.removed.iter().cloned());
+            if let Some(next) = proposed.items.get(caller) {
+                pending.extend(next.callees.iter().cloned());
+            }
+        }
+        let mut visited = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            if was_materialized(&name) || demanded.contains(name.as_str()) {
+                report
+                    .explanation
+                    .object_result_dependencies
+                    .insert(name.clone());
+            }
+            if let Some(body) = previous.items.get(&name) {
+                // A formerly discarded result may become live along this
+                // chain. The other callees keep their ABI, but work products
+                // whose definitions become imported can change linkage.
+                crate::rust_frontend::item_graph::visit_used_call_results(
+                    &body.body.body,
+                    |callee| pending.push(callee.to_owned()),
+                );
+                for callee in &body.evidence.callees {
+                    let provider = aliases.get(callee.as_str()).map_or(callee, |name| *name);
+                    if was_materialized(provider) {
+                        report
+                            .explanation
+                            .object_result_dependencies
+                            .insert(provider.clone());
+                    }
+                }
+            }
+        }
+        report.objects.extend(
+            report
+                .explanation
+                .object_result_dependencies
+                .iter()
+                .cloned(),
+        );
+    }
+    for (reader, item) in previous
+        .items
+        .iter()
+        .filter(|(name, _)| was_materialized(name))
+    {
+        let calls = native.calls.get(reader).unwrap_or(&item.evidence.callees);
+        for provider in calls.iter().filter(|name| {
+            producers.contains(name.as_str())
+                || inputs.contains(*name) && !report.call_edges.is_empty()
+        }) {
+            if producers.contains(provider.as_str()) {
+                report.objects.insert(reader.clone());
+            }
+            if !report.call_edges.is_empty() {
+                if let Some(peers) = native.aliases.get(provider) {
+                    let names = proposed
+                        .items
+                        .get(reader)
+                        .map_or(&item.evidence.callees, |body| &body.callees);
+                    let candidates = peers.intersection(names);
+                    for candidate in candidates {
+                        report
+                            .explanation
+                            .object_alias_rebinding
+                            .insert(candidate.clone());
+                        report.objects.insert(candidate.clone());
+                        report.objects.insert(reader.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn potentially_reachable<'a>(

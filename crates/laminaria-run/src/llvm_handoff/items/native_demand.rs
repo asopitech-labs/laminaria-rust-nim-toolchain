@@ -10,6 +10,7 @@ pub(super) struct NativeDemand<'g> {
     pub(super) fused: BTreeMap<String, NativeRoot<'g>>,
     pub(super) proof_fact: Option<FactRow>,
     pub(super) summary_inputs: BTreeSet<&'g str>,
+    pub(super) proof_reads: BTreeMap<Vec<&'g str>, BTreeSet<&'g str>>,
 }
 
 pub(super) struct NativeRoot<'g> {
@@ -18,6 +19,7 @@ pub(super) struct NativeRoot<'g> {
     pub(super) object: Fingerprint,
     pub(super) emitted: bool,
     pub(super) references: BTreeSet<&'g str>,
+    pub(super) copies: Vec<&'g str>,
 }
 
 pub(super) struct FusionInputs<'a> {
@@ -183,6 +185,12 @@ impl<'g> NativeDemand<'g> {
             if applicable.is_empty() {
                 continue;
             }
+            let copies = applicable.keys().copied().collect::<Vec<_>>();
+            if let std::collections::btree_map::Entry::Vacant(reads) =
+                result.proof_reads.entry(copies.clone())
+            {
+                reads.insert(graph.reachable_from(copies.iter().copied())?);
+            }
             let evidence = serde_json::to_vec(&applicable)?;
             let action = address(
                 b"typed-native-executable-root-v1",
@@ -215,6 +223,7 @@ impl<'g> NativeDemand<'g> {
                         graph,
                         &packs.materialize_object(&object, metrics)?,
                     )?,
+                    copies,
                 },
             );
         }

@@ -944,6 +944,32 @@ pub struct ObjectPartition {
     pub groups: Vec<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub stable_literal_returns: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativePlacement>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct NativePlacement {
+    /// Missing only when all of the typed definitions were materialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialized: Option<BTreeSet<String>>,
+    /// Projected call edges that differ from the corresponding typed body.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub calls: BTreeMap<String, BTreeSet<String>>,
+    /// Logical alternatives at a shared native producer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, BTreeSet<String>>,
+    /// Work products that used a provider's copied body or return proof.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<CopyReaders>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stable_terminals: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CopyReaders {
+    pub inputs: BTreeSet<String>,
+    pub readers: BTreeSet<String>,
 }
 
 impl Cache {

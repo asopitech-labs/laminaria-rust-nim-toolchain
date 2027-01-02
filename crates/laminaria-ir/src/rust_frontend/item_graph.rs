@@ -11,6 +11,7 @@ use crate::types::{
 };
 
 mod codegen;
+pub(crate) use codegen::visit_used_call_results;
 pub use codegen::CodegenItems;
 
 pub struct RustItemGraph {

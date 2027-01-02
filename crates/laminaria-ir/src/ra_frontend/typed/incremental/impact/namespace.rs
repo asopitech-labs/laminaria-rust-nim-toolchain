@@ -4,7 +4,7 @@ use std::io;
 
 use ra_ap_hir::{HirFileId, ModPath, ModuleDef, Name, PathKind, Semantics};
 use ra_ap_syntax::{
-    ast::{self, HasGenericParams},
+    ast::{self, HasArgList, HasGenericParams},
     AstNode, WalkEvent,
 };
 
@@ -15,7 +15,7 @@ use crate::ra_frontend::typed::{
     database, invalid, reads, revalidate, Dependency, DependencySet, Snapshot, DATA_LAYOUT,
 };
 use crate::ra_frontend::Namespace;
-use crate::types::{Expr, Stmt, ValueType};
+use crate::types::{CollectionOp, Expr, IntWidth, LibraryOp, Stmt, ValueType};
 
 mod candidates;
 
@@ -36,6 +36,7 @@ pub(super) struct Item {
     pub(super) complete: bool,
     pub(super) tokens_changed: Option<bool>,
     pub(super) namespace_independent: bool,
+    pub(super) terminal_argument_edit: bool,
 }
 
 impl Projection {
@@ -125,6 +126,15 @@ impl Projection {
             }
             let mut unknown = BTreeSet::new();
             if let Some(block) = source.value.body() {
+                if previous
+                    .object_partition
+                    .native
+                    .as_ref()
+                    .is_some_and(|placement| placement.stable_terminals.contains(&symbol))
+                {
+                    item.terminal_argument_edit =
+                        old.is_some_and(|old| terminal_argument_edit(old, &source.value, &block));
+                }
                 let local_names: BTreeSet<_> = source
                     .value
                     .syntax()
@@ -298,6 +308,68 @@ impl Projection {
             candidates::dependencies(&closure, &sem, &lookups, previous, names, substitutions);
         Ok(projection)
     }
+}
+
+fn terminal_argument_edit(old: &CachedItem, function: &ast::Fn, block: &ast::BlockExpr) -> bool {
+    if !old.evidence.origin.direct || old.instance.is_some() {
+        return false;
+    }
+    let Stmt::Return(
+        Expr::Collection(CollectionOp::Library(LibraryOp::ForeignCall(_)), values, _),
+        _,
+    ) = &old.body.body
+    else {
+        return false;
+    };
+    let Some(list) = block.stmt_list() else {
+        return false;
+    };
+    let Some(ast::Expr::CallExpr(call)) = list.tail_expr() else {
+        return false;
+    };
+    let Some(args) = call.arg_list() else {
+        return false;
+    };
+    if list.statements().next().is_some() || args.args().count() != values.len() {
+        return false;
+    }
+    let mut replaced = BTreeMap::new();
+    let mut changed = false;
+    for (value, argument) in values.iter().zip(args.args()) {
+        let Expr::IntLit(old, IntWidth::I32, _) = value else {
+            return false;
+        };
+        let ast::Expr::Literal(literal) = argument else {
+            return false;
+        };
+        let token = literal.token();
+        let Ok(new) = token.text().parse::<i32>() else {
+            return false;
+        };
+        changed |= i64::from(new) != *old;
+        replaced.insert(token.text_range().start(), old.to_string());
+    }
+    if !changed {
+        return false;
+    }
+    let tokens = function
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| !token.kind().is_trivia())
+        .map(|token| {
+            replaced
+                .remove(&token.text_range().start())
+                .unwrap_or_else(|| token.text().to_owned())
+        })
+        .collect::<Vec<_>>();
+    let digest = super::hash(serde_json::to_vec(&tokens).expect("source tokens are serializable"));
+    DependencySet::decode(&old.observations).is_some_and(|reads| {
+        reads.rows().into_iter().any(|(key, value)| {
+            matches!(key, Dependency::Tokens(id) if id == &old.evidence.origin.declaration.id)
+                && *value == Some(digest)
+        })
+    })
 }
 
 fn unchanged_tokens(old: &CachedItem, syntax: &ast::Fn) -> bool {

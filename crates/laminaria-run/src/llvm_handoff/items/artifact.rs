@@ -660,6 +660,7 @@ impl ItemHandoff {
         // Expand per-artifact paths for the caller after all linkers have exited.
         let mut object_paths = BTreeMap::new();
         let mut partition = BTreeMap::<Fingerprint, BTreeSet<String>>::new();
+        let mut materialized = BTreeSet::new();
         let results = sealed_artifacts
             .into_iter()
             .map(
@@ -670,14 +671,19 @@ impl ItemHandoff {
                         .map(|name| (*name).to_owned())
                         .chain(emission.statics.iter().map(|name| format!("static {name}")))
                         .map(|name| {
-                            let object = next.symbols[&name].object;
-                            let members = partition.entry(object).or_default();
-                            if !members.contains(&name) {
-                                members.insert(name.clone());
+                            let row = &next.symbols[&name];
+                            materialized.insert(name.clone());
+                            // Independent terminal names can share the same
+                            // producer without being emitted in one module.
+                            if !bindings.is_terminal(&name) {
+                                partition
+                                    .entry(row.action)
+                                    .or_default()
+                                    .insert(name.clone());
                             }
                             let path = object_paths
-                                .entry(object)
-                                .or_insert_with(|| Arc::new(packs.object_location(&object)));
+                                .entry(row.object)
+                                .or_insert_with(|| Arc::new(packs.object_location(&row.object)));
                             (name, path.clone())
                         })
                         .collect();
@@ -704,9 +710,8 @@ impl ItemHandoff {
                 },
             )
             .collect();
-        let stable_literal_returns = partition
-            .values()
-            .flatten()
+        let stable_literal_returns = materialized
+            .iter()
             .filter(|name| {
                 source_partition
                     && graph.items().contains_key(name.as_str())
@@ -718,12 +723,65 @@ impl ItemHandoff {
             .into_values()
             .filter(|members| members.len() > 1)
             .collect();
-        if !groups.is_empty() || !stable_literal_returns.is_empty() {
+        let mut native = typed::NativePlacement::default();
+        for name in &materialized {
+            if let Some(original) = typed_analysis.graph.items().get(name) {
+                let projected = graph.item(name);
+                if original.callees != projected.callees {
+                    native.calls.insert(name.clone(), projected.callees.clone());
+                }
+            }
+        }
+        for (name, provider) in graph.body_aliases() {
+            native
+                .aliases
+                .entry(provider.to_owned())
+                .or_default()
+                .insert(name.to_owned());
+        }
+        let mut copies = BTreeMap::<BTreeSet<&str>, BTreeSet<String>>::new();
+        for (name, provider) in graph.forwarded_bodies() {
+            if materialized.contains(name) {
+                copies
+                    .entry(BTreeSet::from([provider]))
+                    .or_default()
+                    .insert(name.to_owned());
+            }
+        }
+        for root in native_demand.fused.values() {
+            copies
+                .entry(native_demand.proof_reads[&root.copies].clone())
+                .or_default()
+                .insert(root.name.to_owned());
+        }
+        native.copies = copies
+            .into_iter()
+            .map(|(inputs, readers)| typed::CopyReaders {
+                inputs: inputs.into_iter().map(str::to_owned).collect(),
+                readers,
+            })
+            .collect();
+        if source_partition {
+            native.stable_terminals = materialized
+                .iter()
+                .filter(|name| bindings.is_terminal(name) && graph.stable_terminal_arguments(name))
+                .cloned()
+                .collect();
+        }
+        if graph
+            .items()
+            .keys()
+            .any(|name| !materialized.contains(name))
+        {
+            native.materialized = Some(materialized);
+        }
+        {
             // Membership is stable when the object changes bytes but keeps the same items.
             groups.sort_unstable();
             let partition = typed::ObjectPartition {
                 groups,
                 stable_literal_returns,
+                native: Some(native),
             };
             let address = packs.fact("typed-object-partition", &serde_json::to_vec(&partition)?);
             next.typed

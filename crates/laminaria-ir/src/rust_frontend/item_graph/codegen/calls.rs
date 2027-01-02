@@ -182,6 +182,12 @@ impl<'graph> CodegenItems<'graph> {
                 let mut body = self.item(name).body.clone();
                 body.body = self.item(provider).body.body.clone();
                 self.store_projection(name, body)?;
+                let source = self
+                    .forwarded_bodies
+                    .get(provider)
+                    .copied()
+                    .unwrap_or(provider);
+                self.forwarded_bodies.insert(name, source);
                 pending.push(name);
             }
         }
