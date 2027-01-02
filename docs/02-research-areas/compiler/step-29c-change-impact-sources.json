@@ -1237,7 +1237,7 @@
     "state": "92bbb220cb44ecc609bf8303a99b4d68cba4e2e03861f0b103dc55e180183041",
     "cited-identifiers": "4df6607affcc85cb44a6bea4206b1287d21e14f479245be9a8fa09a19240eb6c",
     "reviewed-research": "aab2a23a0f80e8926b6be44bf5cc49b07350858a992ce0b2a3f51af30e04f2c4",
-    "reviewed-design": "3c849439e63e13430f91639572a51694df0324ab59256d6ae8c5c59d8c1157b0"
+    "reviewed-design": "74233f24e375cd06066145a27d983f604278f141093cfdefc6cb53ac8c18af00"
   },
   "_local_test_fingerprints": {
     "`crates/laminaria-run/tests/llvm_ir_backend/typed_impact.rs`#`step29c_edit_impact_against_clean_build`": "58874bcfdd59ff10894cc2898e12167f5dde9e02fe574d79c4e08dc016aefa11",

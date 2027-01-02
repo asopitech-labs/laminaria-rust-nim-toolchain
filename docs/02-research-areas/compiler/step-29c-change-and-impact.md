@@ -114,6 +114,12 @@ PLDI 2014 §4–5 の demanded computation graph は、書き込みから依存�
 
 監査は現行差分の経路を読んだ結果。次の実装では、同じ共有グラフを別プロセスで復元し、ファイルや項目の投入順を振って RA の一時 ID を変えても、永続項目キー・予測・変更判定が一致することを確認する。読み取り専用 API はワーカーを作らず、既存の lock ファイルを読み取り専用で開いて共有ロックを取る。ディレクトリも lock ファイルも作らない。固定した manifest と、その版が参照する fact をロック保持中に読み切る。協調する公開・GC は排他ロックによって待つ。lock や fact が外部から削除された場合は、lock のファイル同一性と manifest の世代・内容を確認し直し、世代交替なら一度だけ読み直す。参照先の欠損が残る場合や同じ世代で壊れている場合は未知として理由を返し、別世代の fact を混ぜたり修復したりしない。初回の manifest 欠損、破損、旧スキーマも区別し、修復はビルド側が行う。問い合わせ前後で CAS のファイル集合と内容が一致することも確認する。 [change.rs](../../../crates/laminaria-ir/src/ra_frontend/typed/incremental/change.rs) · [impact.rs](../../../crates/laminaria-ir/src/ra_frontend/typed/incremental/impact.rs) · [Cache と ItemEvidence](../../../crates/laminaria-ir/src/ra_frontend/typed/incremental.rs#L681) · [InstantiationKey](../../../crates/laminaria-ir/src/monomorphization.rs#L66) · [CAS の取得と保存](../../../crates/laminaria-run/src/llvm_handoff/items/artifact.rs#L239) · [ワーカーとスナップショット](../../../crates/laminaria-run/src/llvm_handoff/items.rs#L617)
 
+## 段2独立レビュー後の採点境界
+
+`472b163` では182ケースの採点関数を `predict_impact` から `predict_typed_impact` に変更した。前者を再採点すると A9 1661/2088、成果物133/308、object 1739/2088（取りこぼし8）、テスト110/127で変更前と一致した。後者の A9 過剰0%は増分解析と冷間解析の一致を示す。この差分は編集後の型推論、メソッド選択、単相化、項目入力の計算を行うため、影響範囲の検知の合否に含めない。
+
+ビルド前の問い合わせが読むのは提案版の構文、名前解決、import 解決、展開結果に現れる名前、前版の共有 A6/A7 の型・選択・置換と、前版の A9 項目・object の分割である。前版の結果が無効になりうるときは名前スロットと署名を起点に候補を残す。object 分割は LAMINARIA 独自の処理である。型付き解析後の生成計画の差分は別表で検証する。 [段2の訂正と評価](step-29c-stage-2-validation.md)
+
 ## 外部部品の利用と流用済みコード
 
 対象は Step 2.9c の Rust 共有グラフ経路と、そこで使う名前解決・展開・型推論、および同じ RA アダプタを使う既存の derive・名前解決入口。依存境界を追うために、関連する A9–A12 と入力準備も記載する。全ワークスペースの汎用ライブラリと比較計測ツールの依存一覧は [Cargo.lock](../../../Cargo.lock) と [第三者ライセンス一覧](../../../THIRD_PARTY_LICENSES.md) が正本。
