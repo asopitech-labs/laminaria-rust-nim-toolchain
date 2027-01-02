@@ -34,7 +34,14 @@ pub enum ScalarReturn {
 
 impl LoweredModule {
     pub fn emit_llvm_ir(&self) -> io::Result<String> {
-        self.emit(false, &[], "linkonce_odr hidden", false, &BTreeMap::new())
+        self.emit(
+            false,
+            &[],
+            "linkonce_odr hidden",
+            false,
+            &BTreeMap::new(),
+            false,
+        )
     }
 
     /// Emit an item whose immutable named statics have their own producers.
@@ -46,14 +53,21 @@ impl LoweredModule {
         &self,
         owned_statics: &[(&str, &ConstantValue)],
     ) -> io::Result<String> {
-        self.emit(true, owned_statics, "hidden", false, &BTreeMap::new())
+        self.emit(
+            true,
+            owned_statics,
+            "hidden",
+            false,
+            &BTreeMap::new(),
+            false,
+        )
     }
 
     pub fn emit_typed_item_llvm_ir(
         &self,
         owned_statics: &[(&str, &ConstantValue)],
     ) -> io::Result<String> {
-        self.emit(true, owned_statics, "hidden", true, &BTreeMap::new())
+        self.emit(true, owned_statics, "hidden", true, &BTreeMap::new(), false)
     }
 
     /// Emit the native ABI adapters for an artifact. The graph functions are
@@ -69,7 +83,7 @@ impl LoweredModule {
             ));
         }
         let mut ir = self.emit_item_llvm_ir()?;
-        self.append_artifact_adapters(&mut ir, exports, executable)?;
+        self.append_artifact_adapters(&mut ir, exports, executable, false)?;
         Ok(ir)
     }
 
@@ -81,8 +95,25 @@ impl LoweredModule {
         proofs: &BTreeMap<&str, ScalarReturn>,
     ) -> io::Result<String> {
         self.exports.clear();
-        let mut ir = self.emit(true, &[], "internal", false, proofs)?;
-        self.append_artifact_adapters(&mut ir, &[("main".into(), root.into())].into(), true)?;
+        let mut ir = self.emit(true, &[], "internal", false, proofs, false)?;
+        self.append_artifact_adapters(
+            &mut ir,
+            &[("main".into(), root.into())].into(),
+            true,
+            false,
+        )?;
+        Ok(ir)
+    }
+
+    /// Emit an observation executable. Its bitmap follows the order of the
+    /// owned symbol keys. The final byte is written when the test returns.
+    pub fn emit_test_coverage(
+        &self,
+        root: &str,
+        statics: &[(&str, &ConstantValue)],
+    ) -> io::Result<String> {
+        let mut ir = self.emit(true, statics, "internal", true, &BTreeMap::new(), true)?;
+        self.append_artifact_adapters(&mut ir, &[("main".into(), root.into())].into(), true, true)?;
         Ok(ir)
     }
 
@@ -91,6 +122,7 @@ impl LoweredModule {
         ir: &mut String,
         exports: &BTreeMap<String, String>,
         executable: bool,
+        coverage: bool,
     ) -> io::Result<()> {
         for (name, target) in exports {
             if name.is_empty()
@@ -134,21 +166,30 @@ impl LoweredModule {
             writeln!(ir, "\ndefine {result} {native}({params}) {{").unwrap();
             if returns_unit {
                 writeln!(ir, "  call void {target}({params})").unwrap();
+                if coverage {
+                    self.finish_coverage(ir);
+                }
                 ir.push_str(if executable {
                     "  ret i32 0\n"
                 } else {
                     "  ret void\n"
                 });
             } else {
-                writeln!(
-                    ir,
-                    "  %result = call i32 {target}({params})\n  ret i32 %result"
-                )
-                .unwrap();
+                writeln!(ir, "  %result = call i32 {target}({params})").unwrap();
+                if coverage {
+                    self.finish_coverage(ir);
+                }
+                ir.push_str("  ret i32 %result\n");
             }
             ir.push_str("}\n");
         }
         Ok(())
+    }
+
+    fn finish_coverage(&self, ir: &mut String) {
+        let count = self.program.functions.len();
+        let width = count + 1;
+        writeln!(ir, "  %finished = getelementptr inbounds [{width} x i8], [{width} x i8]* @laminaria.coverage, i64 0, i64 {count}\n  store i8 1, i8* %finished\n  call void @laminaria.coverage.flush(i8* getelementptr inbounds ([{width} x i8], [{width} x i8]* @laminaria.coverage, i64 0, i64 0), i64 {width})").unwrap();
     }
 
     fn emit(
@@ -158,6 +199,7 @@ impl LoweredModule {
         static_linkage: &str,
         hidden_exports: bool,
         proofs: &BTreeMap<&str, ScalarReturn>,
+        coverage: bool,
     ) -> io::Result<String> {
         validate_module(&self.program, &self.imports)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -182,6 +224,10 @@ impl LoweredModule {
         }
 
         let mut output = String::from("source_filename = \"laminaria\"\n");
+        let coverage_width = self.program.functions.len() + 1;
+        if coverage {
+            writeln!(output, "@laminaria.coverage = internal global [{coverage_width} x i8] zeroinitializer\ndeclare void @laminaria.coverage.flush(i8*, i64)").unwrap();
+        }
         for (name, fields) in &self.program.layouts.structs {
             let fields = fields
                 .iter()
@@ -250,7 +296,7 @@ impl LoweredModule {
         for (name, value) in owned_statics {
             runtime.define_static(name, value);
         }
-        for (name, fact) in &self.program.functions {
+        for (index, (name, fact)) in self.program.functions.iter().enumerate() {
             let exported = self.exports.contains(name);
             let is_entry = name == "main" && exported;
             let params = fact
@@ -274,6 +320,9 @@ impl LoweredModule {
             )
             .unwrap();
             let entry_start = output.len();
+            if coverage {
+                writeln!(output, "  %coverage.slot = getelementptr inbounds [{coverage_width} x i8], [{coverage_width} x i8]* @laminaria.coverage, i64 0, i64 {index}\n  store atomic i8 1, i8* %coverage.slot monotonic, align 1").unwrap();
+            }
             let mut addressed_params: BTreeSet<_> = fact
                 .params
                 .iter()

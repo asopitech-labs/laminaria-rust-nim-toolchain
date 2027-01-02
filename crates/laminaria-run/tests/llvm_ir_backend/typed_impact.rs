@@ -651,14 +651,16 @@ fn compare_outputs(
         .unwrap_or_else(|error| panic!("{name}: old cold: {error}"));
     let before = capture(&before_view, &before_build);
     let previous = query_tests.as_ref().map(|_| {
-        lanes
+        let observed = lanes.warm.record_test_coverage(&before_view).unwrap();
+        let previous = lanes
             .warm
             .published_typed_cache(&before_view)
             .unwrap()
-            .expect("the previous build published its graph and object partition")
+            .expect("the previous build published its graph and object partition");
+        (previous, observed)
     });
     let edited = after.view();
-    let predicted = previous.as_ref().map(|previous| {
+    let predicted = previous.as_ref().map(|(previous, _)| {
         (
             edited.predict_impact(previous).unwrap(),
             lanes
@@ -683,7 +685,7 @@ fn compare_outputs(
         "{name}"
     );
     check_rows(name, &warm_rows, &cold_rows);
-    if let (Some(previous), Some([old_tests, new_tests]), Some((predicted, plan))) =
+    if let (Some((previous, observed)), Some([old_tests, new_tests]), Some((predicted, plan))) =
         (previous.as_ref(), query_tests.as_ref(), predicted)
     {
         let change = edited.detect_changes(TYPED_BUDGET, previous).unwrap();
@@ -719,33 +721,13 @@ fn compare_outputs(
         let actual_a9 = result_differences(&before.native_inputs, &cold_rows.native_inputs);
         let actual_objects = result_differences(&before.objects, &cold_rows.objects);
         let actual_artifacts = result_differences(&before.artifacts, &cold_rows.artifacts);
-        // Enumerate over the entire independently observed universe, including
-        // unchanged symbols. The public report fixes its membership rules
-        // before either edited build runs.
-        let mut predicted_items = predicted.items.clone();
-        predicted_items.extend(
-            before
-                .native_inputs
-                .keys()
-                .chain(cold_rows.native_inputs.keys())
-                .filter(|item| predicted.affects_item(item))
-                .cloned(),
+        let a9 = impact(actual_a9.clone(), predicted.items.clone(), &no_refresh);
+        let objects = impact(
+            actual_objects.clone(),
+            predicted.objects.clone(),
+            &no_refresh,
         );
-        let mut predicted_objects = predicted.objects.clone();
-        predicted_objects.extend(
-            before
-                .objects
-                .keys()
-                .chain(cold_rows.objects.keys())
-                .filter(|item| predicted.affects_object(item))
-                .cloned(),
-        );
-        let a9 = impact(actual_a9.clone(), predicted_items, &no_refresh);
-        let objects = impact(actual_objects.clone(), predicted_objects, &no_refresh);
-        // Unknown coverage widens the reported selection. Its extra tests
-        // are measured against observed output and executable code changes.
-        let safety = predicted.select_tests(tests.iter().cloned(), &BTreeMap::new());
-        let test_scope = impact(actual_tests.clone(), safety.selected, &no_refresh);
+        let test_scope = impact(actual_tests.clone(), predicted.tests.clone(), &no_refresh);
         let artifact_scope = impact(
             actual_artifacts.clone(),
             predicted.artifacts.keys().cloned().collect(),
@@ -771,8 +753,10 @@ fn compare_outputs(
                 "details": details,
                 "prediction_edges": witnesses.as_ref().map(|_| &predicted.explanation),
                 "tests": test_scope,
-                "unknown_test_coverage": safety.unknown_coverage.len(),
-                "candidate_names": predicted.candidate_names,
+                "unknown_test_coverage": predicted.unknown_test_coverage.len(),
+                "recorded_test_coverage": observed.recorded.len(),
+                "unavailable_test_coverage": observed.unavailable,
+                "candidate_items": predicted.candidate_items,
                 "unresolved_items": predicted.unresolved_scopes,
                 "unresolved_names": predicted.unresolved_names,
             })
@@ -2155,17 +2139,25 @@ fn step29c_proposed_import_edges_exist_before_native_build() {
     assert!(proposed.artifacts.contains_key("app"));
     assert!(incomplete.analyze_proposed(TYPED_BUDGET, &prior).is_err());
 
-    let previous = revision(
+    let alongside = |source| {
+        let mut graph = revision(&format!(
+            "{source}\nmod unrelated {{ pub fn helper() -> i32 {{ 8 }} }}"
+        ));
+        graph.artifacts.insert(
+            "unrelated".into(),
+            Artifact::Test("entry::unrelated::helper".into()),
+        );
+        graph.view()
+    };
+    let previous = alongside(
         "struct Tag; impl Tag { fn prior(&self) -> i32 { 4 } }
          fn main() -> i32 { let tag = Tag; tag.prior() }",
-    )
-    .view();
-    let edited = revision(
+    );
+    let edited = alongside(
         "struct Tag; impl Tag { fn read(&self) -> i32 { helper() } }
          fn helper() -> i32 { leaf() } fn leaf() -> i32 { 9 }
          fn main() -> i32 { let tag = Tag; tag.read() }",
-    )
-    .view();
+    );
     let fixture = Fixture::new();
     let handoff = item_tools(&fixture);
     handoff.build_typed(&previous, TYPED_BUDGET).unwrap();
@@ -2177,10 +2169,63 @@ fn step29c_proposed_import_edges_exist_before_native_build() {
         "entry::helper",
         "entry::leaf",
     ] {
-        assert!(proposed.affects_item(symbol), "{symbol}");
-        assert!(proposed.affects_object(symbol), "{symbol}");
+        assert!(proposed.items.contains(symbol), "{symbol}");
+        assert!(proposed.objects.contains(symbol), "{symbol}");
     }
-    assert!(!proposed.affects_item("entry::neighbor::unaffected"));
+    assert!(!proposed.items.contains("entry::neighbor::unaffected"));
+    assert!(!proposed.items.contains("entry::unrelated::helper"));
+}
+
+#[test]
+fn step29c_test_selection_reads_published_execution() {
+    const TEST: &str = "typed::impact::step29c_test_selection_reads_published_execution";
+    const CHILD: &str = "LAMINARIA_STEP29C_TEST_COVERAGE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let source = |value| {
+        let mut graph = revision(&format!(
+            "fn choose() -> bool {{ true }}
+             fn taken() -> i32 {{ 33 }} fn skipped() -> i32 {{ 44 }}
+             fn branch() -> i32 {{ if choose() {{ taken() }} else {{ skipped() }} }}
+             fn leaf() -> i32 {{ {value} }} fn main() -> i32 {{ leaf() }}"
+        ));
+        graph
+            .artifacts
+            .insert("branch".into(), Artifact::Test("entry::branch".into()));
+        graph.view()
+    };
+    let previous = source(2);
+    let proposed = source(3);
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    handoff.build_typed(&previous, TYPED_BUDGET).unwrap();
+    let old = handoff.published_typed_cache(&previous).unwrap().unwrap();
+    let unknown = proposed.predict_impact(&old).unwrap();
+    assert_eq!(
+        unknown.tests,
+        ["apart".into(), "branch".into(), "sibling".into()].into()
+    );
+    assert_eq!(unknown.tests, unknown.unknown_test_coverage);
+    let record = handoff.record_test_coverage(&previous).unwrap();
+    assert!(record.unavailable.is_empty(), "{:?}", record.unavailable);
+    assert_eq!(record.recorded, unknown.tests);
+
+    handoff.evict_stale().unwrap();
+    let old = handoff.published_typed_cache(&previous).unwrap().unwrap();
+    assert_eq!(
+        old.recorded_test_items("branch").unwrap(),
+        &[
+            "entry::branch".into(),
+            "entry::choose".into(),
+            "entry::taken".into()
+        ]
+        .into()
+    );
+    let known = proposed.predict_impact(&old).unwrap();
+    assert!(known.tests.is_empty(), "{:?}", known.tests);
+    assert!(known.unknown_test_coverage.is_empty());
 }
 
 #[test]
@@ -2200,29 +2245,34 @@ fn step29c_separate_queries_against_cold_results() {
     }
     let original = "fn leaf() -> i32 { 2 } fn main() -> i32 { leaf() }";
     let before = revision(original);
-    let (_, old) = before
-        .view()
-        .analyze_for_cache(TYPED_BUDGET, None, |_| Ok(()))
+    let before_view = before.view();
+    let local_before = Fixture::new();
+    let handoff = item_tools(&local_before);
+    let old_build = handoff.build_typed(&before_view, TYPED_BUDGET).unwrap();
+    let coverage = handoff.record_test_coverage(&before_view).unwrap();
+    assert!(coverage.unavailable.is_empty());
+    assert_eq!(
+        coverage.recorded,
+        ["apart".to_owned(), "sibling".to_owned()].into()
+    );
+    let previous = handoff
+        .published_typed_cache(&before_view)
+        .unwrap()
         .unwrap();
+    let old = capture(&before_view, &old_build);
 
     for (edit, source, ret) in [
         ("body", original.replace("{ 2 }", "{ 3 }"), 3),
         ("format", original.replace("fn main", "\nfn main"), 2),
     ] {
-        let local_before = Fixture::new();
         let local_after = Fixture::new();
         let proposed = revision(&source).view();
-        let change = proposed.detect_changes(TYPED_BUDGET, &old).unwrap();
-        let impact = proposed.predict_impact(&old).unwrap();
+        let change = proposed.detect_changes(TYPED_BUDGET, &previous).unwrap();
+        let impact = proposed.predict_impact(&previous).unwrap();
 
-        let before_view = before.view();
-        let old_build = item_tools(&local_before)
-            .build_typed(&before_view, TYPED_BUDGET)
-            .unwrap();
         let new_build = item_tools(&local_after)
             .build_typed(&proposed, TYPED_BUDGET)
             .unwrap();
-        let old = capture(&before_view, &old_build);
         let new = capture(&proposed, &new_build);
 
         let actual_typed = changes(&old.typed_values, &new.typed_values);
@@ -2237,12 +2287,14 @@ fn step29c_separate_queries_against_cold_results() {
         );
         let native = changes(&old.native_inputs, &new.native_inputs);
         let objects = changes(&old.objects, &new.objects);
-        for actual in [&native, &objects] {
-            assert!(
-                actual.is_subset(&impact.items),
-                "{edit}: missing item impact"
-            );
-        }
+        assert!(
+            native.is_subset(&impact.items),
+            "{edit}: missing item impact"
+        );
+        assert!(
+            objects.is_subset(&impact.objects),
+            "{edit}: missing object impact"
+        );
         println!(
             "{edit}: typed actual={} predicted={} | artifact actual={} predicted={} | native actual={} predicted={} | objects actual={} | tests predicted={}",
             actual_typed.len(),

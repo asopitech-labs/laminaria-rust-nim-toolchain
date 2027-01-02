@@ -8,14 +8,15 @@ mod namespace;
 pub struct ImpactReport {
     pub items: BTreeSet<String>,
     pub objects: BTreeSet<String>,
-    /// Possible new or retired concrete symbols, indexed by source name and caller.
-    pub candidate_names: BTreeMap<String, BTreeSet<String>>,
+    /// Callers that may require a candidate with the given complete identity.
+    pub candidate_items: BTreeMap<String, BTreeSet<String>>,
     /// Recorded callers whose proposed names cannot determine an instance.
     pub unresolved_names: BTreeMap<String, BTreeSet<String>>,
     pub explanation: ImpactExplanation,
     pub callers: BTreeSet<String>,
     pub artifacts: BTreeMap<String, ArtifactKind>,
     pub tests: BTreeSet<String>,
+    pub unknown_test_coverage: BTreeSet<String>,
     pub exports: BTreeMap<String, BTreeSet<String>>,
     /// Changed, source-resolved call edges in the proposed A6/A7 demand graph.
     pub call_edges: BTreeMap<String, CallEdgeDelta>,
@@ -48,21 +49,12 @@ pub struct TestSelection {
 }
 
 impl ImpactReport {
-    /// Membership for an A9 item, including declarations whose concrete
-    /// instances cannot be enumerated until typing.
     pub fn affects_item(&self, symbol: &str) -> bool {
-        self.items.contains(symbol) || self.matches_candidate(symbol)
+        self.items.contains(symbol)
     }
 
     pub fn affects_object(&self, symbol: &str) -> bool {
-        self.objects.contains(symbol) || self.matches_candidate(symbol)
-    }
-
-    fn matches_candidate(&self, symbol: &str) -> bool {
-        // The concrete argument suffix belongs to the instance, not the name
-        // dependency. The prefix is the declaration's canonical identity.
-        let declaration = symbol.split_once("::<").map_or(symbol, |(id, _)| id);
-        self.candidate_names.contains_key(short_name(declaration))
+        self.objects.contains(symbol)
     }
 
     /// Coverage rows must be complete records from the previous revision.
@@ -81,9 +73,11 @@ impl ImpactReport {
                 }
                 Some(reads)
                     if self.tests.contains(&test)
-                        || reads
-                            .iter()
-                            .any(|item| self.affects_item(item) || self.affects_object(item)) =>
+                        || reads.iter().any(|item| {
+                            self.affects_item(item)
+                                || self.affects_object(item)
+                                || self.callers.contains(item)
+                        }) =>
                 {
                     report.selected.insert(test);
                 }
@@ -118,14 +112,35 @@ impl Snapshot {
         } else {
             None
         };
-        Ok(predict(
+        let mut report = predict(
             previous,
             &proposed,
             &self.0.artifacts,
             changes,
             items,
             projection,
-        ))
+        );
+        let tests: BTreeSet<_> = previous
+            .requests
+            .keys()
+            .chain(self.0.artifacts.keys())
+            .filter(|name| {
+                [previous.active_request(name), self.0.artifacts.get(*name)]
+                    .into_iter()
+                    .flatten()
+                    .any(|request| matches!(request, Artifact::Test(_)))
+            })
+            .cloned()
+            .collect();
+        report.tests = tests
+            .iter()
+            .filter(|&name| previous.active_request(name) != self.0.artifacts.get(name))
+            .cloned()
+            .collect();
+        let selected = report.select_tests(tests, &previous.test_coverage);
+        report.tests = selected.selected;
+        report.unknown_test_coverage = selected.unknown_coverage;
+        Ok(report)
     }
 }
 
@@ -386,9 +401,6 @@ fn predict(
                 })
         {
             report.artifacts.insert(name.clone(), kind);
-            if matches!(next, Some(Artifact::Test(_))) {
-                report.tests.insert(name.clone());
-            }
         }
         if !kind.is_executable() && (request_changed || export_change || bindings_changed) {
             let affected = report.exports.entry(name.clone()).or_default();
@@ -444,35 +456,26 @@ fn predict(
                 .map(|name| (*name).to_owned()),
         );
     }
+    let mut unresolved_callers = BTreeSet::new();
     for (caller, names) in &report.unresolved_names {
         if report.items.contains(caller) || reachable.contains(caller.as_str()) {
-            let mut pending: Vec<_> = names
+            unresolved_callers.insert(caller);
+            for item in names
                 .iter()
-                .map(|name| canonical_identifier(name))
-                .collect();
-            while let Some(name) = pending.pop() {
-                let inserted = report
-                    .candidate_names
-                    .entry(name.to_owned())
+                .filter_map(|name| proposed_graph.candidate_items.get(name))
+                .flatten()
+            {
+                report
+                    .candidate_items
+                    .entry(item.clone())
                     .or_default()
                     .insert(caller.clone());
-                if inserted {
-                    pending.extend(
-                        proposed_graph
-                            .candidate_calls
-                            .get(name)
-                            .into_iter()
-                            .flatten()
-                            .map(String::as_str),
-                    );
-                }
             }
         }
     }
-    let retired_candidates: BTreeSet<_> = report
-        .candidate_names
-        .values()
-        .flatten()
+    report.items.extend(report.candidate_items.keys().cloned());
+    let retired_candidates: BTreeSet<_> = unresolved_callers
+        .into_iter()
         .filter_map(|caller| previous.items.get(caller))
         .flat_map(|old| &old.evidence.callees)
         .filter(|symbol| {

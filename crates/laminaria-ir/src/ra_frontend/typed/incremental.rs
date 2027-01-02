@@ -935,6 +935,8 @@ pub struct Cache {
     items: BTreeMap<String, CachedItem>,
     #[serde(skip)]
     object_partition: Vec<BTreeSet<String>>,
+    #[serde(skip)]
+    test_coverage: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Cache {
@@ -942,6 +944,15 @@ impl Cache {
     pub fn restore_object_partition(&mut self, payload: &[u8]) -> io::Result<()> {
         self.object_partition = serde_json::from_slice(payload)?;
         Ok(())
+    }
+
+    pub fn restore_test_coverage(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.test_coverage = serde_json::from_slice(payload)?;
+        Ok(())
+    }
+
+    pub fn recorded_test_items(&self, test: &str) -> Option<&BTreeSet<String>> {
+        self.test_coverage.get(test)
     }
 
     /// Materialize the published graph and its active demands from owned facts.
@@ -1080,6 +1091,7 @@ impl Cache {
             effective: analysis.effective.clone(),
             items,
             object_partition: Vec::new(),
+            test_coverage: BTreeMap::new(),
         }
     }
 

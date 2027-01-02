@@ -457,6 +457,7 @@ fn active_facts(active: &Snapshot) -> impl Iterator<Item = Fingerprint> + '_ {
         .chain(active.typed.values().flat_map(|receipt| {
             std::iter::once(receipt.manifest)
                 .chain(receipt.object_partition.iter().map(|address| address.0))
+                .chain(receipt.test_coverage.iter().map(|address| address.0))
                 .chain(
                     receipt
                         .items

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 mod artifact;
 mod bindings;
 mod cluster;
+mod coverage;
 mod native_demand;
 mod native_impact;
 pub use native_impact::NativeImpact;
@@ -34,6 +35,7 @@ use pack::{sync_directory, Packs};
 use worker::Worker;
 
 pub use artifact::{ArtifactBuild, ArtifactObjects, TypedItemBuild};
+pub use coverage::TestCoverageReport;
 
 type FactIndex = BTreeMap<(String, String), Fingerprint>;
 

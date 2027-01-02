@@ -134,6 +134,8 @@ pub(super) struct FrontendReceipt {
     pub(super) manifest: Fingerprint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) object_partition: Option<DigestRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) test_coverage: Option<DigestRow>,
     pub(super) items: BTreeMap<String, ItemReceipt>,
     #[serde(with = "digest_text")]
     source: Fingerprint,
@@ -265,6 +267,11 @@ impl ItemHandoff {
                 .payload(&address.0, "typed-object-partition")
                 .ok_or_else(|| invalid("published object partition is missing"))?;
             cache.restore_object_partition(payload)?;
+        }
+        if let Some(address) = &receipt.test_coverage {
+            if let Some(payload) = packs.payload(&address.0, "typed-test-coverage") {
+                cache.restore_test_coverage(payload)?;
+            }
         }
         Ok(Some(cache))
     }
@@ -424,6 +431,7 @@ impl ItemHandoff {
             FrontendReceipt {
                 manifest,
                 object_partition: None,
+                test_coverage: None,
                 items,
                 source: source_digest,
                 retired,
@@ -708,6 +716,18 @@ impl ItemHandoff {
                 .expect("current typed graph")
                 .object_partition = Some(DigestRow(address));
         }
+        if let Some(previous) = previous.filter(|previous| previous.manifest == manifest) {
+            if artifacts.keys().all(|name| {
+                let name = format!("{scope}/{name}");
+                before.artifacts.get(&name).map(|row| row.output)
+                    == next.artifacts.get(&name).map(|row| row.output)
+            }) {
+                next.typed
+                    .get_mut(&scope)
+                    .expect("current typed graph")
+                    .test_coverage = previous.test_coverage.clone();
+            }
+        }
         next.facts = facts
             .into_iter()
             .filter(|((kind, _), _)| !matches!(kind.as_str(), "body" | "typed-observations"))
@@ -833,7 +853,10 @@ fn stale_source() -> io::Error {
     )
 }
 
-fn restore_cache(packs: &Packs<'_>, receipt: &FrontendReceipt) -> io::Result<Option<typed::Cache>> {
+pub(super) fn restore_cache(
+    packs: &Packs<'_>,
+    receipt: &FrontendReceipt,
+) -> io::Result<Option<typed::Cache>> {
     let Some(manifest) = packs.payload(&receipt.manifest, "typed-source-manifest") else {
         return Ok(None);
     };

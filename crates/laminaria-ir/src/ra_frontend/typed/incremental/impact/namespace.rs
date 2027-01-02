@@ -26,7 +26,7 @@ pub(super) struct Projection {
     pub(super) unresolved: BTreeSet<String>,
     pub(super) unresolved_names: BTreeMap<String, BTreeSet<String>>,
     pub(super) unresolved_artifacts: BTreeSet<String>,
-    pub(super) candidate_calls: BTreeMap<String, BTreeSet<String>>,
+    pub(super) candidate_items: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -72,6 +72,7 @@ impl Projection {
         let mut projection = Self::default();
         let mut queue = VecDeque::new();
         let mut seen = BTreeSet::new();
+        let mut substitutions = candidates::Substitutions::new();
         for (artifact, request) in &snapshot.0.artifacts {
             let requests = [(artifact.clone(), request.clone())].into();
             let Ok(demands) = artifacts::resolve(&closure, &requests, None) else {
@@ -274,6 +275,13 @@ impl Projection {
                 }
             }
             if !unknown.is_empty() {
+                candidates::explicit_arguments(
+                    &closure,
+                    &lookups,
+                    function.module(db),
+                    &source,
+                    &mut substitutions,
+                );
                 projection.unresolved_names.insert(symbol.clone(), unknown);
             }
             projection.items.insert(symbol, item);
@@ -284,7 +292,8 @@ impl Projection {
             .flatten()
             .cloned()
             .collect();
-        projection.candidate_calls = candidates::dependencies(&closure, &sem, names);
+        projection.candidate_items =
+            candidates::dependencies(&closure, &sem, &lookups, previous, names, substitutions);
         Ok(projection)
     }
 }
