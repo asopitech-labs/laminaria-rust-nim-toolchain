@@ -139,6 +139,7 @@ fn shared_generic(source: &str) -> Revision {
 struct ResultRows {
     declared: BTreeMap<String, String>,
     typed: Rows,
+    typed_values: Rows,
     native_inputs: Rows,
     observations: Rows,
     provenance: Rows,
@@ -159,6 +160,7 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
     let codegen = graph.codegen_items(true).unwrap();
     let mut declared = BTreeMap::new();
     let mut typed = Rows::new();
+    let mut typed_values = Rows::new();
     let mut native_inputs = Rows::new();
     let mut observations = Rows::new();
     let mut provenance = Rows::new();
@@ -208,7 +210,8 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
             symbol.clone(),
             encode(&(&native.body, native_abis, native_layouts)),
         );
-        typed.insert(symbol.clone(), encode(&(ir, reads)));
+        typed.insert(symbol.clone(), encode(&(&ir, reads)));
+        typed_values.insert(symbol.clone(), ir);
         let mut spans = vec![
             item.body.provenance.clone(),
             item.body.body.provenance().clone(),
@@ -232,6 +235,7 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
     ResultRows {
         declared,
         typed,
+        typed_values,
         native_inputs,
         observations,
         provenance,
@@ -263,6 +267,18 @@ fn changes(before: &Rows, after: &Rows) -> Names {
         .iter()
         .filter(|(name, value)| before.get(*name) != Some(*value))
         .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn result_differences(before: &Rows, after: &Rows) -> Names {
+    changes(before, after)
+        .into_iter()
+        .chain(
+            before
+                .keys()
+                .filter(|name| !after.contains_key(*name))
+                .cloned(),
+        )
         .collect()
 }
 
@@ -329,12 +345,27 @@ fn compare_outputs(
     if std::env::var("LAMINARIA_TYPED_IMPACT_CASE").is_ok_and(|prefix| !name.starts_with(&prefix)) {
         return;
     }
-    let before = before.view();
+    let query_tests = std::env::var_os("LAMINARIA_STEP29C_QUERY_REPORT").map(|_| {
+        before
+            .artifacts
+            .iter()
+            .chain(&after.artifacts)
+            .filter(|(_, request)| matches!(request, Artifact::Test(_)))
+            .map(|(name, _)| name.clone())
+            .collect::<Names>()
+    });
+    let before_view = before.view();
     let before_build = lanes
         .warm
-        .build_typed(&before, TYPED_BUDGET)
+        .build_typed(&before_view, TYPED_BUDGET)
         .unwrap_or_else(|error| panic!("{name}: old cold: {error}"));
-    let before = capture(&before, &before_build);
+    let before = capture(&before_view, &before_build);
+    let previous = query_tests.as_ref().map(|_| {
+        before_view
+            .analyze_for_cache(TYPED_BUDGET, None, |_| Ok(()))
+            .unwrap()
+            .1
+    });
     let edited = after.view();
     let warm = lanes
         .warm
@@ -352,6 +383,55 @@ fn compare_outputs(
         "{name}"
     );
     check_rows(name, &warm_rows, &cold_rows);
+    if let (Some(previous), Some(tests)) = (previous.as_ref(), query_tests.as_ref()) {
+        let change = edited.detect_changes(TYPED_BUDGET, previous).unwrap();
+        let predicted = edited.predict_impact(previous).unwrap();
+        let no_refresh = Names::new();
+        let actual_typed = result_differences(&before.typed_values, &cold_rows.typed_values);
+        let predicted_changes = change
+            .added
+            .into_iter()
+            .chain(change.modified)
+            .chain(change.removed)
+            .collect();
+        let actual_tests = tests
+            .iter()
+            .filter(|name| {
+                fn result(
+                    build: &TypedItemBuild,
+                    name: &str,
+                ) -> Option<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+                    let output = Command::new(&build.artifacts.get(name)?.path)
+                        .output()
+                        .unwrap();
+                    Some((output.status, output.stdout, output.stderr))
+                }
+                result(&before_build, name) != result(&cold, name)
+            })
+            .cloned()
+            .collect();
+        println!(
+            "independent-query {}",
+            serde_json::json!({
+                "case": name,
+                "change": impact(actual_typed, predicted_changes, &no_refresh),
+                "artifacts": impact(
+                    result_differences(&before.artifacts, &cold_rows.artifacts),
+                    predicted.artifacts.into_keys().collect(), &no_refresh,
+                ),
+                "a9": impact(
+                    result_differences(&before.native_inputs, &cold_rows.native_inputs),
+                    predicted.items.clone(), &no_refresh,
+                ),
+                "objects": impact(
+                    result_differences(&before.objects, &cold_rows.objects),
+                    predicted.items, &no_refresh,
+                ),
+                "tests": impact(actual_tests, predicted.tests, &no_refresh),
+                "unscored_test_coverage": tests.len(),
+            })
+        );
+    }
     for (mode, build) in [("incremental", &warm), ("cold", &cold)] {
         for (artifact, value) in outputs
             .iter()
@@ -1603,4 +1683,208 @@ fn step29c_edit_impact_against_clean_build() {
     specialized_edits(&lanes);
     native_argument_edits(&lanes);
     shared_region_edits(&lanes);
+}
+
+#[test]
+fn step29c_separate_queries_against_cold_results() {
+    const TEST: &str = "typed::impact::step29c_separate_queries_against_cold_results";
+    const CHILD: &str = "LAMINARIA_STEP29C_SEPARATE_QUERIES_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let path = std::env::var_os("PATH").unwrap();
+    for program in ["cargo", "rustc", "rustdoc"] {
+        assert!(
+            std::env::split_paths(&path).all(|dir| !dir.join(program).is_file()),
+            "{program} must be absent from the product test PATH",
+        );
+    }
+    let original = "fn leaf() -> i32 { 2 } fn main() -> i32 { leaf() }";
+    let before = revision(original);
+    let (_, old) = before
+        .view()
+        .analyze_for_cache(TYPED_BUDGET, None, |_| Ok(()))
+        .unwrap();
+
+    for (edit, source, ret) in [
+        ("body", original.replace("{ 2 }", "{ 3 }"), 3),
+        ("format", original.replace("fn main", "\nfn main"), 2),
+    ] {
+        let local_before = Fixture::new();
+        let local_after = Fixture::new();
+        let proposed = revision(&source).view();
+        let change = proposed.detect_changes(TYPED_BUDGET, &old).unwrap();
+        let impact = proposed.predict_impact(&old).unwrap();
+
+        let before_view = before.view();
+        let old_build = item_tools(&local_before)
+            .build_typed(&before_view, TYPED_BUDGET)
+            .unwrap();
+        let new_build = item_tools(&local_after)
+            .build_typed(&proposed, TYPED_BUDGET)
+            .unwrap();
+        let old = capture(&before_view, &old_build);
+        let new = capture(&proposed, &new_build);
+
+        let actual_typed = changes(&old.typed_values, &new.typed_values);
+        assert_eq!(change.modified, actual_typed, "{edit}: typed change");
+        assert!(change.added.is_empty() && change.removed.is_empty());
+
+        let actual_artifacts = changes(&old.artifacts, &new.artifacts);
+        assert_eq!(
+            impact.artifacts.keys().cloned().collect::<Names>(),
+            actual_artifacts,
+            "{edit}: artifact bytes",
+        );
+        let native = changes(&old.native_inputs, &new.native_inputs);
+        let objects = changes(&old.objects, &new.objects);
+        for actual in [&native, &objects] {
+            assert!(
+                actual.is_subset(&impact.items),
+                "{edit}: missing item impact"
+            );
+        }
+        println!(
+            "{edit}: typed actual={} predicted={} | artifact actual={} predicted={} | native actual={} predicted={} | objects actual={} | tests predicted={}",
+            actual_typed.len(),
+            change.modified.len(),
+            actual_artifacts.len(),
+            impact.artifacts.len(),
+            native.len(),
+            impact.items.len(),
+            objects.len(),
+            impact.tests.len(),
+        );
+        for test in ["sibling", "apart"] {
+            let before = Command::new(&old_build.artifacts[test].path)
+                .output()
+                .unwrap();
+            let after = Command::new(&new_build.artifacts[test].path)
+                .output()
+                .unwrap();
+            assert_eq!(
+                (before.status, before.stdout, before.stderr),
+                (after.status, after.stdout, after.stderr)
+            );
+            assert!(!impact.tests.contains(test), "{edit}: unrelated test");
+        }
+        assert_eq!(
+            Command::new(&new_build.artifacts["app"].path)
+                .status()
+                .unwrap()
+                .code(),
+            Some(ret),
+        );
+    }
+}
+
+#[test]
+fn step29c_same_selection_refreshes_lookup_receipt() {
+    const TEST: &str = "typed::impact::step29c_same_selection_refreshes_lookup_receipt";
+    const CHILD: &str = "LAMINARIA_STEP29C_LOOKUP_RECEIPT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let lanes = Lanes::new();
+    let first = "
+        mod base { pub fn read() -> i32 { 2 } }
+        mod intermediate { pub use super::base::read; }
+        mod facade { pub use super::base::read; }
+        fn main() -> i32 { facade::read() }
+    ";
+    let second = first.replace(
+        "mod facade { pub use super::base::read; }",
+        "mod facade { pub use super::intermediate::read; }",
+    );
+    let third = second.replace(
+        "mod intermediate { pub use super::base::read; }",
+        "mod intermediate { pub fn read() -> i32 { 5 } }",
+    );
+    let old = revision(first).view();
+    let first = lanes.warm.build_typed(&old, TYPED_BUDGET).unwrap();
+    let before = capture(&old, &first);
+
+    let edited = revision(&second).view();
+    let second = lanes.warm.build_typed(&edited, TYPED_BUDGET).unwrap();
+    let after = capture(&edited, &second);
+    assert!(
+        second.analysis.verified_bodies.contains("entry::main"),
+        "same selected body should survive the re-export edit: {:?}",
+        second.analysis,
+    );
+    assert_ne!(
+        before.observations["entry::main"],
+        after.observations["entry::main"]
+    );
+    assert_eq!(before.artifacts, after.artifacts);
+    assert_eq!(before.objects, after.objects);
+
+    let new = revision(&third).view();
+    let warm = lanes.warm.build_typed(&new, TYPED_BUDGET).unwrap();
+    let reference = revision(&third).view();
+    let cold = lanes.cold.build_typed(&reference, TYPED_BUDGET).unwrap();
+    check_rows(
+        "re-export after same-value cutoff",
+        &capture(&new, &warm),
+        &capture(&reference, &cold),
+    );
+    assert_eq!(
+        Command::new(&warm.artifacts["app"].path)
+            .status()
+            .unwrap()
+            .code(),
+        Some(5),
+    );
+}
+
+#[test]
+fn step29c_diff_uses_last_request_with_a_retained_graph() {
+    use laminaria_ir::ra_frontend::typed::Cache;
+
+    const TEST: &str = "typed::impact::step29c_diff_uses_last_request_with_a_retained_graph";
+    const CHILD: &str = "LAMINARIA_STEP29C_ACTIVE_REQUEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let view = |artifact: &str, root: &str| {
+        Snapshot::for_artifacts(
+            vec![typed_source(
+                "entry",
+                "fn main() -> i32 { 1 } fn other() -> i32 { 2 }",
+            )],
+            [(artifact.into(), Artifact::Bin(format!("entry::{root}")))].into(),
+        )
+    };
+    let first = view("app", "main");
+    let (_, old) = first
+        .analyze_for_cache(TYPED_BUDGET, None, |_| Ok(()))
+        .unwrap();
+    let (_, second) = view("other", "other")
+        .analyze_for_cache(TYPED_BUDGET, Some(&old), |_| Ok(()))
+        .unwrap();
+
+    let items = second
+        .encode_items()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    let restored = Cache::decode(&second.encode_manifest().unwrap(), items)
+        .unwrap()
+        .unwrap();
+    let change = first.detect_changes(TYPED_BUDGET, &restored).unwrap();
+    let impact = first.predict_impact(&restored).unwrap();
+    assert_eq!(change.added, ["entry::main".into()].into());
+    assert_eq!(change.removed, ["entry::other".into()].into());
+    assert!(change.modified.is_empty());
+    assert_eq!(
+        impact.items,
+        ["entry::main".into(), "entry::other".into()].into()
+    );
+    assert_eq!(
+        impact.artifacts.into_keys().collect::<Names>(),
+        ["app".into(), "other".into()].into()
+    );
+    assert!(impact.unresolved_scopes.is_empty());
 }

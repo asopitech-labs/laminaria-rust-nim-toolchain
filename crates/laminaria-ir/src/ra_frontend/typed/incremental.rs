@@ -1,4 +1,8 @@
 //! Owned input and result identities. No database IDs cross this boundary.
+pub(super) mod change;
+pub use change::ChangeReport;
+mod impact;
+pub use impact::ImpactReport;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -24,7 +28,8 @@ use crate::monomorphization::{InstantiationKey, InstantiationRequest};
 use crate::rust_frontend::{item_graph::RustItemFact, RustItemGraph};
 use crate::types::{FnFact, Program, Provenance, SourcePosition, ValueType};
 
-const SCHEMA: &str = "typed-incremental-v6/ra-0.0.374";
+const INPUT_SCHEMA: &str = "typed-incremental-v6/ra-0.0.374";
+const RECEIPT_SCHEMA: &str = "typed-incremental-v7/ra-0.0.374";
 
 pub(super) fn hash(bytes: impl AsRef<[u8]>) -> Fingerprint {
     Sha256::digest(bytes).into()
@@ -128,6 +133,8 @@ impl BodyStamp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Origin {
+    #[serde(default, skip_serializing_if = "is_false")]
+    conflicting_reads: bool,
     pub declaration: SelectedDeclaration,
     pub file: Option<String>,
     pub direct: bool,
@@ -355,7 +362,7 @@ impl Inputs {
                 })
                 .collect::<BTreeMap<_, _>>();
             let settings = hash(serde_json::to_vec(&(
-                SCHEMA,
+                INPUT_SCHEMA,
                 TARGET,
                 super::DATA_LAYOUT,
                 &source.name,
@@ -412,7 +419,7 @@ impl Inputs {
     pub(super) fn digest(&self) -> io::Result<Fingerprint> {
         // The manifest points to a source revision. Individual read validation
         // compares file/body rows, never a crate archive or compiler metadata.
-        Ok(hash(serde_json::to_vec(&(SCHEMA, self))?))
+        Ok(hash(serde_json::to_vec(&(INPUT_SCHEMA, self))?))
     }
 
     pub(super) fn effective_revision(&self, owner: &str) -> Option<Fingerprint> {
@@ -868,7 +875,8 @@ impl CachedItem {
         }
         let expansion = new.expansion.as_ref()?;
         if old.expansion.is_none()
-            || expansion.reads != observations
+            || !DependencySet::decode(&observations)?
+                .accepts(&DependencySet::decode(&expansion.reads)?)
             || expansion.trace.len() != self.evidence.trace.len()
         {
             return None;
@@ -915,6 +923,9 @@ pub struct Cache {
     schema: String,
     input: Inputs,
     requests: BTreeMap<String, Artifact>,
+    /// Present only when the stored graph also retains other demands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_requests: Option<BTreeSet<String>>,
     roots: BTreeMap<String, ArtifactRoots>,
     layouts: crate::types::TypeLayouts,
     diagnostics: Vec<Diagnostic>,
@@ -925,6 +936,36 @@ pub struct Cache {
 }
 
 impl Cache {
+    fn active_request(&self, name: &str) -> Option<&Artifact> {
+        self.requests.get(name).filter(|_| {
+            self.active_requests
+                .as_ref()
+                .is_none_or(|active| active.contains(name))
+        })
+    }
+
+    fn reachable_from<'a>(&'a self, roots: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<_> = roots.into_iter().collect();
+        while let Some(name) = pending.pop() {
+            if seen.insert(name) {
+                if let Some(item) = self.items.get(name) {
+                    pending.extend(item.evidence.callees.iter().map(String::as_str));
+                }
+            }
+        }
+        seen
+    }
+
+    fn active_items(&self) -> BTreeSet<&str> {
+        self.reachable_from(
+            self.roots
+                .iter()
+                .filter(|(name, _)| self.active_request(name).is_some())
+                .flat_map(|(_, roots)| roots.exports.values().map(String::as_str)),
+        )
+    }
+
     pub(super) fn inputs(&self) -> &Inputs {
         &self.input
     }
@@ -935,7 +976,7 @@ impl Cache {
         items: impl IntoIterator<Item = ItemPayloads<'a>>,
     ) -> io::Result<Option<Self>> {
         let mut cache: Self = serde_json::from_slice(manifest)?;
-        if cache.schema != SCHEMA {
+        if cache.schema != RECEIPT_SCHEMA {
             return Ok(None);
         }
         for item in items {
@@ -1008,9 +1049,10 @@ impl Cache {
             );
         }
         Self {
-            schema: SCHEMA.into(),
+            schema: RECEIPT_SCHEMA.into(),
             input,
             requests,
+            active_requests: None,
             roots: analysis.artifacts.clone(),
             layouts: analysis.graph.typed_layouts().clone(),
             diagnostics: analysis.diagnostics.clone(),
@@ -1024,6 +1066,8 @@ impl Cache {
         let mut pending = Vec::new();
         for (name, request) in &previous.requests {
             if !self.requests.contains_key(name) && replay.request_reusable(name, request) {
+                self.active_requests
+                    .get_or_insert_with(|| self.requests.keys().cloned().collect());
                 let roots = &previous.roots[name];
                 pending.extend(roots.exports.values().cloned());
                 self.requests.insert(name.clone(), request.clone());
@@ -1090,6 +1134,9 @@ impl Cache {
                 .get(owner)
                 .and_then(|scope| scope.files.get(item.evidence.origin.file.as_ref()?));
             let observed = (|| {
+                if item.evidence.origin.conflicting_reads {
+                    return None;
+                }
                 if identical_inputs {
                     return Some(None);
                 }
@@ -1240,6 +1287,7 @@ impl Cache {
             dirty,
             shifts,
             updated,
+            refreshed_reads: BTreeMap::new(),
             recheck,
             reenter,
             stale_closures,
@@ -1271,6 +1319,7 @@ pub(super) struct Replay<'a> {
     dirty: BTreeSet<&'a str>,
     shifts: BTreeMap<&'a str, SourceShift>,
     updated: BTreeMap<&'a str, CachedItem>,
+    refreshed_reads: BTreeMap<&'a str, Vec<u8>>,
     recheck: BTreeMap<&'a str, Option<SourceShift>>,
     reenter: BTreeSet<&'a str>,
     stale_closures: BTreeSet<&'a str>,
@@ -1358,12 +1407,15 @@ impl<'a> Replay<'a> {
             .filter_map(|(name, item)| Some((name, item.ok()?)))
     }
 
-    pub(super) fn verified(&mut self, names: &BTreeSet<String>) {
-        for name in names {
+    pub(super) fn verified(&mut self, verified: BTreeMap<String, Option<Vec<u8>>>) {
+        for (name, reads) in verified {
             let Some(&shift) = self.recheck.get(name.as_str()) else {
                 continue;
             };
             if let Some(name) = self.dirty.take(name.as_str()) {
+                if let Some(reads) = reads {
+                    self.refreshed_reads.insert(name, reads);
+                }
                 if let Some(shift) = shift {
                     self.shifts.insert(name, shift);
                 }
@@ -1394,7 +1446,13 @@ impl<'a> Replay<'a> {
         self.cache
             .items
             .get(name)
-            .map(|item| item.materialize(self.shifts.get(name).copied()))
+            .map(|item| {
+                let mut reusable = item.materialize(self.shifts.get(name).copied())?;
+                if let Some(reads) = self.refreshed_reads.get(name) {
+                    reusable.observations.clone_from(reads);
+                }
+                Ok(reusable)
+            })
             .transpose()
     }
 
@@ -1516,8 +1574,10 @@ pub(super) fn origin(
     path: &Path,
     direct: bool,
     builtin_arguments: Option<BTreeMap<String, String>>,
+    conflicting_reads: bool,
 ) -> Origin {
     Origin {
+        conflicting_reads,
         file: path
             .strip_prefix(&declaration.owner)
             .ok()

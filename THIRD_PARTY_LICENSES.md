@@ -29,3 +29,13 @@ The host-side expansion libraries adapt the published Rust sources of
 `MIT OR Apache-2.0`. The original licenses are in
 [`vendor/serde_derive`](crates/laminaria-ir/vendor/serde_derive/) and
 [`vendor/thiserror_impl`](crates/laminaria-ir/vendor/thiserror_impl/).
+
+## Step 2.9c typed receipt validation
+
+`crates/laminaria-ir/src/ra_frontend/typed/incremental/change.rs` adapts
+the ordered edge validation and forcing control flow from the Rust
+compiler's [`try_mark_previous_green`](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/compiler/rustc_middle/src/dep_graph/graph.rs#L943-L1034),
+copyright The Rust Project Contributors. It adapts the equal-value
+backdating rule from Salsa's [`backdate_if_appropriate`](https://github.com/salsa-rs/salsa/blob/18f1f7c12bd9f9b87f19abc02958943ada377d1e/src/function/backdate.rs#L12-L59).
+Both adaptations use the upstream MIT license option. The permission and
+warranty text is in [LICENSE-MIT](LICENSE-MIT).

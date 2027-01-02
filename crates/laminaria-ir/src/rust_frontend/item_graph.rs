@@ -117,7 +117,7 @@ impl RustItemGraph {
     }
 
     pub fn layout_payload(&self, ty: &ValueType) -> io::Result<Vec<u8>> {
-        row(&self.layouts, ty)
+        layout_row(&self.layouts, ty)
     }
 
     pub fn layout_types(&self) -> impl Iterator<Item = ValueType> + '_ {
@@ -354,7 +354,7 @@ impl RustItemGraph {
         for ty in available.types() {
             let id = ty.named().expect("named layout");
             if self.layouts.structs.contains_key(id) || self.layouts.enums.contains_key(id) {
-                if row(&self.layouts, &ty)? != row(available, &ty)? {
+                if layout_row(&self.layouts, &ty)? != layout_row(available, &ty)? {
                     return Err(invalid(format!("conflicting layout for {id}")));
                 }
             } else {
@@ -378,7 +378,7 @@ impl RustItemGraph {
     }
 }
 
-fn row(layouts: &TypeLayouts, ty: &ValueType) -> io::Result<Vec<u8>> {
+pub(crate) fn layout_row(layouts: &TypeLayouts, ty: &ValueType) -> io::Result<Vec<u8>> {
     let id = ty.named().expect("named layout");
     Ok(serde_json::to_vec(&(
         ty,

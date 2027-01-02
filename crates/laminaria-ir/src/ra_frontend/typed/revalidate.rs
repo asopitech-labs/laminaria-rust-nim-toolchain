@@ -1,5 +1,5 @@
 //! Verify a closed scalar body against the current module resolver.
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 use ast::{HasArgList, HasAttrs, HasGenericParams};
 use ra_ap_hir::{BuiltinType, Function, ModPath, ModuleDef, Semantics, Type};
@@ -20,13 +20,13 @@ pub(super) fn closed_bodies(
     sem: &Semantics<'_, database::Database>,
     crates: &std::collections::BTreeMap<&str, &OwnedCrate>,
     replay: &Replay<'_>,
-) -> BTreeSet<String> {
+) -> BTreeMap<String, Option<Vec<u8>>> {
     let lookups = DemandLookup::new(&closure.db);
     replay
         .rechecks()
         .filter_map(|(name, item)| {
-            validate(closure, sem, &lookups, crates, name, &item)?;
-            Some(name.to_owned())
+            let reads = validate(closure, sem, &lookups, crates, name, &item)?;
+            Some((name.to_owned(), reads))
         })
         .collect()
 }
@@ -38,7 +38,7 @@ fn validate(
     crates: &std::collections::BTreeMap<&str, &OwnedCrate>,
     name: &str,
     item: &ReusableItem,
-) -> Option<()> {
+) -> Option<Option<Vec<u8>>> {
     let db = &closure.db;
     let old = &item.body;
     let current = function(closure, name).ok()?;
@@ -73,7 +73,16 @@ fn validate(
             if selected == &target.0 && args.is_empty() => {}
         _ => return None,
     }
-    (closed.reads.encode().ok()? == item.observations).then_some(())
+    let previous = DependencySet::decode(&item.observations)?;
+    if previous.accepts(&closed.reads) {
+        return Some(None);
+    }
+    // The evaluator above proved the exact typed call and ABI. If only its
+    // search path moved, keep the body and publish the current path.
+    if previous.verify_closed_resolution(&closed.reads)? {
+        return Some(Some(closed.reads.encode().ok()?));
+    }
+    None
 }
 
 pub(super) struct ClosedSyntax {

@@ -886,6 +886,7 @@ impl<'db> Lowerer<'_, 'db> {
                 &prepared.provenance.source_file,
                 prepared.direct,
                 builtin_arguments,
+                !reads.reusable(),
             ),
         );
         if self.instances.contains_key(&demand.symbol) {

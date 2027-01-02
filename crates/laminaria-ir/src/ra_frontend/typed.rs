@@ -23,7 +23,7 @@ use super::{database, CrateInput};
 use crate::rust_frontend::{RustConfiguration, RustItemGraph};
 
 pub use artifacts::{Artifact, ArtifactKind, ArtifactRoots, LibraryRoots};
-pub use incremental::{Cache, ItemPayloads};
+pub use incremental::{Cache, ChangeReport, ImpactReport, ItemPayloads};
 pub use reads::{Dependency, DependencySet, RejectedDemand, SelectedDeclaration};
 
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -386,8 +386,8 @@ impl Snapshot {
                 metrics.verified_bodies = verified;
             }
             let checked = revalidate::closed_bodies(&closure, &sem, &source_by_key, replay);
-            replay.verified(&checked);
-            metrics.verified_bodies.extend(checked);
+            metrics.verified_bodies.extend(checked.keys().cloned());
+            replay.verified(checked);
         }
         let replay = replay.as_deref();
         let demands = artifacts::resolve(&closure, &self.0.artifacts, replay)?;
