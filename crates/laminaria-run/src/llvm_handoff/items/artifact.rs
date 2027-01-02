@@ -750,15 +750,14 @@ impl ItemHandoff {
                 .or_default()
                 .insert(name.to_owned());
         }
-        let mut copies = BTreeMap::<BTreeSet<&str>, BTreeSet<String>>::new();
         for (name, provider) in graph.forwarded_bodies() {
-            if materialized.contains(name) {
-                copies
-                    .entry(BTreeSet::from([provider]))
-                    .or_default()
-                    .insert(name.to_owned());
-            }
+            native
+                .body_copies
+                .entry(provider.to_owned())
+                .or_default()
+                .insert(name.to_owned());
         }
+        let mut copies = BTreeMap::<BTreeSet<&str>, BTreeSet<String>>::new();
         for root in native_demand.fused.values() {
             copies
                 .entry(native_demand.proof_reads[&root.copies].clone())

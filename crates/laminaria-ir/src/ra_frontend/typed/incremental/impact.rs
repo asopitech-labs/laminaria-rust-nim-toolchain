@@ -704,32 +704,16 @@ fn predict(
         return report;
     }
     if let Some(producer) = isolated_producer {
-        let native = previous
+        report.objects = previous
             .object_partition
-            .native
-            .as_ref()
-            .expect("proved native placement");
-        report.objects.insert(producer.to_owned());
-        for copy in &native.copies {
-            if copy.inputs.contains(producer) {
-                report.objects.extend(copy.readers.iter().cloned());
-            }
-        }
-        let mates = previous
-            .object_partition
-            .groups
-            .iter()
-            .filter(|group| !group.is_disjoint(&report.objects))
-            .flatten()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        report.objects.extend(mates);
+            .objects_reading_bodies(BTreeSet::from([producer.to_owned()]));
         return report;
     }
     if let Some(terminals) = terminal_updates {
         // The caller keeps its reference to the logical terminal name.
-        // A12 binds that unchanged reference to the new implementation.
-        report.objects = terminals;
+        // A12 binds that reference to the new implementation. Callers
+        // that copied the old body still need their own work product.
+        report.objects = previous.object_partition.objects_reading_bodies(terminals);
         return report;
     }
     report.objects = report
@@ -864,11 +848,12 @@ fn place_object_impact(
             report.objects.insert(provider.to_owned());
         }
     }
-    for copy in &native.copies {
-        if !copy.inputs.is_disjoint(&inputs) {
-            report.objects.extend(copy.readers.iter().cloned());
-        }
-    }
+    report.objects.extend(
+        native
+            .copy_readers(|name| inputs.contains(name))
+            .into_iter()
+            .cloned(),
+    );
     if let Some(demanded) = demanded {
         let aliases: BTreeMap<_, _> = native
             .aliases

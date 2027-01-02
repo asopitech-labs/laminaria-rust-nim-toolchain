@@ -959,7 +959,11 @@ pub struct NativePlacement {
     /// Logical alternatives at a shared native producer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aliases: BTreeMap<String, BTreeSet<String>>,
-    /// Work products that used a provider's copied body or return proof.
+    /// Direct body copies indexed by provider. A reader need not have an
+    /// object of its own if it supplied a copy to another item.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub body_copies: BTreeMap<String, BTreeSet<String>>,
+    /// Readers of return proofs, or of copies in older placement receipts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<CopyReaders>,
     /// Compact homes emitted separately because every member was an export.
@@ -977,17 +981,79 @@ pub struct CopyReaders {
     pub readers: BTreeSet<String>,
 }
 
+impl NativePlacement {
+    fn has_body_copies(&self, name: &str) -> bool {
+        self.body_copies.contains_key(name)
+            || self.copies.iter().any(|copy| copy.inputs.contains(name))
+    }
+
+    /// Follow the recorded copies with no traversal of ordinary call edges.
+    /// A private copy may itself be the provider of another private copy.
+    fn copy_readers(&self, changed: impl Fn(&str) -> bool) -> BTreeSet<&String> {
+        let mut pending = self
+            .body_copies
+            .keys()
+            .filter(|name| changed(name))
+            .collect::<Vec<_>>();
+        let mut readers = BTreeSet::new();
+        while let Some(provider) = pending.pop() {
+            if let Some(users) = self.body_copies.get(provider) {
+                pending.extend(users.iter().filter(|reader| readers.insert(*reader)));
+            }
+        }
+        let proofs = self
+            .copies
+            .iter()
+            .filter(|copy| {
+                copy.inputs
+                    .iter()
+                    .any(|name| changed(name) || readers.contains(name))
+            })
+            .flat_map(|copy| &copy.readers)
+            .collect::<Vec<_>>();
+        readers.retain(|name| {
+            self.materialized
+                .as_ref()
+                .is_none_or(|materialized| materialized.contains(*name))
+        });
+        readers.extend(proofs);
+        readers
+    }
+}
+
+impl ObjectPartition {
+    fn objects_reading_bodies(&self, mut bodies: BTreeSet<String>) -> BTreeSet<String> {
+        if let Some(native) = &self.native {
+            let readers = native
+                .copy_readers(|name| bodies.contains(name))
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            bodies.extend(readers);
+        }
+        let members = self
+            .groups
+            .iter()
+            .filter(|group| !group.is_disjoint(&bodies))
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        bodies.extend(members);
+        bodies
+    }
+}
+
 impl Cache {
     /// Attach the object membership fact published for this graph revision.
     pub fn restore_object_partition(&mut self, payload: &[u8]) -> io::Result<()> {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum PartitionReceipt {
-            WithEvidence(ObjectPartition),
+            WithEvidence(Box<ObjectPartition>),
             Membership(Vec<BTreeSet<String>>),
         }
         self.object_partition = match serde_json::from_slice(payload)? {
-            PartitionReceipt::WithEvidence(partition) => partition,
+            PartitionReceipt::WithEvidence(partition) => *partition,
             PartitionReceipt::Membership(groups) => ObjectPartition {
                 groups,
                 ..ObjectPartition::default()

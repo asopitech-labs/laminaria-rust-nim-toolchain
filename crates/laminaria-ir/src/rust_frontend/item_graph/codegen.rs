@@ -118,10 +118,6 @@ impl<'graph> CodegenItems<'graph> {
         !self.discarded_returns.contains(name)
             && !self.producer_peers.contains(name)
             && self.forwards_external_result(name)
-            && !self
-                .forwarded_bodies
-                .values()
-                .any(|provider| *provider == name)
     }
 
     fn store_projection(&mut self, name: &'graph str, body: FnFact) -> io::Result<()> {

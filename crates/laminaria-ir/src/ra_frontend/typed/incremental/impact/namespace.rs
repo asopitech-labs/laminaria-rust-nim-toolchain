@@ -619,7 +619,9 @@ pub(super) fn independent_value_producer(previous: &Cache, symbol: &str) -> bool
             .object_partition
             .native
             .as_ref()
-            .is_some_and(|native| native.stable_terminals.contains(symbol))
+            .is_some_and(|native| {
+                native.stable_terminals.contains(symbol) && !native.has_body_copies(symbol)
+            })
 }
 
 fn terminal_argument_edit(old: &CachedItem, function: &ast::Fn, block: &ast::BlockExpr) -> bool {

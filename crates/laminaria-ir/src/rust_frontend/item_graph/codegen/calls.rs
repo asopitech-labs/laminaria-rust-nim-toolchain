@@ -182,12 +182,10 @@ impl<'graph> CodegenItems<'graph> {
                 let mut body = self.item(name).body.clone();
                 body.body = self.item(provider).body.body.clone();
                 self.store_projection(name, body)?;
-                let source = self
-                    .forwarded_bodies
-                    .get(provider)
-                    .copied()
-                    .unwrap_or(provider);
-                self.forwarded_bodies.insert(name, source);
+                // Like rustc's UsageMap, record the immediate user and
+                // provider. The terminal source alone loses edits to the
+                // intermediate body selected for a private copy.
+                self.forwarded_bodies.insert(name, provider);
                 pending.push(name);
             }
         }

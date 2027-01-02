@@ -54,3 +54,11 @@ rust-analyzer's
 using owned item keys in place of crate IDs. The adaptation uses the MIT
 option described above. The proposed graph uses the existing A6 resolver and
 selection rules factored into `crates/laminaria-ir/src/ra_frontend/typed/selection.rs`.
+
+The native body-copy tracking adapts the Rust compiler's
+[`UsageMap::record_used` and `for_each_inlined_used_item` (collector.rs 260–306)](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_monomorphize/src/collector.rs#L260-L306)
+and
+[`get_reachable_inlined_items` (partitioning.rs 300–312)](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_monomorphize/src/partitioning.rs#L300-L312)
+in `crates/laminaria-ir/src/rust_frontend/item_graph/codegen.rs` and
+`crates/laminaria-ir/src/rust_frontend/item_graph/codegen/calls.rs`. The
+adaptation uses the MIT option described above.

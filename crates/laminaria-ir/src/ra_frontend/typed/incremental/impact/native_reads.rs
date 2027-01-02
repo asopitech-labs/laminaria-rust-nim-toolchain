@@ -133,6 +133,7 @@ pub(super) fn unchanged_terminal_redirection(
     if edges.len() != 1
         || roots.iter().any(|&name| name != root)
         || !native.stable_terminals.contains(root)
+        || native.has_body_copies(root)
         || !item.complete
         || !item.stable_declared_abi
         || !item.tail_call_without_arguments

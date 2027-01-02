@@ -703,6 +703,7 @@ struct TestEditOutcome {
     changed_execution: Names,
     changed_text: Names,
     selected: Names,
+    overpredicted_objects: Names,
 }
 
 fn compare_outputs(
@@ -941,6 +942,7 @@ fn compare_outputs(
             changed_execution: actual_tests,
             changed_text: test_code_changes,
             selected: predicted.tests,
+            overpredicted_objects: objects.extra,
         }
     };
     for (mode, build) in [("incremental", &warm), ("cold", &cold)] {
@@ -2390,6 +2392,56 @@ fn step29c_test_marks_executed_items_independently_of_linked_text() {
     assert_eq!(outcome.changed_text, ["branch".to_owned()].into());
     assert!(outcome.changed_execution.is_empty());
     assert!(outcome.selected.is_empty());
+}
+
+#[test]
+fn step29c_native_body_copy_changes_reach_published_readers() {
+    const TEST: &str = "typed::impact::step29c_native_body_copy_changes_reach_published_readers";
+    const CHILD: &str = "LAMINARIA_STEP29C_NATIVE_COPIES_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let lanes = Lanes::new();
+    let source = r#"
+        unsafe extern "C" { safe fn putchar(c: i32) -> i32; }
+        fn leaf() -> i32 { putchar(65) }
+        fn middle() -> i32 { leaf() }
+        fn outer() -> i32 { middle() }
+        fn main() -> i32 { let a = leaf(); let _x = putchar(a); let _b = middle(); outer() }
+        fn second() -> i32 { let a = leaf(); let _x = putchar(a); let _b = middle(); outer() }
+    "#;
+    let view = |text: &str| {
+        let mut old = revision(text);
+        old.artifacts
+            .insert("second".into(), Artifact::Bin("entry::second".into()));
+        old
+    };
+    // Changing the original body and changing the intermediate source
+    // both affect the private copy observed by the executable roots.
+    for (case, edited, exit) in [
+        ("leaf", source.replace("putchar(65)", "putchar(66)"), 66),
+        (
+            "middle",
+            source.replace("{ leaf() }", "{ putchar(67) }"),
+            67,
+        ),
+    ] {
+        let outcome = compare_outputs(
+            &lanes,
+            case,
+            view(source),
+            view(&edited),
+            &[("app", exit), ("second", exit)],
+        );
+        if case == "leaf" {
+            assert!(
+                outcome.overpredicted_objects.is_empty(),
+                "ordinary references do not read the terminal body: {:?}",
+                outcome.overpredicted_objects
+            );
+        }
+    }
 }
 
 #[test]
