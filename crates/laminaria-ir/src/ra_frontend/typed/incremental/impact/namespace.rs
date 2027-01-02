@@ -37,6 +37,7 @@ pub(super) struct Item {
     pub(super) tokens_changed: Option<bool>,
     pub(super) namespace_independent: bool,
     pub(super) terminal_argument_edit: bool,
+    pub(super) stable_scalar_abi: bool,
 }
 
 impl Projection {
@@ -125,6 +126,10 @@ impl Projection {
                 }
             }
             let mut unknown = BTreeSet::new();
+            if let Some(old) = old {
+                item.stable_scalar_abi =
+                    scalar_signature(old, &source, &lookups, db, function.module(db).into());
+            }
             if let Some(block) = source.value.body() {
                 if previous
                     .object_partition
@@ -434,7 +439,7 @@ fn independent_body(
                 .iter()
                 .all(|(key, _)| matches!(key, Dependency::Tokens(_)))
         })
-        || !super::super::super::declarations::plain_func(&source.value)
+        || !scalar_signature(old, source, lookups, db, module)
     {
         return false;
     }
@@ -452,6 +457,44 @@ fn independent_body(
             Ok(None)
         )
     }) {
+        return false;
+    }
+    // Every name read in the body must be a lexical binding. Types in
+    // the body and implicit method lookup can introduce additional reads.
+    body.syntax().descendants().skip(1).all(|node| {
+        if let Some(path) = ast::PathExpr::cast(node.clone()) {
+            return path.path().is_some_and(|path| {
+                path.qualifier().is_none()
+                    && path
+                        .segment()
+                        .and_then(|segment| segment.name_ref())
+                        .is_some_and(|name| locals.contains(name.text()))
+            });
+        }
+        !ast::Item::can_cast(node.kind())
+            && !ast::MacroExpr::can_cast(node.kind())
+            && !ast::Type::can_cast(node.kind())
+            && !ast::Attr::can_cast(node.kind())
+            && !ast::MethodCallExpr::can_cast(node.kind())
+            && (!ast::Path::can_cast(node.kind())
+                || node
+                    .parent()
+                    .is_some_and(|parent| ast::PathExpr::can_cast(parent.kind())))
+    })
+}
+
+// Name resolution certifies a concrete ABI without asking for inferred types.
+fn scalar_signature(
+    old: &CachedItem,
+    source: &ra_ap_hir::InFile<ast::Fn>,
+    lookups: &DemandLookup<'_>,
+    db: &database::Database,
+    module: ra_ap_hir_def::ModuleId,
+) -> bool {
+    if !matches!(source.file_id, HirFileId::FileId(_))
+        || old.instance.is_some()
+        || !super::super::super::declarations::plain_func(&source.value)
+    {
         return false;
     }
     let spans = source.file_id.span_map(db);
@@ -482,41 +525,17 @@ fn independent_body(
     let Some(params) = source.value.param_list() else {
         return false;
     };
-    if params.params().count() != old.body.params.len()
-        || !params
+    params.self_param().is_none()
+        && params.params().count() == old.body.params.len()
+        && params
             .params()
             .zip(&old.body.params)
             .all(|(param, (_, ty))| param.ty().is_some_and(|syntax| matches_builtin(syntax, ty)))
-        || !source
+        && source
             .value
             .ret_type()
             .map_or(old.body.return_type == ValueType::Unit, |ret| {
                 ret.ty()
                     .is_some_and(|syntax| matches_builtin(syntax, &old.body.return_type))
             })
-    {
-        return false;
-    }
-    // Every name read in the body must be a lexical binding. Types in
-    // the body and implicit method lookup can introduce additional reads.
-    body.syntax().descendants().skip(1).all(|node| {
-        if let Some(path) = ast::PathExpr::cast(node.clone()) {
-            return path.path().is_some_and(|path| {
-                path.qualifier().is_none()
-                    && path
-                        .segment()
-                        .and_then(|segment| segment.name_ref())
-                        .is_some_and(|name| locals.contains(name.text()))
-            });
-        }
-        !ast::Item::can_cast(node.kind())
-            && !ast::MacroExpr::can_cast(node.kind())
-            && !ast::Type::can_cast(node.kind())
-            && !ast::Attr::can_cast(node.kind())
-            && !ast::MethodCallExpr::can_cast(node.kind())
-            && (!ast::Path::can_cast(node.kind())
-                || node
-                    .parent()
-                    .is_some_and(|parent| ast::PathExpr::can_cast(parent.kind())))
-    })
 }

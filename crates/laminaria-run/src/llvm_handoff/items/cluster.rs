@@ -5,6 +5,7 @@ use laminaria_ir::types::ValueType;
 
 const LIMIT: usize = 8;
 const SHARED_REGION_LIMIT: usize = 128;
+const INLINE_CHAIN_LIMIT: usize = 4;
 // Each separate definition pays for a symbol and an unwind row in every
 // executable. Leave room for the entry, CRT and shared effect regions.
 const VALUE_PRODUCER_LIMIT: usize = 12;
@@ -14,13 +15,19 @@ pub(super) struct SharedRegion<'a> {
     pub exports: BTreeSet<&'a str>,
 }
 
+pub(super) struct SharedPlacement<'a> {
+    pub regions: Vec<SharedRegion<'a>>,
+    pub terminals: BTreeSet<&'a str>,
+    pub externally_used: Vec<Vec<&'a str>>,
+}
+
 /// Pack the shared SCCs from the callee side. Keep each region within one
 /// artifact demand set so linking it adds no unrelated definitions.
 pub(super) fn shared_regions<'a, 'b>(
     graph: &'a CodegenItems<'_>,
     demands: impl IntoIterator<Item = (&'b BTreeSet<&'a str>, &'a ArtifactRoots)>,
     bind_terminals: bool,
-) -> (Vec<SharedRegion<'a>>, BTreeSet<&'a str>)
+) -> SharedPlacement<'a>
 where
     'a: 'b,
 {
@@ -87,15 +94,16 @@ where
                 .get(users[name].as_slice())
                 .is_some_and(|&(values, reduced)| reduced && values <= VALUE_PRODUCER_LIMIT)
     };
-    // Give compact effect definitions a home determined by their declaration
-    // context and link demand. Keep value producers separately owned so a
-    // result edit does not regenerate unrelated effect bodies.
+    // Give compact definitions a home determined by their declaration
+    // context, link demand and ABI. Locally computed results remain
+    // independent; short chains that read owned results can share codegen.
     let mut compact_homes = BTreeMap::<_, Vec<_>>::new();
     for &name in &shared {
-        if compact(name) && !produces_value(name) {
+        let value = produces_value(name);
+        if compact(name) && (!value || graph.reads_owned_result(name)) {
             let owner = name.rsplit_once("::").map_or(name, |(owner, _)| owner);
             compact_homes
-                .entry((owner, users[name].as_slice()))
+                .entry((owner, users[name].as_slice(), value))
                 .or_default()
                 .push(name);
         }
@@ -124,11 +132,16 @@ where
         packed.insert(anchor, members);
     }
     for members in compact_homes.into_values() {
-        let anchor = members[0];
-        owner.extend(members.iter().map(|&member| (member, anchor)));
-        packed.insert(anchor, members);
+        place_compact_home(
+            graph,
+            &callers,
+            &members.into_iter().collect(),
+            &mut owner,
+            &mut packed,
+        );
     }
     let mut regions = Vec::new();
+    let mut externally_used = Vec::new();
     for (anchor, members) in packed {
         let exports = members
             .iter()
@@ -145,6 +158,9 @@ where
         if exports.len() < members.len() {
             regions.push(SharedRegion { members, exports });
         } else {
+            if members.len() > 1 && compact(anchor) {
+                externally_used.push(members.clone());
+            }
             terminals.extend(
                 members
                     .into_iter()
@@ -152,7 +168,62 @@ where
             );
         }
     }
-    (regions, terminals)
+    SharedPlacement {
+        regions,
+        terminals,
+        externally_used,
+    }
+}
+
+/// Keep shared providers at an ownership boundary. Import a component only
+/// into its sole reader inside the lexical home; consumers of other ABIs do
+/// not participate in this decision. They only affect the export boundary.
+fn place_compact_home<'a>(
+    graph: &'a CodegenItems<'_>,
+    callers: &BTreeMap<&str, Vec<&'a str>>,
+    home: &BTreeSet<&'a str>,
+    owners: &mut BTreeMap<&'a str, &'a str>,
+    units: &mut BTreeMap<&'a str, Vec<&'a str>>,
+) {
+    let components = components(graph, home);
+    let mut readers = BTreeMap::new();
+    let mut depth = BTreeMap::new();
+    for component in components.iter().rev() {
+        let mut internal_readers = component
+            .iter()
+            .flat_map(|name| callers.get(name).into_iter().flatten().copied())
+            .filter(|name| home.contains(name) && component.binary_search(name).is_err());
+        let reader = internal_readers
+            .next()
+            .filter(|_| internal_readers.next().is_none());
+        let height = component
+            .iter()
+            .flat_map(|name| &graph.item(name).callees)
+            .filter_map(|callee| depth.get(callee.as_str()))
+            .max()
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        for &name in component {
+            // Depth stops at shared boundaries. A change to an upstream
+            // reader cannot move a cut in the unchanged suffix.
+            depth.insert(name, if reader.is_some() { height } else { 0 });
+        }
+        readers.insert(component[0], (reader, height));
+    }
+    for component in components {
+        let (reader, height) = readers[component[0]];
+        let anchor = reader
+            .filter(|_| height % INLINE_CHAIN_LIMIT != 0)
+            .and_then(|reader| owners.get(reader).copied())
+            .filter(|anchor| units[anchor].len() + component.len() <= LIMIT)
+            .unwrap_or(component[0]);
+        owners.extend(component.iter().map(|&member| (member, anchor)));
+        units.entry(anchor).or_default().extend(component);
+    }
+    for anchor in home.iter().filter(|name| owners[*name] == **name) {
+        units.get_mut(anchor).expect("home anchor").sort_unstable();
+    }
 }
 
 fn references_owned_function(body: &laminaria_ir::types::Stmt) -> bool {

@@ -506,8 +506,9 @@ impl ItemHandoff {
             emissions.insert(name, emission);
         }
         // Fused roots discover native demand from emitted relocations.
+        let mut externally_used_homes = Vec::new();
         let (mut shared_jobs, implementations) = if optimized && native_demand.fused.is_empty() {
-            plan_shared_jobs(graph, &emissions, closed, &next)?
+            plan_shared_jobs(graph, &emissions, closed, &next, &mut externally_used_homes)?
         } else {
             (Vec::new(), BTreeMap::new())
         };
@@ -723,7 +724,10 @@ impl ItemHandoff {
             .into_values()
             .filter(|members| members.len() > 1)
             .collect();
-        let mut native = typed::NativePlacement::default();
+        let mut native = typed::NativePlacement {
+            externally_used_homes,
+            ..typed::NativePlacement::default()
+        };
         for name in &materialized {
             if let Some(original) = typed_analysis.graph.items().get(name) {
                 let projected = graph.item(name);
@@ -1016,17 +1020,24 @@ pub(super) fn plan_shared_jobs<'a>(
     emissions: &BTreeMap<&String, Emission<'a>>,
     closed: bool,
     snapshot: &Snapshot,
+    externally_used_homes: &mut Vec<BTreeSet<String>>,
 ) -> io::Result<(Vec<Job<'a>>, BTreeMap<&'a str, Fingerprint>)> {
-    let (regions, terminals) = cluster::shared_regions(
+    let placement = cluster::shared_regions(
         graph,
         emissions
             .values()
             .map(|emission| (&emission.members, emission.roots)),
         closed,
     );
+    externally_used_homes.extend(
+        placement
+            .externally_used
+            .into_iter()
+            .map(|members| members.into_iter().map(str::to_owned).collect()),
+    );
     let mut implementations = BTreeMap::new();
     let mut bodies = BTreeMap::<_, Vec<_>>::new();
-    for name in terminals {
+    for name in placement.terminals {
         let body = &graph.item(name).body;
         let ir = serde_json::to_vec(&(&body.params, &body.return_type, &body.body))?;
         let key = address(
@@ -1040,7 +1051,7 @@ pub(super) fn plan_shared_jobs<'a>(
         .into_iter()
         .map(|(key, names)| Job::terminal(names, key))
         .collect::<Vec<_>>();
-    for region in regions {
+    for region in placement.regions {
         jobs.push(Job::shared_region(region, snapshot, &snapshot.llvm)?);
     }
     Ok((jobs, implementations))

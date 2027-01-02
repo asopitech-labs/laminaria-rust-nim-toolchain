@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::Command;
@@ -27,6 +28,8 @@ struct Lanes {
     cold: ItemHandoff,
     previous: Fixture,
     reference: Fixture,
+    llvm_resends: Cell<usize>,
+    shared_edge_resends: Cell<usize>,
 }
 
 impl Lanes {
@@ -38,6 +41,8 @@ impl Lanes {
             cold: item_tools(&reference),
             previous,
             reference,
+            llvm_resends: Cell::default(),
+            shared_edge_resends: Cell::default(),
         }
     }
 
@@ -673,6 +678,14 @@ fn compare_outputs(
         .warm
         .build_typed(&edited, TYPED_BUDGET)
         .unwrap_or_else(|error| panic!("{name}: warm: {error}"));
+    lanes
+        .llvm_resends
+        .set(lanes.llvm_resends.get() + warm.metrics.llvm_items);
+    if name.starts_with("shared-region/call-edge/") {
+        lanes
+            .shared_edge_resends
+            .set(lanes.shared_edge_resends.get() + warm.metrics.llvm_items);
+    }
     let warm_rows = capture(&edited, &warm);
     let fresh = after.view();
     let cold = lanes
@@ -2038,6 +2051,15 @@ fn step29c_edit_impact_against_clean_build() {
     specialized_edits(&lanes);
     native_argument_edits(&lanes);
     shared_region_edits(&lanes);
+    // The measured budgets come from 8da43e0 on the same edit suite.
+    // Count the actual native submissions, independently of the forecast.
+    let resends = lanes.llvm_resends.get();
+    let edge_resends = lanes.shared_edge_resends.get();
+    assert!(resends <= 263, "LLVM resends after edits: {resends}");
+    assert!(
+        edge_resends <= 33,
+        "LLVM resends after shared edge edits: {edge_resends}"
+    );
 }
 
 #[test]

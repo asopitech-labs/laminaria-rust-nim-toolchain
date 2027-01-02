@@ -37,6 +37,7 @@ pub struct ImpactExplanation {
     object_partition_fallback: BTreeSet<String>,
     object_alias_rebinding: BTreeSet<String>,
     object_result_dependencies: BTreeSet<String>,
+    object_inline_homes: BTreeSet<String>,
     artifact_roots: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -336,14 +337,30 @@ fn predict(
         unresolved_exports: proposed_graph.unresolved_artifacts.clone(),
         ..ImpactReport::default()
     };
-    let mut local_inputs = roots.iter().copied().collect::<BTreeSet<_>>();
-    if !literals_only {
-        local_inputs.extend(
-            roots
-                .iter()
-                .flat_map(|name| reverse.get(name).into_iter().flatten().copied()),
-        );
+    let mut item_inputs = roots.iter().copied().collect::<BTreeSet<_>>();
+    let mut unknown_abi = Vec::new();
+    for &root in &roots {
+        let unchanged_scalar_abi = sysroot_unchanged
+            && proposed_graph
+                .items
+                .get(root)
+                .is_some_and(|item| item.stable_scalar_abi);
+        if literals_only {
+            continue;
+        }
+        if unchanged_scalar_abi || body_only {
+            item_inputs.extend(reverse.get(root).into_iter().flatten().filter(|&&reader| {
+                !unchanged_scalar_abi
+                    || previous
+                        .items
+                        .get(reader)
+                        .is_none_or(|item| reads_call_erasure(item, root))
+            }));
+        } else {
+            unknown_abi.push(root);
+        }
     }
+    item_inputs.extend(reverse_reachable(&reverse, unknown_abi));
     let reachable = reverse_reachable(&reverse, roots);
     let mut abi_readers = BTreeSet::new();
     for producer in &producers {
@@ -355,10 +372,9 @@ fn predict(
             .chain(&abi_readers)
             .map(|&item| item.to_owned()),
     );
-    let item_scope = if body_only { &local_inputs } else { &reachable };
     // Shared executable ABI projection follows the A9 item-input boundary.
     // Its producers and readers can alter object demand and link inputs.
-    report.items = item_scope.iter().map(|name| (*name).to_owned()).collect();
+    report.items = item_inputs.into_iter().map(str::to_owned).collect();
     report.items.extend(targets);
     if projection.is_some() {
         let old = previous.active_items();
@@ -623,6 +639,19 @@ fn predict(
     report
 }
 
+fn reads_call_erasure(item: &CachedItem, callee: &str) -> bool {
+    use crate::types::{Expr, Stmt};
+
+    // A9's basic projection tests inert scalar calls in local initializers.
+    // A caller that keeps the same symbol and scalar ABI has no other read
+    // of the callee body. Artifact codegen has separate native copy edges.
+    let mut reads = false;
+    item.body.body.walk_all(&mut |_| {}, &mut |stmt| {
+        reads |= matches!(stmt, Stmt::Let { value: Expr::Call(name, ..), .. } if name.0 == callee);
+    });
+    reads
+}
+
 fn place_object_impact(
     previous: &Cache,
     proposed: &namespace::Projection,
@@ -702,6 +731,17 @@ fn place_object_impact(
                     }
                 }
             }
+            if let Some(provider) = aliases.get(name.as_str()) {
+                if was_materialized(provider) {
+                    // A logical call that starts using its result can leave
+                    // the old effect-only producer. Its home may change
+                    // linkage even though the provider's body is unchanged.
+                    report
+                        .explanation
+                        .object_result_dependencies
+                        .insert((*provider).clone());
+                }
+            }
         }
         report.objects.extend(
             report
@@ -710,6 +750,18 @@ fn place_object_impact(
                 .iter()
                 .cloned(),
         );
+        for home in &native.externally_used_homes {
+            if !home.is_disjoint(&report.explanation.object_result_dependencies) {
+                // Losing a cross-home caller can internalize a definition.
+                // The prior candidate home is available even if the members
+                // were emitted separately in the previous build.
+                report
+                    .explanation
+                    .object_inline_homes
+                    .extend(home.iter().cloned());
+                report.objects.extend(home.iter().cloned());
+            }
+        }
     }
     for (reader, item) in previous
         .items

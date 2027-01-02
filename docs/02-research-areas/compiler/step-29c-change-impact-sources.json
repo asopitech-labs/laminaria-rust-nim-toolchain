@@ -1240,7 +1240,7 @@
     "reviewed-design": "74233f24e375cd06066145a27d983f604278f141093cfdefc6cb53ac8c18af00"
   },
   "_local_test_fingerprints": {
-    "`crates/laminaria-run/tests/llvm_ir_backend/typed_impact.rs`#`step29c_edit_impact_against_clean_build`": "58874bcfdd59ff10894cc2898e12167f5dde9e02fe574d79c4e08dc016aefa11",
+    "`crates/laminaria-run/tests/llvm_ir_backend/typed_impact.rs`#`step29c_edit_impact_against_clean_build`": "337dc08346a896df2c2e7c5430ef1d03fc5c6d16c3fdca34d93dc73f08ad27dd",
     "`crates/laminaria-run/tests/llvm_ir_backend/typed.rs`#`step29c_body_and_signature_propagation_survive_restart`": "1cfc48194559edcb8aa807e64b1d7a43ec539cf0b5e2bc6f0a22fb26474d6fd5",
     "`crates/laminaria-run/tests/llvm_ir_backend/typed.rs`#`step29c_keeps_aot_codegen_profiles_distinct_in_one_cas`": "ad981c9c4d60cfa258c16f2b27cde1f209e195991b8ca98d89c00bf277308e35",
     "`crates/laminaria-run/tests/llvm_ir_backend/typed.rs`#`step29b_native_artifact_kinds_and_prebuilt_links`": "8babe9dd621afe015e64fa1c664fab1a865f3901747d6b8ad11c351301a6b0ca",

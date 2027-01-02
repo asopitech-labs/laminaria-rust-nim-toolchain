@@ -962,6 +962,9 @@ pub struct NativePlacement {
     /// Work products that used a provider's copied body or return proof.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<CopyReaders>,
+    /// Compact homes emitted separately because every member was an export.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub externally_used_homes: Vec<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub stable_terminals: BTreeSet<String>,
 }
