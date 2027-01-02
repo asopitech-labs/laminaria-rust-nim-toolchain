@@ -25,7 +25,9 @@ use super::{database, CrateInput};
 use crate::rust_frontend::{RustConfiguration, RustItemGraph};
 
 pub use artifacts::{Artifact, ArtifactKind, ArtifactRoots, LibraryRoots};
-pub use incremental::{Cache, CallEdgeDelta, ChangeReport, ImpactReport, ItemPayloads};
+pub use incremental::{
+    Cache, CallEdgeDelta, ChangeReport, ImpactReport, ItemPayloads, TestSelection,
+};
 pub use reads::{Dependency, DependencySet, RejectedDemand, SelectedDeclaration};
 
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";

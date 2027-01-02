@@ -8,6 +8,7 @@ use laminaria_ir::ra_frontend::typed::{
 use laminaria_ir::ra_frontend::CrateInput;
 use laminaria_ir::rust_frontend::RustConfiguration;
 use laminaria_run::llvm_handoff::items::{ItemHandoff, TypedItemBuild};
+use object::{Object, ObjectSection, SectionKind};
 use serde::Serialize;
 
 use super::{assert_child, item_tools, typed_child, typed_source, Fixture, TYPED_BUDGET};
@@ -324,6 +325,27 @@ fn encode(data: &impl Serialize) -> Vec<u8> {
     serde_json::to_vec(data).unwrap()
 }
 
+fn test_result(
+    build: &TypedItemBuild,
+    rows: &ResultRows,
+    name: &str,
+) -> Option<(std::process::Output, Rows)> {
+    let bytes = rows.artifacts.get(name)?;
+    let executable = object::File::parse(bytes.as_slice()).unwrap();
+    let code = executable
+        .sections()
+        .filter(|section| section.kind() == SectionKind::Text)
+        .map(|section| {
+            (
+                section.name().unwrap().to_owned(),
+                section.data().unwrap().to_vec(),
+            )
+        })
+        .collect();
+    let output = Command::new(&build.artifacts[name].path).output().unwrap();
+    Some((output, code))
+}
+
 fn changes(before: &Rows, after: &Rows) -> Names {
     after
         .iter()
@@ -613,13 +635,14 @@ fn compare_outputs(
         return;
     }
     let query_tests = std::env::var_os("LAMINARIA_STEP29C_QUERY_REPORT").map(|_| {
-        before
-            .artifacts
-            .iter()
-            .chain(&after.artifacts)
-            .filter(|(_, request)| matches!(request, Artifact::Test(_)))
-            .map(|(name, _)| name.clone())
-            .collect::<Names>()
+        [&before, &after].map(|revision| {
+            revision
+                .artifacts
+                .iter()
+                .filter(|(_, request)| matches!(request, Artifact::Test(_)))
+                .map(|(name, _)| name.clone())
+                .collect::<Names>()
+        })
     });
     let before_view = before.view();
     let before_build = lanes
@@ -628,17 +651,21 @@ fn compare_outputs(
         .unwrap_or_else(|error| panic!("{name}: old cold: {error}"));
     let before = capture(&before_view, &before_build);
     let previous = query_tests.as_ref().map(|_| {
-        before_view
-            .analyze_for_cache(TYPED_BUDGET, None, |_| Ok(()))
+        lanes
+            .warm
+            .published_typed_cache(&before_view)
             .unwrap()
-            .1
+            .expect("the previous build published its graph and object partition")
     });
     let edited = after.view();
     let predicted = previous.as_ref().map(|previous| {
-        lanes
-            .warm
-            .predict_typed_impact(&edited, previous, TYPED_BUDGET)
-            .unwrap()
+        (
+            edited.predict_impact(previous).unwrap(),
+            lanes
+                .warm
+                .predict_typed_impact(&edited, previous, TYPED_BUDGET)
+                .unwrap(),
+        )
     });
     let warm = lanes
         .warm
@@ -656,7 +683,7 @@ fn compare_outputs(
         "{name}"
     );
     check_rows(name, &warm_rows, &cold_rows);
-    if let (Some(previous), Some(tests), Some(predicted)) =
+    if let (Some(previous), Some([old_tests, new_tests]), Some((predicted, plan))) =
         (previous.as_ref(), query_tests.as_ref(), predicted)
     {
         let change = edited.detect_changes(TYPED_BUDGET, previous).unwrap();
@@ -668,30 +695,60 @@ fn compare_outputs(
             .chain(change.modified)
             .chain(change.removed)
             .collect();
-        let actual_tests = tests
+        let tests: Names = old_tests.union(new_tests).cloned().collect();
+        let actual_tests: Names = tests
             .iter()
-            .filter(|name| {
-                fn result(
-                    build: &TypedItemBuild,
-                    name: &str,
-                ) -> Option<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-                    let output = Command::new(&build.artifacts.get(name)?.path)
-                        .output()
-                        .unwrap();
-                    Some((output.status, output.stdout, output.stderr))
-                }
-                result(&before_build, name) != result(&cold, name)
+            .filter(|test| {
+                let result = |build, rows, present: &Names| {
+                    present.contains(*test).then(|| {
+                        let (output, code) =
+                            test_result(build, rows, test).expect("requested test");
+                        (output.status, output.stdout, output.stderr, code)
+                    })
+                };
+                let expected = result(&cold, &cold_rows, new_tests);
+                assert_eq!(
+                    result(&warm, &warm_rows, new_tests),
+                    expected,
+                    "{name}: {test}"
+                );
+                result(&before_build, &before, old_tests) != expected
             })
             .cloned()
             .collect();
-        let a9 = impact(
-            result_differences(&before.native_inputs, &cold_rows.native_inputs),
-            predicted.items.clone(),
-            &no_refresh,
+        let actual_a9 = result_differences(&before.native_inputs, &cold_rows.native_inputs);
+        let actual_objects = result_differences(&before.objects, &cold_rows.objects);
+        let actual_artifacts = result_differences(&before.artifacts, &cold_rows.artifacts);
+        // Enumerate over the entire independently observed universe, including
+        // unchanged symbols. The public report fixes its membership rules
+        // before either edited build runs.
+        let mut predicted_items = predicted.items.clone();
+        predicted_items.extend(
+            before
+                .native_inputs
+                .keys()
+                .chain(cold_rows.native_inputs.keys())
+                .filter(|item| predicted.affects_item(item))
+                .cloned(),
         );
-        let objects = impact(
-            result_differences(&before.objects, &cold_rows.objects),
-            predicted.objects,
+        let mut predicted_objects = predicted.objects.clone();
+        predicted_objects.extend(
+            before
+                .objects
+                .keys()
+                .chain(cold_rows.objects.keys())
+                .filter(|item| predicted.affects_object(item))
+                .cloned(),
+        );
+        let a9 = impact(actual_a9.clone(), predicted_items, &no_refresh);
+        let objects = impact(actual_objects.clone(), predicted_objects, &no_refresh);
+        // Unknown coverage widens the reported selection. Its extra tests
+        // are measured against observed output and executable code changes.
+        let safety = predicted.select_tests(tests.iter().cloned(), &BTreeMap::new());
+        let test_scope = impact(actual_tests.clone(), safety.selected, &no_refresh);
+        let artifact_scope = impact(
+            actual_artifacts.clone(),
+            predicted.artifacts.keys().cloned().collect(),
             &no_refresh,
         );
         let witnesses = std::env::var_os("LAMINARIA_STEP29C_QUERY_WITNESSES")
@@ -707,17 +764,42 @@ fn compare_outputs(
             serde_json::json!({
                 "case": name,
                 "change": impact(actual_typed, predicted_changes, &no_refresh),
-                "artifacts": impact(
-                    result_differences(&before.artifacts, &cold_rows.artifacts),
-                    predicted.artifacts, &no_refresh,
-                ),
-                "unresolved_native_demand": predicted.unresolved_native_demand,
+                "artifacts": artifact_scope,
                 "a9": a9,
                 "objects": objects,
                 "witnesses": witnesses,
                 "details": details,
-                "tests": impact(actual_tests, predicted.tests, &no_refresh),
-                "unscored_test_coverage": tests.len(),
+                "prediction_edges": witnesses.as_ref().map(|_| &predicted.explanation),
+                "tests": test_scope,
+                "unknown_test_coverage": safety.unknown_coverage.len(),
+                "candidate_names": predicted.candidate_names,
+                "unresolved_items": predicted.unresolved_scopes,
+                "unresolved_names": predicted.unresolved_names,
+            })
+        );
+        if std::env::var_os("LAMINARIA_STEP29C_REQUIRE_NO_IMPACT_MISSES").is_some() {
+            for (kind, score) in [
+                ("A9", &a9),
+                ("object", &objects),
+                ("artifact", &artifact_scope),
+                ("test", &test_scope),
+            ] {
+                assert!(
+                    score.missing.is_empty(),
+                    "{name}: {kind}: {:?}",
+                    score.missing
+                );
+            }
+        }
+        println!(
+            "generation-plan {}",
+            serde_json::json!({
+                "case": name,
+                "artifacts": impact(actual_artifacts, plan.artifacts, &no_refresh),
+                "a9": impact(actual_a9, plan.items, &no_refresh),
+                "objects": impact(actual_objects, plan.objects, &no_refresh),
+                "tests": impact(actual_tests, plan.tests, &no_refresh),
+                "unresolved_native_demand": plan.unresolved_native_demand,
             })
         );
     }
@@ -2063,6 +2145,42 @@ fn step29c_proposed_import_edges_exist_before_native_build() {
     assert!(proposed.items.contains("entry::alternate::helper"));
     assert!(proposed.artifacts.contains_key("app"));
     assert!(!proposed.artifacts.contains_key("apart"));
+
+    let incomplete = revision("fn main() -> i32 { 1_i32.pending_method() }").view();
+    let proposed = incomplete.predict_impact(&prior).unwrap();
+    assert_eq!(
+        proposed.unresolved_names["entry::main"],
+        ["pending_method".to_owned()].into()
+    );
+    assert!(proposed.artifacts.contains_key("app"));
+    assert!(incomplete.analyze_proposed(TYPED_BUDGET, &prior).is_err());
+
+    let previous = revision(
+        "struct Tag; impl Tag { fn prior(&self) -> i32 { 4 } }
+         fn main() -> i32 { let tag = Tag; tag.prior() }",
+    )
+    .view();
+    let edited = revision(
+        "struct Tag; impl Tag { fn read(&self) -> i32 { helper() } }
+         fn helper() -> i32 { leaf() } fn leaf() -> i32 { 9 }
+         fn main() -> i32 { let tag = Tag; tag.read() }",
+    )
+    .view();
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    handoff.build_typed(&previous, TYPED_BUDGET).unwrap();
+    let previous = handoff.published_typed_cache(&previous).unwrap().unwrap();
+    let proposed = edited.predict_impact(&previous).unwrap();
+    for symbol in [
+        "entry::impl<entry::Tag>::prior",
+        "entry::impl<entry::Tag>::read",
+        "entry::helper",
+        "entry::leaf",
+    ] {
+        assert!(proposed.affects_item(symbol), "{symbol}");
+        assert!(proposed.affects_object(symbol), "{symbol}");
+    }
+    assert!(!proposed.affects_item("entry::neighbor::unaffected"));
 }
 
 #[test]

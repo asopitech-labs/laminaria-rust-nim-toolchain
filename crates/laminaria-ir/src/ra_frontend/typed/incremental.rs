@@ -2,7 +2,7 @@
 pub(super) mod change;
 pub use change::ChangeReport;
 mod impact;
-pub use impact::{CallEdgeDelta, ImpactReport};
+pub use impact::{CallEdgeDelta, ImpactReport, TestSelection};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -933,9 +933,17 @@ pub struct Cache {
     effective: EffectiveScopes,
     #[serde(skip)]
     items: BTreeMap<String, CachedItem>,
+    #[serde(skip)]
+    object_partition: Vec<BTreeSet<String>>,
 }
 
 impl Cache {
+    /// Attach the object membership fact published for this graph revision.
+    pub fn restore_object_partition(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.object_partition = serde_json::from_slice(payload)?;
+        Ok(())
+    }
+
     /// Materialize the published graph and its active demands from owned facts.
     pub fn active_analysis(&self) -> io::Result<Analysis> {
         let requests = self
@@ -1071,6 +1079,7 @@ impl Cache {
             diagnostics: analysis.diagnostics.clone(),
             effective: analysis.effective.clone(),
             items,
+            object_partition: Vec::new(),
         }
     }
 

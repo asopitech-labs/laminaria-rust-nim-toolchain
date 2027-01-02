@@ -1,4 +1,4 @@
-//! The A6 resolution boundary for code generation and pre-build queries.
+//! The A6 typed selection boundary for lowering.
 use std::io;
 
 use ra_ap_hir::{

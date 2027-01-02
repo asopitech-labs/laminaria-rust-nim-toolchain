@@ -5,11 +5,19 @@
 
 `472b163` の評価器は `predict_impact` から `predict_typed_impact` に替わった。同じ182ケースを `predict_impact` で再採点すると、A9 1661/2088、成果物133/308、object 1739/2088（取りこぼし8）、テスト110/127で変更前と同じだった。生成計画の差分で得た A9 0% は、増分で得た型付き入力と独立冷間の入力の一致を示す。影響範囲の検知は引き続き未合格。 [三つの評価表](step-29c-stage-2-validation.md)
 
+## 公開の予測が読む情報
+
+旧グラフの具体実体だけを列挙すると、新しい impl の選択や新しい型引数で生じる実体は列挙から漏れる。名前解決と宣言から選択先が確定する通常関数は項目名を返す。選択先が未確定の呼び出しには、影響を受けうる呼び出し側から、参照した名前の候補を返す。A9 と object の問い合わせは具体項目がその候補に入るかも判定できる。採点では旧版と新版の全項目を候補判定に掛け、結果が変化しなかった項目への過剰予測も数える。
+
+object の分割は、公開時に前回の共有グラフに結びついた内容アドレスの fact として記録する。ビルドが返す個々のファイルパスを評価器で束ね直す方法は、差分の根拠を調べる用途に使う。公開の `predict_impact` が読む分割は公開済み fact にそろえる。
+
+テストの正解は、旧版に対して終了状態・標準出力・標準エラー、または実行ファイルの命令セクションが変化するテスト。編集後の増分と独立冷間の双方を実行し、結果と命令セクションを照合する。旧カバレッジ不足による選択は安全側の予測に含め、結果も命令セクションも同じ候補は過剰予測に数える。命令セクションはリンク後のコードを比較する単位で、各実行で通過した命令列の記録とは区別する。
+
 ## 固定版で確認した読み取りの単位
 
 | 実装 | 観測した境界 | LAMINARIA への適用 |
 | --- | --- | --- |
-| Zig | `InternPool` は名前空間全体と特定名の有無、宣言の値と型を別々に索引する。 | 予測では名前の追加・削除と署名に対応する観測を別に扱う。値の解決後に型を比較する `PerThread.zig` 1873–1904行は、ビルド前予測の根拠に含めない。 [InternPool の索引とキー](https://github.com/ziglang/zig/blob/24fdd5b7a4c1c8b5deb5b56756b9dbc8e08c86a8/src/InternPool.zig#L35-L75) |
+| Zig | `InternPool` は名前空間全体と特定名の有無、宣言の値と型を別々に索引する。78行の `namespace_name_deps` は `NamespaceNameKey` から依存リストの先頭を引く。 | 予測では名前の追加・削除と署名に対応する観測を別に扱う。値の解決後に型を比較する `PerThread.zig` 1873–1904行は、ビルド前予測の根拠に含めない。 [InternPool の索引とキー](https://github.com/ziglang/zig/blob/24fdd5b7a4c1c8b5deb5b56756b9dbc8e08c86a8/src/InternPool.zig#L35-L78) |
 | rust-analyzer | `Body::of` と `FunctionSignature::of` が別の tracked 値を返す。推論は `DefWithBodyId` の本文を読み、呼び出し可能項目の型は `CallableDefId` の署名を問い合わせる。ソース位置の表もそれぞれの意味値と分けて取得できる。 | 予測のために呼び出し全体を逆走する代わりに、実際に解決した本文・呼び出しの ABI・レイアウトをそれぞれの入力として投影する。推論されたシグネチャや layout が変わる場合は、その結果を読む項目へ伝わる。一時 HIR/Salsa ID を生成単位のキーにしない。 [Body](https://github.com/rust-lang/rust-analyzer/blob/28ea28964d5e8630bceedf6edb1bc86b325add4a/crates/hir-def/src/expr_store/body.rs#L90-L142) · [FunctionSignature](https://github.com/rust-lang/rust-analyzer/blob/28ea28964d5e8630bceedf6edb1bc86b325add4a/crates/hir-def/src/signatures.rs#L613-L638) · [型問い合わせ](https://github.com/rust-lang/rust-analyzer/blob/28ea28964d5e8630bceedf6edb1bc86b325add4a/crates/hir-ty/src/db.rs#L259-L278) |
 | rustc | `hir_owner(LocalDefId)` と `fn_sig(DefId)` は異なる問い合わせ。`hir_body(BodyId)` は owner の bodies を読むため、`hir_owner` の入力に本文も入る。owner の変更をそのまま `fn_sig` の変更として伝えない。固定版の `function_interfaces.rs` では、戻り値 `()` の明記で owner の指紋が変わっても同じ署名が保たれるケースを検査する。 | 宣言キーや owner が同じかだけで判定せず、A9 と生成単位の入力を照合する。呼び出し辺だけに基づく候補は、選択先が判明する段階の情報として使う。レイアウト・const・推論結果の漏れを署名不変と仮定しない。 [クエリー](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/compiler/rustc_middle/src/queries.rs#L1196-L1203) · [HIR body と宣言](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/compiler/rustc_middle/src/hir/map.rs#L244-L265) · [増分の対照試験](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/tests/incremental/hashes/function_interfaces.rs#L39-L50) |
 

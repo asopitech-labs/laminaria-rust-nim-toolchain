@@ -1,9 +1,10 @@
-//! Pre-build impact from the same A9 inputs and object grouping as the handoff.
+//! Native generation-plan differences after typed analysis, before LLVM.
 use super::artifact::{artifact_codegen, plan_shared_jobs, private_executable_entries, Emission};
 use super::native_demand::fusion_inputs;
 use super::*;
 use laminaria_ir::ra_frontend::typed::{self, ArtifactKind};
 
+/// Differences between two typed generation plans.
 #[derive(Debug, Default)]
 pub struct NativeImpact {
     /// Changed item inputs before the artifact-specific native projection.
@@ -31,11 +32,11 @@ struct NativePlan {
 }
 
 impl ItemHandoff {
-    /// Predict native effects before handing any items to LLVM.
+    /// Analyze both revisions and compare their plans before sending items to LLVM.
     ///
     /// Both versions are shared typed graphs. The candidate may reuse the
-    /// old A6 receipts while resolving its source. Those reuse decisions do
-    /// not enter the native comparison.
+    /// old A6 receipts while resolving its source. Use `Snapshot::predict_impact`
+    /// for a source-level query that can run before typed analysis.
     pub fn predict_typed_impact(
         &self,
         source: &typed::Snapshot,

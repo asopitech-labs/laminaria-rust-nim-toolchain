@@ -7,6 +7,11 @@ mod namespace;
 #[derive(Debug, Default, Serialize)]
 pub struct ImpactReport {
     pub items: BTreeSet<String>,
+    pub objects: BTreeSet<String>,
+    /// Possible new or retired concrete symbols, indexed by source name and caller.
+    pub candidate_names: BTreeMap<String, BTreeSet<String>>,
+    /// Recorded callers whose proposed names cannot determine an instance.
+    pub unresolved_names: BTreeMap<String, BTreeSet<String>>,
     pub explanation: ImpactExplanation,
     pub callers: BTreeSet<String>,
     pub artifacts: BTreeMap<String, ArtifactKind>,
@@ -25,6 +30,8 @@ pub struct ImpactExplanation {
     seeds: BTreeMap<String, Vec<&'static str>>,
     readers: BTreeMap<String, BTreeSet<String>>,
     shared_producers: BTreeSet<String>,
+    prior_calls_with_unresolved_native_demand: BTreeMap<String, BTreeSet<String>>,
+    object_partition_fallback: BTreeSet<String>,
     artifact_roots: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -34,10 +41,62 @@ pub struct CallEdgeDelta {
     pub removed: BTreeSet<String>,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct TestSelection {
+    pub selected: BTreeSet<String>,
+    pub unknown_coverage: BTreeSet<String>,
+}
+
+impl ImpactReport {
+    /// Membership for an A9 item, including declarations whose concrete
+    /// instances cannot be enumerated until typing.
+    pub fn affects_item(&self, symbol: &str) -> bool {
+        self.items.contains(symbol) || self.matches_candidate(symbol)
+    }
+
+    pub fn affects_object(&self, symbol: &str) -> bool {
+        self.objects.contains(symbol) || self.matches_candidate(symbol)
+    }
+
+    fn matches_candidate(&self, symbol: &str) -> bool {
+        // The concrete argument suffix belongs to the instance, not the name
+        // dependency. The prefix is the declaration's canonical identity.
+        let declaration = symbol.split_once("::<").map_or(symbol, |(id, _)| id);
+        self.candidate_names.contains_key(short_name(declaration))
+    }
+
+    /// Coverage rows must be complete records from the previous revision.
+    /// An omitted test has unknown coverage and is selected for safety.
+    pub fn select_tests(
+        &self,
+        tests: impl IntoIterator<Item = String>,
+        coverage: &BTreeMap<String, BTreeSet<String>>,
+    ) -> TestSelection {
+        let mut report = TestSelection::default();
+        for test in tests {
+            match coverage.get(&test) {
+                None => {
+                    report.unknown_coverage.insert(test.clone());
+                    report.selected.insert(test);
+                }
+                Some(reads)
+                    if self.tests.contains(&test)
+                        || reads
+                            .iter()
+                            .any(|item| self.affects_item(item) || self.affects_object(item)) =>
+                {
+                    report.selected.insert(test);
+                }
+                Some(_) => {}
+            }
+        }
+        report
+    }
+}
+
 impl Snapshot {
     /// Query the previous A6/A7 graph against proposed sources and demands.
-    /// The proposed source view resolves names and call selections. It
-    /// neither lowers bodies nor opens the native cache for publication.
+    /// Resolve proposed names and keep prior targets for type-dependent calls.
     pub fn predict_impact(&self, previous: &Cache) -> io::Result<ImpactReport> {
         let proposed = Inputs::capture(&self.0.crates, Some(previous.inputs()), &mut Vec::new())?;
         let changes = proposed.changes(previous.inputs(), &BTreeSet::new());
@@ -51,7 +110,11 @@ impl Snapshot {
                 previous.active_request(name).is_some() && !self.0.artifacts.contains_key(name)
             });
         let projection = if &proposed != previous.inputs() || requests_changed {
-            Some(namespace::Projection::for_snapshot(self)?)
+            Some(namespace::Projection::for_snapshot(
+                self,
+                previous,
+                &changes.scopes,
+            )?)
         } else {
             None
         };
@@ -82,6 +145,11 @@ fn predict(
     let proposed_graph = projection.as_ref().unwrap_or(&no_projection);
     let mut edge_deltas = BTreeMap::new();
     let mut targets = BTreeSet::new();
+    let sysroot_unchanged = old
+        .scopes
+        .iter()
+        .chain(&proposed.scopes)
+        .all(|(name, scope)| !scope.sysroot || old.scopes.get(name) == proposed.scopes.get(name));
     for (name, item) in &proposed_graph.items {
         let old = previous.items.get(name);
         let no_callees = BTreeSet::new();
@@ -118,12 +186,24 @@ fn predict(
             continue;
         };
         let owner = &item.evidence.origin.declaration.owner;
+        let current = proposed_graph.items.get(name);
+        let own_changed = current
+            .and_then(|current| current.tokens_changed)
+            .unwrap_or_else(|| source_changed(item, old, proposed));
+        let scope_independent = sysroot_unchanged
+            && !own_changed
+            && current.is_some_and(|item| item.namespace_independent)
+            && old
+                .scopes
+                .get(owner)
+                .zip(proposed.scopes.get(owner))
+                .is_some_and(|(before, after)| before.settings == after.settings);
         let reasons = [
-            ("owner-scope", changes.scopes.contains(owner)),
             (
-                "resolved-read",
-                projected_reads_changed(item, proposed_graph.items.get(name)),
+                "owner-scope",
+                changes.scopes.contains(owner) && !scope_independent,
             ),
+            ("resolved-read", projected_reads_changed(item, current)),
             (
                 "mentioned-name",
                 changes
@@ -146,7 +226,7 @@ fn predict(
                         .is_none_or(|file| item.reads_changed_declaration(file, delta))
                 }),
             ),
-            ("source-body-or-header", source_changed(item, old, proposed)),
+            ("source-body-or-header", own_changed),
         ]
         .into_iter()
         .filter_map(|(reason, applies)| applies.then_some(reason))
@@ -190,21 +270,39 @@ fn predict(
     let mut report = ImpactReport {
         explanation,
         call_edges: edge_deltas,
+        unresolved_names: proposed_graph.unresolved_names.clone(),
         unresolved_scopes: proposed_graph.unresolved.clone(),
         unresolved_exports: proposed_graph.unresolved_artifacts.clone(),
         ..ImpactReport::default()
     };
+    // A closed body edit can change the immediate caller's A9 projection
+    // through purity. Transitive callers still matter for linked artifacts.
+    let body_only = !roots.is_empty()
+        && changes.scopes.is_empty()
+        && changes.narrow.is_empty()
+        && changes.items.is_empty()
+        && report.call_edges.is_empty()
+        && roots.iter().all(|name| {
+            proposed_graph
+                .items
+                .get(*name)
+                .is_some_and(|item| item.complete)
+        });
+    let local_inputs = roots
+        .iter()
+        .flat_map(|name| {
+            std::iter::once(*name).chain(reverse.get(name).into_iter().flatten().copied())
+        })
+        .collect::<BTreeSet<_>>();
     let reachable = reverse_reachable(&reverse, roots);
     let mut abi_readers = BTreeSet::new();
     for producer in &producers {
         abi_readers.extend(reverse.get(producer).into_iter().flatten().copied());
     }
-    report.items = reachable
-        .iter()
-        .chain(&producers)
-        .chain(&abi_readers)
-        .map(|name| (*name).to_owned())
-        .collect();
+    let item_scope = if body_only { &local_inputs } else { &reachable };
+    // Shared executable ABI projection follows the A9 item-input boundary.
+    // Its producers and readers can alter object demand and link inputs.
+    report.items = item_scope.iter().map(|name| (*name).to_owned()).collect();
     report.items.extend(targets);
     if projection.is_some() {
         let old = previous.active_items();
@@ -215,10 +313,11 @@ fn predict(
                 .filter(|name| !old.contains(name.as_str()))
                 .cloned(),
         );
-        if proposed_graph.unresolved.is_empty() && proposed_graph.unresolved_artifacts.is_empty() {
+        if proposed_graph.unresolved_artifacts.is_empty() {
+            let retained = potentially_reachable(previous, proposed_graph);
             report.items.extend(
                 old.into_iter()
-                    .filter(|name| !proposed_graph.items.contains_key(*name))
+                    .filter(|name| !retained.contains(name))
                     .map(str::to_owned),
             );
         }
@@ -231,8 +330,9 @@ fn predict(
         .collect();
     // A shared producer can alter an artifact's link inputs through a chain
     // of calls. Only its direct readers consume the projected ABI.
+    let producers_for_objects = producers.clone();
     let mut affected_artifact_roots = reverse_reachable(&reverse, producers.into_iter().collect());
-    affected_artifact_roots.extend(reachable);
+    affected_artifact_roots.extend(reachable.iter().copied());
 
     let artifact_names: BTreeSet<_> = previous.requests.keys().chain(requests.keys()).collect();
     for name in artifact_names {
@@ -344,7 +444,146 @@ fn predict(
                 .map(|name| (*name).to_owned()),
         );
     }
+    for (caller, names) in &report.unresolved_names {
+        if report.items.contains(caller) || reachable.contains(caller.as_str()) {
+            let mut pending: Vec<_> = names
+                .iter()
+                .map(|name| canonical_identifier(name))
+                .collect();
+            while let Some(name) = pending.pop() {
+                let inserted = report
+                    .candidate_names
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(caller.clone());
+                if inserted {
+                    pending.extend(
+                        proposed_graph
+                            .candidate_calls
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .map(String::as_str),
+                    );
+                }
+            }
+        }
+    }
+    let retired_candidates: BTreeSet<_> = report
+        .candidate_names
+        .values()
+        .flatten()
+        .filter_map(|caller| previous.items.get(caller))
+        .flat_map(|old| &old.evidence.callees)
+        .filter(|symbol| {
+            // An edited call can also stop selecting its previous declaration
+            // under a different name. Its prior demand can be removed.
+            previous.items.get(*symbol).is_some_and(|item| {
+                item.instance.is_some()
+                    || item
+                        .evidence
+                        .origin
+                        .declaration
+                        .implementation_owner
+                        .is_some()
+            })
+        })
+        .cloned()
+        .collect();
+    report.items.extend(retired_candidates);
+    report.objects = report.items.clone();
+    for caller in report.unresolved_names.keys() {
+        let edited = report
+            .explanation
+            .seeds
+            .get(caller)
+            .is_some_and(|reasons| reasons.contains(&"source-body-or-header"));
+        if let Some(old) = previous.items.get(caller).filter(|_| edited) {
+            // The previous target may still have the same A9 input. A changed
+            // use can remove its object from the native demand set.
+            let prior_calls = &old.evidence.callees;
+            report.objects.extend(prior_calls.iter().cloned());
+            report
+                .explanation
+                .prior_calls_with_unresolved_native_demand
+                .insert(caller.clone(), prior_calls.clone());
+        }
+    }
+    for name in producers_for_objects {
+        report.objects.insert(name.to_owned());
+        report.objects.extend(
+            reverse
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|reader| (*reader).to_owned()),
+        );
+    }
+    let prior_mates = previous
+        .object_partition
+        .iter()
+        .filter(|group| group.iter().any(|item| report.affects_object(item)))
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    report.objects.extend(prior_mates);
+    // Changing a call can repartition shared regions within its demand set.
+    let mut partition_fallback = BTreeSet::new();
+    if !report.call_edges.is_empty() {
+        for artifact in report.artifacts.keys() {
+            if let Some(old) = previous.roots.get(artifact) {
+                let members = previous.reachable_from(old.exports.values().map(String::as_str));
+                if previous
+                    .object_partition
+                    .iter()
+                    .any(|group| group.iter().any(|name| members.contains(name.as_str())))
+                {
+                    partition_fallback.extend(members.into_iter().map(str::to_owned));
+                }
+            }
+        }
+    }
+    let fallback_mates = previous
+        .object_partition
+        .iter()
+        .filter(|group| !group.is_disjoint(&partition_fallback))
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    partition_fallback.extend(fallback_mates);
+    report.explanation.object_partition_fallback = partition_fallback
+        .iter()
+        .filter(|item| !report.affects_object(item))
+        .cloned()
+        .collect();
+    report.objects.extend(partition_fallback);
     report
+}
+
+fn potentially_reachable<'a>(
+    previous: &'a Cache,
+    projection: &'a namespace::Projection,
+) -> BTreeSet<&'a str> {
+    let mut pending: Vec<_> = projection
+        .roots
+        .values()
+        .flat_map(|roots| roots.exports.values().map(String::as_str))
+        .collect();
+    let mut retained = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if !retained.insert(name) {
+            continue;
+        }
+        if let Some(item) = projection.items.get(name) {
+            // The projection includes prior targets for unresolved calls.
+            pending.extend(item.callees.iter().map(String::as_str));
+        } else if let Some(item) = previous.items.get(name) {
+            // A prior target may have no syntax-derived definition in the
+            // new graph. Keep its old downstream demands as candidates.
+            pending.extend(item.evidence.callees.iter().map(String::as_str));
+        }
+    }
+    retained
 }
 
 fn projected_reads_changed(old: &CachedItem, current: Option<&namespace::Item>) -> bool {
@@ -475,4 +714,36 @@ fn source_changed(item: &CachedItem, old: &Inputs, proposed: &Inputs) -> bool {
         )
     };
     changed().unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step29c_test_selection_keeps_missing_coverage() {
+        let report = ImpactReport {
+            items: ["entry::changed".to_owned()].into(),
+            objects: ["entry::regrouped".to_owned()].into(),
+            tests: ["artifact".to_owned()].into(),
+            ..ImpactReport::default()
+        };
+        let coverage = BTreeMap::from([
+            ("artifact".to_owned(), BTreeSet::new()),
+            ("item".to_owned(), ["entry::changed".to_owned()].into()),
+            ("object".to_owned(), ["entry::regrouped".to_owned()].into()),
+            ("stable".to_owned(), ["entry::unchanged".to_owned()].into()),
+        ]);
+        let selection = report.select_tests(
+            ["unknown", "artifact", "item", "object", "stable"].map(str::to_owned),
+            &coverage,
+        );
+        assert_eq!(selection.unknown_coverage, ["unknown".to_owned()].into());
+        assert_eq!(
+            selection.selected,
+            ["unknown", "artifact", "item", "object"]
+                .map(str::to_owned)
+                .into()
+        );
+    }
 }

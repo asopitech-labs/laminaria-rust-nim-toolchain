@@ -1,31 +1,32 @@
-//! Proposed A6/A7 edges. Resolver and type IDs stay inside the source view.
+//! Proposed namespace edges and the reuse of previously recorded call targets.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 
-use ra_ap_hir::{
-    AsAssocItem, AssocItemContainer, Function, HasVisibility, ModuleDef, PathResolution, Semantics,
-    Type,
+use ra_ap_hir::{HirFileId, ModPath, ModuleDef, Name, PathKind, Semantics};
+use ra_ap_syntax::{
+    ast::{self, HasGenericParams},
+    AstNode, WalkEvent,
 };
-use ra_ap_syntax::{ast, AstNode, WalkEvent};
 
-use crate::monomorphization::InstantiationKey;
+use super::super::{Cache, CachedItem};
 use crate::ra_frontend::resolution::DemandLookup;
 use crate::ra_frontend::typed::{
-    artifacts::{self, Root},
-    database,
-    identity::Identity,
-    invalid,
-    selection::Selection,
-    ArtifactRoots, Dependency, DependencySet, SelectedDeclaration, Snapshot, DATA_LAYOUT, TARGET,
+    artifacts::{self, ArtifactRoots, Root},
+    database, invalid, reads, Dependency, DependencySet, Snapshot, DATA_LAYOUT,
 };
-use crate::rust_frontend::generics::instance_symbol;
+use crate::ra_frontend::Namespace;
+use crate::types::ValueType;
+
+mod candidates;
 
 #[derive(Default)]
 pub(super) struct Projection {
     pub(super) roots: BTreeMap<String, ArtifactRoots>,
     pub(super) items: BTreeMap<String, Item>,
     pub(super) unresolved: BTreeSet<String>,
+    pub(super) unresolved_names: BTreeMap<String, BTreeSet<String>>,
     pub(super) unresolved_artifacts: BTreeSet<String>,
+    pub(super) candidate_calls: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -33,17 +34,16 @@ pub(super) struct Item {
     pub(super) callees: BTreeSet<String>,
     pub(super) reads: DependencySet,
     pub(super) complete: bool,
-}
-
-struct Demand<'db> {
-    function: Function,
-    declaration: SelectedDeclaration,
-    arguments: BTreeMap<String, Type<'db>>,
-    type_ids: Vec<String>,
+    pub(super) tokens_changed: Option<bool>,
+    pub(super) namespace_independent: bool,
 }
 
 impl Projection {
-    pub(super) fn for_snapshot(snapshot: &Snapshot) -> io::Result<Self> {
+    pub(super) fn for_snapshot(
+        snapshot: &Snapshot,
+        previous: &Cache,
+        changed_scopes: &BTreeSet<String>,
+    ) -> io::Result<Self> {
         let inputs = snapshot
             .0
             .crates
@@ -62,25 +62,16 @@ impl Projection {
         let db = &closure.db;
         let sem = Semantics::new(db);
         let lookups = DemandLookup::new(db);
-        let selection = Selection {
-            sem: &sem,
-            db,
-            lookups: &lookups,
-            identity: Identity {
-                closure: &closure,
-                db,
-            },
-        };
-        let crates = snapshot
-            .0
-            .crates
-            .iter()
-            .map(|source| (source.key.as_str(), source))
-            .collect::<BTreeMap<_, _>>();
+        let mut instances = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for (symbol, item) in &previous.items {
+            instances
+                .entry(&item.evidence.origin.declaration.id)
+                .or_default()
+                .insert(symbol);
+        }
         let mut projection = Self::default();
-        let mut owners = BTreeMap::new();
         let mut queue = VecDeque::new();
-
+        let mut seen = BTreeSet::new();
         for (artifact, request) in &snapshot.0.artifacts {
             let requests = [(artifact.clone(), request.clone())].into();
             let Ok(demands) = artifacts::resolve(&closure, &requests, None) else {
@@ -93,18 +84,9 @@ impl Projection {
                     let Root::Fresh(function) = root else {
                         return Err(invalid("proposed roots must come from source"));
                     };
-                    let declaration = selection.identity.declaration(function, None)?;
-                    let symbol = enqueue(
-                        &crates,
-                        &mut owners,
-                        &mut queue,
-                        Demand {
-                            function,
-                            declaration,
-                            arguments: BTreeMap::new(),
-                            type_ids: Vec::new(),
-                        },
-                    )?;
+                    let symbol =
+                        artifacts::canonical_path(&closure, ModuleDef::Function(function))?;
+                    queue.push_back((symbol.clone(), function));
                     exports.insert(export, symbol);
                 }
                 projection
@@ -113,46 +95,172 @@ impl Projection {
             }
         }
 
-        while let Some((symbol, demand)) = queue.pop_front() {
+        while let Some((symbol, function)) = queue.pop_front() {
+            if !seen.insert(symbol.clone()) {
+                continue;
+            }
+            let old = previous.items.get(&symbol);
             let mut item = Item {
                 complete: true,
                 ..Item::default()
             };
-            if let Some(block) = sem
-                .source(demand.function)
-                .and_then(|source| source.value.body())
-            {
+            let Some(source) = sem.source(function) else {
+                projection.unresolved.insert(symbol.clone());
+                item.complete = false;
+                if let Some(old) = old {
+                    item.callees.clone_from(&old.evidence.callees);
+                }
+                projection.items.insert(symbol, item);
+                continue;
+            };
+            if let Some(old) = old.filter(|old| !old.evidence.origin.direct) {
+                let key = Dependency::Tokens(old.evidence.origin.declaration.id.clone());
+                if let Some(previous) = DependencySet::decode(&old.observations) {
+                    let current = super::hash(reads::source_tokens(source.value.syntax())?);
+                    item.tokens_changed = previous.rows().into_iter().find_map(|(read, value)| {
+                        (read == &key).then(|| value.is_none_or(|value| value != current))
+                    });
+                }
+            }
+            let mut unknown = BTreeSet::new();
+            if let Some(block) = source.value.body() {
+                let local_names: BTreeSet<_> = source
+                    .value
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::IdentPat::cast)
+                    .filter_map(|pat| {
+                        use ra_ap_syntax::ast::HasName;
+                        pat.name().map(|name| name.text().to_string())
+                    })
+                    .collect();
+                if let Some(old) = old.filter(|old| {
+                    old.evidence.origin.direct
+                        && changed_scopes.contains(&old.evidence.origin.declaration.owner)
+                }) {
+                    item.namespace_independent = independent_body(
+                        old,
+                        &source,
+                        &block,
+                        &local_names,
+                        &lookups,
+                        db,
+                        function.module(db).into(),
+                    );
+                }
+                // Block-local imports can shadow a module binding. The
+                // namespace proof here is deliberately limited to the
+                // module/expansion namespace rather than expression scopes.
+                let has_local_imports = block
+                    .syntax()
+                    .descendants()
+                    .any(|node| ast::Use::can_cast(node.kind()));
                 let mut walk = block.syntax().preorder();
                 while let Some(event) = walk.next() {
                     let WalkEvent::Enter(node) = event else {
                         continue;
                     };
                     if ast::Item::can_cast(node.kind()) {
-                        // A nested definition has its own owner. It is not
-                        // executed just because its enclosing function is.
                         walk.skip_subtree();
                         continue;
                     }
-                    if ast::MacroExpr::can_cast(node.kind()) {
-                        item.complete = false;
-                    }
-                    let target = if let Some(call) = ast::CallExpr::cast(node.clone()) {
-                        path_target(&selection, demand.function, &call, &mut item.reads)
-                    } else if let Some(call) = ast::MethodCallExpr::cast(node) {
-                        method_target(&selection, &demand, &call, &mut item.reads).map(Some)
-                    } else {
-                        continue;
-                    };
-                    match target.and_then(|target| {
-                        target
-                            .map(|target| enqueue(&crates, &mut owners, &mut queue, target))
-                            .transpose()
-                    }) {
-                        Ok(Some(target)) => {
-                            item.callees.insert(target);
+                    // Only namespace paths can establish a fresh target.
+                    // For type-dependent calls the old targets remain
+                    // candidates. Neither syntax nor a spelling proves
+                    // the current receiver or generic arguments.
+                    if let Some(call) = ast::CallExpr::cast(node.clone()) {
+                        let syntax_path = call.expr().and_then(|expression| match expression {
+                            ast::Expr::PathExpr(path) => path.path(),
+                            _ => None,
+                        });
+                        let spelling = syntax_path
+                            .as_ref()
+                            .and_then(|path| path.segment()?.name_ref())
+                            .map(|name| name.text().to_string());
+                        let target = syntax_path
+                            .filter(|path| {
+                                !has_local_imports
+                                    && path
+                                        .segments()
+                                        .next()
+                                        .and_then(|segment| segment.name_ref())
+                                        .is_none_or(|name| !local_names.contains(name.text()))
+                            })
+                            .and_then(|path| {
+                                let spans = source.file_id.span_map(db);
+                                let path = ModPath::from_src(db, path, &mut |range| {
+                                    spans.span_for_range(range).ctx
+                                })?;
+                                lookups
+                                    .observed_definition(
+                                        function.module(db).into(),
+                                        &path,
+                                        Namespace::Value,
+                                        &mut |read| {
+                                            if let Ok(module) = artifacts::canonical_path(
+                                                &closure,
+                                                ModuleDef::Module(read.module.into()),
+                                            ) {
+                                                let value = read.definition.and_then(|def| {
+                                                    artifacts::canonical_path(&closure, def.into())
+                                                        .ok()
+                                                });
+                                                item.reads.record(
+                                                    reads::lookup_key(module, &read),
+                                                    value.as_deref().map(str::as_bytes),
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .ok()
+                                    .flatten()
+                            });
+                        if let Some(ModuleDef::Function(target)) = target.map(ModuleDef::from) {
+                            if let Some(declaration) = sem.source(target) {
+                                if declaration
+                                    .value
+                                    .syntax()
+                                    .ancestors()
+                                    .any(|node| ast::ExternBlock::can_cast(node.kind()))
+                                {
+                                    continue;
+                                }
+                                if let Ok(name) =
+                                    artifacts::canonical_path(&closure, ModuleDef::Function(target))
+                                {
+                                    if declaration.value.generic_param_list().is_some_and(
+                                        |params| {
+                                            params.generic_params().any(|param| {
+                                                !matches!(
+                                                    param,
+                                                    ast::GenericParam::LifetimeParam(_)
+                                                )
+                                            })
+                                        },
+                                    ) {
+                                        if let Some(recorded) = instances.get(name.as_str()) {
+                                            for &instance in recorded {
+                                                item.callees.insert(instance.to_owned());
+                                                queue.push_back((instance.to_owned(), target));
+                                            }
+                                        }
+                                        item.complete = false;
+                                        unknown.extend(spelling);
+                                    } else {
+                                        item.callees.insert(name.clone());
+                                        queue.push_back((name, target));
+                                    }
+                                    continue;
+                                }
+                            }
                         }
-                        Ok(None) => {}
-                        Err(_) => item.complete = false,
+                        item.complete = false;
+                        unknown.extend(spelling);
+                    } else if let Some(method) = ast::MethodCallExpr::cast(node.clone()) {
+                        item.complete = false;
+                        unknown.extend(method.name_ref().map(|name| name.text().to_string()));
+                    } else if ast::MacroExpr::can_cast(node.kind()) {
+                        item.complete = false;
                     }
                 }
             } else {
@@ -160,148 +268,129 @@ impl Projection {
             }
             if !item.complete || !item.reads.reusable() {
                 item.complete = false;
-                projection.unresolved.insert(demand.declaration.owner);
+                projection.unresolved.insert(symbol.clone());
+                if let Some(old) = old {
+                    item.callees.extend(old.evidence.callees.iter().cloned());
+                }
+            }
+            if !unknown.is_empty() {
+                projection.unresolved_names.insert(symbol.clone(), unknown);
             }
             projection.items.insert(symbol, item);
         }
-
+        let names = projection
+            .unresolved_names
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        projection.candidate_calls = candidates::dependencies(&closure, &sem, names);
         Ok(projection)
     }
 }
 
-fn enqueue<'db>(
-    crates: &BTreeMap<&str, &crate::ra_frontend::typed::OwnedCrate>,
-    owners: &mut BTreeMap<String, Function>,
-    queue: &mut VecDeque<(String, Demand<'db>)>,
-    demand: Demand<'db>,
-) -> io::Result<String> {
-    let symbol = if demand.type_ids.is_empty() {
-        demand.declaration.id.clone()
-    } else {
-        instance_symbol(&InstantiationKey {
-            declaration_id: demand.declaration.id.clone(),
-            type_arguments: demand.type_ids.clone(),
-            const_generic_values: Vec::new(),
-            abi_target: TARGET.into(),
-            enabled_features: crates[demand.declaration.owner.as_str()]
-                .configuration
-                .features
+fn independent_body(
+    old: &CachedItem,
+    source: &ra_ap_hir::InFile<ast::Fn>,
+    body: &ast::BlockExpr,
+    locals: &BTreeSet<String>,
+    lookups: &DemandLookup<'_>,
+    db: &database::Database,
+    module: ra_ap_hir_def::ModuleId,
+) -> bool {
+    if !matches!(source.file_id, HirFileId::FileId(_))
+        || !old.evidence.callees.is_empty()
+        || !old.evidence.layouts.is_empty()
+        || old.instance.is_some()
+        || !DependencySet::decode(&old.observations).is_some_and(|reads| {
+            reads
+                .rows()
                 .iter()
-                .cloned()
-                .collect(),
+                .all(|(key, _)| matches!(key, Dependency::Tokens(_)))
         })
-    };
-    match owners.entry(symbol.clone()) {
-        std::collections::btree_map::Entry::Vacant(slot) => {
-            slot.insert(demand.function);
-            queue.push_back((symbol.clone(), demand));
-        }
-        std::collections::btree_map::Entry::Occupied(slot) if *slot.get() != demand.function => {
-            return Err(invalid("ambiguous proposed A7 owner"));
-        }
-        _ => {}
-    }
-    Ok(symbol)
-}
-
-fn path_target<'db>(
-    selection: &Selection<'_, 'db>,
-    caller: Function,
-    call: &ast::CallExpr,
-    reads: &mut DependencySet,
-) -> io::Result<Option<Demand<'db>>> {
-    let Some(ast::Expr::PathExpr(path)) = call.expr() else {
-        return Err(invalid("non-path call in proposed graph"));
-    };
-    let path = path
-        .path()
-        .ok_or_else(|| invalid("missing proposed callee path"))?;
-    let (resolution, substitution) = selection.resolve_path(caller, &path, reads)?;
-    let PathResolution::Def(ModuleDef::Function(function)) = resolution else {
-        return Err(invalid("unresolved proposed function"));
-    };
-    if !function.is_visible_from(selection.db, caller.module(selection.db)) {
-        return Err(invalid("private proposed function"));
-    }
-    if selection.sem.source(function).is_some_and(|source| {
-        source
-            .value
-            .syntax()
-            .ancestors()
-            .any(|node| ast::ExternBlock::can_cast(node.kind()))
-    }) {
-        return Ok(None);
-    }
-    match function
-        .as_assoc_item(selection.db)
-        .map(|associated| associated.container(selection.db))
+        || !super::super::super::declarations::plain_func(&source.value)
     {
-        Some(AssocItemContainer::Impl(implementation))
-            if implementation.trait_(selection.db).is_none() =>
-        {
-            selection.check_inherent_impl(implementation)?;
-        }
-        Some(_) => return Err(invalid("unproven proposed associated function")),
-        None => {}
+        return false;
     }
-    let declaration = selection.identity.declaration(function, None)?;
-    reads.record(Dependency::Selected(declaration.clone()), Some(b"selected"));
-    let type_ids = substitution
-        .as_ref()
-        .map(|values| values.all_types(selection.db))
-        .unwrap_or_default()
-        .iter()
-        .map(|ty| selection.identity.identity(ty))
-        .collect::<io::Result<Vec<_>>>()?;
-    let arguments = substitution
-        .map(|values| values.types(selection.db))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(name, ty)| (name.as_str().into(), ty))
-        .collect();
-    Ok(Some(Demand {
-        function,
-        declaration,
-        arguments,
-        type_ids,
-    }))
-}
-
-fn method_target<'db>(
-    selection: &Selection<'_, 'db>,
-    caller: &Demand<'db>,
-    call: &ast::MethodCallExpr,
-    reads: &mut DependencySet,
-) -> io::Result<Demand<'db>> {
-    let receiver = call
-        .receiver()
-        .ok_or_else(|| invalid("missing proposed method receiver"))?;
-    let receiver = selection
-        .sem
-        .type_of_expr(&receiver)
-        .ok_or_else(|| invalid("unknown proposed receiver type"))?
-        .original;
-    let receiver = if let Some(param) = receiver.as_type_param(selection.db) {
-        caller
-            .arguments
-            .get(param.name(selection.db).as_str())
-            .ok_or_else(|| invalid("unknown proposed receiver substitution"))?
-            .clone()
-    } else {
-        receiver
+    if locals.iter().any(|name| {
+        let path = ModPath::from_segments(
+            PathKind::Plain,
+            [Name::new_root(crate::ra_frontend::canonical_identifier(
+                name,
+            ))],
+        );
+        // An unqualified identifier pattern can start denoting a constant
+        // when a binding appears in the value namespace.
+        !matches!(
+            lookups.observed_definition(module, &path, Namespace::Value, &mut |_| {}),
+            Ok(None)
+        )
+    }) {
+        return false;
+    }
+    let spans = source.file_id.span_map(db);
+    let matches_builtin = |syntax: ast::Type, expected: &ValueType| {
+        if let ast::Type::TupleType(tuple) = &syntax {
+            return tuple.fields().next().is_none() && *expected == ValueType::Unit;
+        }
+        let ast::Type::PathType(ty) = syntax else {
+            return false;
+        };
+        let Some(path) = ty.path() else { return false };
+        let name = path.syntax().text().to_string();
+        if ValueType::primitive(&name).as_ref() != Some(expected) {
+            return false;
+        }
+        let Some(path) = ModPath::from_src(db, path, &mut |range| spans.span_for_range(range).ctx)
+        else {
+            return false;
+        };
+        match lookups.observed_definition(module, &path, Namespace::Type, &mut |_| {}) {
+            Ok(None) => true,
+            Ok(Some(def)) => {
+                matches!(ModuleDef::from(def), ModuleDef::BuiltinType(builtin) if builtin.name().as_str() == name)
+            }
+            Err(_) => false,
+        }
     };
-    let callable = selection.sem.resolve_method_call_as_callable(call);
-    let (function, declaration, type_ids) = selection.dispatch(
-        call,
-        &receiver,
-        callable.as_ref().and_then(|call| call.as_function()),
-        reads,
-    )?;
-    reads.record(Dependency::Selected(declaration.clone()), Some(b"selected"));
-    Ok(Demand {
-        function,
-        declaration,
-        arguments: BTreeMap::new(),
-        type_ids,
+    let Some(params) = source.value.param_list() else {
+        return false;
+    };
+    if params.params().count() != old.body.params.len()
+        || !params
+            .params()
+            .zip(&old.body.params)
+            .all(|(param, (_, ty))| param.ty().is_some_and(|syntax| matches_builtin(syntax, ty)))
+        || !source
+            .value
+            .ret_type()
+            .map_or(old.body.return_type == ValueType::Unit, |ret| {
+                ret.ty()
+                    .is_some_and(|syntax| matches_builtin(syntax, &old.body.return_type))
+            })
+    {
+        return false;
+    }
+    // Every name read in the body must be a lexical binding. Types in
+    // the body and implicit method lookup can introduce additional reads.
+    body.syntax().descendants().skip(1).all(|node| {
+        if let Some(path) = ast::PathExpr::cast(node.clone()) {
+            return path.path().is_some_and(|path| {
+                path.qualifier().is_none()
+                    && path
+                        .segment()
+                        .and_then(|segment| segment.name_ref())
+                        .is_some_and(|name| locals.contains(name.text()))
+            });
+        }
+        !ast::Item::can_cast(node.kind())
+            && !ast::MacroExpr::can_cast(node.kind())
+            && !ast::Type::can_cast(node.kind())
+            && !ast::Attr::can_cast(node.kind())
+            && !ast::MethodCallExpr::can_cast(node.kind())
+            && (!ast::Path::can_cast(node.kind())
+                || node
+                    .parent()
+                    .is_some_and(|parent| ast::PathExpr::can_cast(parent.kind())))
     })
 }

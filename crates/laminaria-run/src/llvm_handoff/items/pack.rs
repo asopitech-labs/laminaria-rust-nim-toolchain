@@ -455,12 +455,14 @@ fn active_facts(active: &Snapshot) -> impl Iterator<Item = Fingerprint> + '_ {
         .iter()
         .map(|FactRow(_, _, digest)| *digest)
         .chain(active.typed.values().flat_map(|receipt| {
-            std::iter::once(receipt.manifest).chain(
-                receipt
-                    .items
-                    .values()
-                    .flat_map(|row| [row.body, row.observations, row.evidence]),
-            )
+            std::iter::once(receipt.manifest)
+                .chain(receipt.object_partition.iter().map(|address| address.0))
+                .chain(
+                    receipt
+                        .items
+                        .values()
+                        .flat_map(|row| [row.body, row.observations, row.evidence]),
+                )
         }))
 }
 

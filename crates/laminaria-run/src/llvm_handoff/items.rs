@@ -620,33 +620,30 @@ impl ItemHandoff {
         Ok(claim)
     }
 
+    fn read_snapshot(&self) -> io::Result<Option<Snapshot>> {
+        match fs::read(self.root.join("current.json")) {
+            Ok(bytes) => serde_json::from_slice(&pack::unpack(&bytes)?)
+                .map(Some)
+                .map_err(|error| invalid(error.to_string())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn snapshot(&self) -> io::Result<Snapshot> {
-        let path = self.root.join("current.json");
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let decoded = pack::unpack(&bytes).and_then(|data| {
-                    serde_json::from_slice(&data).map_err(|error| invalid(error.to_string()))
-                });
-                match decoded {
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                        use std::io::Read;
-                        let mut epoch = [0; 8];
-                        File::open("/dev/urandom")?.read_exact(&mut epoch)?;
-                        let next = Snapshot {
-                            typed_epoch: u64::from_ne_bytes(epoch).max(1),
-                            ..Snapshot::default()
-                        };
-                        self.publish_snapshot(
-                            &Snapshot::default(),
-                            &next,
-                            &mut ItemMetrics::default(),
-                        )?;
-                        Ok(next)
-                    }
-                    result => result,
-                }
+        match self.read_snapshot() {
+            Ok(snapshot) => Ok(snapshot.unwrap_or_default()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                use std::io::Read;
+                let mut epoch = [0; 8];
+                File::open("/dev/urandom")?.read_exact(&mut epoch)?;
+                let next = Snapshot {
+                    typed_epoch: u64::from_ne_bytes(epoch).max(1),
+                    ..Snapshot::default()
+                };
+                self.publish_snapshot(&Snapshot::default(), &next, &mut ItemMetrics::default())?;
+                Ok(next)
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Snapshot::default()),
             Err(error) => Err(error),
         }
     }

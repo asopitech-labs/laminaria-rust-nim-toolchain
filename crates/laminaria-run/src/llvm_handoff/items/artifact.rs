@@ -132,6 +132,8 @@ pub(super) struct ItemReceipt {
 pub(super) struct FrontendReceipt {
     #[serde(with = "digest_text")]
     pub(super) manifest: Fingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) object_partition: Option<DigestRow>,
     pub(super) items: BTreeMap<String, ItemReceipt>,
     #[serde(with = "digest_text")]
     source: Fingerprint,
@@ -236,6 +238,37 @@ pub struct TypedItemBuild {
 }
 
 impl ItemHandoff {
+    /// Read the previously published graph and its native object partition.
+    pub fn published_typed_cache(
+        &self,
+        source: &typed::Snapshot,
+    ) -> io::Result<Option<typed::Cache>> {
+        let claim = match File::open(self.root.join("lock")) {
+            Ok(claim) => claim,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        claim.lock_shared()?;
+        let Some(published) = self.read_snapshot()? else {
+            return Ok(None);
+        };
+        let scope = hex(&source.cache_scope()?);
+        let Some(receipt) = published.typed.get(&scope) else {
+            return Ok(None);
+        };
+        let packs = Packs::open(&self.root)?;
+        let Some(mut cache) = restore_cache(&packs, receipt)? else {
+            return Ok(None);
+        };
+        if let Some(address) = &receipt.object_partition {
+            let payload = packs
+                .payload(&address.0, "typed-object-partition")
+                .ok_or_else(|| invalid("published object partition is missing"))?;
+            cache.restore_object_partition(payload)?;
+        }
+        Ok(Some(cache))
+    }
+
     pub fn build_typed(&self, source: &typed::Snapshot, budget: u64) -> io::Result<TypedItemBuild> {
         self.build_typed_with_libraries(source, budget, &BTreeMap::new())
     }
@@ -390,6 +423,7 @@ impl ItemHandoff {
             scope.clone(),
             FrontendReceipt {
                 manifest,
+                object_partition: None,
                 items,
                 source: source_digest,
                 retired,
@@ -616,6 +650,7 @@ impl ItemHandoff {
         }
         // Expand per-artifact paths for the caller after all linkers have exited.
         let mut object_paths = BTreeMap::new();
+        let mut partition = BTreeMap::<Fingerprint, BTreeSet<String>>::new();
         let results = sealed_artifacts
             .into_iter()
             .map(
@@ -627,6 +662,10 @@ impl ItemHandoff {
                         .chain(emission.statics.iter().map(|name| format!("static {name}")))
                         .map(|name| {
                             let object = next.symbols[&name].object;
+                            let members = partition.entry(object).or_default();
+                            if !members.contains(&name) {
+                                members.insert(name.clone());
+                            }
                             let path = object_paths
                                 .entry(object)
                                 .or_insert_with(|| Arc::new(packs.object_location(&object)));
@@ -656,6 +695,19 @@ impl ItemHandoff {
                 },
             )
             .collect();
+        let mut groups: Vec<_> = partition
+            .into_values()
+            .filter(|members| members.len() > 1)
+            .collect();
+        if !groups.is_empty() {
+            // Membership is stable when the object changes bytes but keeps the same items.
+            groups.sort_unstable();
+            let address = packs.fact("typed-object-partition", &serde_json::to_vec(&groups)?);
+            next.typed
+                .get_mut(&scope)
+                .expect("current typed graph")
+                .object_partition = Some(DigestRow(address));
+        }
         next.facts = facts
             .into_iter()
             .filter(|((kind, _), _)| !matches!(kind.as_str(), "body" | "typed-observations"))
