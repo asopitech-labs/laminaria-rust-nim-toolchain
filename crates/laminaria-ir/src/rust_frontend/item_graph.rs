@@ -11,8 +11,8 @@ use crate::types::{
 };
 
 mod codegen;
-pub(crate) use codegen::visit_used_call_results;
 pub use codegen::CodegenItems;
+pub(crate) use codegen::{inert_scalar_function, visit_used_call_results};
 
 pub struct RustItemGraph {
     items: BTreeMap<String, RustItem>,

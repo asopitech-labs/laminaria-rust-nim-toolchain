@@ -105,6 +105,7 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
 
     const CHILD: &str = "LAMINARIA_STEP29B_RESOURCE_CHILD";
     const BUDGET: u64 = 1_610_612_736;
+    const REPORTED_OOM: i32 = 12;
     if std::env::var_os(CHILD).is_none() {
         let tmp = Fixture::new();
         let executable = format!("/proc/{}/exe", std::process::id());
@@ -137,7 +138,8 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
             "the source analysis unexpectedly fit in 128 MiB"
         );
         assert!(
-            String::from_utf8_lossy(&limited.stderr).contains("memory allocation"),
+            limited.status.code() == Some(REPORTED_OOM)
+                || String::from_utf8_lossy(&limited.stderr).contains("memory allocation"),
             "{}",
             String::from_utf8_lossy(&limited.stderr)
         );
@@ -156,11 +158,23 @@ fn step29b_pinned_sources_share_a7_across_artifacts() {
 
     let mut config = RustConfiguration::for_target(TARGET);
     config.features.insert("std".into());
-    let mut crates = sources::load(&archives, &scratch, TARGET, config.clone()).unwrap();
-    if std::env::var(CHILD).as_deref() == Ok("limited") {
+    let limited = std::env::var(CHILD).as_deref() == Ok("limited");
+    let mut crates = match sources::load(&archives, &scratch, TARGET, config.clone()) {
+        Err(error) if limited && error.kind() == std::io::ErrorKind::OutOfMemory => {
+            std::process::exit(REPORTED_OOM);
+        }
+        result => result.unwrap(),
+    };
+    if limited {
         // Start the same real source analysis before initializing LLVM.
-        // The worker dies in this process rather than publishing partial A6 state.
-        let _ = Snapshot::new(sources::CORE, crates).analyze(BUDGET);
+        // A reported allocation failure and an allocator abort both stop
+        // this process before it can publish partial A6 state.
+        if Snapshot::new(sources::CORE, crates)
+            .analyze(BUDGET)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
+        {
+            std::process::exit(REPORTED_OOM);
+        }
         return;
     }
     let serde_path = scratch.join("serde_core-1.0.228");

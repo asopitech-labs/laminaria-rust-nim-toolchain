@@ -4,7 +4,7 @@ use std::io;
 
 use ra_ap_hir::{HirFileId, ModPath, ModuleDef, Name, PathKind, Semantics};
 use ra_ap_syntax::{
-    ast::{self, HasArgList, HasGenericParams, HasName},
+    ast::{self, HasArgList, HasAttrs, HasGenericParams, HasName},
     AstNode, WalkEvent,
 };
 
@@ -18,6 +18,7 @@ use crate::ra_frontend::Namespace;
 use crate::types::{CollectionOp, Expr, IntWidth, LibraryOp, LocalId, Stmt, ValueType};
 
 mod candidates;
+mod constant_arguments;
 
 #[derive(Default)]
 pub(super) struct Projection {
@@ -37,8 +38,14 @@ pub(super) struct Item {
     pub(super) tokens_changed: Option<bool>,
     pub(super) namespace_independent: bool,
     pub(super) terminal_argument_edit: bool,
-    pub(super) stable_scalar_abi: bool,
+    pub(super) tail_call_without_arguments: bool,
+    pub(super) stable_declared_abi: bool,
     pub(super) stable_closed_body: bool,
+    pub(super) lifted_literal: Option<(IntWidth, i64)>,
+    pub(super) caller_arguments: BTreeMap<String, Vec<constant_arguments::Argument>>,
+    pub(super) additional_foreign_effect: bool,
+    pub(super) inert_scalar_body: bool,
+    pub(super) unchanged_erased_reader: bool,
     pub(super) unresolved_instances: BTreeSet<String>,
 }
 
@@ -79,6 +86,7 @@ impl Projection {
         let mut seen = BTreeSet::new();
         let mut substitutions = candidates::Substitutions::new();
         let mut literal_tail_readers = Vec::new();
+        let mut retained_method_bodies = BTreeSet::new();
         for (artifact, request) in &snapshot.0.artifacts {
             let requests = [(artifact.clone(), request.clone())].into();
             let Ok(demands) = artifacts::resolve(&closure, &requests, None) else {
@@ -130,22 +138,65 @@ impl Projection {
                 }
             }
             let mut unknown = BTreeSet::new();
+            let mut added_arguments = BTreeMap::<_, Vec<_>>::new();
             if let Some(old) = old {
-                item.stable_scalar_abi =
-                    scalar_signature(old, &source, &lookups, db, function.module(db).into());
+                let module = function.module(db);
+                item.stable_declared_abi =
+                    scalar_signature(old, &source, &lookups, db, module.into())
+                        || signature_matches(old, &source.value, |syntax, expected| {
+                            source_names.same_declared_type(
+                                module,
+                                source.file_id,
+                                syntax,
+                                expected,
+                            )
+                        });
+                item.inert_scalar_body =
+                    crate::rust_frontend::item_graph::inert_scalar_function(&old.body)
+                        && inert_scalar_source(&lookups, module.into(), &source);
+                item.unchanged_erased_reader = item.stable_declared_abi
+                    && !old.evidence.callees.is_empty()
+                    && previous
+                        .object_partition
+                        .native
+                        .as_ref()
+                        .is_some_and(|native| {
+                            native.calls.get(&symbol).is_some_and(BTreeSet::is_empty)
+                        })
+                    && unchanged_tokens(old, &source.value)
+                    && ends_in_scalar_literal(&old.body.body);
                 item.stable_closed_body =
                     same_closed_body(&closure, &sem, &lookups, function, &source, old)
-                        || (item.stable_scalar_abi
-                            && old.body.params.is_empty()
-                            && same_literal_block(
-                                &lookups,
-                                function.module(db).into(),
-                                &source,
-                                old,
-                            )
-                            .is_some());
+                        || (item.stable_declared_abi
+                            && (literal_return(&source.value, old)
+                                || (old.body.params.is_empty()
+                                    && same_literal_block(&lookups, module.into(), &source, old)
+                                        .is_some())));
+                if independent_value_producer(previous, &symbol)
+                    && old.body.params.is_empty()
+                    && super::super::super::declarations::plain_func(&source.value)
+                {
+                    item.lifted_literal = source.value.param_list().and_then(|list| {
+                        let mut params = list.params();
+                        let param = params.next()?;
+                        if list.self_param().is_some() || params.next().is_some() {
+                            return None;
+                        }
+                        let width =
+                            primitive_type(&lookups, function.module(db).into(), param.ty()?)?
+                                .integer()?;
+                        let value =
+                            constant_arguments::lifted_literal(old, &source.value, &param, width)?;
+                        Some((width, value))
+                    });
+                }
             }
             if let Some(block) = source.value.body() {
+                if let Some(list) = block.stmt_list() {
+                    item.tail_call_without_arguments = list.statements().next().is_none()
+                        && matches!(list.tail_expr(), Some(ast::Expr::CallExpr(call))
+                            if call.arg_list().is_some_and(|args| args.args().next().is_none()));
+                }
                 if previous
                     .object_partition
                     .native
@@ -251,6 +302,16 @@ impl Projection {
                                     .ancestors()
                                     .any(|node| ast::ExternBlock::can_cast(node.kind()))
                                 {
+                                    if declaration.value.attrs().next().is_none()
+                                        && previous.object_partition.native.as_ref().is_some_and(
+                                            |native| native.stable_body_providers.contains(&symbol),
+                                        )
+                                    {
+                                        item.additional_foreign_effect |= old.is_some_and(|old| {
+                                            added_foreign_effect(&source.value, &call, old)
+                                                .is_some()
+                                        });
+                                    }
                                     continue;
                                 }
                                 if let Ok(name) =
@@ -288,6 +349,16 @@ impl Projection {
                                         item.complete = false;
                                         unknown.extend(spelling);
                                     } else {
+                                        if independent_value_producer(previous, &name) {
+                                            if let Some(argument) =
+                                                constant_arguments::argument(&call)
+                                            {
+                                                added_arguments
+                                                    .entry(name.clone())
+                                                    .or_default()
+                                                    .push(argument);
+                                            }
+                                        }
                                         item.callees.insert(name.clone());
                                         queue.push_back((name, target));
                                     }
@@ -305,6 +376,25 @@ impl Projection {
                         item.complete = false;
                         unknown.extend(spelling);
                     } else if let Some(method) = ast::MethodCallExpr::cast(node.clone()) {
+                        if item.stable_declared_abi {
+                            if let Some((target, name)) = old.and_then(|old| {
+                                retained_unit_dispatch(
+                                    &source_names,
+                                    &sem,
+                                    &source,
+                                    function.module(db),
+                                    &method,
+                                    old,
+                                    previous,
+                                )
+                            }) {
+                                item.callees.insert(name.clone());
+                                retained_method_bodies.insert(name.clone());
+                                item.stable_closed_body = true;
+                                queue.push_back((name, target));
+                                continue;
+                            }
+                        }
                         item.complete = false;
                         unknown.extend(method.name_ref().map(|name| name.text().to_string()));
                     } else if ast::MacroExpr::can_cast(node.kind()) {
@@ -321,12 +411,24 @@ impl Projection {
                     item.callees.extend(old.evidence.callees.iter().cloned());
                 }
             }
-            if item.complete && item.stable_scalar_abi && item.callees.len() == 1 {
-                if let Some(callee) = old.and_then(|old| literal_tail_call(&source.value, old)) {
+            if item.complete && item.stable_declared_abi && item.callees.len() == 1 {
+                if let Some(callee) = old.and_then(|old| literal_tail_call(&source.value, old, |syntax, old| {
+                    if let Expr::Struct(id, fields, _) = old {
+                        fields.is_empty() && source_names
+                            .same_zero_sized_value(function.module(db), source.file_id, syntax, id)
+                            .is_some()
+                    } else {
+                        matches!(syntax, ast::Expr::Literal(literal) if same_literal(old, &literal))
+                    }
+                })) {
                     if item.callees.contains(callee) {
                         literal_tail_readers.push((symbol.clone(), callee.to_owned()));
                     }
                 }
+            }
+            if let Some(old) = old.filter(|_| item.complete) {
+                item.caller_arguments =
+                    constant_arguments::caller_arguments(old, &source.value, added_arguments);
             }
             if !unknown.is_empty() {
                 candidates::explicit_arguments(
@@ -344,7 +446,7 @@ impl Projection {
             if projection
                 .items
                 .get(&target)
-                .is_some_and(|item| item.stable_scalar_abi)
+                .is_some_and(|item| item.stable_declared_abi)
             {
                 projection
                     .items
@@ -352,6 +454,13 @@ impl Projection {
                     .unwrap()
                     .stable_closed_body = true;
             }
+        }
+        for name in retained_method_bodies {
+            projection
+                .items
+                .get_mut(&name)
+                .expect("retained method was visited")
+                .stable_closed_body = true;
         }
         let names = projection
             .unresolved_names
@@ -363,6 +472,154 @@ impl Projection {
             candidates::dependencies(&closure, &sem, &lookups, previous, names, substitutions);
         Ok(projection)
     }
+}
+
+fn ends_in_scalar_literal(mut body: &Stmt) -> bool {
+    while let Stmt::Let { body: next, .. } = body {
+        body = next;
+    }
+    matches!(body, Stmt::Return(Expr::IntLit(..) | Expr::BoolLit(..), _))
+}
+
+fn inert_scalar_source(
+    lookups: &DemandLookup<'_>,
+    module: ra_ap_hir_def::ModuleId,
+    source: &ra_ap_hir::InFile<ast::Fn>,
+) -> bool {
+    let verify = || {
+        if !matches!(source.file_id, HirFileId::FileId(_))
+            || !super::super::super::declarations::plain_func(&source.value)
+        {
+            return None;
+        }
+        let params = source.value.param_list()?;
+        if params.self_param().is_some() {
+            return None;
+        }
+        let params = params
+            .params()
+            .map(|param| {
+                let ast::Pat::IdentPat(pattern) = param.pat()? else {
+                    return None;
+                };
+                let ty = primitive_type(lookups, module, param.ty()?)?;
+                Some((pattern.name()?, ty))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let result = if let Some(ret) = source.value.ret_type() {
+            primitive_type(lookups, module, ret.ty()?)?
+        } else {
+            ValueType::Unit
+        };
+        let body = source.value.body()?.stmt_list()?;
+        if body.statements().next().is_some() {
+            return None;
+        }
+        Some(match body.tail_expr() {
+            Some(ast::Expr::Literal(literal)) => match literal.kind() {
+                ast::LiteralKind::IntNumber(number) => result.integer().is_some_and(|width| {
+                    number
+                        .suffix()
+                        .is_none_or(|suffix| IntWidth::from_name(suffix) == Some(width))
+                        && number.value().is_ok_and(|value| value <= width.max())
+                }),
+                ast::LiteralKind::Bool(_) => result == ValueType::Bool,
+                _ => false,
+            },
+            Some(ast::Expr::PathExpr(expr)) => {
+                let path = expr.path()?;
+                let name = path.segment()?.name_ref()?;
+                path.qualifier().is_none()
+                    && params
+                        .iter()
+                        .any(|(parameter, ty)| parameter.text() == name.text() && ty == &result)
+            }
+            None => result == ValueType::Unit,
+            _ => false,
+        })
+    };
+    verify() == Some(true)
+}
+
+fn retained_unit_dispatch(
+    names: &candidates::SourceNames<'_, '_>,
+    sem: &Semantics<'_, database::Database>,
+    source: &ra_ap_hir::InFile<ast::Fn>,
+    module: ra_ap_hir::Module,
+    method: &ast::MethodCallExpr,
+    old: &CachedItem,
+    previous: &Cache,
+) -> Option<(ra_ap_hir::Function, String)> {
+    if !old.body.params.is_empty() || !unchanged_tokens(old, &source.value) {
+        return None;
+    }
+    let Stmt::Let {
+        local,
+        value: Expr::Struct(receiver, fields, _),
+        body,
+        ..
+    } = &old.body.body
+    else {
+        return None;
+    };
+    let Stmt::Return(Expr::Call(callee, arguments, _), _) = body.as_ref() else {
+        return None;
+    };
+    let [Expr::Borrow(value, false, _)] = arguments.as_slice() else {
+        return None;
+    };
+    if !fields.is_empty() || !matches!(value.as_ref(), Expr::Local(slot, _) if slot == local) {
+        return None;
+    }
+    let list = source.value.body()?.stmt_list()?;
+    let mut prefix = list.statements();
+    let ast::Stmt::LetStmt(binding) = prefix.next()? else {
+        return None;
+    };
+    if prefix.next().is_some()
+        || list.tail_expr()?.syntax() != method.syntax()
+        || method.arg_list()?.args().next().is_some()
+    {
+        return None;
+    }
+    let ast::Expr::PathExpr(initializer) = binding.initializer()? else {
+        return None;
+    };
+    let member = method.name_ref()?;
+    let target = names.retained_unit_method(
+        module,
+        source.file_id,
+        initializer.path()?,
+        receiver,
+        crate::ra_frontend::canonical_identifier(member.text()),
+        &callee.0,
+    )?;
+    let declaration = sem.source(target)?;
+    let old_target = previous.items.get(&callee.0)?;
+    if !super::super::super::declarations::plain_func(&declaration.value)
+        || !literal_return(&declaration.value, old_target)
+        || !names.same_declared_type(
+            target.module(sem.db),
+            declaration.file_id,
+            declaration.value.ret_type()?.ty()?,
+            &old_target.body.return_type,
+        )
+    {
+        return None;
+    }
+    Some((target, callee.0.clone()))
+}
+
+pub(super) fn independent_value_producer(previous: &Cache, symbol: &str) -> bool {
+    previous
+        .object_partition
+        .stable_literal_returns
+        .contains(symbol)
+        || previous
+            .object_partition
+            .native
+            .as_ref()
+            .is_some_and(|native| native.stable_terminals.contains(symbol))
 }
 
 fn terminal_argument_edit(old: &CachedItem, function: &ast::Fn, block: &ast::BlockExpr) -> bool {
@@ -418,20 +675,63 @@ fn terminal_argument_edit(old: &CachedItem, function: &ast::Fn, block: &ast::Blo
                 .unwrap_or_else(|| token.text().to_owned())
         })
         .collect::<Vec<_>>();
-    let digest = super::hash(serde_json::to_vec(&tokens).expect("source tokens are serializable"));
-    DependencySet::decode(&old.observations).is_some_and(|reads| {
-        reads.rows().into_iter().any(|(key, value)| {
-            matches!(key, Dependency::Tokens(id) if id == &old.evidence.origin.declaration.id)
-                && *value == Some(digest)
-        })
-    })
+    matches_old_tokens(
+        old,
+        super::hash(serde_json::to_vec(&tokens).expect("source tokens are serializable")),
+    )
 }
 
 fn unchanged_tokens(old: &CachedItem, syntax: &ast::Fn) -> bool {
     let Ok(tokens) = reads::source_tokens(syntax.syntax()) else {
         return false;
     };
-    let digest = super::hash(tokens);
+    matches_old_tokens(old, super::hash(tokens))
+}
+
+fn added_foreign_effect(source: &ast::Fn, call: &ast::CallExpr, old: &CachedItem) -> Option<()> {
+    let list = source.body()?.stmt_list()?;
+    let binding = ast::LetStmt::cast(call.syntax().parent()?)?;
+    if binding.syntax().parent().as_ref() != Some(list.syntax())
+        || binding.ty().is_some()
+        || !call
+            .arg_list()?
+            .args()
+            .all(|arg| matches!(arg, ast::Expr::Literal(_)))
+    {
+        return None;
+    }
+    let ast::Pat::IdentPat(pattern) = binding.pat()? else {
+        return None;
+    };
+    if pattern.mut_token().is_some() || pattern.ref_token().is_some() || pattern.pat().is_some() {
+        return None;
+    }
+    let name = pattern.name()?;
+    let name = crate::ra_frontend::canonical_identifier(name.text());
+    if list
+        .syntax()
+        .descendants()
+        .filter_map(ast::NameRef::cast)
+        .any(|read| crate::ra_frontend::canonical_identifier(read.text()) == name)
+        || list
+            .syntax()
+            .descendants()
+            .filter_map(ast::IdentPat::cast)
+            .filter_map(|pattern| pattern.name())
+            .filter(|binding| crate::ra_frontend::canonical_identifier(binding.text()) == name)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let inserted = binding.syntax().text_range();
+    constant_arguments::rewritten_tokens(old, source, |token| {
+        (!inserted.contains_range(token.text_range())).then(|| token.text().to_owned())
+    })
+    .then_some(())
+}
+
+fn matches_old_tokens(old: &CachedItem, digest: reads::Fingerprint) -> bool {
     DependencySet::decode(&old.observations).is_some_and(|reads| {
         reads.rows().into_iter().any(|(key, value)| {
             matches!(key, Dependency::Tokens(id) if id == &old.evidence.origin.declaration.id)
@@ -537,7 +837,21 @@ fn same_literal(value: &Expr, literal: &ast::Literal) -> bool {
     }
 }
 
-fn literal_tail_call<'a>(source: &ast::Fn, old: &'a CachedItem) -> Option<&'a str> {
+fn literal_return(source: &ast::Fn, old: &CachedItem) -> bool {
+    let Stmt::Return(value, _) = &old.body.body else {
+        return false;
+    };
+    source.body().and_then(|body| body.stmt_list()).is_some_and(|list| {
+        list.statements().next().is_none()
+            && matches!(list.tail_expr(), Some(ast::Expr::Literal(literal)) if same_literal(value, &literal))
+    })
+}
+
+fn literal_tail_call<'a>(
+    source: &ast::Fn,
+    old: &'a CachedItem,
+    same: impl Fn(ast::Expr, &Expr) -> bool,
+) -> Option<&'a str> {
     if !old.body.params.is_empty() {
         return None;
     }
@@ -552,9 +866,11 @@ fn literal_tail_call<'a>(source: &ast::Fn, old: &'a CachedItem) -> Option<&'a st
         return None;
     };
     let proposed = call.arg_list()?;
-    (proposed.args().count() == args.len() && proposed.args().zip(args).all(|(syntax, old)| {
-        matches!(syntax, ast::Expr::Literal(literal) if same_literal(old, &literal))
-    }))
+    (proposed.args().count() == args.len()
+        && proposed
+            .args()
+            .zip(args)
+            .all(|(syntax, old)| same(syntax, old)))
     .then_some(callee.0.as_str())
 }
 
@@ -784,9 +1100,6 @@ fn scalar_signature(
     db: &database::Database,
     module: ra_ap_hir_def::ModuleId,
 ) -> bool {
-    if old.instance.is_some() || !super::super::super::declarations::plain_func(&source.value) {
-        return false;
-    }
     let spans = source.file_id.span_map(db);
     let matches_builtin = |syntax: ast::Type, expected: &ValueType| {
         if let ast::Type::TupleType(tuple) = &syntax {
@@ -812,7 +1125,18 @@ fn scalar_signature(
             Err(_) => false,
         }
     };
-    let Some(params) = source.value.param_list() else {
+    signature_matches(old, &source.value, matches_builtin)
+}
+
+fn signature_matches(
+    old: &CachedItem,
+    source: &ast::Fn,
+    matches: impl Fn(ast::Type, &ValueType) -> bool,
+) -> bool {
+    if old.instance.is_some() || !super::super::super::declarations::plain_func(source) {
+        return false;
+    }
+    let Some(params) = source.param_list() else {
         return false;
     };
     params.self_param().is_none()
@@ -820,12 +1144,11 @@ fn scalar_signature(
         && params
             .params()
             .zip(&old.body.params)
-            .all(|(param, (_, ty))| param.ty().is_some_and(|syntax| matches_builtin(syntax, ty)))
+            .all(|(param, (_, ty))| param.ty().is_some_and(|syntax| matches(syntax, ty)))
         && source
-            .value
             .ret_type()
             .map_or(old.body.return_type == ValueType::Unit, |ret| {
                 ret.ty()
-                    .is_some_and(|syntax| matches_builtin(syntax, &old.body.return_type))
+                    .is_some_and(|syntax| matches(syntax, &old.body.return_type))
             })
 }

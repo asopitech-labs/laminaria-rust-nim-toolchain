@@ -728,6 +728,10 @@ fn compare_outputs(
         .warm
         .build_typed(&before_view, TYPED_BUDGET)
         .unwrap_or_else(|error| panic!("{name}: old cold: {error}"));
+    assert!(
+        !before_build.analysis.cache_loaded && before_build.analysis.database_built,
+        "{name}: edited baseline must start cold"
+    );
     let before = capture(&before_view, &before_build);
     let observed = lanes.warm.record_test_coverage(&before_view).unwrap();
     let previous = lanes
@@ -765,6 +769,29 @@ fn compare_outputs(
         "{name}"
     );
     let objects_match = check_rows(name, &warm_rows, &cold_rows);
+    if std::env::var_os("LAMINARIA_STEP29C_QUERY_WITNESSES").is_some() {
+        for (mode, build) in [("before", &before_build), ("after", &cold)] {
+            for (artifact, _) in outputs {
+                let Some(executable) = build.artifacts.get(*artifact) else {
+                    continue;
+                };
+                let output = Command::new(&executable.path).output().unwrap();
+                println!(
+                    "cold-exit {}",
+                    serde_json::json!({
+                        "case": name,
+                        "revision": mode,
+                        "artifact": artifact,
+                        "cache_loaded": build.analysis.cache_loaded,
+                        "database_built": build.analysis.database_built,
+                        "status": output.status.code(),
+                        "stdout_bytes": output.stdout.len(),
+                        "stderr_bytes": output.stderr.len(),
+                    })
+                );
+            }
+        }
+    }
     let outcome = {
         let change = edited.detect_changes(TYPED_BUDGET, &previous).unwrap();
         let no_refresh = Names::new();
@@ -2304,6 +2331,31 @@ fn step29c_generated_generic_impact_crosses_signature_edits_with_binding_changes
             );
         }
     }
+}
+
+#[test]
+fn step29c_rechecks_inherent_dispatch_when_a_by_value_trait_appears() {
+    const TEST: &str =
+        "typed::impact::step29c_rechecks_inherent_dispatch_when_a_by_value_trait_appears";
+    const CHILD: &str = "LAMINARIA_STEP29C_RECEIVER_PRECEDENCE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let source = "
+        struct Tag;
+        impl Tag { fn read(&self) -> i32 { 11 } }
+        trait Read { fn read(self) -> i32 { 13 } }
+        fn main() -> i32 { let tag = Tag; tag.read() }
+    ";
+    let lanes = Lanes::new();
+    let before = revision(source).view();
+    let edited = revision(&format!("{source}\nimpl Read for Tag {{}}")).view();
+    lanes.warm.build_typed(&before, TYPED_BUDGET).unwrap();
+    let prior = lanes.warm.published_typed_cache(&before).unwrap().unwrap();
+    let predicted = edited.predict_impact(&prior).unwrap();
+    assert!(predicted.items.contains("entry::main"));
+    assert!(predicted.artifacts.contains_key("app"));
 }
 
 #[test]

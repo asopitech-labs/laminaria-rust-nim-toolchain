@@ -967,6 +967,8 @@ pub struct NativePlacement {
     pub externally_used_homes: Vec<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub stable_terminals: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stable_body_providers: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]

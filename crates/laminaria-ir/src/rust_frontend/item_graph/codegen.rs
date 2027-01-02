@@ -106,6 +106,14 @@ impl<'graph> CodegenItems<'graph> {
         returns_literal
     }
 
+    /// A body-only edit with the same uses cannot change the producer class.
+    pub fn stable_body_provider(&self, name: &str) -> bool {
+        self.shares_bodies()
+            && !self.discarded_returns.contains(name)
+            && !self.producer_peers.contains(name)
+            && !self.forwarded_bodies.contains_key(name)
+    }
+
     pub fn stable_terminal_arguments(&self, name: &str) -> bool {
         !self.discarded_returns.contains(name)
             && !self.producer_peers.contains(name)
@@ -201,7 +209,7 @@ fn scalar_literal(value: &Expr) -> bool {
 // No calls, storage operations, traps, loops or drop-capable values enter this
 // proof. The callers still have to establish that evaluating their arguments
 // is inert.
-fn inert_scalar_function(function: &FnFact) -> bool {
+pub(crate) fn inert_scalar_function(function: &FnFact) -> bool {
     scalar(&function.return_type)
         && function.params.iter().all(|(_, ty)| scalar(ty))
         && match &function.body {

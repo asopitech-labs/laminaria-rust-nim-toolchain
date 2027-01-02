@@ -773,6 +773,17 @@ impl ItemHandoff {
             })
             .collect();
         if source_partition {
+            native.stable_body_providers = materialized
+                .iter()
+                .filter(|name| {
+                    graph
+                        .items()
+                        .get(name.as_str())
+                        .is_some_and(|item| !item.callees.is_empty())
+                        && graph.stable_body_provider(name)
+                })
+                .cloned()
+                .collect();
             native.stable_terminals = materialized
                 .iter()
                 .filter(|name| bindings.is_terminal(name) && graph.stable_terminal_arguments(name))

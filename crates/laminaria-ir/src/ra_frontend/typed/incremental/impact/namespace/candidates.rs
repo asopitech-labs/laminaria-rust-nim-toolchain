@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, HashSet},
+};
 
 use ra_ap_hir::{AssocItem, Function, HirFileId, Impl, ModPath, Module, ModuleDef, Semantics};
 use ra_ap_syntax::{
@@ -10,6 +13,8 @@ use crate::monomorphization::InstantiationKey;
 use crate::ra_frontend::typed::{identity::Identity, Cache, TARGET};
 use crate::ra_frontend::{canonical_identifier, database, resolution::DemandLookup, Namespace};
 use crate::rust_frontend::generics::instance_symbol;
+
+mod declared;
 
 pub(super) type Substitutions = BTreeMap<usize, BTreeSet<Vec<String>>>;
 
@@ -36,6 +41,7 @@ enum Demand {
 pub(super) struct SourceNames<'a, 'db> {
     identity: Identity<'a, 'db>,
     lookup: &'a DemandLookup<'db>,
+    earlier_trait_receivers: OnceCell<BTreeSet<String>>,
 }
 
 impl SourceNames<'_, '_> {
@@ -49,6 +55,7 @@ impl SourceNames<'_, '_> {
                 db: &closure.db,
             },
             lookup,
+            earlier_trait_receivers: OnceCell::new(),
         }
     }
 
@@ -498,10 +505,7 @@ pub(super) fn dependencies(
         return BTreeMap::new();
     }
     let db = &closure.db;
-    let source = SourceNames {
-        identity: Identity { closure, db },
-        lookup,
-    };
+    let source = SourceNames::new(closure, lookup);
     for item in previous.items.values() {
         if let Some(instance) = &item.instance {
             remember_arguments(&mut substitutions, instance.type_arguments.clone());
@@ -610,13 +614,7 @@ pub(super) fn explicit_arguments(
     source: &ra_ap_hir::InFile<ast::Fn>,
     substitutions: &mut Substitutions,
 ) {
-    let source_names = SourceNames {
-        identity: Identity {
-            closure,
-            db: &closure.db,
-        },
-        lookup,
-    };
+    let source_names = SourceNames::new(closure, lookup);
     for ty in source
         .value
         .syntax()

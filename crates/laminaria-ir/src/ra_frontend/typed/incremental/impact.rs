@@ -3,6 +3,7 @@ use super::super::{ArtifactKind, Snapshot};
 use super::*;
 
 mod namespace;
+mod native_reads;
 
 #[derive(Debug, Default, Serialize)]
 pub struct ImpactReport {
@@ -89,8 +90,7 @@ impl ImpactReport {
                 }
                 Some(reads)
                     if self.tests.contains(&test)
-                        || reads.iter().any(|name| self.affects_item(name))
-                        || !reads.is_disjoint(&self.execution_abi) =>
+                        || reads.iter().any(|name| self.affects_item(name)) =>
                 {
                     report.selected.insert(test);
                 }
@@ -180,6 +180,27 @@ fn predict(
                 && delta.receivers.is_empty()
                 && !delta.exports_changed
         });
+    let erased_readers: BTreeSet<&str> = if signature_edits {
+        proposed_graph
+            .items
+            .iter()
+            .filter_map(|(name, reader)| {
+                let prior = previous.items.get(name)?;
+                (reader.complete
+                    && reader.unchanged_erased_reader
+                    && reader.callees == prior.evidence.callees
+                    && reader.callees.iter().all(|callee| {
+                        proposed_graph
+                            .items
+                            .get(callee)
+                            .is_some_and(|callee| callee.inert_scalar_body)
+                    }))
+                .then_some(name.as_str())
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut edge_deltas = BTreeMap::new();
     let mut targets = BTreeSet::new();
     for (name, item) in &proposed_graph.items {
@@ -222,7 +243,7 @@ fn predict(
         }
         let owner = &item.evidence.origin.declaration.owner;
         let current = proposed_graph.items.get(name);
-        if current.is_some_and(|item| item.stable_closed_body) {
+        if erased_readers.contains(name) || current.is_some_and(|item| item.stable_closed_body) {
             continue;
         }
         let own_changed = current
@@ -241,13 +262,13 @@ fn predict(
             && !own_changed
             && current.is_some_and(|current| {
                 current.complete
-                    && current.stable_scalar_abi
+                    && current.stable_declared_abi
                     && current.callees == item.evidence.callees
                     && current.callees.iter().all(|callee| {
                         proposed_graph
                             .items
                             .get(callee)
-                            .is_some_and(|callee| callee.stable_scalar_abi)
+                            .is_some_and(|callee| callee.stable_declared_abi)
                             && !reads_call_erasure(item, callee)
                     })
             });
@@ -325,6 +346,54 @@ fn predict(
             .requests
             .keys()
             .all(|name| previous.active_request(name).is_none() || requests.contains_key(name));
+    let erased_providers: BTreeSet<&str> = if same_requests
+        && edge_deltas.is_empty()
+        && proposed_graph.unresolved_artifacts.is_empty()
+    {
+        roots
+            .iter()
+            .copied()
+            .filter(|name| {
+                previous
+                    .object_partition
+                    .native
+                    .as_ref()
+                    .and_then(|native| native.materialized.as_ref())
+                    .is_some_and(|native| !native.contains(*name))
+                    && proposed_graph
+                        .items
+                        .get(*name)
+                        .is_some_and(|callee| callee.inert_scalar_body)
+                    && reverse.get(name).is_some_and(|readers| {
+                        !readers.is_empty()
+                            && readers.iter().all(|reader| erased_readers.contains(reader))
+                    })
+                    && !proposed_graph
+                        .roots
+                        .values()
+                        .any(|roots| roots.exports.values().any(|export| export == name))
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let equivalent_forwarding = same_declarations
+        && same_requests
+        && native_reads::unchanged_terminal_redirection(
+            previous,
+            proposed_graph,
+            &roots,
+            &edge_deltas,
+        )
+        .is_some();
+    let isolated_producer = (same_requests && signature_edits && edge_deltas.is_empty())
+        .then(|| native_reads::constant_argument_producer(previous, proposed_graph, &roots))
+        .flatten()
+        .or_else(|| {
+            (same_requests && body_only)
+                .then(|| native_reads::existing_effect_region(previous, proposed_graph, &roots))
+                .flatten()
+        });
     let stable_partition = literals_only
         && same_requests
         && roots.iter().all(|name| {
@@ -340,14 +409,23 @@ fn predict(
             .all(|name| proposed_graph.items[*name].terminal_argument_edit))
     .then(|| roots.iter().map(|&name| name.to_owned()).collect());
     let mut producers = BTreeSet::new();
-    if !roots.is_empty() && !stable_partition {
+    if !roots.is_empty()
+        && !stable_partition
+        && !equivalent_forwarding
+        && isolated_producer.is_none()
+    {
         // A9's shared executable projection reads all consumers of a
         // producer when choosing its argument and result ABI. An edited use
         // can therefore affect another executable which keeps the same call.
         let shared = shared_executable_producers(previous);
         if !shared.is_empty() {
             let callees = previous.reachable_from(roots.iter().copied());
-            producers.extend(callees.intersection(&shared).copied());
+            producers.extend(
+                callees
+                    .intersection(&shared)
+                    .copied()
+                    .filter(|name| !erased_providers.contains(name)),
+            );
         }
     }
     explanation.readers = reverse
@@ -374,10 +452,11 @@ fn predict(
     let mut item_inputs = roots.iter().copied().collect::<BTreeSet<_>>();
     let mut unknown_abi = Vec::new();
     let reads_a9 = |name: &str| {
-        proposed_graph
-            .items
-            .get(name)
-            .is_none_or(|item| !item.stable_closed_body)
+        !erased_readers.contains(name)
+            && proposed_graph
+                .items
+                .get(name)
+                .is_none_or(|item| !item.stable_closed_body)
     };
     for &root in &roots {
         // The file stamp separates bodies only when they cannot publish
@@ -385,7 +464,7 @@ fn predict(
         let unchanged_abi = proposed_graph
             .items
             .get(root)
-            .is_some_and(|item| item.stable_scalar_abi)
+            .is_some_and(|item| item.stable_declared_abi)
             || (same_declarations
                 && previous.items.get(root).is_some_and(|item| {
                     source_body_pair(item, old, proposed)
@@ -408,7 +487,7 @@ fn predict(
         }
     }
     item_inputs.extend(reverse_reachable(&reverse, unknown_abi, reads_a9));
-    let reachable = reverse_reachable(&reverse, roots, |_| true);
+    let reachable = reverse_reachable(&reverse, roots.clone(), |_| true);
     let mut abi_readers = BTreeSet::new();
     for producer in &producers {
         abi_readers.extend(reverse.get(producer).into_iter().flatten().copied());
@@ -451,8 +530,19 @@ fn predict(
     // of calls. Only its direct readers consume the projected ABI.
     let producers_for_objects = producers.clone();
     let mut affected_artifact_roots =
-        reverse_reachable(&reverse, producers.into_iter().collect(), |_| true);
-    affected_artifact_roots.extend(reachable.iter().copied());
+        reverse_reachable(&reverse, producers.into_iter().collect(), |reader| {
+            !erased_readers.contains(reader)
+        });
+    if !equivalent_forwarding {
+        affected_artifact_roots.extend(reverse_reachable(
+            &reverse,
+            roots
+                .into_iter()
+                .filter(|name| !erased_providers.contains(name))
+                .collect(),
+            |reader| !erased_readers.contains(reader),
+        ));
+    }
 
     let artifact_names: BTreeSet<_> = previous.requests.keys().chain(requests.keys()).collect();
     for name in artifact_names {
@@ -610,13 +700,44 @@ fn predict(
         .cloned()
         .collect();
     report.items.extend(retired_candidates);
+    if equivalent_forwarding {
+        return report;
+    }
+    if let Some(producer) = isolated_producer {
+        let native = previous
+            .object_partition
+            .native
+            .as_ref()
+            .expect("proved native placement");
+        report.objects.insert(producer.to_owned());
+        for copy in &native.copies {
+            if copy.inputs.contains(producer) {
+                report.objects.extend(copy.readers.iter().cloned());
+            }
+        }
+        let mates = previous
+            .object_partition
+            .groups
+            .iter()
+            .filter(|group| !group.is_disjoint(&report.objects))
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        report.objects.extend(mates);
+        return report;
+    }
     if let Some(terminals) = terminal_updates {
         // The caller keeps its reference to the logical terminal name.
         // A12 binds that unchanged reference to the new implementation.
         report.objects = terminals;
         return report;
     }
-    report.objects = report.items.clone();
+    report.objects = report
+        .items
+        .iter()
+        .filter(|name| !erased_providers.contains(name.as_str()))
+        .cloned()
+        .collect();
     for caller in report.unresolved_names.keys() {
         let edited = report
             .explanation
@@ -1057,9 +1178,7 @@ mod tests {
         assert_eq!(selection.unknown_coverage, ["unknown".to_owned()].into());
         assert_eq!(
             selection.selected,
-            ["unknown", "artifact", "item", "abi"]
-                .map(str::to_owned)
-                .into()
+            ["unknown", "artifact", "item"].map(str::to_owned).into()
         );
     }
 }
