@@ -59,14 +59,15 @@ pub struct TestSelection {
 
 impl ImpactReport {
     pub fn affects_item(&self, symbol: &str) -> bool {
-        self.items.contains(symbol) || self.affects_instance(symbol)
+        self.items.contains(symbol) || self.affects_instance_family(symbol)
     }
 
     pub fn affects_object(&self, symbol: &str) -> bool {
-        self.objects.contains(symbol) || self.affects_instance(symbol)
+        self.objects.contains(symbol) || self.affects_instance_family(symbol)
     }
 
-    fn affects_instance(&self, symbol: &str) -> bool {
+    /// Whether a declaration-wide prediction covers this complete instance ID.
+    pub fn affects_instance_family(&self, symbol: &str) -> bool {
         symbol
             .split_once("::<")
             .is_some_and(|(declaration, _)| self.unresolved_instances.contains_key(declaration))
@@ -170,6 +171,15 @@ fn predict(
     let mut explanation = ImpactExplanation::default();
     let no_projection = namespace::Projection::default();
     let proposed_graph = projection.as_ref().unwrap_or(&no_projection);
+    let signature_edits = changes.scopes.is_empty()
+        && changes.narrow.is_empty()
+        && !changes.items.is_empty()
+        && changes.items.values().all(|delta| {
+            delta.visibility.is_empty()
+                && delta.methods.is_empty()
+                && delta.receivers.is_empty()
+                && !delta.exports_changed
+        });
     let mut edge_deltas = BTreeMap::new();
     let mut targets = BTreeSet::new();
     for (name, item) in &proposed_graph.items {
@@ -227,6 +237,20 @@ fn predict(
                 .get(owner)
                 .zip(proposed.scopes.get(owner))
                 .is_some_and(|(before, after)| before.syntax_settings == after.syntax_settings);
+        let reads_same_abi = signature_edits
+            && !own_changed
+            && current.is_some_and(|current| {
+                current.complete
+                    && current.stable_scalar_abi
+                    && current.callees == item.evidence.callees
+                    && current.callees.iter().all(|callee| {
+                        proposed_graph
+                            .items
+                            .get(callee)
+                            .is_some_and(|callee| callee.stable_scalar_abi)
+                            && !reads_call_erasure(item, callee)
+                    })
+            });
         let reasons = [
             (
                 "owner-scope",
@@ -249,14 +273,15 @@ fn predict(
             ),
             (
                 "declaration-read",
-                changes.items.get(owner).is_some_and(|delta| {
-                    item.evidence
-                        .origin
-                        .file
-                        .as_ref()
-                        .and_then(|file| old.scopes.get(owner)?.files.get(file))
-                        .is_none_or(|file| item.reads_changed_declaration(file, delta))
-                }),
+                !reads_same_abi
+                    && changes.items.get(owner).is_some_and(|delta| {
+                        item.evidence
+                            .origin
+                            .file
+                            .as_ref()
+                            .and_then(|file| old.scopes.get(owner)?.files.get(file))
+                            .is_none_or(|file| item.reads_changed_declaration(file, delta))
+                    }),
             ),
             ("source-body-or-header", own_changed),
         ]
@@ -274,10 +299,10 @@ fn predict(
     }
     // A closed body edit can change the immediate caller's A9 projection
     // through purity. A verified returned literal keeps that input stable.
+    let same_declarations =
+        changes.scopes.is_empty() && changes.narrow.is_empty() && changes.items.is_empty();
     let body_only = !roots.is_empty()
-        && changes.scopes.is_empty()
-        && changes.narrow.is_empty()
-        && changes.items.is_empty()
+        && same_declarations
         && edge_deltas.is_empty()
         && roots.iter().all(|name| {
             proposed_graph
@@ -355,17 +380,24 @@ fn predict(
             .is_none_or(|item| !item.stable_closed_body)
     };
     for &root in &roots {
-        let unchanged_scalar_abi = proposed_graph
+        // The file stamp separates bodies only when they cannot publish
+        // declarations or change an opaque return type or const value.
+        let unchanged_abi = proposed_graph
             .items
             .get(root)
-            .is_some_and(|item| item.stable_scalar_abi);
+            .is_some_and(|item| item.stable_scalar_abi)
+            || (same_declarations
+                && previous.items.get(root).is_some_and(|item| {
+                    source_body_pair(item, old, proposed)
+                        .is_some_and(|(before, after)| before.header == after.header)
+                }));
         if literals_only {
             continue;
         }
-        if unchanged_scalar_abi || body_only {
+        if unchanged_abi || body_only {
             item_inputs.extend(reverse.get(root).into_iter().flatten().filter(|&&reader| {
                 reads_a9(reader)
-                    && (!unchanged_scalar_abi
+                    && (!unchanged_abi
                         || previous
                             .items
                             .get(reader)
@@ -670,7 +702,7 @@ fn reads_call_erasure(item: &CachedItem, callee: &str) -> bool {
     use crate::types::{Expr, Stmt};
 
     // A9's basic projection tests inert scalar calls in local initializers.
-    // A caller that keeps the same symbol and scalar ABI has no other read
+    // A caller that keeps the same symbol and ABI has no other read
     // of the callee body. Artifact codegen has separate native copy edges.
     let mut reads = false;
     item.body.body.walk_all(&mut |_| {}, &mut |stmt| {

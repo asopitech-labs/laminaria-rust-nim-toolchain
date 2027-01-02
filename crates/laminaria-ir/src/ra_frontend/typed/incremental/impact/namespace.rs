@@ -15,7 +15,7 @@ use crate::ra_frontend::typed::{
     database, invalid, reads, revalidate, Dependency, DependencySet, Snapshot, DATA_LAYOUT,
 };
 use crate::ra_frontend::Namespace;
-use crate::types::{CollectionOp, Expr, IntWidth, LibraryOp, Stmt, ValueType};
+use crate::types::{CollectionOp, Expr, IntWidth, LibraryOp, LocalId, Stmt, ValueType};
 
 mod candidates;
 
@@ -78,6 +78,7 @@ impl Projection {
         let mut queue = VecDeque::new();
         let mut seen = BTreeSet::new();
         let mut substitutions = candidates::Substitutions::new();
+        let mut literal_tail_readers = Vec::new();
         for (artifact, request) in &snapshot.0.artifacts {
             let requests = [(artifact.clone(), request.clone())].into();
             let Ok(demands) = artifacts::resolve(&closure, &requests, None) else {
@@ -133,7 +134,16 @@ impl Projection {
                 item.stable_scalar_abi =
                     scalar_signature(old, &source, &lookups, db, function.module(db).into());
                 item.stable_closed_body =
-                    same_closed_body(&closure, &sem, &lookups, function, &source, old);
+                    same_closed_body(&closure, &sem, &lookups, function, &source, old)
+                        || (item.stable_scalar_abi
+                            && old.body.params.is_empty()
+                            && same_literal_block(
+                                &lookups,
+                                function.module(db).into(),
+                                &source,
+                                old,
+                            )
+                            .is_some());
             }
             if let Some(block) = source.value.body() {
                 if previous
@@ -311,6 +321,13 @@ impl Projection {
                     item.callees.extend(old.evidence.callees.iter().cloned());
                 }
             }
+            if item.complete && item.stable_scalar_abi && item.callees.len() == 1 {
+                if let Some(callee) = old.and_then(|old| literal_tail_call(&source.value, old)) {
+                    if item.callees.contains(callee) {
+                        literal_tail_readers.push((symbol.clone(), callee.to_owned()));
+                    }
+                }
+            }
             if !unknown.is_empty() {
                 candidates::explicit_arguments(
                     &closure,
@@ -322,6 +339,19 @@ impl Projection {
                 projection.unresolved_names.insert(symbol.clone(), unknown);
             }
             projection.items.insert(symbol, item);
+        }
+        for (reader, target) in literal_tail_readers {
+            if projection
+                .items
+                .get(&target)
+                .is_some_and(|item| item.stable_scalar_abi)
+            {
+                projection
+                    .items
+                    .get_mut(&reader)
+                    .unwrap()
+                    .stable_closed_body = true;
+            }
         }
         let names = projection
             .unresolved_names
@@ -480,7 +510,14 @@ fn same_closed_expression(value: &Expr, closed: revalidate::ClosedSyntax) -> boo
         (Expr::Call(target, args, _), _) => {
             args.is_empty() && closed.target.as_ref() == Some(&target.0)
         }
-        (Expr::IntLit(old, ty, _), ast::Expr::Literal(literal)) => {
+        (value, ast::Expr::Literal(literal)) => same_literal(value, &literal),
+        _ => false,
+    }
+}
+
+fn same_literal(value: &Expr, literal: &ast::Literal) -> bool {
+    match value {
+        Expr::IntLit(old, ty, _) => {
             let ast::LiteralKind::IntNumber(number) = literal.kind() else {
                 return false;
             };
@@ -493,10 +530,186 @@ fn same_closed_expression(value: &Expr, closed: revalidate::ClosedSyntax) -> boo
                     .and_then(|value| i64::try_from(value).ok())
                     == Some(*old)
         }
-        (Expr::BoolLit(old, _), ast::Expr::Literal(literal)) => {
+        Expr::BoolLit(old, _) => {
             matches!(literal.kind(), ast::LiteralKind::Bool(value) if value == *old)
         }
         _ => false,
+    }
+}
+
+fn literal_tail_call<'a>(source: &ast::Fn, old: &'a CachedItem) -> Option<&'a str> {
+    if !old.body.params.is_empty() {
+        return None;
+    }
+    let Stmt::Return(Expr::Call(callee, args, _), _) = &old.body.body else {
+        return None;
+    };
+    let body = source.body()?.stmt_list()?;
+    if body.statements().next().is_some() {
+        return None;
+    }
+    let ast::Expr::CallExpr(call) = body.tail_expr()? else {
+        return None;
+    };
+    let proposed = call.arg_list()?;
+    (proposed.args().count() == args.len() && proposed.args().zip(args).all(|(syntax, old)| {
+        matches!(syntax, ast::Expr::Literal(literal) if same_literal(old, &literal))
+    }))
+    .then_some(callee.0.as_str())
+}
+
+/// Compare the A9 input of a closed block of scalar bindings and its result.
+/// The prior A6 slots and the proposed lexical slots use the same declaration
+/// order. A9 drops unused literal initializers before exporting the body.
+fn same_literal_block(
+    lookups: &DemandLookup<'_>,
+    module: ra_ap_hir_def::ModuleId,
+    source: &ra_ap_hir::InFile<ast::Fn>,
+    old: &CachedItem,
+) -> Option<()> {
+    // This lexical check uses the root context for binding names. Macro
+    // bindings can carry distinct syntax contexts at the same spelling.
+    if !matches!(source.file_id, HirFileId::FileId(_)) {
+        return None;
+    }
+    let block = source.value.body()?.stmt_list()?;
+    let mut old_bindings = BTreeMap::new();
+    let mut body = &old.body.body;
+    while let Stmt::Let {
+        local,
+        value,
+        body: next,
+        ..
+    } = body
+    {
+        if !matches!(value, Expr::IntLit(..) | Expr::BoolLit(..)) {
+            return None;
+        }
+        old_bindings.insert(*local, value);
+        body = next;
+    }
+    let Stmt::Return(old_tail, _) = body else {
+        return None;
+    };
+    if block
+        .syntax()
+        .descendants()
+        .any(|node| ast::Attr::can_cast(node.kind()))
+    {
+        return None;
+    }
+    let mut new_bindings = BTreeMap::new();
+    for (slot, stmt) in block.statements().enumerate() {
+        let ast::Stmt::LetStmt(binding) = stmt else {
+            return None;
+        };
+        let ast::Pat::IdentPat(pattern) = binding.pat()? else {
+            return None;
+        };
+        let name = pattern.name()?.text().to_string();
+        if pattern.ref_token().is_some() || pattern.mut_token().is_some() || pattern.pat().is_some()
+        {
+            return None;
+        }
+        let path = ModPath::from_segments(
+            PathKind::Plain,
+            [Name::new_root(crate::ra_frontend::canonical_identifier(
+                &name,
+            ))],
+        );
+        // A name that resolves in the value namespace may be a constant
+        // pattern. Only proven local binders receive a lexical slot.
+        if lookups
+            .observed_definition(module, &path, Namespace::Value, &mut |_| {})
+            .ok()?
+            .is_some()
+        {
+            return None;
+        }
+        let ast::Expr::Literal(value) = binding.initializer()? else {
+            return None;
+        };
+        let annotated = if let Some(ty) = binding.ty() {
+            Some(primitive_type(lookups, module, ty)?)
+        } else {
+            None
+        };
+        let literal_type = match value.kind() {
+            ast::LiteralKind::Bool(_) => Some(ValueType::Bool),
+            ast::LiteralKind::IntNumber(number) => {
+                let suffix = if let Some(suffix) = number.suffix() {
+                    Some(ValueType::primitive(suffix)?)
+                } else {
+                    None
+                };
+                if let Some(ty) = suffix.as_ref().or(annotated.as_ref()) {
+                    if number.value().ok()? > ty.integer()?.max() {
+                        return None;
+                    }
+                }
+                suffix
+            }
+            _ => return None,
+        };
+        if annotated
+            .as_ref()
+            .zip(literal_type.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return None;
+        }
+        new_bindings.insert(
+            crate::ra_frontend::canonical_identifier(&name).to_owned(),
+            (
+                LocalId(u32::try_from(slot).ok()?),
+                value,
+                annotated.or(literal_type),
+            ),
+        );
+    }
+    let same = match (old_tail, block.tail_expr()?) {
+        (Expr::Local(old_slot, _), ast::Expr::PathExpr(path)) => {
+            let path = path.path()?;
+            if path.qualifier().is_some() {
+                return None;
+            }
+            let name = path.segment()?.name_ref()?;
+            let (slot, value, ty) =
+                new_bindings.get(crate::ra_frontend::canonical_identifier(name.text()))?;
+            *old_slot == *slot
+                && ty.as_ref().is_none_or(|ty| ty == &old.body.return_type)
+                && same_literal(old_bindings.get(old_slot)?, value)
+        }
+        (value, ast::Expr::Literal(literal)) => same_literal(value, &literal),
+        _ => false,
+    };
+    same.then_some(())
+}
+
+fn primitive_type(
+    lookups: &DemandLookup<'_>,
+    module: ra_ap_hir_def::ModuleId,
+    syntax: ast::Type,
+) -> Option<ValueType> {
+    let ast::Type::PathType(ty) = syntax else {
+        return None;
+    };
+    let path = ty.path()?;
+    let spelling = path.segment()?.name_ref()?.text().to_string();
+    if path.qualifier().is_some() {
+        return None;
+    }
+    let ty = ValueType::primitive(&spelling)?;
+    let path = ModPath::from_segments(PathKind::Plain, [Name::new_root(&spelling)]);
+    match lookups
+        .observed_definition(module, &path, Namespace::Type, &mut |_| {})
+        .ok()?
+    {
+        None => Some(ty),
+        Some(def) if matches!(ModuleDef::from(def), ModuleDef::BuiltinType(builtin) if builtin.name().as_str() == spelling) => {
+            Some(ty)
+        }
+        _ => None,
     }
 }
 
@@ -571,10 +784,7 @@ fn scalar_signature(
     db: &database::Database,
     module: ra_ap_hir_def::ModuleId,
 ) -> bool {
-    if !matches!(source.file_id, HirFileId::FileId(_))
-        || old.instance.is_some()
-        || !super::super::super::declarations::plain_func(&source.value)
-    {
+    if old.instance.is_some() || !super::super::super::declarations::plain_func(&source.value) {
         return false;
     }
     let spans = source.file_id.span_map(db);
