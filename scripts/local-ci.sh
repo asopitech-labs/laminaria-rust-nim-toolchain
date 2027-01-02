@@ -46,6 +46,9 @@ fi
 
 step() { echo; echo "==> $*"; }
 
+step "change and impact design traceability"
+python3 scripts/check-change-impact-sources.py --require-cache
+
 step "cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
