@@ -1,8 +1,8 @@
 //! Demand-driven validation of owned A6/A7 results.
 //!
-//! The control flow is adapted from rustc's `try_mark_previous_green` and
-//! Salsa's `backdate_if_appropriate`. Source revisions and licenses are
-//! recorded in THIRD_PARTY_LICENSES.md.
+//! Ports rustc's dependency graph and Salsa's memo validation using owned
+//! keys and revisions. Source revisions and licenses are recorded in
+//! THIRD_PARTY_LICENSES.md.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -19,6 +19,25 @@ struct Memo<K, V> {
     value: V,
     reads: Vec<(K, V)>,
     changed_at: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DepNodeColor {
+    Green,
+    Red,
+    Unknown,
+}
+
+impl<K, V: Eq> Memo<K, V> {
+    // salsa 18f1f7c, src/function/backdate.rs:15–59.
+    // Only complete values can enter this table. There are no durability
+    // tiers or provisional fixed points to import from Salsa's database.
+    fn backdate_if_appropriate(&self, revisions: &mut Self) {
+        if self.value == revisions.value {
+            assert!(self.changed_at <= revisions.changed_at);
+            revisions.changed_at = self.changed_at;
+        }
+    }
 }
 
 trait Provider<K, V> {
@@ -45,55 +64,72 @@ impl<'a, K: Clone + Ord, V: Copy + Eq> Revision<'a, K, V> {
     }
 
     fn read(&mut self, provider: &impl Provider<K, V>, key: &K) -> Option<V> {
-        if let Some(memo) = self.current.get(key) {
-            return Some(memo.value);
-        }
-        self.try_mark_green(provider, key)
+        self.verify_memo(provider, key)
             .or_else(|| self.force(provider, key))
     }
 
-    fn try_mark_green(&mut self, provider: &impl Provider<K, V>, key: &K) -> Option<V> {
-        let previous = self.previous.get(key)?;
-        if provider.eval_always(key) || !self.active.insert(key.clone()) {
-            return None;
-        }
-
-        // Once an old edge goes red, its successors may no longer be
-        // required. Preserve the exact order in which it was observed.
-        let green = self.try_mark_previous_green(provider, previous);
-        self.active.remove(key);
-        if green {
-            self.current.insert(key.clone(), previous.clone());
-            Some(previous.value)
-        } else {
+    // salsa 18f1f7c, src/function/maybe_changed_after.rs:295–328.
+    // Presence in current is a verified-at-current-revision stamp. The
+    // depth-first pass supplies Salsa's deep verification; there is no
+    // durability-only shallow promotion.
+    fn verify_memo(&mut self, provider: &impl Provider<K, V>, key: &K) -> Option<V> {
+        if let Some(memo) = self.current.get(key) {
+            Some(memo.value)
+        } else if provider.eval_always(key) {
             None
+        } else {
+            self.try_mark_previous_green(provider, key)
         }
     }
 
-    fn try_mark_previous_green(
-        &mut self,
-        provider: &impl Provider<K, V>,
-        previous: &Memo<K, V>,
-    ) -> bool {
-        for (dependency, expected) in &previous.reads {
-            if let Some(current) = self.current.get(dependency) {
-                if current.value != *expected {
-                    return false;
+    fn node_color(&self, key: &K, expected: V) -> DepNodeColor {
+        match self.current.get(key) {
+            Some(node) if node.value == expected => DepNodeColor::Green,
+            Some(_) => DepNodeColor::Red,
+            None => DepNodeColor::Unknown,
+        }
+    }
+
+    // rust 55c4dfed, compiler/rustc_middle/src/dep_graph/graph.rs:943–1033.
+    // The previous edge span is the owned receipt. Its expected value also
+    // supplies the previous fingerprint for external inputs with no memo.
+    fn try_mark_previous_green(&mut self, provider: &impl Provider<K, V>, key: &K) -> Option<V> {
+        let previous = self.previous.get(key)?;
+        debug_assert!(!provider.eval_always(key));
+        if !self.active.insert(key.clone()) {
+            return None;
+        }
+
+        let result = (|| {
+            for (dependency, expected) in &previous.reads {
+                match self.node_color(dependency, *expected) {
+                    DepNodeColor::Green => continue,
+                    DepNodeColor::Red => return None,
+                    DepNodeColor::Unknown => {}
                 }
-                continue;
+
+                let try_mark = (!provider.eval_always(dependency))
+                    .then(|| self.try_mark_previous_green(provider, dependency))
+                    .flatten();
+                if let Some(value) = try_mark {
+                    if value != *expected {
+                        return None;
+                    }
+                    continue;
+                }
+
+                self.force(provider, dependency)?;
+                match self.node_color(dependency, *expected) {
+                    DepNodeColor::Green => continue,
+                    DepNodeColor::Red | DepNodeColor::Unknown => return None,
+                }
             }
 
-            let value = if !provider.eval_always(dependency) {
-                self.try_mark_green(provider, dependency)
-            } else {
-                None
-            };
-            let value = value.or_else(|| self.force(provider, dependency));
-            if value != Some(*expected) {
-                return false;
-            }
-        }
-        true
+            self.current.insert(key.clone(), previous.clone());
+            Some(previous.value)
+        })();
+        self.active.remove(key);
+        result
     }
 
     fn force(&mut self, provider: &impl Provider<K, V>, key: &K) -> Option<V> {
@@ -117,22 +153,27 @@ impl<'a, K: Clone + Ord, V: Copy + Eq> Revision<'a, K, V> {
         self.active.remove(key);
         let value = value.filter(|_| !incomplete)?;
 
-        // Backdate the value, never the dependency list. An unknown or
-        // provisional computation cannot reach this publication point.
-        let changed_at = self
-            .previous
-            .get(key)
-            .filter(|old| old.value == value)
-            .map_or(self.revision, |old| old.changed_at);
-        self.current.insert(
-            key.clone(),
-            Memo {
-                value,
-                reads,
-                changed_at,
-            },
-        );
+        self.alloc_and_color_node(key.clone(), reads, value);
         Some(value)
+    }
+
+    // rust 55c4dfed, compiler/rustc_middle/src/dep_graph/graph.rs:791–835.
+    // Completed values carry their fingerprints directly. Unknown values
+    // never allocate a current node.
+    fn alloc_and_color_node(&mut self, key: K, edges: Vec<(K, V)>, value_fingerprint: V) {
+        let mut node = Memo {
+            value: value_fingerprint,
+            reads: edges,
+            changed_at: self.revision,
+        };
+        if let Some(previous) = self.previous.get(&key) {
+            // A re-executed node is green when its fingerprint matches.
+            let is_green = value_fingerprint == previous.value;
+            if is_green {
+                previous.backdate_if_appropriate(&mut node);
+            }
+        }
+        self.current.insert(key, node);
     }
 }
 
@@ -185,7 +226,7 @@ pub(in crate::ra_frontend::typed) fn verify_observations<'a>(
     )]);
     let provider = Observations(current);
     Revision::new(&old, 1)
-        .try_mark_green(&provider, &key)
+        .verify_memo(&provider, &key)
         .is_some()
 }
 
@@ -253,7 +294,7 @@ pub(in crate::ra_frontend::typed) fn verify_closed_resolution(
         selected: current_selection,
     };
     Revision::new(&old, 1)
-        .try_mark_green(&provider, &ClosedRead::Body)
+        .verify_memo(&provider, &ClosedRead::Body)
         .is_some()
 }
 

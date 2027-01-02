@@ -32,10 +32,16 @@ The host-side expansion libraries adapt the published Rust sources of
 
 ## Step 2.9c typed receipt validation
 
-`crates/laminaria-ir/src/ra_frontend/typed/incremental/change.rs` adapts
-the ordered edge validation and forcing control flow from the Rust
-compiler's [`try_mark_previous_green`](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/compiler/rustc_middle/src/dep_graph/graph.rs#L943-L1034),
-copyright The Rust Project Contributors. It adapts the equal-value
-backdating rule from Salsa's [`backdate_if_appropriate`](https://github.com/salsa-rs/salsa/blob/18f1f7c12bd9f9b87f19abc02958943ada377d1e/src/function/backdate.rs#L12-L59).
-Both adaptations use the upstream MIT license option. The permission and
-warranty text is in [LICENSE-MIT](LICENSE-MIT).
+`crates/laminaria-ir/src/ra_frontend/typed/incremental/change.rs` ports the
+following routines to the ordered A6/A7 receipts and their owned keys.
+
+| Upstream | Pinned source |
+| --- | --- |
+| Rust compiler `alloc_and_color_node` | [`graph.rs` 791–835](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/compiler/rustc_middle/src/dep_graph/graph.rs#L791-L835) |
+| Rust compiler `try_mark_previous_green` | [`graph.rs` 943–1033](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/compiler/rustc_middle/src/dep_graph/graph.rs#L943-L1033) |
+| Salsa `verify_memo` | [`maybe_changed_after.rs` 295–328](https://github.com/salsa-rs/salsa/blob/18f1f7c12bd9f9b87f19abc02958943ada377d1e/src/function/maybe_changed_after.rs#L295-L328) |
+| Salsa `backdate_if_appropriate`, eligibility and backdating | [`backdate.rs` 15–59](https://github.com/salsa-rs/salsa/blob/18f1f7c12bd9f9b87f19abc02958943ada377d1e/src/function/backdate.rs#L15-L59) |
+
+The Rust source is copyright The Rust Project Contributors. Both upstreams
+offer the MIT option used by the ports. The permission and warranty text is
+in [LICENSE-MIT](LICENSE-MIT).

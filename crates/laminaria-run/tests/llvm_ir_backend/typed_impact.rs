@@ -140,11 +140,13 @@ struct ResultRows {
     declared: BTreeMap<String, String>,
     typed: Rows,
     typed_values: Rows,
+    callees: BTreeMap<String, Names>,
     native_inputs: Rows,
     observations: Rows,
     provenance: Rows,
     instances: Rows,
     objects: Rows,
+    object_groups: BTreeMap<String, Names>,
     artifacts: Rows,
     roots: Rows,
     layouts: Vec<u8>,
@@ -161,6 +163,8 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
     let mut declared = BTreeMap::new();
     let mut typed = Rows::new();
     let mut typed_values = Rows::new();
+    let mut callees = BTreeMap::new();
+    let witness = std::env::var_os("LAMINARIA_STEP29C_QUERY_WITNESSES").is_some();
     let mut native_inputs = Rows::new();
     let mut observations = Rows::new();
     let mut provenance = Rows::new();
@@ -171,6 +175,9 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
         }
     }
     for (symbol, item) in graph.items() {
+        if witness {
+            callees.insert(symbol.clone(), item.callees.clone());
+        }
         let (_, mut reads): Observations = serde_json::from_slice(&observations[symbol]).unwrap();
         let declaration = reads
             .iter()
@@ -222,25 +229,43 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
         provenance.insert(symbol.clone(), encode(&spans));
     }
     let mut objects = Rows::new();
+    let mut object_groups = BTreeMap::<_, Names>::new();
     let mut artifacts = Rows::new();
     for (name, artifact) in &build.artifacts {
         artifacts.insert(name.clone(), fs::read(&artifact.path).unwrap());
         for (symbol, path) in &artifact.item_objects {
+            if witness {
+                object_groups
+                    .entry(path.to_path_buf())
+                    .or_default()
+                    .insert(symbol.clone());
+            }
             let object = fs::read(path).unwrap();
             if let Some(previous) = objects.insert(symbol.clone(), object.clone()) {
                 assert_eq!(previous, object, "shared object of {symbol}");
             }
         }
     }
+    let mut memberships = BTreeMap::<String, Names>::new();
+    for members in object_groups.into_values() {
+        for member in &members {
+            memberships
+                .entry(member.clone())
+                .or_default()
+                .extend(members.iter().cloned());
+        }
+    }
     ResultRows {
         declared,
         typed,
         typed_values,
+        callees,
         native_inputs,
         observations,
         provenance,
         instances,
         objects,
+        object_groups: memberships,
         artifacts,
         roots: analysis
             .artifacts
@@ -335,6 +360,46 @@ fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i
     compare_outputs(lanes, name, before, after, &[("app", exit)]);
 }
 
+fn missed_edges(
+    before: &ResultRows,
+    after: &ResultRows,
+    a9: &Impact,
+    objects: &Impact,
+) -> Vec<serde_json::Value> {
+    fn callers(rows: &ResultRows, item: &str) -> BTreeMap<String, Vec<Dependency>> {
+        rows.callees
+            .iter()
+            .filter(|(_, children)| children.contains(item))
+            .map(|(owner, _)| {
+                let (_, observations): Observations =
+                    serde_json::from_slice(&rows.observations[owner]).unwrap();
+                (
+                    owner.clone(),
+                    observations
+                        .into_iter()
+                        .map(|(key, _)| key)
+                        .filter(|key| !matches!(key, Dependency::Tokens(_)))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+    a9.missing
+        .union(&objects.missing)
+        .map(|item| {
+            serde_json::json!({
+                "item": item,
+                "old_present": before.typed_values.contains_key(item),
+                "new_present": after.typed_values.contains_key(item),
+                "old_callers": callers(before, item),
+                "new_callers": callers(after, item),
+                "old_object_group": before.object_groups.get(item),
+                "new_object_group": after.object_groups.get(item),
+            })
+        })
+        .collect()
+}
+
 fn compare_outputs(
     lanes: &Lanes,
     name: &str,
@@ -410,6 +475,18 @@ fn compare_outputs(
             })
             .cloned()
             .collect();
+        let a9 = impact(
+            result_differences(&before.native_inputs, &cold_rows.native_inputs),
+            predicted.items.clone(),
+            &no_refresh,
+        );
+        let objects = impact(
+            result_differences(&before.objects, &cold_rows.objects),
+            predicted.items,
+            &no_refresh,
+        );
+        let witnesses = std::env::var_os("LAMINARIA_STEP29C_QUERY_WITNESSES")
+            .map(|_| missed_edges(&before, &cold_rows, &a9, &objects));
         println!(
             "independent-query {}",
             serde_json::json!({
@@ -419,15 +496,10 @@ fn compare_outputs(
                     result_differences(&before.artifacts, &cold_rows.artifacts),
                     predicted.artifacts.into_keys().collect(), &no_refresh,
                 ),
-                "a9": impact(
-                    result_differences(&before.native_inputs, &cold_rows.native_inputs),
-                    predicted.items.clone(), &no_refresh,
-                ),
-                "objects": impact(
-                    result_differences(&before.objects, &cold_rows.objects),
-                    predicted.items, &no_refresh,
-                ),
-                "tests": impact(actual_tests, predicted.tests, &no_refresh),
+                "a9": a9,
+            "objects": objects,
+            "witnesses": witnesses,
+            "tests": impact(actual_tests, predicted.tests, &no_refresh),
                 "unscored_test_coverage": tests.len(),
             })
         );
