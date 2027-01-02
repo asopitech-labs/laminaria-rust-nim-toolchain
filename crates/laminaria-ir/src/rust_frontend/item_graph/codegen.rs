@@ -13,6 +13,8 @@ pub struct CodegenItems<'a> {
     projected: BTreeMap<&'a str, RustItem>,
     signatures: BTreeMap<&'a str, FnSignature>,
     shared_producers: BTreeSet<&'a str>,
+    discarded_returns: BTreeSet<&'a str>,
+    producer_peers: BTreeSet<&'a str>,
 }
 
 impl<'a> Deref for CodegenItems<'a> {
@@ -68,6 +70,26 @@ impl<'graph> CodegenItems<'graph> {
         self.shared_producers.contains(name)
     }
 
+    /// A verified change to an existing returned integer cannot move this
+    /// definition across object boundaries when its result is retained and
+    /// no producer with the same body dependencies can join its class.
+    pub fn stable_literal_return(&self, name: &str) -> bool {
+        if self.discarded_returns.contains(name)
+            || self.producer_peers.contains(name)
+            || self.signature(name).result != ValueType::I32
+        {
+            return false;
+        }
+        let mut returns_literal = false;
+        self.item(name)
+            .body
+            .body
+            .walk_all(&mut |_| {}, &mut |stmt| {
+                returns_literal |= matches!(stmt, Stmt::Return(Expr::IntLit(..), _));
+            });
+        returns_literal
+    }
+
     fn store_projection(&mut self, name: &'graph str, body: FnFact) -> io::Result<()> {
         let original = self.item(name);
         if body == original.body {
@@ -104,6 +126,8 @@ impl RustItemGraph {
             projected: BTreeMap::new(),
             signatures: BTreeMap::new(),
             shared_producers: BTreeSet::new(),
+            discarded_returns: BTreeSet::new(),
+            producer_peers: BTreeSet::new(),
         };
         if optimize {
             let mut inert_calls = BTreeSet::new();

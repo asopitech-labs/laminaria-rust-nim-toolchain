@@ -117,10 +117,11 @@ impl<'graph> CodegenItems<'graph> {
                 }
             }
         }
+        self.discarded_returns = discarded;
         if !shareable {
             return Ok(());
         }
-        for &name in &discarded {
+        for &name in &self.discarded_returns {
             let mut signature = self.signature(name).clone();
             signature.result = ValueType::Unit;
             self.signatures.insert(name, signature);
@@ -259,7 +260,7 @@ impl<'graph> CodegenItems<'graph> {
     fn share_equal_bodies(
         &mut self,
         members: impl Iterator<Item = &'graph str>,
-        candidates: &BTreeSet<&str>,
+        candidates: &BTreeSet<&'graph str>,
     ) -> io::Result<()> {
         let mut callers = BTreeMap::<_, Vec<_>>::new();
         let mut remaining = BTreeMap::new();
@@ -318,6 +319,23 @@ impl<'graph> CodegenItems<'graph> {
         {
             self.bind_calls(name, &representatives)?;
         }
+        // Changing a returned literal preserves the references in the
+        // template or its signature. Producers with different bound
+        // references, result types, or arities cannot become equal.
+        let mut by_inputs = BTreeMap::new();
+        let mut peers = BTreeSet::new();
+        for &name in candidates {
+            let item = self.item(name);
+            let inputs = (
+                &item.callees,
+                &item.body.return_type,
+                item.body.params.len(),
+            );
+            if let Some(previous) = by_inputs.insert(inputs, name) {
+                peers.extend([previous, name]);
+            }
+        }
+        self.producer_peers = peers;
         self.shared_producers = representatives.into_values().collect();
         Ok(())
     }

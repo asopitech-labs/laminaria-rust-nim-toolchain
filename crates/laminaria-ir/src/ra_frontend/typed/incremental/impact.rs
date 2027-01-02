@@ -17,6 +17,8 @@ pub struct ImpactReport {
     pub artifacts: BTreeMap<String, ArtifactKind>,
     pub tests: BTreeSet<String>,
     pub unknown_test_coverage: BTreeSet<String>,
+    /// Executable producers and readers of a potentially changed native ABI.
+    pub execution_abi: BTreeSet<String>,
     pub exports: BTreeMap<String, BTreeSet<String>>,
     /// Changed, source-resolved call edges in the proposed A6/A7 demand graph.
     pub call_edges: BTreeMap<String, CallEdgeDelta>,
@@ -73,11 +75,8 @@ impl ImpactReport {
                 }
                 Some(reads)
                     if self.tests.contains(&test)
-                        || reads.iter().any(|item| {
-                            self.affects_item(item)
-                                || self.affects_object(item)
-                                || self.callers.contains(item)
-                        }) =>
+                        || !reads.is_disjoint(&self.items)
+                        || !reads.is_disjoint(&self.execution_abi) =>
                 {
                     report.selected.insert(test);
                 }
@@ -212,13 +211,16 @@ fn predict(
                 .scopes
                 .get(owner)
                 .zip(proposed.scopes.get(owner))
-                .is_some_and(|(before, after)| before.settings == after.settings);
+                .is_some_and(|(before, after)| before.syntax_settings == after.syntax_settings);
         let reasons = [
             (
                 "owner-scope",
                 changes.scopes.contains(owner) && !scope_independent,
             ),
-            ("resolved-read", projected_reads_changed(item, current)),
+            (
+                "resolved-read",
+                !scope_independent && projected_reads_changed(item, current),
+            ),
             (
                 "mentioned-name",
                 changes
@@ -258,8 +260,43 @@ fn predict(
             reverse.entry(callee).or_default().push(name);
         }
     }
+    // A closed body edit can change the immediate caller's A9 projection
+    // through purity. A verified returned literal keeps that input stable.
+    let body_only = !roots.is_empty()
+        && changes.scopes.is_empty()
+        && changes.narrow.is_empty()
+        && changes.items.is_empty()
+        && edge_deltas.is_empty()
+        && roots.iter().all(|name| {
+            proposed_graph
+                .items
+                .get(*name)
+                .is_some_and(|item| item.complete)
+        });
+    let literals_only = body_only
+        && roots.iter().all(|name| {
+            previous.items.get(*name).is_some_and(|item| {
+                source_body_pair(item, old, proposed).is_some_and(|(before, after)| {
+                    before.header == after.header && item.with_literals(before, after).is_some()
+                })
+            })
+        });
+    let stable_partition = literals_only
+        && roots.iter().all(|name| {
+            previous
+                .object_partition
+                .stable_literal_returns
+                .contains(*name)
+        })
+        && requests
+            .iter()
+            .all(|(name, request)| previous.active_request(name) == Some(request))
+        && previous
+            .requests
+            .keys()
+            .all(|name| previous.active_request(name).is_none() || requests.contains_key(name));
     let mut producers = BTreeSet::new();
-    if !roots.is_empty() {
+    if !roots.is_empty() && !stable_partition {
         // A9's shared executable projection reads all consumers of a
         // producer when choosing its argument and result ABI. An edited use
         // can therefore affect another executable which keeps the same call.
@@ -290,30 +327,25 @@ fn predict(
         unresolved_exports: proposed_graph.unresolved_artifacts.clone(),
         ..ImpactReport::default()
     };
-    // A closed body edit can change the immediate caller's A9 projection
-    // through purity. Transitive callers still matter for linked artifacts.
-    let body_only = !roots.is_empty()
-        && changes.scopes.is_empty()
-        && changes.narrow.is_empty()
-        && changes.items.is_empty()
-        && report.call_edges.is_empty()
-        && roots.iter().all(|name| {
-            proposed_graph
-                .items
-                .get(*name)
-                .is_some_and(|item| item.complete)
-        });
-    let local_inputs = roots
-        .iter()
-        .flat_map(|name| {
-            std::iter::once(*name).chain(reverse.get(name).into_iter().flatten().copied())
-        })
-        .collect::<BTreeSet<_>>();
+    let mut local_inputs = roots.iter().copied().collect::<BTreeSet<_>>();
+    if !literals_only {
+        local_inputs.extend(
+            roots
+                .iter()
+                .flat_map(|name| reverse.get(name).into_iter().flatten().copied()),
+        );
+    }
     let reachable = reverse_reachable(&reverse, roots);
     let mut abi_readers = BTreeSet::new();
     for producer in &producers {
         abi_readers.extend(reverse.get(producer).into_iter().flatten().copied());
     }
+    report.execution_abi.extend(
+        producers
+            .iter()
+            .chain(&abi_readers)
+            .map(|&item| item.to_owned()),
+    );
     let item_scope = if body_only { &local_inputs } else { &reachable };
     // Shared executable ABI projection follows the A9 item-input boundary.
     // Its producers and readers can alter object demand and link inputs.
@@ -388,7 +420,7 @@ fn predict(
         if (export_change || (request_changed && scope.is_some())) && next_exports.is_none() {
             report.unresolved_exports.insert(name.clone());
         }
-        if export_change
+        if (export_change && next_exports.is_none())
             || bindings_changed
             || request_changed
             || prior_exports
@@ -524,6 +556,7 @@ fn predict(
     }
     let prior_mates = previous
         .object_partition
+        .groups
         .iter()
         .filter(|group| group.iter().any(|item| report.affects_object(item)))
         .flatten()
@@ -538,6 +571,7 @@ fn predict(
                 let members = previous.reachable_from(old.exports.values().map(String::as_str));
                 if previous
                     .object_partition
+                    .groups
                     .iter()
                     .any(|group| group.iter().any(|name| members.contains(name.as_str())))
                 {
@@ -548,6 +582,7 @@ fn predict(
     }
     let fallback_mates = previous
         .object_partition
+        .groups
         .iter()
         .filter(|group| !group.is_disjoint(&partition_fallback))
         .flatten()
@@ -719,6 +754,23 @@ fn source_changed(item: &CachedItem, old: &Inputs, proposed: &Inputs) -> bool {
     changed().unwrap_or(true)
 }
 
+fn source_body_pair<'a>(
+    item: &CachedItem,
+    old: &'a Inputs,
+    proposed: &'a Inputs,
+) -> Option<(&'a super::BodyStamp, &'a super::BodyStamp)> {
+    let origin = &item.evidence.origin;
+    let file = origin.file.as_ref()?;
+    let before = old.scopes.get(&origin.declaration.owner)?.files.get(file)?;
+    let after = proposed
+        .scopes
+        .get(&origin.declaration.owner)?
+        .files
+        .get(file)?;
+    let body = before.body_at(item.evidence.trace.first()?.span.start)?;
+    Some((body, after.matching_body(body)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,24 +779,26 @@ mod tests {
     fn step29c_test_selection_keeps_missing_coverage() {
         let report = ImpactReport {
             items: ["entry::changed".to_owned()].into(),
+            execution_abi: ["entry::abi_reader".to_owned()].into(),
             objects: ["entry::regrouped".to_owned()].into(),
             tests: ["artifact".to_owned()].into(),
             ..ImpactReport::default()
         };
         let coverage = BTreeMap::from([
+            ("abi".to_owned(), ["entry::abi_reader".to_owned()].into()),
             ("artifact".to_owned(), BTreeSet::new()),
             ("item".to_owned(), ["entry::changed".to_owned()].into()),
             ("object".to_owned(), ["entry::regrouped".to_owned()].into()),
             ("stable".to_owned(), ["entry::unchanged".to_owned()].into()),
         ]);
         let selection = report.select_tests(
-            ["unknown", "artifact", "item", "object", "stable"].map(str::to_owned),
+            ["unknown", "artifact", "item", "abi", "object", "stable"].map(str::to_owned),
             &coverage,
         );
         assert_eq!(selection.unknown_coverage, ["unknown".to_owned()].into());
         assert_eq!(
             selection.selected,
-            ["unknown", "artifact", "item", "object"]
+            ["unknown", "artifact", "item", "abi"]
                 .map(str::to_owned)
                 .into()
         );

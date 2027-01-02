@@ -12,10 +12,10 @@ use super::super::{Cache, CachedItem};
 use crate::ra_frontend::resolution::DemandLookup;
 use crate::ra_frontend::typed::{
     artifacts::{self, ArtifactRoots, Root},
-    database, invalid, reads, Dependency, DependencySet, Snapshot, DATA_LAYOUT,
+    database, invalid, reads, revalidate, Dependency, DependencySet, Snapshot, DATA_LAYOUT,
 };
 use crate::ra_frontend::Namespace;
-use crate::types::ValueType;
+use crate::types::{Expr, Stmt, ValueType};
 
 mod candidates;
 
@@ -138,16 +138,18 @@ impl Projection {
                 if let Some(old) = old.filter(|old| {
                     old.evidence.origin.direct
                         && changed_scopes.contains(&old.evidence.origin.declaration.owner)
+                        && unchanged_tokens(old, &source.value)
                 }) {
-                    item.namespace_independent = independent_body(
-                        old,
-                        &source,
-                        &block,
-                        &local_names,
-                        &lookups,
-                        db,
-                        function.module(db).into(),
-                    );
+                    item.namespace_independent =
+                        independent_body(
+                            old,
+                            &source,
+                            &block,
+                            &local_names,
+                            &lookups,
+                            db,
+                            function.module(db).into(),
+                        ) || same_closed_call(&closure, &sem, &lookups, function, &source, old);
                 }
                 // Block-local imports can shadow a module binding. The
                 // namespace proof here is deliberately limited to the
@@ -296,6 +298,49 @@ impl Projection {
             candidates::dependencies(&closure, &sem, &lookups, previous, names, substitutions);
         Ok(projection)
     }
+}
+
+fn unchanged_tokens(old: &CachedItem, syntax: &ast::Fn) -> bool {
+    let Ok(tokens) = reads::source_tokens(syntax.syntax()) else {
+        return false;
+    };
+    let digest = super::hash(tokens);
+    DependencySet::decode(&old.observations).is_some_and(|reads| {
+        reads.rows().into_iter().any(|(key, value)| {
+            matches!(key, Dependency::Tokens(id) if id == &old.evidence.origin.declaration.id)
+                && *value == Some(digest)
+        })
+    })
+}
+
+fn same_closed_call(
+    closure: &database::Closure<'_>,
+    sem: &Semantics<'_, database::Database>,
+    lookups: &DemandLookup<'_>,
+    function: ra_ap_hir::Function,
+    source: &ra_ap_hir::InFile<ast::Fn>,
+    old: &CachedItem,
+) -> bool {
+    let Stmt::Return(Expr::Call(target, args, _), _) = &old.body.body else {
+        return false;
+    };
+    if !args.is_empty()
+        || old.instance.is_some()
+        || !matches!(source.file_id, HirFileId::FileId(_))
+        || revalidate::scalar_result(&closure.db, function).as_ref() != Some(&old.body.return_type)
+    {
+        return false;
+    }
+    revalidate::closed_syntax(
+        closure,
+        sem,
+        lookups,
+        function,
+        source.file_id,
+        &source.value,
+    )
+    .and_then(|closed| closed.target)
+    .is_some_and(|selected| selected == target.0)
 }
 
 fn independent_body(

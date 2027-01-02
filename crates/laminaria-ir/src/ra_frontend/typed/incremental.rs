@@ -934,15 +934,34 @@ pub struct Cache {
     #[serde(skip)]
     items: BTreeMap<String, CachedItem>,
     #[serde(skip)]
-    object_partition: Vec<BTreeSet<String>>,
+    object_partition: ObjectPartition,
     #[serde(skip)]
     test_coverage: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct ObjectPartition {
+    pub groups: Vec<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stable_literal_returns: BTreeSet<String>,
 }
 
 impl Cache {
     /// Attach the object membership fact published for this graph revision.
     pub fn restore_object_partition(&mut self, payload: &[u8]) -> io::Result<()> {
-        self.object_partition = serde_json::from_slice(payload)?;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum PartitionReceipt {
+            WithEvidence(ObjectPartition),
+            Membership(Vec<BTreeSet<String>>),
+        }
+        self.object_partition = match serde_json::from_slice(payload)? {
+            PartitionReceipt::WithEvidence(partition) => partition,
+            PartitionReceipt::Membership(groups) => ObjectPartition {
+                groups,
+                ..ObjectPartition::default()
+            },
+        };
         Ok(())
     }
 
@@ -1090,7 +1109,7 @@ impl Cache {
             diagnostics: analysis.diagnostics.clone(),
             effective: analysis.effective.clone(),
             items,
-            object_partition: Vec::new(),
+            object_partition: ObjectPartition::default(),
             test_coverage: BTreeMap::new(),
         }
     }

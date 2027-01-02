@@ -89,7 +89,7 @@ pub(super) struct ClosedSyntax {
     pub body: ast::BlockExpr,
     pub expression: ast::Expr,
     pub reads: DependencySet,
-    target: Option<String>,
+    pub(super) target: Option<String>,
 }
 
 /// Project the syntax and actual resolver reads of a closed scalar body.

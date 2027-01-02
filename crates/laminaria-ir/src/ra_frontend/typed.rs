@@ -26,7 +26,7 @@ use crate::rust_frontend::{RustConfiguration, RustItemGraph};
 
 pub use artifacts::{Artifact, ArtifactKind, ArtifactRoots, LibraryRoots};
 pub use incremental::{
-    Cache, CallEdgeDelta, ChangeReport, ImpactReport, ItemPayloads, TestSelection,
+    Cache, CallEdgeDelta, ChangeReport, ImpactReport, ItemPayloads, ObjectPartition, TestSelection,
 };
 pub use reads::{Dependency, DependencySet, RejectedDemand, SelectedDeclaration};
 

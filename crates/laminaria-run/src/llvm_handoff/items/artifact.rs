@@ -465,6 +465,7 @@ impl ItemHandoff {
         } else {
             NativeDemand::default()
         };
+        let source_partition = native_demand.proof_fact.is_none();
         if let Some(FactRow(kind, name, digest)) = native_demand.proof_fact {
             register_fact(&mut facts, &kind, &name, digest)?;
         }
@@ -703,14 +704,28 @@ impl ItemHandoff {
                 },
             )
             .collect();
+        let stable_literal_returns = partition
+            .values()
+            .flatten()
+            .filter(|name| {
+                source_partition
+                    && graph.items().contains_key(name.as_str())
+                    && graph.stable_literal_return(name)
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let mut groups: Vec<_> = partition
             .into_values()
             .filter(|members| members.len() > 1)
             .collect();
-        if !groups.is_empty() {
+        if !groups.is_empty() || !stable_literal_returns.is_empty() {
             // Membership is stable when the object changes bytes but keeps the same items.
             groups.sort_unstable();
-            let address = packs.fact("typed-object-partition", &serde_json::to_vec(&groups)?);
+            let partition = typed::ObjectPartition {
+                groups,
+                stable_literal_returns,
+            };
+            let address = packs.fact("typed-object-partition", &serde_json::to_vec(&partition)?);
             next.typed
                 .get_mut(&scope)
                 .expect("current typed graph")
