@@ -12,6 +12,10 @@ pub struct ImpactReport {
     pub candidate_items: BTreeMap<String, BTreeSet<String>>,
     /// Recorded callers whose proposed names cannot determine an instance.
     pub unresolved_names: BTreeMap<String, BTreeSet<String>>,
+    /// Resolved declarations whose edited uses may require any substitution.
+    /// The values are the affected callers. Query membership with affects_item
+    /// or affects_object when enumerating symbols from another graph.
+    pub unresolved_instances: BTreeMap<String, BTreeSet<String>>,
     pub explanation: ImpactExplanation,
     pub callers: BTreeSet<String>,
     pub artifacts: BTreeMap<String, ArtifactKind>,
@@ -55,11 +59,17 @@ pub struct TestSelection {
 
 impl ImpactReport {
     pub fn affects_item(&self, symbol: &str) -> bool {
-        self.items.contains(symbol)
+        self.items.contains(symbol) || self.affects_instance(symbol)
     }
 
     pub fn affects_object(&self, symbol: &str) -> bool {
-        self.objects.contains(symbol)
+        self.objects.contains(symbol) || self.affects_instance(symbol)
+    }
+
+    fn affects_instance(&self, symbol: &str) -> bool {
+        symbol
+            .split_once("::<")
+            .is_some_and(|(declaration, _)| self.unresolved_instances.contains_key(declaration))
     }
 
     /// Coverage rows must be complete records from the previous revision.
@@ -78,7 +88,7 @@ impl ImpactReport {
                 }
                 Some(reads)
                     if self.tests.contains(&test)
-                        || !reads.is_disjoint(&self.items)
+                        || reads.iter().any(|name| self.affects_item(name))
                         || !reads.is_disjoint(&self.execution_abi) =>
                 {
                     report.selected.insert(test);
@@ -162,11 +172,6 @@ fn predict(
     let proposed_graph = projection.as_ref().unwrap_or(&no_projection);
     let mut edge_deltas = BTreeMap::new();
     let mut targets = BTreeSet::new();
-    let sysroot_unchanged = old
-        .scopes
-        .iter()
-        .chain(&proposed.scopes)
-        .all(|(name, scope)| !scope.sysroot || old.scopes.get(name) == proposed.scopes.get(name));
     for (name, item) in &proposed_graph.items {
         let old = previous.items.get(name);
         let no_callees = BTreeSet::new();
@@ -202,13 +207,20 @@ fn predict(
         let Some(item) = previous.items.get(name) else {
             continue;
         };
+        for callee in &item.evidence.callees {
+            reverse.entry(callee).or_default().push(name);
+        }
         let owner = &item.evidence.origin.declaration.owner;
         let current = proposed_graph.items.get(name);
+        if current.is_some_and(|item| item.stable_closed_body) {
+            continue;
+        }
         let own_changed = current
             .and_then(|current| current.tokens_changed)
             .unwrap_or_else(|| source_changed(item, old, proposed));
-        let scope_independent = sysroot_unchanged
-            && !own_changed
+        // These proofs repeat the item's relevant namespace observations in
+        // the proposed environment, including lookups through the sysroot.
+        let scope_independent = !own_changed
             && current.is_some_and(|item| item.namespace_independent)
             && old
                 .scopes
@@ -258,9 +270,6 @@ fn predict(
                 .entry(name.to_owned())
                 .or_default()
                 .extend(reasons);
-        }
-        for callee in &item.evidence.callees {
-            reverse.entry(callee).or_default().push(name);
         }
     }
     // A closed body edit can change the immediate caller's A9 projection
@@ -339,29 +348,35 @@ fn predict(
     };
     let mut item_inputs = roots.iter().copied().collect::<BTreeSet<_>>();
     let mut unknown_abi = Vec::new();
+    let reads_a9 = |name: &str| {
+        proposed_graph
+            .items
+            .get(name)
+            .is_none_or(|item| !item.stable_closed_body)
+    };
     for &root in &roots {
-        let unchanged_scalar_abi = sysroot_unchanged
-            && proposed_graph
-                .items
-                .get(root)
-                .is_some_and(|item| item.stable_scalar_abi);
+        let unchanged_scalar_abi = proposed_graph
+            .items
+            .get(root)
+            .is_some_and(|item| item.stable_scalar_abi);
         if literals_only {
             continue;
         }
         if unchanged_scalar_abi || body_only {
             item_inputs.extend(reverse.get(root).into_iter().flatten().filter(|&&reader| {
-                !unchanged_scalar_abi
-                    || previous
-                        .items
-                        .get(reader)
-                        .is_none_or(|item| reads_call_erasure(item, root))
+                reads_a9(reader)
+                    && (!unchanged_scalar_abi
+                        || previous
+                            .items
+                            .get(reader)
+                            .is_none_or(|item| reads_call_erasure(item, root)))
             }));
         } else {
             unknown_abi.push(root);
         }
     }
-    item_inputs.extend(reverse_reachable(&reverse, unknown_abi));
-    let reachable = reverse_reachable(&reverse, roots);
+    item_inputs.extend(reverse_reachable(&reverse, unknown_abi, reads_a9));
+    let reachable = reverse_reachable(&reverse, roots, |_| true);
     let mut abi_readers = BTreeSet::new();
     for producer in &producers {
         abi_readers.extend(reverse.get(producer).into_iter().flatten().copied());
@@ -403,7 +418,8 @@ fn predict(
     // A shared producer can alter an artifact's link inputs through a chain
     // of calls. Only its direct readers consume the projected ABI.
     let producers_for_objects = producers.clone();
-    let mut affected_artifact_roots = reverse_reachable(&reverse, producers.into_iter().collect());
+    let mut affected_artifact_roots =
+        reverse_reachable(&reverse, producers.into_iter().collect(), |_| true);
     affected_artifact_roots.extend(reachable.iter().copied());
 
     let artifact_names: BTreeSet<_> = previous.requests.keys().chain(requests.keys()).collect();
@@ -531,6 +547,17 @@ fn predict(
         }
     }
     report.items.extend(report.candidate_items.keys().cloned());
+    for (caller, item) in &proposed_graph.items {
+        if report.items.contains(caller) || reachable.contains(caller.as_str()) {
+            for declaration in &item.unresolved_instances {
+                report
+                    .unresolved_instances
+                    .entry(declaration.clone())
+                    .or_default()
+                    .insert(caller.clone());
+            }
+        }
+    }
     let retired_candidates: BTreeSet<_> = unresolved_callers
         .into_iter()
         .filter_map(|caller| previous.items.get(caller))
@@ -839,6 +866,7 @@ fn projected_reads_changed(old: &CachedItem, current: Option<&namespace::Item>) 
 fn reverse_reachable<'a>(
     inverted_graph: &BTreeMap<&'a str, Vec<&'a str>>,
     mut worklist: Vec<&'a str>,
+    follows: impl Fn(&str) -> bool,
 ) -> BTreeSet<&'a str> {
     let mut rev_deps: BTreeSet<_> = worklist.iter().copied().collect();
     while let Some(item) = worklist.pop() {
@@ -847,7 +875,7 @@ fn reverse_reachable<'a>(
                 item_rev_deps
                     .iter()
                     .copied()
-                    .filter(|reader| rev_deps.insert(reader)),
+                    .filter(|reader| follows(reader) && rev_deps.insert(reader)),
             );
         }
     }

@@ -22,7 +22,7 @@
 
 `8a4ef1b` では LAMINARIA のシンボル203行を確認した。第4ターンは2行。物理割当の差12,288 Bの大半は命令数でなく、論理末端をリンク境界にしたことによる名前とシンボル表の差である。
 
-rustc の実測では、別々のモジュールに置いた二つの63関数の木を、外から呼ぶ関数で区切った。release、増分有効、16 CGU 指定、LTO 無効で、片方の木の葉の呼び先を変えると、生成済み object 6個のうち5個が同じ inode で再利用された。再生成された object の木に属する定義は `right::run` 一つで、編集後の実行結果は変更した外部呼び出しと一致した。生成対象の CGU は取り込んだ関数を内部化し、呼び出す側は CGU 境界の ABI を読む。rustc は CGU の併合で取り込む項目の重複を避け、再利用では依存ノードと work product の両方を確かめる。 [rustc の併合と内部化](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_monomorphize/src/partitioning.rs#L295) [rustc の CGU 再利用](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_codegen_ssa/src/base.rs#L1058)
+rustc の実測では、別々のモジュールに置いた二つの63関数の木を、外から呼ぶ関数で区切った。release、増分有効、16 CGU 指定、LTO 無効で、片方の木の葉の呼び先を変えると、生成済み object 6個のうち5個が同じ inode で再利用された。再生成された object の木に属する定義は `right::run` 一つで、編集後の実行結果は変更した外部呼び出しと一致した。生成対象の CGU は取り込んだ関数を内部化し、呼び出す側は CGU 境界の ABI を読む。rustc は CGU の併合で取り込む項目の重複を避け、再利用では依存ノードと work product の両方を確かめる。 [rustc の併合と内部化](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_monomorphize/src/partitioning.rs#L295) [rustc の CGU 再利用](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_codegen_ssa/src/base.rs#L1135)
 
 同じ副作用を持つ400関数の木を C で書いた LLVM/LLD 14 の対照では、32成果物の共通部分を一つにすると ELF は論理7,320 B。呼び出しグラフを末端側からまとめ、128項目を超える併合を止めると、領域の大きさは3、63、80、127、127となり、ELF は7,784 B、物理8,192 Bだった。64項目で止めた対照は領域が9個になり、ELF は8,224 B、物理12,288 Bだった。どの対照も strip、ICF、section GC を使わず、小ささは LLVM が内部の呼び出しを畳んで得た。
 

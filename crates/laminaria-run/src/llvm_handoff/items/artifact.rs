@@ -508,7 +508,14 @@ impl ItemHandoff {
         // Fused roots discover native demand from emitted relocations.
         let mut externally_used_homes = Vec::new();
         let (mut shared_jobs, implementations) = if optimized && native_demand.fused.is_empty() {
-            plan_shared_jobs(graph, &emissions, closed, &next, &mut externally_used_homes)?
+            plan_shared_jobs(
+                graph,
+                &typed_analysis,
+                &emissions,
+                closed,
+                &next,
+                &mut externally_used_homes,
+            )?
         } else {
             (Vec::new(), BTreeMap::new())
         };
@@ -1017,6 +1024,7 @@ pub(super) fn artifact_codegen(
 
 pub(super) fn plan_shared_jobs<'a>(
     graph: &'a CodegenItems<'a>,
+    analysis: &'a typed::Analysis,
     emissions: &BTreeMap<&String, Emission<'a>>,
     closed: bool,
     snapshot: &Snapshot,
@@ -1028,6 +1036,7 @@ pub(super) fn plan_shared_jobs<'a>(
             .values()
             .map(|emission| (&emission.members, emission.roots)),
         closed,
+        |name| analysis.declaration_scope(name),
     );
     externally_used_homes.extend(
         placement

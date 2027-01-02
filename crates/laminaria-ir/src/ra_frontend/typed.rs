@@ -179,6 +179,17 @@ pub struct Analysis {
     effective: effective::EffectiveScopes,
 }
 
+impl Analysis {
+    /// Lexical module recorded before monomorphization or native aliases.
+    pub fn declaration_scope(&self, item: &str) -> Option<&str> {
+        let declaration = &self.origins.get(item)?.declaration.id;
+        declaration
+            .split_once("::impl<")
+            .or_else(|| declaration.rsplit_once("::"))
+            .map(|(module, _)| module)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostic {
     pub owner: String,

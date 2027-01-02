@@ -30,6 +30,7 @@ struct Lanes {
     reference: Fixture,
     llvm_resends: Cell<usize>,
     shared_edge_resends: Cell<usize>,
+    score_impact: bool,
 }
 
 impl Lanes {
@@ -43,6 +44,14 @@ impl Lanes {
             reference,
             llvm_resends: Cell::default(),
             shared_edge_resends: Cell::default(),
+            score_impact: false,
+        }
+    }
+
+    fn scored() -> Self {
+        Self {
+            score_impact: true,
+            ..Self::new()
         }
     }
 
@@ -330,25 +339,21 @@ fn encode(data: &impl Serialize) -> Vec<u8> {
     serde_json::to_vec(data).unwrap()
 }
 
-fn test_result(
-    build: &TypedItemBuild,
-    rows: &ResultRows,
-    name: &str,
-) -> Option<(std::process::Output, Rows)> {
+fn test_text(rows: &ResultRows, name: &str) -> Option<Rows> {
     let bytes = rows.artifacts.get(name)?;
     let executable = object::File::parse(bytes.as_slice()).unwrap();
-    let code = executable
-        .sections()
-        .filter(|section| section.kind() == SectionKind::Text)
-        .map(|section| {
-            (
-                section.name().unwrap().to_owned(),
-                section.data().unwrap().to_vec(),
-            )
-        })
-        .collect();
-    let output = Command::new(&build.artifacts[name].path).output().unwrap();
-    Some((output, code))
+    Some(
+        executable
+            .sections()
+            .filter(|section| section.kind() == SectionKind::Text)
+            .map(|section| {
+                (
+                    section.name().unwrap().to_owned(),
+                    section.data().unwrap().to_vec(),
+                )
+            })
+            .collect(),
+    )
 }
 
 fn changes(before: &Rows, after: &Rows) -> Names {
@@ -397,7 +402,8 @@ fn impact(changed: Names, processed: Names, refreshed: &Names) -> Impact {
     }
 }
 
-fn check_rows(name: &str, warm: &ResultRows, cold: &ResultRows) {
+fn check_rows(name: &str, warm: &ResultRows, cold: &ResultRows) -> bool {
+    let objects_match = warm.objects == cold.objects;
     for (kind, left, right) in [
         ("A6", &warm.typed, &cold.typed),
         ("observations", &warm.observations, &cold.observations),
@@ -418,6 +424,7 @@ fn check_rows(name: &str, warm: &ResultRows, cold: &ResultRows) {
     assert_eq!(warm.layouts, cold.layouts, "{name}: layouts");
     assert_eq!(warm.requests, cold.requests, "{name}: A7 requests");
     assert_eq!(warm.diagnostics, cold.diagnostics, "{name}: diagnostics");
+    objects_match
 }
 
 fn compare(lanes: &Lanes, name: &str, before: Revision, after: Revision, exit: i32) {
@@ -629,17 +636,27 @@ fn native_witnesses(
     serde_json::json!({"before": rows(before), "after": rows(after)})
 }
 
+#[derive(Default)]
+struct TestEditOutcome {
+    changed_execution: Names,
+    changed_text: Names,
+    selected: Names,
+}
+
 fn compare_outputs(
     lanes: &Lanes,
     name: &str,
     before: Revision,
     after: Revision,
     outputs: &[(&str, i32)],
-) {
+) -> TestEditOutcome {
     if std::env::var("LAMINARIA_TYPED_IMPACT_CASE").is_ok_and(|prefix| !name.starts_with(&prefix)) {
-        return;
+        return TestEditOutcome::default();
     }
-    let query_tests = std::env::var_os("LAMINARIA_STEP29C_QUERY_REPORT").map(|_| {
+    let mut outcome = TestEditOutcome::default();
+    let query_tests = (lanes.score_impact
+        || std::env::var_os("LAMINARIA_STEP29C_QUERY_REPORT").is_some())
+    .then(|| {
         [&before, &after].map(|revision| {
             revision
                 .artifacts
@@ -697,7 +714,7 @@ fn compare_outputs(
         !cold.analysis.cache_loaded && cold.analysis.database_built,
         "{name}"
     );
-    check_rows(name, &warm_rows, &cold_rows);
+    let objects_match = check_rows(name, &warm_rows, &cold_rows);
     if let (Some((previous, observed)), Some([old_tests, new_tests]), Some((predicted, plan))) =
         (previous.as_ref(), query_tests.as_ref(), predicted)
     {
@@ -711,36 +728,87 @@ fn compare_outputs(
             .chain(change.removed)
             .collect();
         let tests: Names = old_tests.union(new_tests).cloned().collect();
+        let cold_coverage = (!new_tests.is_empty()).then(|| {
+            lanes.cold.record_test_coverage(&fresh).unwrap();
+            lanes.cold.published_typed_cache(&fresh).unwrap().unwrap()
+        });
+        let mut tests_without_execution = Names::new();
+        let test_code_changes = tests
+            .iter()
+            .filter(|test| test_text(&before, test) != test_text(&cold_rows, test))
+            .cloned()
+            .collect::<Names>();
+        let mut native_test_changes = test_code_changes.clone();
         let actual_tests: Names = tests
             .iter()
             .filter(|test| {
-                let result = |build, rows, present: &Names| {
+                let result = |build: &TypedItemBuild, present: &Names| {
                     present.contains(*test).then(|| {
-                        let (output, code) =
-                            test_result(build, rows, test).expect("requested test");
-                        (output.status, output.stdout, output.stderr, code)
+                        let output = Command::new(&build.artifacts[*test].path).output().unwrap();
+                        (output.status, output.stdout, output.stderr)
                     })
                 };
-                let expected = result(&cold, &cold_rows, new_tests);
-                assert_eq!(
-                    result(&warm, &warm_rows, new_tests),
-                    expected,
-                    "{name}: {test}"
-                );
-                result(&before_build, &before, old_tests) != expected
+                let expected = result(&cold, new_tests);
+                assert_eq!(result(&warm, new_tests), expected, "{name}: {test}");
+                let before_items = previous.recorded_test_items(test);
+                let after_items = cold_coverage
+                    .as_ref()
+                    .and_then(|cache| cache.recorded_test_items(test));
+                let execution_changed = match (before_items, after_items) {
+                    (Some(old), Some(new)) => {
+                        old != new
+                            || old.iter().any(|item| {
+                                before.native_inputs.get(item) != cold_rows.native_inputs.get(item)
+                            })
+                    }
+                    _ => {
+                        if old_tests.contains(*test) && new_tests.contains(*test) {
+                            tests_without_execution.insert((*test).clone());
+                        }
+                        false
+                    }
+                };
+                let result_changed = result(&before_build, old_tests) != expected;
+                if result_changed {
+                    native_test_changes.insert((*test).clone());
+                }
+                result_changed || execution_changed
             })
             .cloned()
             .collect();
         let actual_a9 = result_differences(&before.native_inputs, &cold_rows.native_inputs);
         let actual_objects = result_differences(&before.objects, &cold_rows.objects);
         let actual_artifacts = result_differences(&before.artifacts, &cold_rows.artifacts);
-        let a9 = impact(actual_a9.clone(), predicted.items.clone(), &no_refresh);
-        let objects = impact(
+        let mut a9 = impact(actual_a9.clone(), predicted.items.clone(), &no_refresh);
+        let mut objects = impact(
             actual_objects.clone(),
             predicted.objects.clone(),
             &no_refresh,
         );
+        // The query can also describe a whole declaration family. Keep that
+        // uncertainty separate from the precision of its enumerated IDs.
+        let unresolved_a9: Names = a9
+            .missing
+            .iter()
+            .filter(|name| predicted.affects_item(name))
+            .cloned()
+            .collect();
+        let unresolved_objects: Names = objects
+            .missing
+            .iter()
+            .filter(|name| predicted.affects_object(name))
+            .cloned()
+            .collect();
+        a9.missing.retain(|name| !predicted.affects_item(name));
+        objects
+            .missing
+            .retain(|name| !predicted.affects_object(name));
         let test_scope = impact(actual_tests.clone(), predicted.tests.clone(), &no_refresh);
+        outcome = TestEditOutcome {
+            changed_execution: actual_tests.clone(),
+            changed_text: test_code_changes.clone(),
+            selected: predicted.tests.clone(),
+        };
         let artifact_scope = impact(
             actual_artifacts.clone(),
             predicted.artifacts.keys().cloned().collect(),
@@ -754,11 +822,12 @@ fn compare_outputs(
                 "native": native_witnesses((&before_build, &before), (&cold, &cold_rows), &a9, &objects)
             })
         });
+        let change_score = impact(actual_typed, predicted_changes, &no_refresh);
         println!(
             "independent-query {}",
             serde_json::json!({
                 "case": name,
-                "change": impact(actual_typed, predicted_changes, &no_refresh),
+                "change": change_score,
                 "artifacts": artifact_scope,
                 "a9": a9,
                 "objects": objects,
@@ -766,27 +835,31 @@ fn compare_outputs(
                 "details": details,
                 "prediction_edges": witnesses.as_ref().map(|_| &predicted.explanation),
                 "tests": test_scope,
+                "test_text_changes": test_code_changes,
+                "tests_without_execution": tests_without_execution,
                 "unknown_test_coverage": predicted.unknown_test_coverage.len(),
                 "recorded_test_coverage": observed.recorded.len(),
                 "unavailable_test_coverage": observed.unavailable,
                 "candidate_items": predicted.candidate_items,
                 "unresolved_items": predicted.unresolved_scopes,
                 "unresolved_names": predicted.unresolved_names,
+                "unresolved_instances": predicted.unresolved_instances,
+                "unenumerated_a9": unresolved_a9,
+                "unenumerated_objects": unresolved_objects,
             })
         );
-        if std::env::var_os("LAMINARIA_STEP29C_REQUIRE_NO_IMPACT_MISSES").is_some() {
-            for (kind, score) in [
-                ("A9", &a9),
-                ("object", &objects),
-                ("artifact", &artifact_scope),
-                ("test", &test_scope),
-            ] {
-                assert!(
-                    score.missing.is_empty(),
-                    "{name}: {kind}: {:?}",
-                    score.missing
-                );
-            }
+        for (kind, score) in [
+            ("change", &change_score),
+            ("A9", &a9),
+            ("object", &objects),
+            ("artifact", &artifact_scope),
+            ("test", &test_scope),
+        ] {
+            assert!(
+                score.missing.is_empty(),
+                "{name}: {kind}: {:?}",
+                score.missing
+            );
         }
         println!(
             "generation-plan {}",
@@ -795,7 +868,7 @@ fn compare_outputs(
                 "artifacts": impact(actual_artifacts, plan.artifacts, &no_refresh),
                 "a9": impact(actual_a9, plan.items, &no_refresh),
                 "objects": impact(actual_objects, plan.objects, &no_refresh),
-                "tests": impact(actual_tests, plan.tests, &no_refresh),
+                "tests": impact(native_test_changes, plan.tests, &no_refresh),
                 "unresolved_native_demand": plan.unresolved_native_demand,
             })
         );
@@ -1011,7 +1084,8 @@ fn compare_outputs(
             "a7": a7,
             "llvm": llvm,
             "llvm_summary": { "processed": warm.llvm_summary_inputs, "extra": summary_extra },
-            "object_check": { "matches_cold": true, "missing": objects.missing },
+            "object_check": { "matches_cold": objects_match, "missing": objects.missing },
+            "cas": { "cold": cold.metrics.cas_allocated, "edited": warm.metrics.cas_allocated },
             "region_resources": region_resources,
             "removed": before.typed.keys().filter(|key| !cold_rows.typed.contains_key(*key))
                 .collect::<BTreeSet<_>>(),
@@ -1044,6 +1118,7 @@ fn compare_outputs(
         assert!(row.missing.is_empty(), "{name}: {stage}: {:?}", row.missing);
     }
     lanes.clear();
+    outcome
 }
 
 fn specialized_edits(lanes: &Lanes) {
@@ -2060,6 +2135,164 @@ fn step29c_edit_impact_against_clean_build() {
         edge_resends <= 33,
         "LLVM resends after shared edge edits: {edge_resends}"
     );
+}
+
+#[test]
+fn step29c_proposed_generic_calls_use_signature_dependencies() {
+    const TEST: &str = "typed::impact::step29c_proposed_generic_calls_use_signature_dependencies";
+    const CHILD: &str = "LAMINARIA_GENERIC_CALL_IMPACT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let lanes = Lanes::scored();
+    let source = |expression| {
+        revision(&format!(
+            "fn answer<T>(_value: T) -> i32 {{ 9 }}
+             fn make() -> i64 {{ 12 }}
+             fn main() -> i32 {{ {expression} }}"
+        ))
+    };
+    for (name, expression) in [
+        ("nested-call", "answer(make())"),
+        ("local-binding", "let value = make(); answer(value)"),
+    ] {
+        compare(&lanes, name, source("answer(0_i32)"), source(expression), 9);
+    }
+    let unenumerated = |expression| {
+        revision(&format!(
+            "struct First;
+             struct Second;
+             fn answer<T>(_value: T) -> i32 {{ 9 }}
+             fn main() -> i32 {{ {expression} }}"
+        ))
+    };
+    compare(
+        &lanes,
+        "unresolved-unit-substitution",
+        unenumerated("answer(First)"),
+        unenumerated("answer(Second)"),
+        9,
+    );
+}
+
+#[test]
+fn step29c_generated_generic_impact_crosses_signature_edits_with_binding_changes() {
+    const TEST: &str =
+        "typed::impact::step29c_generated_generic_impact_crosses_signature_edits_with_binding_changes";
+    const CHILD: &str = "LAMINARIA_GENERATED_IMPACT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let lanes = Lanes::scored();
+    let bindings = ["signature", "use", "glob", "impl", "trait", "macro", "cfg"];
+    for binding in bindings {
+        for (context, expression) in [
+            ("argument", "answer(make())"),
+            ("binding", "let value = make(); answer(value)"),
+            ("annotation", "let value: WIDTH = make(); answer(value)"),
+            (
+                "result",
+                "let value: WIDTH = relay(0); let _other = answer(make()); answer(value)",
+            ),
+        ] {
+            let view = |wide| {
+                let width = if wide { "i64" } else { "i32" };
+                let selected = if wide { "long" } else { "short" };
+                let mut cfg = RustConfiguration::for_target(TARGET);
+                let provider = match binding {
+                    "signature" => format!("fn make() -> {width} {{ 12 }}"),
+                    "use" | "glob" => {
+                        let imported = if binding == "use" { "make" } else { "*" };
+                        format!(
+                            "mod short {{ pub fn make() -> i32 {{ 12 }} }}
+                             mod long {{ pub fn make() -> i64 {{ 12 }} }}
+                             use {selected}::{imported};"
+                        )
+                    }
+                    "impl" => format!(
+                        "struct Provider;
+                         impl Provider {{ fn read(&self) -> {width} {{ 12 }} }}
+                         fn make() -> {width} {{ let provider = Provider; provider.read() }}"
+                    ),
+                    "trait" => format!(
+                        "struct Provider;
+                         trait Read {{ fn read(&self) -> {width}; }}
+                         impl Read for Provider {{ fn read(&self) -> {width} {{ 12 }} }}
+                         fn make() -> {width} {{ let provider = Provider; provider.read() }}"
+                    ),
+                    "macro" => format!(
+                        "macro_rules! provider {{ ($width:ty) => {{ fn make() -> $width {{ 12 }} }} }}
+                         provider!({width});"
+                    ),
+                    "cfg" => {
+                        if wide {
+                            cfg.custom_cfg.push("wide".into());
+                        }
+                        "#[cfg(not(wide))] fn make() -> i32 { 12 }
+                         #[cfg(wide)] fn make() -> i64 { 12 }"
+                            .into()
+                    }
+                    _ => unreachable!(),
+                };
+                let expression = expression.replace("WIDTH", width);
+                workspace(
+                    &format!(
+                        "{provider}
+                         fn answer<T>(_value: T) -> i32 {{ 9 }}
+                         fn relay<T>(value: T) -> T {{ value }}
+                         mod neighbor;
+                         fn sibling() -> i32 {{ neighbor::unaffected() }}
+                         fn main() -> i32 {{ {expression} }}"
+                    ),
+                    cfg,
+                    None,
+                )
+            };
+            compare(
+                &lanes,
+                &format!("generic-discovery/{binding}/{context}"),
+                view(false),
+                view(true),
+                9,
+            );
+        }
+    }
+}
+
+#[test]
+fn step29c_test_marks_executed_items_independently_of_linked_text() {
+    const TEST: &str =
+        "typed::impact::step29c_test_marks_executed_items_independently_of_linked_text";
+    const CHILD: &str = "LAMINARIA_EXECUTED_ITEM_ORACLE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let lanes = Lanes::scored();
+    let view = |skipped| {
+        let mut view = revision(&format!(
+            "fn choose() -> bool {{ true }}
+             fn taken() -> i32 {{ 12 }}
+             fn skipped() -> i32 {{ {skipped} }}
+             fn branch() -> i32 {{ if choose() {{ taken() }} else {{ skipped() }} }}
+             fn main() -> i32 {{ 0 }}"
+        ));
+        view.artifacts
+            .insert("branch".into(), Artifact::Test("entry::branch".into()));
+        view
+    };
+    let outcome = compare_outputs(
+        &lanes,
+        "test-execution/untaken-branch",
+        view(13),
+        view(27),
+        &[("app", 0), ("branch", 12)],
+    );
+    assert_eq!(outcome.changed_text, ["branch".to_owned()].into());
+    assert!(outcome.changed_execution.is_empty());
+    assert!(outcome.selected.is_empty());
 }
 
 #[test]

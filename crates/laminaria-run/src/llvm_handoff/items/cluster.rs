@@ -27,6 +27,7 @@ pub(super) fn shared_regions<'a, 'b>(
     graph: &'a CodegenItems<'_>,
     demands: impl IntoIterator<Item = (&'b BTreeSet<&'a str>, &'a ArtifactRoots)>,
     bind_terminals: bool,
+    declaration_scope: impl Fn(&str) -> Option<&'a str>,
 ) -> SharedPlacement<'a>
 where
     'a: 'b,
@@ -101,7 +102,7 @@ where
     for &name in &shared {
         let value = produces_value(name);
         if compact(name) && (!value || graph.reads_owned_result(name)) {
-            let owner = name.rsplit_once("::").map_or(name, |(owner, _)| owner);
+            let owner = declaration_scope(name).unwrap_or(name);
             compact_homes
                 .entry((owner, users[name].as_slice(), value))
                 .or_default()

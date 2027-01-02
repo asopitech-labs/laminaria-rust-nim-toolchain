@@ -14,7 +14,7 @@
 
 `aff1c7d` の 2.9b は成果物ごとに閉じた LLVM module を生成して、その内部の呼び出しを最適化する。共有本文の変更はその成果物の codegen の入力を変える。`fbcc487` は同じ成果物集合から読まれる連結領域を共有するため、領域を一度生成すれば足りるが、内部の一点編集にも領域全体の本文が要る。どちらも、本文を取り込んだ codegen 単位の外まで、生成済み機械コードをそのまま再利用する契約は持たない。 [2.9b と共有領域の生成物](step-29c-native-unit-size.md)
 
-rustc は mono item の配置と小 CGU の併合を行い、CGU 外から参照される候補を区別して内部化する。増分では `determine_cgu_reuse` がその CGU の依存ノードと work product を照合する。再利用単位は CGU であり、本文を取り込んだ CGU は取り込み元の変更を読む。クレート・モジュールの親子で決める初期配置と、CGU の work product を共有グラフの正本にする構成は LAMINARIA に持ち込まない。安定した境界と、境界内の本文・境界外の ABI の区別を採る。 [rustc の CGU 分割](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_monomorphize/src/partitioning.rs) [CGU の再利用](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_codegen_ssa/src/base.rs#L1058)
+rustc は mono item の配置と小 CGU の併合を行い、CGU 外から参照される候補を区別して内部化する。増分では `determine_cgu_reuse` がその CGU の依存ノードと work product を照合する。再利用単位は CGU であり、本文を取り込んだ CGU は取り込み元の変更を読む。クレート・モジュールの親子で決める初期配置と、CGU の work product を共有グラフの正本にする構成は LAMINARIA に持ち込まない。安定した境界と、境界内の本文・境界外の ABI の区別を採る。 [rustc の CGU 分割](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_monomorphize/src/partitioning.rs) [CGU の再利用](https://github.com/rust-lang/rust/blob/48a229ceaefd4985c50990b14116b6d856af0985/compiler/rustc_codegen_ssa/src/base.rs#L1135)
 
 比較専用の Cargo + rustc 1.98.1 でも、`incremental=true`、`codegen-units=16`、`lto=off` の release で3モジュール（入口、leaf、無関係な関数）をビルドした。`getpid()` から `getppid()` に編集し、終了値と世代ごとの CGU object の内容・inode を照合した。`#[inline(always)]` では4 object のうち3個、`#[inline(never)]` では5個のうち4個が同じ inode で、内容が変わったのはいずれも1個だった。この入力の `inline(always)` では leaf の本体が呼び出し側の codegen に現れ、独立した leaf の object が残る構成は `inline(never)` 側だった。
 

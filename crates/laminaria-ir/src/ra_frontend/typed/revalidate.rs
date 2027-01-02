@@ -102,14 +102,33 @@ pub(super) fn closed_syntax(
     file: HirFileId,
     syntax: &ast::Fn,
 ) -> Option<ClosedSyntax> {
-    let db = &closure.db;
-    let result = scalar_result(db, current)?;
     let body = syntax.body()?;
     let list = body.stmt_list()?;
     if list.statements().next().is_some() {
         return None;
     }
-    let mut expression = list.tail_expr()?;
+    closed_expression(
+        closure,
+        sem,
+        lookups,
+        current,
+        file,
+        syntax,
+        list.tail_expr()?,
+    )
+}
+
+pub(super) fn closed_expression(
+    closure: &database::Closure<'_>,
+    sem: &Semantics<'_, database::Database>,
+    lookups: &DemandLookup<'_>,
+    current: Function,
+    file: HirFileId,
+    syntax: &ast::Fn,
+    mut expression: ast::Expr,
+) -> Option<ClosedSyntax> {
+    let db = &closure.db;
+    let result = scalar_result(db, current)?;
     while let ast::Expr::ParenExpr(paren) = expression {
         expression = paren.expr()?;
     }
@@ -210,14 +229,14 @@ pub(super) fn closed_syntax(
         _ => return None,
     };
     Some(ClosedSyntax {
-        body,
+        body: syntax.body()?,
         expression,
         reads,
         target,
     })
 }
 
-fn simple_signature(function: &ast::Fn) -> bool {
+pub(super) fn simple_signature(function: &ast::Fn) -> bool {
     function.generic_param_list().is_none()
         && function.where_clause().is_none()
         && function.abi().is_none()

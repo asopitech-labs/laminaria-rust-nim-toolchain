@@ -165,7 +165,16 @@ impl ItemHandoff {
         let mut regrouped = BTreeSet::new();
         let mut objects = BTreeMap::new();
         if optimized {
-            for job in plan_shared_jobs(&graph, &emissions, closed, &snapshot, &mut Vec::new())?.0 {
+            for job in plan_shared_jobs(
+                &graph,
+                analysis,
+                &emissions,
+                closed,
+                &snapshot,
+                &mut Vec::new(),
+            )?
+            .0
+            {
                 for member in job.members {
                     objects.insert(member.to_owned(), job.key);
                     if may_fuse {

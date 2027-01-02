@@ -4,7 +4,7 @@ use std::io;
 
 use ra_ap_hir::{HirFileId, ModPath, ModuleDef, Name, PathKind, Semantics};
 use ra_ap_syntax::{
-    ast::{self, HasArgList, HasGenericParams},
+    ast::{self, HasArgList, HasGenericParams, HasName},
     AstNode, WalkEvent,
 };
 
@@ -38,6 +38,8 @@ pub(super) struct Item {
     pub(super) namespace_independent: bool,
     pub(super) terminal_argument_edit: bool,
     pub(super) stable_scalar_abi: bool,
+    pub(super) stable_closed_body: bool,
+    pub(super) unresolved_instances: BTreeSet<String>,
 }
 
 impl Projection {
@@ -64,6 +66,7 @@ impl Projection {
         let db = &closure.db;
         let sem = Semantics::new(db);
         let lookups = DemandLookup::new(db);
+        let source_names = candidates::SourceNames::new(&closure, &lookups);
         let mut instances = BTreeMap::<&str, BTreeSet<&str>>::new();
         for (symbol, item) in &previous.items {
             instances
@@ -129,6 +132,8 @@ impl Projection {
             if let Some(old) = old {
                 item.stable_scalar_abi =
                     scalar_signature(old, &source, &lookups, db, function.module(db).into());
+                item.stable_closed_body =
+                    same_closed_body(&closure, &sem, &lookups, function, &source, old);
             }
             if let Some(block) = source.value.body() {
                 if previous
@@ -145,26 +150,22 @@ impl Projection {
                     .syntax()
                     .descendants()
                     .filter_map(ast::IdentPat::cast)
-                    .filter_map(|pat| {
-                        use ra_ap_syntax::ast::HasName;
-                        pat.name().map(|name| name.text().to_string())
-                    })
+                    .filter_map(|pat| pat.name().map(|name| name.text().to_string()))
                     .collect();
                 if let Some(old) = old.filter(|old| {
                     old.evidence.origin.direct
                         && changed_scopes.contains(&old.evidence.origin.declaration.owner)
                         && unchanged_tokens(old, &source.value)
                 }) {
-                    item.namespace_independent =
-                        independent_body(
-                            old,
-                            &source,
-                            &block,
-                            &local_names,
-                            &lookups,
-                            db,
-                            function.module(db).into(),
-                        ) || same_closed_call(&closure, &sem, &lookups, function, &source, old);
+                    item.namespace_independent = independent_body(
+                        old,
+                        &source,
+                        &block,
+                        &local_names,
+                        &lookups,
+                        db,
+                        function.module(db).into(),
+                    );
                 }
                 // Block-local imports can shadow a module binding. The
                 // namespace proof here is deliberately limited to the
@@ -184,8 +185,8 @@ impl Projection {
                     }
                     // Only namespace paths can establish a fresh target.
                     // For type-dependent calls the old targets remain
-                    // candidates. Neither syntax nor a spelling proves
-                    // the current receiver or generic arguments.
+                    // candidates unless declared input types establish the
+                    // complete substitution at this use.
                     if let Some(call) = ast::CallExpr::cast(node.clone()) {
                         let syntax_path = call.expr().and_then(|expression| match expression {
                             ast::Expr::PathExpr(path) => path.path(),
@@ -195,44 +196,43 @@ impl Projection {
                             .as_ref()
                             .and_then(|path| path.segment()?.name_ref())
                             .map(|name| name.text().to_string());
-                        let target = syntax_path
-                            .filter(|path| {
-                                !has_local_imports
-                                    && path
-                                        .segments()
-                                        .next()
-                                        .and_then(|segment| segment.name_ref())
-                                        .is_none_or(|name| !local_names.contains(name.text()))
-                            })
-                            .and_then(|path| {
-                                let spans = source.file_id.span_map(db);
-                                let path = ModPath::from_src(db, path, &mut |range| {
-                                    spans.span_for_range(range).ctx
-                                })?;
-                                lookups
-                                    .observed_definition(
-                                        function.module(db).into(),
-                                        &path,
-                                        Namespace::Value,
-                                        &mut |read| {
-                                            if let Ok(module) = artifacts::canonical_path(
-                                                &closure,
-                                                ModuleDef::Module(read.module.into()),
-                                            ) {
-                                                let value = read.definition.and_then(|def| {
-                                                    artifacts::canonical_path(&closure, def.into())
-                                                        .ok()
-                                                });
-                                                item.reads.record(
-                                                    reads::lookup_key(module, &read),
-                                                    value.as_deref().map(str::as_bytes),
-                                                );
-                                            }
-                                        },
-                                    )
-                                    .ok()
-                                    .flatten()
-                            });
+                        let caller_module = function.module(db);
+                        let path = syntax_path.filter(|path| {
+                            !has_local_imports
+                                && path
+                                    .segments()
+                                    .next()
+                                    .and_then(|segment| segment.name_ref())
+                                    .is_none_or(|name| !local_names.contains(name.text()))
+                        });
+                        let target = path.clone().and_then(|path| {
+                            let spans = source.file_id.span_map(db);
+                            let path = ModPath::from_src(db, path, &mut |range| {
+                                spans.span_for_range(range).ctx
+                            })?;
+                            lookups
+                                .observed_definition(
+                                    caller_module.into(),
+                                    &path,
+                                    Namespace::Value,
+                                    &mut |read| {
+                                        if let Ok(module) = artifacts::canonical_path(
+                                            &closure,
+                                            ModuleDef::Module(read.module.into()),
+                                        ) {
+                                            let value = read.definition.and_then(|def| {
+                                                artifacts::canonical_path(&closure, def.into()).ok()
+                                            });
+                                            item.reads.record(
+                                                reads::lookup_key(module, &read),
+                                                value.as_deref().map(str::as_bytes),
+                                            );
+                                        }
+                                    },
+                                )
+                                .ok()
+                                .flatten()
+                        });
                         if let Some(ModuleDef::Function(target)) = target.map(ModuleDef::from) {
                             if let Some(declaration) = sem.source(target) {
                                 if declaration
@@ -256,6 +256,19 @@ impl Projection {
                                             })
                                         },
                                     ) {
+                                        if let Some(instance) = source_names.call_instance(
+                                            &name,
+                                            &declaration,
+                                            &source,
+                                            function.module(db),
+                                            &call,
+                                            &local_names,
+                                        ) {
+                                            item.callees.insert(instance.clone());
+                                            queue.push_back((instance, target));
+                                            continue;
+                                        }
+                                        item.unresolved_instances.insert(name.clone());
                                         if let Some(recorded) = instances.get(name.as_str()) {
                                             for &instance in recorded {
                                                 item.callees.insert(instance.to_owned());
@@ -271,6 +284,13 @@ impl Projection {
                                     continue;
                                 }
                             }
+                        }
+                        if let Some((target, name)) = path.as_ref().and_then(|path| {
+                            source_names.inherent_call(caller_module, source.file_id, path)
+                        }) {
+                            item.callees.insert(name.clone());
+                            queue.push_back((name, target));
+                            continue;
                         }
                         item.complete = false;
                         unknown.extend(spelling);
@@ -390,7 +410,7 @@ fn unchanged_tokens(old: &CachedItem, syntax: &ast::Fn) -> bool {
     })
 }
 
-fn same_closed_call(
+fn same_closed_body(
     closure: &database::Closure<'_>,
     sem: &Semantics<'_, database::Database>,
     lookups: &DemandLookup<'_>,
@@ -398,26 +418,86 @@ fn same_closed_call(
     source: &ra_ap_hir::InFile<ast::Fn>,
     old: &CachedItem,
 ) -> bool {
-    let Stmt::Return(Expr::Call(target, args, _), _) = &old.body.body else {
-        return false;
-    };
-    if !args.is_empty()
-        || old.instance.is_some()
-        || !matches!(source.file_id, HirFileId::FileId(_))
+    if old.instance.is_some()
+        || !old.body.params.is_empty()
+        || !revalidate::simple_signature(&source.value)
         || revalidate::scalar_result(&closure.db, function).as_ref() != Some(&old.body.return_type)
     {
         return false;
     }
-    revalidate::closed_syntax(
-        closure,
-        sem,
-        lookups,
-        function,
-        source.file_id,
-        &source.value,
-    )
-    .and_then(|closed| closed.target)
-    .is_some_and(|selected| selected == target.0)
+    let Some(block) = source.value.body().and_then(|body| body.stmt_list()) else {
+        return false;
+    };
+    let same_expression = |value: &Expr, expression| {
+        revalidate::closed_expression(
+            closure,
+            sem,
+            lookups,
+            function,
+            source.file_id,
+            &source.value,
+            expression,
+        )
+        .is_some_and(|closed| same_closed_expression(value, closed))
+    };
+    let mut old = &old.body.body;
+    for declaration in block.statements() {
+        let (ast::Stmt::LetStmt(binding), Stmt::Let { value, body, .. }) = (declaration, old)
+        else {
+            return false;
+        };
+        let Some(ast::Pat::IdentPat(pat)) = binding.pat() else {
+            return false;
+        };
+        let Some(name) = pat.name() else { return false };
+        if binding.ty().is_some()
+            || pat.ref_token().is_some()
+            || pat.mut_token().is_some()
+            || pat.pat().is_some()
+            || block
+                .syntax()
+                .descendants()
+                .filter_map(ast::NameRef::cast)
+                .any(|read| read.text() == name.text())
+            || !binding
+                .initializer()
+                .is_some_and(|init| same_expression(value, init))
+        {
+            return false;
+        }
+        old = body;
+    }
+    let Stmt::Return(value, _) = old else {
+        return false;
+    };
+    block
+        .tail_expr()
+        .is_some_and(|tail| same_expression(value, tail))
+}
+
+fn same_closed_expression(value: &Expr, closed: revalidate::ClosedSyntax) -> bool {
+    match (value, closed.expression) {
+        (Expr::Call(target, args, _), _) => {
+            args.is_empty() && closed.target.as_ref() == Some(&target.0)
+        }
+        (Expr::IntLit(old, ty, _), ast::Expr::Literal(literal)) => {
+            let ast::LiteralKind::IntNumber(number) = literal.kind() else {
+                return false;
+            };
+            number
+                .suffix()
+                .is_none_or(|suffix| IntWidth::from_name(suffix) == Some(*ty))
+                && number
+                    .value()
+                    .ok()
+                    .and_then(|value| i64::try_from(value).ok())
+                    == Some(*old)
+        }
+        (Expr::BoolLit(old, _), ast::Expr::Literal(literal)) => {
+            matches!(literal.kind(), ast::LiteralKind::Bool(value) if value == *old)
+        }
+        _ => false,
+    }
 }
 
 fn independent_body(
