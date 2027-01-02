@@ -38,10 +38,19 @@ following routines to the ordered A6/A7 receipts and their owned keys.
 | Upstream | Pinned source |
 | --- | --- |
 | Rust compiler `alloc_and_color_node` | [`graph.rs` 791–835](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/compiler/rustc_middle/src/dep_graph/graph.rs#L791-L835) |
-| Rust compiler `try_mark_previous_green` | [`graph.rs` 943–1033](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/compiler/rustc_middle/src/dep_graph/graph.rs#L943-L1033) |
-| Salsa `verify_memo` | [`maybe_changed_after.rs` 295–328](https://github.com/salsa-rs/salsa/blob/18f1f7c12bd9f9b87f19abc02958943ada377d1e/src/function/maybe_changed_after.rs#L295-L328) |
+| Rust compiler `try_mark_previous_green` | [`graph.rs` 943–1035](https://github.com/rust-lang/rust/blob/55c4dfed758e741620e3320ed472ff5c4140856a/compiler/rustc_middle/src/dep_graph/graph.rs#L943-L1035) |
+| Salsa `verify_memo` | [`maybe_changed_after.rs` 295–332](https://github.com/salsa-rs/salsa/blob/18f1f7c12bd9f9b87f19abc02958943ada377d1e/src/function/maybe_changed_after.rs#L295-L332) |
 | Salsa `backdate_if_appropriate`, eligibility and backdating | [`backdate.rs` 15–59](https://github.com/salsa-rs/salsa/blob/18f1f7c12bd9f9b87f19abc02958943ada377d1e/src/function/backdate.rs#L15-L59) |
 
 The Rust source is copyright The Rust Project Contributors. Both upstreams
 offer the MIT option used by the ports. The permission and warranty text is
 in [LICENSE-MIT](LICENSE-MIT).
+
+## Step 2.9c pre-build impact traversal
+
+`crates/laminaria-ir/src/ra_frontend/typed/incremental/impact.rs` adapts
+rust-analyzer's
+[reverse-dependency worklist in `crates/base-db/src/input.rs` lines 543–565](https://github.com/rust-lang/rust-analyzer/blob/28ea28964d5e8630bceedf6edb1bc86b325add4a/crates/base-db/src/input.rs#L543-L565),
+using owned item keys in place of crate IDs. The adaptation uses the MIT
+option described above. The proposed graph uses the existing A6 resolver and
+selection rules factored into `crates/laminaria-ir/src/ra_frontend/typed/selection.rs`.

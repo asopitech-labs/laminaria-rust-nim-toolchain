@@ -54,6 +54,11 @@ pub enum Dependency {
         namespace: Namespace,
         name: String,
     },
+    ExternPrelude {
+        module: String,
+        name: String,
+        absolute: bool,
+    },
     Impl {
         trait_id: String,
         self_head: String,
@@ -64,6 +69,25 @@ pub enum Dependency {
     Inherent {
         self_head: String,
     },
+}
+
+pub(super) fn lookup_key(
+    module: String,
+    read: &super::super::resolution::LookupRead,
+) -> Dependency {
+    let name = read.name.as_str().into();
+    match read.extern_root {
+        Some(absolute) => Dependency::ExternPrelude {
+            module,
+            name,
+            absolute,
+        },
+        None => Dependency::LookupBinding {
+            module,
+            namespace: read.namespace,
+            name,
+        },
+    }
 }
 
 type ReadRow = (Dependency, Option<Fingerprint>);
@@ -168,8 +192,12 @@ impl DependencySet {
             lookup: bool,
         ) -> impl Iterator<Item = (&Dependency, &Option<Fingerprint>)> {
             reads.positions.iter().filter_map(move |(key, &index)| {
-                (lookup == matches!(key, Dependency::LookupBinding { .. }))
-                    .then_some((key, &reads.ordered[index].1))
+                (lookup
+                    == matches!(
+                        key,
+                        Dependency::LookupBinding { .. } | Dependency::ExternPrelude { .. }
+                    ))
+                .then_some((key, &reads.ordered[index].1))
             })
         }
         fn fingerprint(

@@ -20,6 +20,97 @@ pub(super) struct NativeRoot<'g> {
     pub(super) references: BTreeSet<&'g str>,
 }
 
+pub(super) struct FusionInputs<'a> {
+    roots: BTreeMap<&'a str, &'a str>,
+    sought: BTreeSet<&'a str>,
+    members: BTreeSet<&'a str>,
+}
+
+impl<'a> FusionInputs<'a> {
+    pub(super) fn possible_roots<'b>(
+        &'b self,
+        graph: &'b CodegenItems<'_>,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'b {
+        self.roots.iter().filter_map(move |(&artifact, &root)| {
+            graph
+                .item(root)
+                .callees
+                .iter()
+                .any(|callee| self.sought.contains(callee.as_str()))
+                .then_some((artifact, root))
+        })
+    }
+}
+
+/// Find the LLVM-proof consumers from the owned graph, before asking LLVM.
+pub(super) fn fusion_inputs<'a>(
+    graph: &'a CodegenItems<'_>,
+    artifacts: &'a BTreeMap<String, ArtifactRoots>,
+) -> io::Result<Option<FusionInputs<'a>>> {
+    if artifacts.len() < 2 || graph.items().values().any(|item| !item.statics.is_empty()) {
+        return Ok(None);
+    }
+    let mut roots = BTreeMap::new();
+    for (artifact, view) in artifacts {
+        let Some(root) = view.exports.get("main") else {
+            continue;
+        };
+        if view.kind.is_executable()
+            && view.exports.len() == 1
+            && graph.signature(root).result == ValueType::I32
+        {
+            roots.insert(artifact.as_str(), root.as_str());
+        }
+    }
+    if roots.len() < 2 {
+        return Ok(None);
+    }
+    // A fused definition is private to the corresponding native main.
+    // Exclude a root requested by any other artifact (even an archive).
+    let mut users = BTreeMap::<&str, usize>::new();
+    let mut library_exports = BTreeSet::new();
+    for view in artifacts.values() {
+        for member in graph.reachable_from(view.exports.values().map(String::as_str))? {
+            *users.entry(member).or_default() += 1;
+        }
+        if !view.kind.is_executable() {
+            library_exports.extend(view.exports.values().map(String::as_str));
+        }
+    }
+    roots.retain(|_, root| users[root] == 1);
+    let mut sought: BTreeSet<_> = roots
+        .values()
+        .flat_map(|root| &graph.item(root).callees)
+        .map(String::as_str)
+        .filter(|callee| users[callee] > 1 && !library_exports.contains(callee))
+        .collect();
+    if sought.is_empty() {
+        return Ok(None);
+    }
+    let mut members = graph.reachable_from(sought.iter().copied())?;
+    let opaque = callers_of_foreign_functions(graph, &members);
+    if !sought.is_disjoint(&opaque) {
+        sought.retain(|name| !opaque.contains(name));
+        if sought.is_empty() {
+            return Ok(None);
+        }
+        members = graph.reachable_from(sought.iter().copied())?;
+    }
+    if members.iter().any(|name| {
+        let signature = graph.signature(name);
+        signature.result != ValueType::I32
+            || signature.params.iter().any(|ty| *ty != ValueType::I32)
+            || !graph.item(name).layouts.is_empty()
+    }) {
+        return Ok(None);
+    }
+    Ok(Some(FusionInputs {
+        roots,
+        sought,
+        members,
+    }))
+}
+
 impl<'g> NativeDemand<'g> {
     pub(super) fn prepare(
         handoff: &ItemHandoff,
@@ -30,66 +121,17 @@ impl<'g> NativeDemand<'g> {
         metrics: &mut ItemMetrics,
     ) -> io::Result<Self> {
         let mut result = Self::default();
-        if artifacts.len() < 2
-            || handoff.typed_codegen != TypedCodegenProfile::Optimized
-            || graph.items().values().any(|item| !item.statics.is_empty())
-        {
+        if handoff.typed_codegen != TypedCodegenProfile::Optimized {
             return Ok(result);
         }
-        let mut roots = BTreeMap::new();
-        for (artifact, view) in artifacts {
-            let Some(root) = view.exports.get("main") else {
-                continue;
-            };
-            if view.kind.is_executable()
-                && view.exports.len() == 1
-                && graph.signature(root).result == ValueType::I32
-            {
-                roots.insert(artifact.as_str(), root.as_str());
-            }
-        }
-        if roots.len() < 2 {
+        let Some(FusionInputs {
+            roots,
+            sought,
+            members,
+        }) = fusion_inputs(graph, artifacts)?
+        else {
             return Ok(result);
-        }
-        // A fused definition is private to the corresponding native main.
-        // Exclude a root requested by any other artifact (even an archive).
-        let mut users = BTreeMap::<&str, usize>::new();
-        let mut library_exports = BTreeSet::new();
-        for view in artifacts.values() {
-            for member in graph.reachable_from(view.exports.values().map(String::as_str))? {
-                *users.entry(member).or_default() += 1;
-            }
-            if !view.kind.is_executable() {
-                library_exports.extend(view.exports.values().map(String::as_str));
-            }
-        }
-        roots.retain(|_, root| users[root] == 1);
-        let mut sought: BTreeSet<_> = roots
-            .values()
-            .flat_map(|root| &graph.item(root).callees)
-            .map(String::as_str)
-            .filter(|callee| users[callee] > 1 && !library_exports.contains(callee))
-            .collect();
-        if sought.is_empty() {
-            return Ok(result);
-        }
-        let mut members = graph.reachable_from(sought.iter().copied())?;
-        let opaque = callers_of_foreign_functions(graph, &members);
-        if !sought.is_disjoint(&opaque) {
-            sought.retain(|name| !opaque.contains(name));
-            if sought.is_empty() {
-                return Ok(result);
-            }
-            members = graph.reachable_from(sought.iter().copied())?;
-        }
-        if members.iter().any(|name| {
-            let signature = graph.signature(name);
-            signature.result != ValueType::I32
-                || signature.params.iter().any(|ty| *ty != ValueType::I32)
-                || !graph.item(name).layouts.is_empty()
-        }) {
-            return Ok(result);
-        }
+        };
         let launches = AtomicU64::new(0);
         let wanted = serde_json::to_vec(&sought)?;
         let mut fields = vec![handoff.llvm.as_slice(), wanted.as_slice()];

@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use ra_ap_base_db::Crate;
 use ra_ap_hir::{
-    AsAssocItem, AssocItem, AssocItemContainer, Function, GenericDef, GenericParam, HasVisibility,
-    Impl, Local, ModPath, ModuleDef, PathResolution, Semantics, Type, TypeParam,
+    AsAssocItem, AssocItemContainer, Function, HasVisibility, Impl, Local, ModuleDef,
+    PathResolution, Semantics, Type,
 };
 use ra_ap_hir_expand::{FileRange, InFile};
 use ra_ap_syntax::{
@@ -13,11 +13,7 @@ use ra_ap_syntax::{
     AstNode, SyntaxNode,
 };
 
-use super::super::{
-    canonical_identifier, database,
-    resolution::{DemandLookup, LookupError},
-    Namespace,
-};
+use super::super::{canonical_identifier, database, resolution::DemandLookup};
 use super::{
     artifacts::{self, Demands, Root},
     incremental::{self, Origin, Replay},
@@ -273,67 +269,19 @@ impl<'db> Lowerer<'_, 'db> {
         artifacts::canonical_path(self.closure, def)
     }
 
+    fn identities(&self) -> super::identity::Identity<'_, 'db> {
+        super::identity::Identity {
+            closure: self.closure,
+            db: self.db,
+        }
+    }
+
     fn declaration(
         &self,
         function: Function,
         selected_impl: Option<Impl>,
     ) -> io::Result<SelectedDeclaration> {
-        let crate_key = |module: ra_ap_hir::Module| {
-            self.closure.keys[&Crate::from(module.krate(self.db))].to_owned()
-        };
-        let owner = crate_key(function.module(self.db));
-        let container = function
-            .as_assoc_item(self.db)
-            .map(|item| item.container(self.db));
-        let implementation = match container {
-            Some(AssocItemContainer::Impl(implementation)) => Some(implementation),
-            Some(AssocItemContainer::Trait(_)) => {
-                Some(selected_impl.ok_or_else(|| invalid("default method has no selected impl"))?)
-            }
-            None => None,
-        };
-        let implementation_owner = implementation.map(|item| crate_key(item.module(self.db)));
-        let id = if let Some(implementation) = implementation {
-            let module = self.path(ModuleDef::Module(implementation.module(self.db)))?;
-            let generics = GenericDef::Impl(implementation).params(self.db);
-            if generics
-                .iter()
-                .any(|param| matches!(param, GenericParam::ConstParam(_)))
-            {
-                return Err(invalid(
-                    "impl const parameters require a projected substitution",
-                ));
-            }
-            let receiver = self.type_identity(&implementation.self_ty(self.db), &|param| {
-                generics
-                    .iter()
-                    .position(|declared| *declared == GenericParam::TypeParam(param))
-                    .map(|slot| format!("${slot}"))
-                    .ok_or_else(|| invalid("type parameter is outside the selected impl"))
-            })?;
-            let name = function.name(self.db);
-            let name = canonical_identifier(name.as_str());
-            match container {
-                Some(AssocItemContainer::Trait(trait_)) => {
-                    let trait_id = self.path(ModuleDef::Trait(trait_))?;
-                    format!("{module}::impl<{trait_id} for {receiver}>::default::{name}")
-                }
-                _ => match implementation.trait_(self.db) {
-                    Some(trait_) => {
-                        let trait_id = self.path(ModuleDef::Trait(trait_))?;
-                        format!("{module}::impl<{trait_id} for {receiver}>::override::{name}")
-                    }
-                    None => format!("{module}::impl<{receiver}>::{name}"),
-                },
-            }
-        } else {
-            self.path(ModuleDef::Function(function))?
-        };
-        Ok(SelectedDeclaration {
-            id,
-            owner,
-            implementation_owner,
-        })
+        self.identities().declaration(function, selected_impl)
     }
 
     fn identity(&self, ty: &Type<'db>) -> io::Result<String> {
@@ -345,77 +293,7 @@ impl<'db> Lowerer<'_, 'db> {
         ty: &Type<'db>,
         arguments: &BTreeMap<String, Type<'db>>,
     ) -> io::Result<String> {
-        self.type_identity(ty, &|param| {
-            let ty = arguments
-                .get(param.name(self.db).as_str())
-                .ok_or_else(|| invalid("unsubstituted type argument"))?;
-            self.identity(ty)
-        })
-    }
-
-    fn type_identity(
-        &self,
-        ty: &Type<'db>,
-        parameter: &impl Fn(TypeParam) -> io::Result<String>,
-    ) -> io::Result<String> {
-        if let Some(param) = ty.as_type_param(self.db) {
-            return parameter(param);
-        }
-        if let Some(builtin) = ty.as_builtin() {
-            return Ok(builtin.name().as_str().into());
-        }
-        if ty.is_unit() {
-            return Ok("()".into());
-        }
-        if let Some((adt, type_arguments)) = ty.as_adt_with_args() {
-            let head = self.path(ModuleDef::Adt(adt))?;
-            let args = type_arguments
-                .into_iter()
-                .map(|argument| {
-                    self.type_identity(
-                        &argument.ok_or_else(|| invalid("missing type argument"))?,
-                        parameter,
-                    )
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            return Ok(if args.is_empty() {
-                head
-            } else {
-                format!("{head}<{}>", args.join(","))
-            });
-        }
-        if let Some((inner, mutability)) = ty.as_reference() {
-            return Ok(format!(
-                "&{}{}",
-                if mutability.is_mut() { "mut " } else { "" },
-                self.type_identity(&inner, parameter)?
-            ));
-        }
-        let tuple = ty.tuple_fields(self.db);
-        if !tuple.is_empty() {
-            let fields = tuple
-                .iter()
-                .map(|field| self.type_identity(field, parameter))
-                .collect::<io::Result<Vec<_>>>()?;
-            return Ok(format!("({},)", fields.join(",")));
-        }
-        if let Some((element, length)) = ty.as_array(self.db) {
-            return Ok(format!(
-                "[{};{length}]",
-                self.type_identity(&element, parameter)?
-            ));
-        }
-        if let Some(element) = ty.as_slice() {
-            return Ok(format!("[{}]", self.type_identity(&element, parameter)?));
-        }
-        Err(invalid("type has no supported concrete identity"))
-    }
-
-    fn head(&self, ty: &Type<'db>) -> io::Result<String> {
-        if let Some(adt) = ty.as_adt() {
-            return self.path(ModuleDef::Adt(adt));
-        }
-        self.identity(ty)
+        self.identities().identity_with(ty, arguments)
     }
 
     fn value_type(&mut self, ty: &Type<'db>) -> io::Result<ValueType> {
@@ -714,7 +592,7 @@ impl<'db> Lowerer<'_, 'db> {
         {
             return Err(invalid(format!("unsupported qualifiers on {symbol}")));
         }
-        if !unconstrained_generics(&syntax) {
+        if !super::selection::unconstrained_generics(&syntax) {
             return Err(invalid(format!(
                 "generic bounds require a proven substitution: {symbol}"
             )));
@@ -1006,7 +884,7 @@ impl<'db> Lowerer<'_, 'db> {
                 .ok_or_else(|| invalid("method lacks receiver"))?;
             let ty = self.expr_type(work, &receiver)?;
             let callable = self.sem.resolve_method_call_as_callable(call);
-            let (function, declaration, type_ids) = self.dispatch(
+            let (function, declaration, type_ids) = self.selector().dispatch(
                 call,
                 &ty,
                 callable.as_ref().and_then(|c| c.as_function()),
@@ -1034,7 +912,7 @@ impl<'db> Lowerer<'_, 'db> {
                 let path = path
                     .path()
                     .ok_or_else(|| invalid("missing receiver path"))?;
-                let (resolved, _) = self.resolve_path(work, &path, reads)?;
+                let (resolved, _) = self.selector().resolve_path(work.function, &path, reads)?;
                 let PathResolution::Local(local) = resolved else {
                     return Err(invalid("auto-borrow requires a local place"));
                 };
@@ -1083,7 +961,7 @@ impl<'db> Lowerer<'_, 'db> {
                 let path = path
                     .path()
                     .ok_or_else(|| invalid("missing expression path"))?;
-                let resolved = self.resolve_path(work, &path, reads)?;
+                let resolved = self.selector().resolve_path(work.function, &path, reads)?;
                 let ty = self.expr_type(work, expression)?;
                 match resolved.0 {
                     PathResolution::Local(local)
@@ -1126,7 +1004,8 @@ impl<'db> Lowerer<'_, 'db> {
                 let path = callee
                     .path()
                     .ok_or_else(|| invalid("missing callee path"))?;
-                let (resolved, substitution) = self.resolve_path(work, &path, reads)?;
+                let (resolved, substitution) =
+                    self.selector().resolve_path(work.function, &path, reads)?;
                 let PathResolution::Def(ModuleDef::Function(function)) = resolved else {
                     return Err(invalid("call did not resolve to a function declaration"));
                 };
@@ -1203,7 +1082,7 @@ impl<'db> Lowerer<'_, 'db> {
                     .map(|item| item.container(self.db))
                 {
                     Some(AssocItemContainer::Impl(impl_)) if impl_.trait_(self.db).is_none() => {
-                        self.check_inherent_impl(impl_)?;
+                        self.selector().check_inherent_impl(impl_)?;
                     }
                     Some(_) => {
                         return Err(invalid(
@@ -1315,318 +1194,13 @@ impl<'db> Lowerer<'_, 'db> {
         Ok(Expr::Struct(id, Vec::new(), p))
     }
 
-    fn resolve_path(
-        &self,
-        work: &Demand<'db>,
-        path: &ast::Path,
-        reads: &mut DependencySet,
-    ) -> io::Result<(
-        PathResolution<'db>,
-        Option<ra_ap_hir::GenericSubstitution<'db>>,
-    )> {
-        let name = path
-            .segment()
-            .and_then(|segment| segment.name_ref())
-            .ok_or_else(|| invalid("missing path name"))?;
-        let module = path
-            .qualifier()
-            .and_then(|prefix| match self.sem.resolve_path(&prefix) {
-                Some(PathResolution::Def(ModuleDef::Module(module))) => Some(module),
-                _ => None,
-            })
-            .unwrap_or_else(|| work.function.module(self.db));
-        let key = Dependency::Name {
-            module: self.path(ModuleDef::Module(module))?,
-            namespace: Namespace::Value,
-            name: canonical_identifier(name.text()).to_owned(),
-        };
-        let result = self.sem.resolve_path_with_subst(path);
-        if matches!(result, Some((PathResolution::Local(_), _))) {
-            return result.ok_or_else(|| invalid("missing local binding"));
+    fn selector(&self) -> super::selection::Selection<'_, 'db> {
+        super::selection::Selection {
+            sem: self.sem,
+            db: self.db,
+            lookups: &self.lookups,
+            identity: self.identities(),
         }
-        let target = match &result {
-            Some((PathResolution::Def(def), _)) => self.path(*def).ok(),
-            _ => None,
-        };
-        reads.record(key, target.as_deref().map(str::as_bytes));
-        // Block scopes have no owned module key. Their structural changes are
-        // covered by the conservative source stamp.
-        let scope = self
-            .sem
-            .scope(path.syntax())
-            .map(|scope| ra_ap_hir_def::ModuleId::from(scope.module()))
-            .filter(|scope| scope.block(self.db).is_none());
-        if let Some(scope) = scope {
-            let file = self.sem.hir_file_for(path.syntax());
-            let spans = file.span_map(self.db);
-            if let Some(module_path) = ModPath::from_src(self.db, path.clone(), &mut |range| {
-                spans.span_for_range(range).ctx
-            }) {
-                let checked =
-                    self.lookups
-                        .observe(scope, &module_path, Namespace::Value, &mut |read| {
-                            let Ok(module) = self.path(ModuleDef::Module(read.module.into()))
-                            else {
-                                return;
-                            };
-                            let value = match read.definition {
-                                Some(definition) => {
-                                    let Ok(path) = self.path(definition.into()) else {
-                                        return;
-                                    };
-                                    Some(path)
-                                }
-                                None => None,
-                            };
-                            reads.record(
-                                Dependency::LookupBinding {
-                                    module,
-                                    namespace: read.namespace,
-                                    name: read.name.as_str().into(),
-                                },
-                                value.as_deref().map(str::as_bytes),
-                            );
-                        });
-                if let Err(LookupError::Ambiguous) = checked {
-                    return Err(invalid(
-                        LookupError::Ambiguous.message(&path.syntax().text().to_string()),
-                    ));
-                }
-            }
-        }
-        result.ok_or_else(|| invalid(format!("unresolved name {}", name.text())))
-    }
-
-    fn dispatch(
-        &self,
-        call: &ast::MethodCallExpr,
-        receiver: &Type<'db>,
-        candidate: Option<Function>,
-        reads: &mut DependencySet,
-    ) -> io::Result<(Function, SelectedDeclaration, Vec<String>)> {
-        let mut self_ty = receiver.clone();
-        while let Some(inner) = self_ty.as_reference_inner() {
-            self_ty = inner;
-        }
-        if self_ty.as_dyn_trait().is_some() {
-            return Err(invalid("dyn dispatch requires an owned vtable"));
-        }
-        let receiver_head = self.head(&self_ty)?;
-        let same_head = |impl_: &Impl| {
-            self.head(&impl_.self_ty(self.db))
-                .is_ok_and(|head| head == receiver_head)
-        };
-        let inherent: Vec<_> = Impl::all_for_type(self.db, self_ty.clone())
-            .into_iter()
-            .filter(|impl_| impl_.trait_(self.db).is_none() && same_head(impl_))
-            .collect();
-        self.record_impls(
-            reads,
-            Dependency::Inherent {
-                self_head: receiver_head.clone(),
-            },
-            inherent.into_iter(),
-        )?;
-        let function = candidate
-            .or_else(|| {
-                let method_name = call.name_ref()?.text().to_string();
-                let method_name = canonical_identifier(&method_name);
-                let scope = self.sem.scope(call.syntax())?;
-                let mut candidates = Vec::new();
-                scope.process_all_names(&mut |_, def| {
-                    if let ra_ap_hir::ScopeDef::ModuleDef(ModuleDef::Trait(trait_)) = def {
-                        candidates.extend(trait_.items(self.db).into_iter().filter_map(|item| {
-                            match item {
-                                AssocItem::Function(function)
-                                    if function.name(self.db).as_str() == method_name =>
-                                {
-                                    Some(function)
-                                }
-                                _ => None,
-                            }
-                        }));
-                    }
-                });
-                let [function] = candidates.as_slice() else {
-                    return None;
-                };
-                Some(*function)
-            })
-            .ok_or_else(|| invalid("unresolved method selection"))?;
-        let syntax = self
-            .sem
-            .source(function)
-            .ok_or_else(|| invalid("method source unavailable"))?
-            .value;
-        if syntax.generic_param_list().is_some_and(|list| {
-            list.generic_params()
-                .any(|param| !matches!(param, ast::GenericParam::LifetimeParam(_)))
-        }) {
-            return Err(invalid(
-                "method type or const parameters are outside typed A6",
-            ));
-        }
-        let method = function
-            .as_assoc_item(self.db)
-            .ok_or_else(|| invalid("method is not an associated item"))?;
-        let trait_ = match method.container(self.db) {
-            AssocItemContainer::Trait(trait_) => trait_,
-            AssocItemContainer::Impl(impl_) => {
-                let Some(trait_) = impl_.trait_(self.db) else {
-                    self.check_inherent_impl(impl_)?;
-                    if self.identity(&self_ty)? != receiver_head {
-                        return Err(invalid(
-                            "generic inherent methods require argument substitution",
-                        ));
-                    }
-                    return Ok((function, self.declaration(function, None)?, Vec::new()));
-                };
-                trait_
-            }
-        };
-        let trait_id = self.path(ModuleDef::Trait(trait_))?;
-        let trait_source = self
-            .sem
-            .source(trait_)
-            .ok_or_else(|| invalid("trait declaration unavailable"))?
-            .value;
-        if trait_source.generic_param_list().is_some_and(|list| {
-            list.generic_params()
-                .any(|param| !matches!(param, ast::GenericParam::LifetimeParam(_)))
-        }) {
-            return Err(invalid(
-                "trait type or const arguments require a projected substitution",
-            ));
-        }
-        let all = Impl::all_for_trait(self.db, trait_);
-        let matching: Vec<_> = all.iter().copied().filter(same_head).collect();
-        let blankets: Vec<_> = all
-            .iter()
-            .filter(|impl_| impl_.self_ty(self.db).as_type_param(self.db).is_some())
-            .collect();
-        self.record_impls(
-            reads,
-            Dependency::Impl {
-                trait_id: trait_id.clone(),
-                self_head: receiver_head.clone(),
-            },
-            matching.iter().copied(),
-        )?;
-        self.record_impls(
-            reads,
-            Dependency::Blanket {
-                trait_id: trait_id.clone(),
-            },
-            blankets.iter().copied().copied(),
-        )?;
-        let [implementation] = matching.as_slice() else {
-            return Err(invalid("missing or ambiguous concrete impl"));
-        };
-        if !blankets.is_empty()
-            || implementation.is_negative(self.db)
-            || !implementation.check_orphan_rules(self.db)
-            || !self_ty.impls_trait(self.db, trait_, &[])
-        {
-            return Err(invalid("trait selection has an unproven obligation"));
-        }
-        let selected = self
-            .sem
-            .resolve_method_call(call)
-            .ok_or_else(|| invalid("unresolved concrete method"))?;
-        let items = implementation.items(self.db);
-        for item in trait_.items(self.db) {
-            let required = match item {
-                AssocItem::Function(function) => !function.has_body(self.db),
-                AssocItem::Const(constant) => !constant.has_body(self.db),
-                AssocItem::TypeAlias(alias) => !alias.has_type(self.db),
-            };
-            if required
-                && !items.iter().any(|found| {
-                    std::mem::discriminant(found) == std::mem::discriminant(&item)
-                        && found.name(self.db) == item.name(self.db)
-                })
-            {
-                return Err(invalid("impl is missing a required associated item"));
-            }
-        }
-        let has_override = items.into_iter().find_map(|item| match item {
-            AssocItem::Function(function) if function.name(self.db) == selected.name(self.db) => {
-                Some(function)
-            }
-            _ => None,
-        });
-        if has_override != Some(selected)
-            && (has_override.is_some()
-                || !selected.has_body(self.db)
-                || !matches!(AssocItem::Function(selected).container(self.db), AssocItemContainer::Trait(owner) if owner == trait_))
-        {
-            return Err(invalid("method selection does not prove a default body"));
-        }
-        Ok((
-            selected,
-            self.declaration(selected, Some(*implementation))?,
-            vec![self.identity(&self_ty)?],
-        ))
-    }
-
-    fn check_inherent_impl(&self, implementation: Impl) -> io::Result<()> {
-        let source = self
-            .sem
-            .source(implementation)
-            .ok_or_else(|| invalid("inherent impl source unavailable"))?;
-        if !unconstrained_generics(&source.value) {
-            return Err(invalid(
-                "inherent impl bounds require a proven substitution",
-            ));
-        }
-        Ok(())
-    }
-
-    fn record_impls(
-        &self,
-        reads: &mut DependencySet,
-        key: Dependency,
-        impls: impl Iterator<Item = Impl>,
-    ) -> io::Result<()> {
-        let mut headers = Vec::new();
-        for implementation in impls {
-            let source = self
-                .sem
-                .source(implementation)
-                .ok_or_else(|| invalid("impl header unavailable"))?
-                .value;
-            let item_range = source
-                .assoc_item_list()
-                .map(|list| list.syntax().text_range());
-            let tokens = source
-                .syntax()
-                .descendants_with_tokens()
-                .filter_map(|node| node.into_token())
-                .filter(|token| {
-                    !token.kind().is_trivia()
-                        && item_range.is_none_or(|range| !range.contains_range(token.text_range()))
-                })
-                .map(|token| token.text().to_owned())
-                .collect::<Vec<_>>();
-            let mut members = implementation
-                .items(self.db)
-                .into_iter()
-                .filter_map(|item| item.name(self.db))
-                .map(|name| name.as_str().to_owned())
-                .collect::<Vec<_>>();
-            members.sort();
-            headers.push((
-                self.path(ModuleDef::Module(implementation.module(self.db)))?,
-                tokens,
-                members,
-            ));
-        }
-        headers.sort();
-        let digest_input = (!headers.is_empty())
-            .then(|| serde_json::to_vec(&headers))
-            .transpose()?;
-        reads.record(key, digest_input.as_deref());
-        Ok(())
     }
 }
 
@@ -1642,18 +1216,6 @@ fn place_expression(place: Option<&Place>, provenance: Provenance) -> io::Result
         Some(Place::Local(id)) => Ok(Expr::Local(*id, provenance)),
         None => Err(invalid("expression uses an unsupported binding")),
     }
-}
-
-fn unconstrained_generics(item: &impl HasGenericParams) -> bool {
-    use ra_ap_syntax::ast::HasTypeBounds;
-    item.where_clause().is_none()
-        && item.generic_param_list().is_none_or(|list| {
-            list.generic_params().all(|param| match param {
-                ast::GenericParam::TypeParam(param) => param.type_bound_list().is_none(),
-                ast::GenericParam::LifetimeParam(param) => param.type_bound_list().is_none(),
-                ast::GenericParam::ConstParam(_) => false,
-            })
-        })
 }
 
 fn read_cfg(

@@ -150,11 +150,7 @@ pub(super) fn closed_syntax(
                         };
                         if let Some((module, value)) = lookup() {
                             reads.record(
-                                Dependency::LookupBinding {
-                                    module,
-                                    namespace: read.namespace,
-                                    name: read.name.as_str().into(),
-                                },
+                                super::reads::lookup_key(module, &read),
                                 value.as_deref().map(str::as_bytes),
                             );
                         } else {

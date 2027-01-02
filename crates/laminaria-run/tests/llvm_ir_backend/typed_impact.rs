@@ -142,6 +142,8 @@ struct ResultRows {
     typed_values: Rows,
     callees: BTreeMap<String, Names>,
     native_inputs: Rows,
+    native_callees: BTreeMap<String, Names>,
+    native_index: Option<serde_json::Value>,
     observations: Rows,
     provenance: Rows,
     instances: Rows,
@@ -165,7 +167,39 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
     let mut typed_values = Rows::new();
     let mut callees = BTreeMap::new();
     let witness = std::env::var_os("LAMINARIA_STEP29C_QUERY_WITNESSES").is_some();
+    let projected = witness.then(|| {
+        let mut projected = graph.codegen_items(true).unwrap();
+        if analysis.artifacts.len() > 1
+            && analysis
+                .artifacts
+                .values()
+                .all(|roots| roots.kind.is_executable())
+        {
+            projected
+                .project_shared_executables(
+                    analysis
+                        .artifacts
+                        .values()
+                        .map(|roots| roots.exports.values().map(String::as_str)),
+                )
+                .unwrap();
+        }
+        projected
+    });
     let mut native_inputs = Rows::new();
+    let native_callees = projected.as_ref().map_or_else(BTreeMap::new, |projected| {
+        projected
+            .reachable_from(
+                analysis
+                    .artifacts
+                    .values()
+                    .flat_map(|roots| roots.exports.values().map(String::as_str)),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|symbol| (symbol.to_owned(), projected.item(symbol).callees.clone()))
+            .collect()
+    });
     let mut observations = Rows::new();
     let mut provenance = Rows::new();
     let mut instances = Rows::new();
@@ -261,6 +295,9 @@ fn capture(view: &Snapshot, build: &TypedItemBuild) -> ResultRows {
         typed_values,
         callees,
         native_inputs,
+        native_callees,
+        native_index: witness
+            .then(|| super::read_item_index(build.artifacts.values().next().unwrap())),
         observations,
         provenance,
         instances,
@@ -400,6 +437,171 @@ fn missed_edges(
         .collect()
 }
 
+// Record both revisions for all callers of a changed target. A caller that
+// stopped using the target still has a new receipt and often a replacement edge.
+fn edge_witnesses(
+    before: &ResultRows,
+    after: &ResultRows,
+    a9: &Impact,
+    objects: &Impact,
+) -> serde_json::Value {
+    let targets = a9.changed.union(&objects.changed).collect::<BTreeSet<_>>();
+    let callers = before
+        .callees
+        .iter()
+        .chain(&after.callees)
+        .filter(|(_, children)| children.iter().any(|target| targets.contains(target)))
+        .map(|(caller, _)| caller)
+        .collect::<BTreeSet<_>>();
+    let rows = |revision: &ResultRows| {
+        callers
+            .iter()
+            .filter_map(|&caller| {
+                let children = revision.callees.get(caller)?;
+                let (_, reads): Observations =
+                    serde_json::from_slice(&revision.observations[caller]).unwrap();
+                Some((
+                    caller.clone(),
+                    serde_json::json!({"calls": children, "reads": reads}),
+                ))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    serde_json::json!({"before": rows(before), "after": rows(after)})
+}
+
+fn native_witnesses(
+    before: (&TypedItemBuild, &ResultRows),
+    after: (&TypedItemBuild, &ResultRows),
+    a9: &Impact,
+    objects: &Impact,
+) -> serde_json::Value {
+    fn symbols(path: &std::path::Path) -> BTreeMap<String, String> {
+        let output = Command::new("/usr/lib/llvm-14/bin/llvm-nm")
+            .args(["--format=posix", "--print-size"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let name = fields.next()?.to_owned();
+                Some((name, fields.collect::<Vec<_>>().join(" ")))
+            })
+            .collect()
+    }
+    let targets = objects.changed.difference(&a9.changed).collect::<Vec<_>>();
+    if targets.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let rows = |(build, graph): (&TypedItemBuild, &ResultRows)| {
+        let index = graph.native_index.as_ref().unwrap();
+        let facts = index["facts"].as_array().unwrap();
+        let receipts = &index["artifacts"];
+        let mut groups = BTreeMap::new();
+        for (artifact, build) in &build.artifacts {
+            let output = build.path.file_name().unwrap().to_str().unwrap();
+            let receipt = receipts
+                .get("rows")
+                .unwrap_or(receipts)
+                .as_object()
+                .unwrap()
+                .iter()
+                .find_map(|(key, receipt)| {
+                    (key.ends_with(&format!("/{artifact}"))
+                        && receipt["output"].as_str() == Some(output))
+                    .then_some(receipt)
+                })
+                .unwrap();
+            let roots: laminaria_ir::ra_frontend::typed::ArtifactRoots =
+                serde_json::from_slice(&graph.roots[artifact]).unwrap();
+            let mut entry = BTreeMap::new();
+            for root in roots.exports.values() {
+                if let Some(path) = build.item_objects.get(root) {
+                    entry.insert(root.clone(), symbols(path));
+                }
+            }
+            groups.insert(format!("{artifact}/@entry"), serde_json::json!({
+                "action": receipt["emit_action"], "elf_symbols": symbols(&build.object),
+                "root_symbols": entry,
+                "root_calls": roots.exports.values().map(|root| (root, graph.native_callees.get(root))).collect::<BTreeMap<_, _>>()
+            }));
+            for target in &targets {
+                let Some(path) = build.item_objects.get(target.as_str()) else {
+                    continue;
+                };
+                let object = path.file_name().unwrap().to_str().unwrap();
+                let indexed;
+                let units = if let Some(indices) = receipt["indices"].as_array() {
+                    indexed = indices
+                        .iter()
+                        .map(|index| &receipts["unit_table"][index.as_u64().unwrap() as usize])
+                        .collect::<Vec<_>>();
+                    indexed
+                } else {
+                    receipt["units"].as_array().into_iter().flatten().collect()
+                };
+                let action = units
+                    .into_iter()
+                    .find_map(|unit| (unit[1].as_str() == Some(object)).then_some(&unit[0]));
+                let members = build
+                    .item_objects
+                    .into_iter()
+                    .filter(|(_, candidate)| **candidate == *path)
+                    .map(|(item, _)| item)
+                    .collect::<Vec<_>>();
+                let abi_names = members
+                    .iter()
+                    .flat_map(|item| {
+                        std::iter::once(item.as_str()).chain(
+                            graph
+                                .native_callees
+                                .get(*item)
+                                .into_iter()
+                                .flatten()
+                                .map(String::as_str),
+                        )
+                    })
+                    .collect::<BTreeSet<_>>();
+                let abi = facts
+                    .iter()
+                    .filter_map(|fact| {
+                        let name = fact[1].as_str()?;
+                        (fact[0].as_str() == Some("abi") && abi_names.contains(name))
+                            .then_some((name.to_owned(), fact[2].clone()))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let calls = members
+                    .iter()
+                    .map(|item| ((*item).clone(), graph.native_callees.get(*item)))
+                    .collect::<BTreeMap<_, _>>();
+                let incoming = members
+                    .iter()
+                    .map(|member| {
+                        let readers = graph
+                            .native_callees
+                            .iter()
+                            .filter_map(|(reader, callees)| {
+                                callees.contains(*member).then_some(reader)
+                            })
+                            .collect::<Vec<_>>();
+                        ((*member).clone(), readers)
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                groups.insert(format!("{artifact}/{target}"), serde_json::json!({
+                    "members": members, "action": action, "object": object, "elf_symbols": symbols(path),
+                    "abi": abi, "calls": calls, "incoming": incoming
+                }));
+            }
+        }
+        groups
+    };
+    serde_json::json!({"before": rows(before), "after": rows(after)})
+}
+
 fn compare_outputs(
     lanes: &Lanes,
     name: &str,
@@ -432,6 +634,12 @@ fn compare_outputs(
             .1
     });
     let edited = after.view();
+    let predicted = previous.as_ref().map(|previous| {
+        lanes
+            .warm
+            .predict_typed_impact(&edited, previous, TYPED_BUDGET)
+            .unwrap()
+    });
     let warm = lanes
         .warm
         .build_typed(&edited, TYPED_BUDGET)
@@ -448,9 +656,10 @@ fn compare_outputs(
         "{name}"
     );
     check_rows(name, &warm_rows, &cold_rows);
-    if let (Some(previous), Some(tests)) = (previous.as_ref(), query_tests.as_ref()) {
+    if let (Some(previous), Some(tests), Some(predicted)) =
+        (previous.as_ref(), query_tests.as_ref(), predicted)
+    {
         let change = edited.detect_changes(TYPED_BUDGET, previous).unwrap();
-        let predicted = edited.predict_impact(previous).unwrap();
         let no_refresh = Names::new();
         let actual_typed = result_differences(&before.typed_values, &cold_rows.typed_values);
         let predicted_changes = change
@@ -482,11 +691,17 @@ fn compare_outputs(
         );
         let objects = impact(
             result_differences(&before.objects, &cold_rows.objects),
-            predicted.items,
+            predicted.objects,
             &no_refresh,
         );
         let witnesses = std::env::var_os("LAMINARIA_STEP29C_QUERY_WITNESSES")
             .map(|_| missed_edges(&before, &cold_rows, &a9, &objects));
+        let details = witnesses.as_ref().map(|_| {
+            serde_json::json!({
+                "edges": edge_witnesses(&before, &cold_rows, &a9, &objects),
+                "native": native_witnesses((&before_build, &before), (&cold, &cold_rows), &a9, &objects)
+            })
+        });
         println!(
             "independent-query {}",
             serde_json::json!({
@@ -494,12 +709,14 @@ fn compare_outputs(
                 "change": impact(actual_typed, predicted_changes, &no_refresh),
                 "artifacts": impact(
                     result_differences(&before.artifacts, &cold_rows.artifacts),
-                    predicted.artifacts.into_keys().collect(), &no_refresh,
+                    predicted.artifacts, &no_refresh,
                 ),
+                "unresolved_native_demand": predicted.unresolved_native_demand,
                 "a9": a9,
-            "objects": objects,
-            "witnesses": witnesses,
-            "tests": impact(actual_tests, predicted.tests, &no_refresh),
+                "objects": objects,
+                "witnesses": witnesses,
+                "details": details,
+                "tests": impact(actual_tests, predicted.tests, &no_refresh),
                 "unscored_test_coverage": tests.len(),
             })
         );
@@ -1755,6 +1972,97 @@ fn step29c_edit_impact_against_clean_build() {
     specialized_edits(&lanes);
     native_argument_edits(&lanes);
     shared_region_edits(&lanes);
+}
+
+#[test]
+fn step29c_native_impact_separates_items_and_shared_objects() {
+    const TEST: &str = "typed::impact::step29c_native_impact_separates_items_and_shared_objects";
+    const CHILD: &str = "LAMINARIA_STEP29C_NATIVE_PLAN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let fixture = Fixture::new();
+    let handoff = item_tools(&fixture);
+    let old = revision("fn leaf() -> i32 { 1 } fn main() -> i32 { leaf() }");
+    let (_, prior) = old
+        .view()
+        .analyze_for_cache(TYPED_BUDGET, None, |_| Ok(()))
+        .unwrap();
+    let proposed = revision("fn leaf() -> i32 { 2 } fn main() -> i32 { leaf() }");
+    let proposed = proposed.view();
+    let impact = handoff
+        .predict_typed_impact(&proposed, &prior, TYPED_BUDGET)
+        .unwrap();
+    let (later, _) = proposed
+        .analyze_for_cache(TYPED_BUDGET, Some(&prior), |_| Ok(()))
+        .unwrap();
+    assert!(later
+        .metrics
+        .prepared_bodies
+        .iter()
+        .chain(&later.metrics.projected_bodies)
+        .any(|item| item == "entry::leaf"));
+    assert_eq!(impact.items, ["entry::leaf".into()].into());
+    assert_eq!(impact.objects, ["entry::leaf".into()].into());
+    assert_eq!(impact.artifacts, ["app".into()].into());
+    assert!(impact.tests.is_empty());
+
+    use super::native_fixture::{constant_leaves, region_edit, workload};
+    let (tree, _) = workload(400, false, true);
+    let tree = constant_leaves(tree, 400, "getpid()");
+    let (old, _, proposed, _) = region_edit(&tree, 400, 15, "call-edge");
+    let with_shared_roots = |text: &str| {
+        let mut source = revision(text);
+        source
+            .artifacts
+            .insert("app".into(), Artifact::Bin("entry::entry0".into()));
+        source
+            .artifacts
+            .insert("smoke".into(), Artifact::Test("entry::entry1".into()));
+        source.view()
+    };
+    let (_, prior) = with_shared_roots(&old)
+        .analyze_for_cache(TYPED_BUDGET, None, |_| Ok(()))
+        .unwrap();
+    let impact = handoff
+        .predict_typed_impact(&with_shared_roots(&proposed), &prior, TYPED_BUDGET)
+        .unwrap();
+    for member in ["entry::shared13", "entry::shared26"] {
+        assert!(impact.objects.contains(member), "{member}");
+        assert!(!impact.items.contains(member), "{member}");
+    }
+}
+
+#[test]
+fn step29c_proposed_import_edges_exist_before_native_build() {
+    const TEST: &str = "typed::impact::step29c_proposed_import_edges_exist_before_native_build";
+    const CHILD: &str = "LAMINARIA_STEP29C_PROPOSED_EDGES_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert_child(typed_child(TEST).env(CHILD, "1"));
+        return;
+    }
+    let source = |module| {
+        revision(&format!(
+            "mod base {{ pub fn read() -> i32 {{ 1 }} }}
+         mod alternate {{ pub fn read() -> i32 {{ helper() }} fn helper() -> i32 {{ 2 }} }}
+         mod facade {{ pub use super::{module}::read; }}
+         fn main() -> i32 {{ facade::read() }}"
+        ))
+    };
+    let (_, prior) = source("base")
+        .view()
+        .analyze_for_cache(TYPED_BUDGET, None, |_| Ok(()))
+        .unwrap();
+    let proposed = source("alternate").view().predict_impact(&prior).unwrap();
+    let main = &proposed.call_edges["entry::main"];
+    assert_eq!(main.removed, ["entry::base::read".into()].into());
+    assert_eq!(main.added, ["entry::alternate::read".into()].into());
+    let alternate = &proposed.call_edges["entry::alternate::read"];
+    assert_eq!(alternate.added, ["entry::alternate::helper".into()].into());
+    assert!(proposed.items.contains("entry::alternate::helper"));
+    assert!(proposed.artifacts.contains_key("app"));
+    assert!(!proposed.artifacts.contains_key("apart"));
 }
 
 #[test]

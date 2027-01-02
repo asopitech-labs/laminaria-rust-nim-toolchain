@@ -310,20 +310,12 @@ impl ItemHandoff {
         };
         let analysis = std::mem::take(&mut pending.metrics);
         let typed_analysis = source.publish(pending)?;
-        let typed_graph = &typed_analysis.graph;
         let artifacts = &typed_analysis.artifacts;
         let optimized = self.typed_codegen == TypedCodegenProfile::Optimized;
         let closed = self.objcopy.is_some()
             && libraries.values().all(Vec::is_empty)
             && artifacts.values().all(|view| view.kind.is_executable());
-        let mut codegen = typed_graph.codegen_items(optimized)?;
-        if optimized && closed && artifacts.len() > 1 {
-            codegen.project_shared_executables(
-                artifacts
-                    .values()
-                    .map(|view| view.exports.values().map(String::as_str)),
-            )?;
-        }
+        let codegen = artifact_codegen(typed_analysis.as_ref(), optimized, closed)?;
         let graph = &codegen;
         let object_workspace = packs.pack_objects(&self.backend.scratch)?;
         for (name, inputs) in libraries {
@@ -413,7 +405,12 @@ impl ItemHandoff {
         } else {
             graph.items().keys().map(String::as_str).collect()
         };
-        let (mut facts, statics) = Self::describe_items(graph, &nodes, &mut packs, &mut next)?;
+        let (mut facts, statics) = Self::describe_items(
+            graph,
+            &nodes,
+            |kind, data| packs.fact(kind, data),
+            &mut next,
+        )?;
         let native_demand = if libraries.values().all(Vec::is_empty) {
             NativeDemand::prepare(
                 self,
@@ -465,40 +462,15 @@ impl ItemHandoff {
             }
             emissions.insert(name, emission);
         }
-        let mut shared_jobs = Vec::new();
-        let mut implementations = BTreeMap::new();
-        // A fused root discovers native demand from the emitted relocations.
-        // Until those edges are known, keep that route's per-item precision.
-        if self.typed_codegen == TypedCodegenProfile::Optimized && native_demand.fused.is_empty() {
-            let (regions, terminals) = cluster::shared_regions(
-                graph,
-                emissions
-                    .values()
-                    .map(|emission| (&emission.members, emission.roots)),
-                closed,
-            );
-            let mut bodies = BTreeMap::<_, Vec<_>>::new();
-            for name in terminals {
-                let body = &graph.item(name).body;
-                let ir = serde_json::to_vec(&(&body.params, &body.return_type, &body.body))?;
-                let key = address(
-                    b"typed-A10-terminal-v2",
-                    &[&self.llvm, &next.symbols[name].abi_inputs, &ir],
-                );
-                implementations.insert(name, key);
-                bodies.entry(key).or_default().push(name);
-                pending.remove(name);
-            }
-            shared_jobs.extend(
-                bodies
-                    .into_iter()
-                    .map(|(key, names)| Job::terminal(names, key)),
-            );
-            for region in regions {
-                for member in &region.members {
-                    pending.remove(member);
-                }
-                shared_jobs.push(Job::shared_region(region, &next, &self.llvm)?);
+        // Fused roots discover native demand from emitted relocations.
+        let (mut shared_jobs, implementations) = if optimized && native_demand.fused.is_empty() {
+            plan_shared_jobs(graph, &emissions, closed, &next)?
+        } else {
+            (Vec::new(), BTreeMap::new())
+        };
+        for job in &shared_jobs {
+            for member in &job.members {
+                pending.remove(member);
             }
         }
         let mut native_edges = BTreeMap::new();
@@ -833,7 +805,7 @@ fn restore_cache(packs: &Packs<'_>, receipt: &FrontendReceipt) -> io::Result<Opt
     typed::Cache::decode(manifest, items)
 }
 
-fn private_executable_entries<'a>(
+pub(super) fn private_executable_entries<'a>(
     graph: &'a CodegenItems<'_>,
     nodes: &BTreeSet<&str>,
     artifacts: &'a BTreeMap<String, ArtifactRoots>,
@@ -874,20 +846,72 @@ fn private_executable_entries<'a>(
         .collect()
 }
 
-struct Emission<'a> {
+pub(super) fn artifact_codegen(
+    analysis: &typed::Analysis,
+    optimized: bool,
+    closed: bool,
+) -> io::Result<CodegenItems<'_>> {
+    let mut codegen = analysis.graph.codegen_items(optimized)?;
+    if optimized && closed && analysis.artifacts.len() > 1 {
+        codegen.project_shared_executables(
+            analysis
+                .artifacts
+                .values()
+                .map(|view| view.exports.values().map(String::as_str)),
+        )?;
+    }
+    Ok(codegen)
+}
+
+pub(super) fn plan_shared_jobs<'a>(
+    graph: &'a CodegenItems<'a>,
+    emissions: &BTreeMap<&String, Emission<'a>>,
+    closed: bool,
+    snapshot: &Snapshot,
+) -> io::Result<(Vec<Job<'a>>, BTreeMap<&'a str, Fingerprint>)> {
+    let (regions, terminals) = cluster::shared_regions(
+        graph,
+        emissions
+            .values()
+            .map(|emission| (&emission.members, emission.roots)),
+        closed,
+    );
+    let mut implementations = BTreeMap::new();
+    let mut bodies = BTreeMap::<_, Vec<_>>::new();
+    for name in terminals {
+        let body = &graph.item(name).body;
+        let ir = serde_json::to_vec(&(&body.params, &body.return_type, &body.body))?;
+        let key = address(
+            b"typed-A10-terminal-v2",
+            &[&snapshot.llvm, &snapshot.symbols[name].abi_inputs, &ir],
+        );
+        implementations.insert(name, key);
+        bodies.entry(key).or_default().push(name);
+    }
+    let mut jobs = bodies
+        .into_iter()
+        .map(|(key, names)| Job::terminal(names, key))
+        .collect::<Vec<_>>();
+    for region in regions {
+        jobs.push(Job::shared_region(region, snapshot, &snapshot.llvm)?);
+    }
+    Ok((jobs, implementations))
+}
+
+pub(super) struct Emission<'a> {
     graph: &'a CodegenItems<'a>,
     roots: &'a ArtifactRoots,
-    entry: Option<&'a str>,
-    members: BTreeSet<&'a str>,
+    pub(super) entry: Option<&'a str>,
+    pub(super) members: BTreeSet<&'a str>,
     typed_members: Option<BTreeSet<&'a str>>,
-    statics: BTreeSet<&'a str>,
-    action: Fingerprint,
+    pub(super) statics: BTreeSet<&'a str>,
+    pub(super) action: Fingerprint,
     object: Fingerprint,
     emitted: bool,
 }
 
 impl<'a> Emission<'a> {
-    fn new(
+    pub(super) fn new(
         graph: &'a CodegenItems<'_>,
         roots: &'a ArtifactRoots,
         snapshot: &Snapshot,

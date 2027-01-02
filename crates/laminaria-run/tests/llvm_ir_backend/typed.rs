@@ -25,7 +25,17 @@ fn item_cas(build: &ArtifactBuild) -> &Path {
 }
 
 fn read_item_index(build: &ArtifactBuild) -> serde_json::Value {
-    serde_json::from_slice(&fs::read(item_cas(build).join("current.json")).unwrap()).unwrap()
+    let bytes = fs::read(item_cas(build).join("current.json")).unwrap();
+    if let Some(packed) = bytes.strip_prefix(b"LAMINARIA-DEFLATE\0") {
+        let (length, payload) = packed.split_at(8);
+        let length = usize::try_from(u64::from_le_bytes(length.try_into().unwrap())).unwrap();
+        let decoded =
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, length).unwrap();
+        assert_eq!(decoded.len(), length);
+        serde_json::from_slice(&decoded).unwrap()
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
 }
 
 fn named_symbols(file: &Path, options: &[&str]) -> BTreeSet<String> {

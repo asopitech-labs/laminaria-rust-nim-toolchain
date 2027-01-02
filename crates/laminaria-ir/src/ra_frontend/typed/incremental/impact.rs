@@ -2,26 +2,67 @@
 use super::super::{ArtifactKind, Snapshot};
 use super::*;
 
+mod namespace;
+
 #[derive(Debug, Default, Serialize)]
 pub struct ImpactReport {
     pub items: BTreeSet<String>,
+    pub explanation: ImpactExplanation,
     pub callers: BTreeSet<String>,
     pub artifacts: BTreeMap<String, ArtifactKind>,
     pub tests: BTreeSet<String>,
     pub exports: BTreeMap<String, BTreeSet<String>>,
+    /// Changed, source-resolved call edges in the proposed A6/A7 demand graph.
+    pub call_edges: BTreeMap<String, CallEdgeDelta>,
     /// Source scopes where the previous graph cannot enumerate new items.
     pub unresolved_scopes: BTreeSet<String>,
     /// Library requests whose proposed export sets need name resolution.
     pub unresolved_exports: BTreeSet<String>,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct ImpactExplanation {
+    seeds: BTreeMap<String, Vec<&'static str>>,
+    readers: BTreeMap<String, BTreeSet<String>>,
+    shared_producers: BTreeSet<String>,
+    artifact_roots: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct CallEdgeDelta {
+    pub added: BTreeSet<String>,
+    pub removed: BTreeSet<String>,
+}
+
 impl Snapshot {
     /// Query the previous A6/A7 graph against proposed sources and demands.
-    /// This projects syntax only. It neither validates cached query values
-    /// nor lowers bodies or opens the native cache for publication.
+    /// The proposed source view resolves names and call selections. It
+    /// neither lowers bodies nor opens the native cache for publication.
     pub fn predict_impact(&self, previous: &Cache) -> io::Result<ImpactReport> {
         let proposed = Inputs::capture(&self.0.crates, Some(previous.inputs()), &mut Vec::new())?;
-        Ok(predict(previous, &proposed, &self.0.artifacts))
+        let changes = proposed.changes(previous.inputs(), &BTreeSet::new());
+        let items = participating_items(previous, &self.0.artifacts);
+        let requests_changed = self
+            .0
+            .artifacts
+            .iter()
+            .any(|(name, request)| previous.active_request(name) != Some(request))
+            || previous.requests.keys().any(|name| {
+                previous.active_request(name).is_some() && !self.0.artifacts.contains_key(name)
+            });
+        let projection = if &proposed != previous.inputs() || requests_changed {
+            Some(namespace::Projection::for_snapshot(self)?)
+        } else {
+            None
+        };
+        Ok(predict(
+            previous,
+            &proposed,
+            &self.0.artifacts,
+            changes,
+            items,
+            projection,
+        ))
     }
 }
 
@@ -29,27 +70,94 @@ fn predict(
     previous: &Cache,
     proposed: &Inputs,
     requests: &BTreeMap<String, Artifact>,
+    changes: super::Changes,
+    items: BTreeSet<&str>,
+    projection: Option<namespace::Projection>,
 ) -> ImpactReport {
     let old = previous.inputs();
-    let changes = proposed.changes(old, &BTreeSet::new());
     let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
     let mut roots = Vec::new();
-    for (name, item) in &previous.items {
-        let owner = &item.evidence.origin.declaration.owner;
-        if changes.scopes.contains(owner)
-            || changes.narrow.contains_key(owner)
-            || DependencySet::reads_selection_from(&item.observations, &changes.scopes)
-            || changes.items.get(owner).is_some_and(|delta| {
-                item.evidence
-                    .origin
-                    .file
-                    .as_ref()
-                    .and_then(|file| old.scopes.get(owner)?.files.get(file))
-                    .is_none_or(|file| item.reads_changed_declaration(file, delta))
-            })
-            || source_changed(item, old, proposed)
-        {
+    let mut explanation = ImpactExplanation::default();
+    let no_projection = namespace::Projection::default();
+    let proposed_graph = projection.as_ref().unwrap_or(&no_projection);
+    let mut edge_deltas = BTreeMap::new();
+    let mut targets = BTreeSet::new();
+    for (name, item) in &proposed_graph.items {
+        let old = previous.items.get(name);
+        let no_callees = BTreeSet::new();
+        let old_callees = old.map_or(&no_callees, |old| &old.evidence.callees);
+        let added = item
+            .callees
+            .difference(old_callees)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let removed = if item.complete {
+            old_callees
+                .difference(&item.callees)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
+        for callee in &item.callees {
+            reverse.entry(callee).or_default().push(name);
+        }
+        if !added.is_empty() || !removed.is_empty() {
             roots.push(name.as_str());
+            explanation
+                .seeds
+                .entry(name.clone())
+                .or_default()
+                .push("call-edge");
+            targets.extend(added.iter().chain(&removed).cloned());
+            edge_deltas.insert(name.clone(), CallEdgeDelta { added, removed });
+        }
+    }
+    for name in items {
+        let Some(item) = previous.items.get(name) else {
+            continue;
+        };
+        let owner = &item.evidence.origin.declaration.owner;
+        let reasons = [
+            ("owner-scope", changes.scopes.contains(owner)),
+            (
+                "resolved-read",
+                projected_reads_changed(item, proposed_graph.items.get(name)),
+            ),
+            (
+                "mentioned-name",
+                changes
+                    .narrow
+                    .get(owner)
+                    .is_some_and(|delta| reads_direct_name(item, old, delta)),
+            ),
+            (
+                "selection-owner",
+                DependencySet::reads_selection_from(&item.observations, &changes.scopes),
+            ),
+            (
+                "declaration-read",
+                changes.items.get(owner).is_some_and(|delta| {
+                    item.evidence
+                        .origin
+                        .file
+                        .as_ref()
+                        .and_then(|file| old.scopes.get(owner)?.files.get(file))
+                        .is_none_or(|file| item.reads_changed_declaration(file, delta))
+                }),
+            ),
+            ("source-body-or-header", source_changed(item, old, proposed)),
+        ]
+        .into_iter()
+        .filter_map(|(reason, applies)| applies.then_some(reason))
+        .collect::<Vec<_>>();
+        if !reasons.is_empty() {
+            roots.push(name);
+            explanation
+                .seeds
+                .entry(name.to_owned())
+                .or_default()
+                .extend(reasons);
         }
         for callee in &item.evidence.callees {
             reverse.entry(callee).or_default().push(name);
@@ -66,8 +174,24 @@ fn predict(
             producers.extend(callees.intersection(&shared).copied());
         }
     }
+    explanation.readers = reverse
+        .iter()
+        .map(|(name, readers)| {
+            (
+                (*name).to_owned(),
+                readers.iter().map(|reader| (*reader).to_owned()).collect(),
+            )
+        })
+        .collect();
+    explanation.shared_producers = producers
+        .iter()
+        .map(|producer| (*producer).to_owned())
+        .collect();
     let mut report = ImpactReport {
-        unresolved_scopes: changes.scopes.clone(),
+        explanation,
+        call_edges: edge_deltas,
+        unresolved_scopes: proposed_graph.unresolved.clone(),
+        unresolved_exports: proposed_graph.unresolved_artifacts.clone(),
         ..ImpactReport::default()
     };
     let reachable = reverse_reachable(&reverse, roots);
@@ -81,6 +205,24 @@ fn predict(
         .chain(&abi_readers)
         .map(|name| (*name).to_owned())
         .collect();
+    report.items.extend(targets);
+    if projection.is_some() {
+        let old = previous.active_items();
+        report.items.extend(
+            proposed_graph
+                .items
+                .keys()
+                .filter(|name| !old.contains(name.as_str()))
+                .cloned(),
+        );
+        if proposed_graph.unresolved.is_empty() && proposed_graph.unresolved_artifacts.is_empty() {
+            report.items.extend(
+                old.into_iter()
+                    .filter(|name| !proposed_graph.items.contains_key(*name))
+                    .map(str::to_owned),
+            );
+        }
+    }
     report.callers = reachable
         .iter()
         .flat_map(|name| reverse.get(name).into_iter().flatten().copied())
@@ -118,36 +260,52 @@ fn predict(
                     .is_some_and(|delta| delta.exports_changed)
         });
         let prior_exports = previous.roots.get(name).map(|roots| &roots.exports);
-        if export_change || (request_changed && scope.is_some()) {
+        let next_exports = proposed_graph.roots.get(name).map(|roots| &roots.exports);
+        report.explanation.artifact_roots.insert(
+            name.clone(),
+            prior_exports
+                .into_iter()
+                .chain(next_exports)
+                .flat_map(|exports| exports.values().cloned())
+                .collect(),
+        );
+        let bindings_changed = next_exports.is_some() && prior_exports != next_exports;
+        if (export_change || (request_changed && scope.is_some())) && next_exports.is_none() {
             report.unresolved_exports.insert(name.clone());
         }
         if export_change
+            || bindings_changed
             || request_changed
-            || prior_exports.is_some_and(|exports| {
-                exports
-                    .values()
-                    .any(|root| affected_artifact_roots.contains(root.as_str()))
-            })
+            || prior_exports
+                .into_iter()
+                .chain(next_exports)
+                .any(|exports| {
+                    exports
+                        .values()
+                        .any(|root| affected_artifact_roots.contains(root.as_str()))
+                })
         {
             report.artifacts.insert(name.clone(), kind);
             if matches!(next, Some(Artifact::Test(_))) {
                 report.tests.insert(name.clone());
             }
         }
-        if !kind.is_executable() && (request_changed || export_change) {
-            report.exports.entry(name.clone()).or_default().extend(
-                prior_exports
-                    .into_iter()
-                    .flatten()
-                    .map(|(export, _)| export.clone()),
-            );
+        if !kind.is_executable() && (request_changed || export_change || bindings_changed) {
+            let affected = report.exports.entry(name.clone()).or_default();
+            for (names, other) in [(prior_exports, next_exports), (next_exports, prior_exports)] {
+                affected.extend(names.into_iter().flatten().filter_map(|(export, target)| {
+                    (other.and_then(|other| other.get(export)) != Some(target))
+                        .then_some(export.clone())
+                }));
+            }
         }
     }
-    if previous.requests.iter().any(|(name, request)| {
-        previous.active_request(name).is_some() && requests.get(name) != Some(request)
-    }) || requests
-        .iter()
-        .any(|(name, request)| previous.active_request(name) != Some(request))
+    if (projection.is_none() || !proposed_graph.unresolved_artifacts.is_empty())
+        && (previous.requests.iter().any(|(name, request)| {
+            previous.active_request(name).is_some() && requests.get(name) != Some(request)
+        }) || requests
+            .iter()
+            .any(|(name, request)| previous.active_request(name) != Some(request)))
     {
         let mut requested = Vec::new();
         for request in requests.values() {
@@ -189,17 +347,52 @@ fn predict(
     report
 }
 
+fn projected_reads_changed(old: &CachedItem, current: Option<&namespace::Item>) -> bool {
+    let (Some(old), Some(current)) = (DependencySet::decode(&old.observations), current) else {
+        return false;
+    };
+    let current = current.reads.rows().into_iter().collect::<BTreeMap<_, _>>();
+    old.rows()
+        .into_iter()
+        .any(|(key, expected)| current.get(key).is_some_and(|value| *value != expected))
+}
+
+// rust-analyzer 28ea2896, crates/base-db/src/input.rs:543–565:
+// invert the forward graph and visit every reverse depender once. Here the
+// worklist and visited set hold shared A6/A7 items.
 fn reverse_reachable<'a>(
-    reverse: &BTreeMap<&'a str, Vec<&'a str>>,
-    mut pending: Vec<&'a str>,
+    inverted_graph: &BTreeMap<&'a str, Vec<&'a str>>,
+    mut worklist: Vec<&'a str>,
 ) -> BTreeSet<&'a str> {
-    let mut reached = BTreeSet::new();
-    while let Some(name) = pending.pop() {
-        if reached.insert(name) {
-            pending.extend(reverse.get(name).into_iter().flatten().copied());
+    let mut rev_deps: BTreeSet<_> = worklist.iter().copied().collect();
+    while let Some(item) = worklist.pop() {
+        if let Some(item_rev_deps) = inverted_graph.get(item) {
+            worklist.extend(
+                item_rev_deps
+                    .iter()
+                    .copied()
+                    .filter(|reader| rev_deps.insert(reader)),
+            );
         }
     }
-    reached
+    rev_deps
+}
+
+fn participating_items<'a>(
+    previous: &'a Cache,
+    proposed: &BTreeMap<String, Artifact>,
+) -> BTreeSet<&'a str> {
+    let mut active = previous.active_items();
+    for (name, request) in &previous.requests {
+        if previous.active_request(name).is_none()
+            && proposed.values().any(|new_request| new_request == request)
+        {
+            active.extend(
+                previous.reachable_from(previous.roots[name].exports.values().map(String::as_str)),
+            );
+        }
+    }
+    active
 }
 
 fn kind(request: &Artifact) -> ArtifactKind {
@@ -240,6 +433,24 @@ fn shared_executable_producers(previous: &Cache) -> BTreeSet<&str> {
         .collect()
 }
 
+fn reads_direct_name(item: &CachedItem, old: &Inputs, delta: &super::DirectChanges) -> bool {
+    // This delta exists only for files containing direct declarations.
+    // Use the recorded source item's name reads, including names in its
+    // header, when the old body can be located unambiguously.
+    let origin = &item.evidence.origin;
+    if !origin.direct {
+        return true;
+    }
+    let body = origin.file.as_ref().and_then(|file| {
+        old.scopes
+            .get(&origin.declaration.owner)?
+            .files
+            .get(file)?
+            .body_at(item.evidence.trace.first()?.span.start)
+    });
+    body.is_none_or(|body| !body.mentions.is_disjoint(&delta.names))
+}
+
 fn source_changed(item: &CachedItem, old: &Inputs, proposed: &Inputs) -> bool {
     let owner = &item.evidence.origin.declaration.owner;
     let changed = || {
@@ -255,7 +466,13 @@ fn source_changed(item: &CachedItem, old: &Inputs, proposed: &Inputs) -> bool {
         }
         let body = before.body_at(item.evidence.trace.first()?.span.start)?;
         let next = after.matching_body(body)?;
-        Some(body.header != next.header || body.bytes != next.bytes)
+        // Capture produced visibility_tokens only when the old and new
+        // signatures agree after removing the visibility facet. Binding
+        // readers and public export requests are checked independently.
+        Some(
+            body.bytes != next.bytes
+                || (body.header != next.header && next.visibility_tokens.is_none()),
+        )
     };
     changed().unwrap_or(true)
 }

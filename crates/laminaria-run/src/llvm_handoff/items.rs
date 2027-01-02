@@ -24,6 +24,8 @@ mod artifact;
 mod bindings;
 mod cluster;
 mod native_demand;
+mod native_impact;
+pub use native_impact::NativeImpact;
 mod pack;
 mod worker;
 
@@ -349,8 +351,12 @@ impl ItemHandoff {
         };
         let mut metrics = ItemMetrics::default();
         let mut packs = Packs::open(&self.root)?;
-        let (mut facts, static_symbols) =
-            Self::describe_items(graph, &nodes, &mut packs, &mut next)?;
+        let (mut facts, static_symbols) = Self::describe_items(
+            graph,
+            &nodes,
+            |kind, data| packs.fact(kind, data),
+            &mut next,
+        )?;
         let execution = self.execution.unwrap_or_default();
         let mut groups = match execution {
             ItemExecution::Whole => vec![nodes
@@ -482,24 +488,24 @@ impl ItemHandoff {
     fn describe_items(
         graph: &CodegenItems<'_>,
         nodes: &BTreeSet<&str>,
-        packs: &mut Packs<'_>,
+        mut store_fact: impl FnMut(&str, &[u8]) -> Fingerprint,
         next: &mut Snapshot,
     ) -> io::Result<(FactIndex, Vec<String>)> {
         let mut facts = BTreeMap::new();
         for fact in &graph.facts {
-            let blob = packs.fact(fact.kind, &fact.payload);
+            let blob = store_fact(fact.kind, &fact.payload);
             register_fact(&mut facts, fact.kind, &fact.declaration, blob)?;
         }
         let mut layouts = BTreeMap::new();
         for ty in graph.layout_types() {
             let id = ty.named().expect("named layout");
-            let blob = packs.fact("layout", &graph.layout_payload(&ty)?);
+            let blob = store_fact("layout", &graph.layout_payload(&ty)?);
             register_fact(&mut facts, "layout", id, blob)?;
             layouts.insert(id.to_owned(), blob);
         }
         let mut signatures = BTreeMap::new();
         for symbol in graph.items().keys() {
-            let blob = packs.fact("abi", &serde_json::to_vec(graph.signature(symbol))?);
+            let blob = store_fact("abi", &serde_json::to_vec(graph.signature(symbol))?);
             register_fact(&mut facts, "abi", symbol, blob)?;
             signatures.insert(symbol.as_str(), blob);
         }
@@ -514,7 +520,7 @@ impl ItemHandoff {
                 // receipt already retains the body needed to recompute it.
                 Packs::fact_address("body", &payload)
             } else {
-                let body = packs.fact("body", &payload);
+                let body = store_fact("body", &payload);
                 register_fact(&mut facts, "body", symbol, body)?;
                 body
             };
@@ -561,7 +567,7 @@ impl ItemHandoff {
         let mut static_symbols = Vec::new();
         for name in statics {
             let value = graph.static_value(name);
-            let body = packs.fact("static-value", &serde_json::to_vec(&(name, value))?);
+            let body = store_fact("static-value", &serde_json::to_vec(&(name, value))?);
             register_fact(&mut facts, "static-value", name, body)?;
             let abi_inputs = address(
                 b"static-abi",

@@ -68,7 +68,7 @@ impl<'a, K: Clone + Ord, V: Copy + Eq> Revision<'a, K, V> {
             .or_else(|| self.force(provider, key))
     }
 
-    // salsa 18f1f7c, src/function/maybe_changed_after.rs:295–328.
+    // salsa 18f1f7c, src/function/maybe_changed_after.rs:295–332.
     // Presence in current is a verified-at-current-revision stamp. The
     // depth-first pass supplies Salsa's deep verification; there is no
     // durability-only shallow promotion.
@@ -90,7 +90,7 @@ impl<'a, K: Clone + Ord, V: Copy + Eq> Revision<'a, K, V> {
         }
     }
 
-    // rust 55c4dfed, compiler/rustc_middle/src/dep_graph/graph.rs:943–1033.
+    // rust 55c4dfed, compiler/rustc_middle/src/dep_graph/graph.rs:943–1035.
     // The previous edge span is the owned receipt. Its expected value also
     // supplies the previous fingerprint for external inputs with no memo.
     fn try_mark_previous_green(&mut self, provider: &impl Provider<K, V>, key: &K) -> Option<V> {

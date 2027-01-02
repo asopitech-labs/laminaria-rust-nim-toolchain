@@ -4,11 +4,13 @@
 mod artifacts;
 mod declarations;
 mod effective;
+mod identity;
 mod incremental;
 mod literals;
 mod lowering;
 mod reads;
 mod revalidate;
+mod selection;
 pub mod sources;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +25,7 @@ use super::{database, CrateInput};
 use crate::rust_frontend::{RustConfiguration, RustItemGraph};
 
 pub use artifacts::{Artifact, ArtifactKind, ArtifactRoots, LibraryRoots};
-pub use incremental::{Cache, ChangeReport, ImpactReport, ItemPayloads};
+pub use incremental::{Cache, CallEdgeDelta, ChangeReport, ImpactReport, ItemPayloads};
 pub use reads::{Dependency, DependencySet, RejectedDemand, SelectedDeclaration};
 
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -307,7 +309,7 @@ impl Snapshot {
     fn analyze_with(
         &self,
         budget_bytes: u64,
-        mut replay: Option<&mut incremental::Replay<'_>>,
+        replay: Option<&mut incremental::Replay<'_>>,
         source_stamps: Option<&incremental::Inputs>,
     ) -> io::Result<Pending> {
         // A second caller requesting the same closure joins the result of the
@@ -320,9 +322,33 @@ impl Snapshot {
                 metrics: Metrics::default(),
             });
         }
+        let (analysis, metrics) = self.compute_analysis(budget_bytes, replay, source_stamps)?;
+        let analysis = Arc::new(analysis);
+        *analyzed = Some(analysis.clone());
+        Ok(Pending {
+            input: self.clone(),
+            analysis,
+            metrics,
+        })
+    }
+
+    /// Evaluate a candidate graph without publishing it into this snapshot.
+    pub fn analyze_proposed(&self, budget_bytes: u64, previous: &Cache) -> io::Result<Analysis> {
+        let inputs =
+            incremental::Inputs::capture(&self.0.crates, Some(previous.inputs()), &mut Vec::new())?;
+        let mut replay = previous.replay(&inputs);
+        self.compute_analysis(budget_bytes, Some(&mut replay), Some(&inputs))
+            .map(|(analysis, _)| analysis)
+    }
+
+    fn compute_analysis(
+        &self,
+        budget_bytes: u64,
+        mut replay: Option<&mut incremental::Replay<'_>>,
+        source_stamps: Option<&incremental::Inputs>,
+    ) -> io::Result<(Analysis, Metrics)> {
         if let Some(replay) = replay.as_deref() {
             if let Some(analysis) = replay.restore(&self.0.artifacts)? {
-                let analysis = Arc::new(analysis);
                 let mut metrics = Metrics {
                     reused_roots: analysis
                         .artifacts
@@ -338,12 +364,7 @@ impl Snapshot {
                         metrics.reused_bodies.push(symbol.clone());
                     }
                 }
-                *analyzed = Some(analysis.clone());
-                return Ok(Pending {
-                    input: self.clone(),
-                    analysis,
-                    metrics,
-                });
+                return Ok((analysis, metrics));
             }
         }
         require_memory_limit(budget_bytes)?;
@@ -401,13 +422,7 @@ impl Snapshot {
             &mut metrics,
         )?;
         analysis.effective = effective;
-        let analysis = Arc::new(analysis);
-        *analyzed = Some(analysis.clone());
-        Ok(Pending {
-            input: self.clone(),
-            analysis,
-            metrics,
-        })
+        Ok((analysis, metrics))
     }
 
     /// Called with the current snapshot under the owner's publication claim.

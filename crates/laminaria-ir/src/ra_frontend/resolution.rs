@@ -673,11 +673,21 @@ impl Resolution {
     }
 }
 
+fn is_external_root(db: &database::Database, caller: ModuleId, def: ModuleDefId) -> bool {
+    let ModuleDefId::ModuleId(target) = def else {
+        return false;
+    };
+    let target = ra_ap_hir::Module::from(target);
+    let caller = ra_ap_hir::Module::from(caller);
+    target.krate(db) != caller.krate(db) && target.parent(db).is_none()
+}
+
 pub(super) struct LookupRead {
     pub module: ModuleId,
     pub namespace: Namespace,
     pub name: Name,
     pub definition: Option<ModuleDefId>,
+    pub extern_root: Option<bool>,
 }
 
 #[derive(Default)]
@@ -753,6 +763,7 @@ trait LookupScopes {
                     name: name.clone(),
                     namespace: ns,
                     definition: found.map(|binding| binding.def),
+                    extern_root: None,
                 });
                 found
             });
@@ -775,6 +786,22 @@ trait LookupScopes {
             let Some(binding) = ns.binding(items) else {
                 return Ok(None);
             };
+            // rustc 55c4dfed, rustc_resolve/src/ident.rs:1030–1042 treats
+            // the extern prelude as a separate lookup from the module slot.
+            if index == 0
+                && ns == Namespace::Type
+                && scoped.is_none()
+                && matches!(path.kind, PathKind::Plain | PathKind::Abs)
+                && is_external_root(db, module, binding.def)
+            {
+                observe(LookupRead {
+                    module,
+                    namespace: ns,
+                    name: name.clone(),
+                    definition: Some(binding.def),
+                    extern_root: Some(path.kind == PathKind::Abs),
+                });
+            }
             if !resolver.is_visible(db, binding.visibility) {
                 return Err(LookupError::Private);
             }
@@ -871,6 +898,7 @@ trait LookupScopes {
                         name: name.clone(),
                         namespace: ns,
                         definition: found.map(|binding| binding.def),
+                        extern_root: None,
                     });
                     let Some(binding) =
                         found.filter(|binding| resolver.is_visible(db, binding.visibility))
@@ -952,6 +980,8 @@ impl<'a> DemandLookup<'a> {
             .map(|_| ())
     }
 
+    /// Look up a slot recorded by the typed path resolver. Absence is
+    /// explicit; an ambiguous or inaccessible forwarding route is an error.
     pub(super) fn observed_definition(
         &self,
         module: ModuleId,

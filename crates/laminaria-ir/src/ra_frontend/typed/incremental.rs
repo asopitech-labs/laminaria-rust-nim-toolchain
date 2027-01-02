@@ -2,7 +2,7 @@
 pub(super) mod change;
 pub use change::ChangeReport;
 mod impact;
-pub use impact::ImpactReport;
+pub use impact::{CallEdgeDelta, ImpactReport};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -29,7 +29,7 @@ use crate::rust_frontend::{item_graph::RustItemFact, RustItemGraph};
 use crate::types::{FnFact, Program, Provenance, SourcePosition, ValueType};
 
 const INPUT_SCHEMA: &str = "typed-incremental-v6/ra-0.0.374";
-const RECEIPT_SCHEMA: &str = "typed-incremental-v7/ra-0.0.374";
+const RECEIPT_SCHEMA: &str = "typed-incremental-v8/ra-0.0.374";
 
 pub(super) fn hash(bytes: impl AsRef<[u8]>) -> Fingerprint {
     Sha256::digest(bytes).into()
@@ -936,6 +936,19 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Materialize the published graph and its active demands from owned facts.
+    pub fn active_analysis(&self) -> io::Result<Analysis> {
+        let requests = self
+            .requests
+            .iter()
+            .filter(|(name, _)| self.active_request(name).is_some())
+            .map(|(name, request)| (name.clone(), request.clone()))
+            .collect();
+        self.replay(self.inputs())
+            .restore(&requests)?
+            .ok_or_else(|| invalid("published typed graph cannot be restored"))
+    }
+
     fn active_request(&self, name: &str) -> Option<&Artifact> {
         self.requests.get(name).filter(|_| {
             self.active_requests
